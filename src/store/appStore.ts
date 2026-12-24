@@ -1,0 +1,572 @@
+import { useCallback, useRef, useSyncExternalStore } from "react";
+import type {
+  AppSettings,
+  HealthStatus,
+  MasterBusyEvent,
+  MasterMessage,
+  MasterStreamEvent,
+  MasterTraceEvent,
+  ModelInfo,
+  Project,
+  Task,
+  TaskStreamEvent,
+} from "../types";
+
+export type ToastType = "info" | "success" | "error";
+
+export interface AppToast {
+  id: string;
+  type: ToastType;
+  text: string;
+  createdAt: number;
+}
+
+export interface PushToastInput {
+  id?: string;
+  type: ToastType;
+  text: string;
+}
+
+export interface AppState {
+  projects: Project[];
+  tasks: Task[];
+  masterMessages: MasterMessage[];
+  settings: AppSettings;
+  health: HealthStatus | null;
+  availableModels: ModelInfo[];
+  masterBusy: boolean;
+  masterStatusText: string;
+  masterStream: MasterStreamEvent;
+  masterTrace: MasterTraceEvent;
+  taskStreams: Record<string, string>;
+  toasts: AppToast[];
+  activeTaskId: string | null;
+  settingsOpen: boolean;
+  compactMode: boolean;
+}
+
+export type EqualityFn<T> = (a: T, b: T) => boolean;
+export type StoreListener = () => void;
+
+export const MAX_TOASTS = 5;
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  masterConversationId: null,
+  stallTimeoutMinutes: 8,
+  notificationsEnabled: true,
+  ideCommand: "code",
+  agyPath: "agy",
+  defaultWorkerMode: "turbo",
+  masterModel: "gemini-4-hydrogen-low",
+  workerModel: "",
+};
+
+export function createInitialAppState(): AppState {
+  return {
+    projects: [],
+    tasks: [],
+    masterMessages: [],
+    settings: { ...DEFAULT_SETTINGS },
+    health: null,
+    availableModels: [],
+    masterBusy: false,
+    masterStatusText: "",
+    masterStream: {
+      active: false,
+      role: "assistant",
+      text: "",
+    },
+    masterTrace: {
+      active: false,
+      steps: [],
+    },
+    taskStreams: {},
+    toasts: [],
+    activeTaskId: null,
+    settingsOpen: false,
+    compactMode: false,
+  };
+}
+
+/**
+ * Shallow equality check for selector snapshots (primitives, arrays, plain objects).
+ * Prevents unnecessary React re-renders when selectors derive composite slices.
+ */
+export function shallowEqual<T>(a: T, b: T): boolean {
+  if (Object.is(a, b)) return true;
+  if (
+    typeof a !== "object" ||
+    a === null ||
+    typeof b !== "object" ||
+    b === null
+  ) {
+    return false;
+  }
+
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
+      return false;
+    }
+    for (let i = 0; i < a.length; i++) {
+      if (!Object.is(a[i], b[i])) return false;
+    }
+    return true;
+  }
+
+  const keysA = Object.keys(a as Record<string, unknown>);
+  const keysB = Object.keys(b as Record<string, unknown>);
+  if (keysA.length !== keysB.length) return false;
+
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  for (const key of keysA) {
+    if (
+      !Object.prototype.hasOwnProperty.call(recB, key) ||
+      !Object.is(recA[key], recB[key])
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Creates a memoized snapshot getter compatible with React 19's useSyncExternalStore.
+ * Guarantees reference stability whenever selector output is equal under `isEqual`.
+ */
+export function createSelectorSnapshot<T>(
+  getState: () => AppState,
+  selector: (state: AppState) => T,
+  isEqual: EqualityFn<T> = shallowEqual
+): () => T {
+  let hasCache = false;
+  let cachedState: AppState | undefined;
+  let cachedValue: T;
+
+  return () => {
+    const nextState = getState();
+    if (hasCache && Object.is(cachedState, nextState)) {
+      return cachedValue;
+    }
+    const nextValue = selector(nextState);
+    cachedState = nextState;
+    if (hasCache && isEqual(cachedValue, nextValue)) {
+      return cachedValue;
+    }
+    hasCache = true;
+    cachedValue = nextValue;
+    return cachedValue;
+  };
+}
+
+export interface AppStoreActions {
+  setProjects: (projects: Project[]) => void;
+  setTasks: (tasks: Task[]) => void;
+  upsertTask: (task: Task) => void;
+  patchTask: (taskId: string, patch: Partial<Task>) => void;
+  removeTask: (taskId: string) => void;
+  setMasterMessages: (messages: MasterMessage[]) => void;
+  appendMasterMessage: (message: MasterMessage) => void;
+  setSettings: (settings: AppSettings) => void;
+  patchSettings: (patch: Partial<AppSettings>) => void;
+  setHealth: (health: HealthStatus | null) => void;
+  setAvailableModels: (models: ModelInfo[]) => void;
+  setMasterBusy: (busyOrEvent: boolean | MasterBusyEvent, statusText?: string) => void;
+  setMasterStream: (stream: MasterStreamEvent) => void;
+  setMasterTrace: (trace: MasterTraceEvent) => void;
+  setTaskStream: (event: TaskStreamEvent) => void;
+  pushToast: (toast: PushToastInput) => string;
+  dismissToast: (id: string) => void;
+  clearToasts: () => void;
+  setActiveTaskId: (taskId: string | null) => void;
+  setSettingsOpen: (open: boolean) => void;
+  setCompactMode: (compact: boolean) => void;
+  toggleCompactMode: () => void;
+  resetStore: () => void;
+}
+
+export interface AppStore extends AppStoreActions {
+  getState: () => AppState;
+  getInitialState: () => AppState;
+  subscribe: (listener: StoreListener) => () => void;
+  subscribeSelector: <T>(
+    selector: (state: AppState) => T,
+    listener: (next: T, prev: T) => void,
+    isEqual?: EqualityFn<T>
+  ) => () => void;
+}
+
+export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
+  const initialSnapshot = (): AppState => ({
+    ...createInitialAppState(),
+    ...initialOverrides,
+  });
+
+  let state: AppState = initialSnapshot();
+  let toastSeq = 0;
+  const listeners = new Set<StoreListener>();
+
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const setState = (updater: (prev: AppState) => AppState) => {
+    const next = updater(state);
+    if (Object.is(next, state)) return;
+    state = next;
+    emit();
+  };
+
+  const getState = () => state;
+  const getInitialState = () => initialSnapshot();
+
+  const subscribe = (listener: StoreListener) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+
+  const subscribeSelector = <T,>(
+    selector: (s: AppState) => T,
+    listener: (next: T, prev: T) => void,
+    isEqual: EqualityFn<T> = shallowEqual
+  ) => {
+    let prevSlice = selector(state);
+    return subscribe(() => {
+      const nextSlice = selector(state);
+      if (!isEqual(prevSlice, nextSlice)) {
+        const oldSlice = prevSlice;
+        prevSlice = nextSlice;
+        listener(nextSlice, oldSlice);
+      }
+    });
+  };
+
+  const setProjects = (projects: Project[]) => {
+    setState((prev) =>
+      Object.is(prev.projects, projects) ? prev : { ...prev, projects }
+    );
+  };
+
+  const setTasks = (tasks: Task[]) => {
+    setState((prev) => (Object.is(prev.tasks, tasks) ? prev : { ...prev, tasks }));
+  };
+
+  const upsertTask = (task: Task) => {
+    setState((prev) => {
+      const idx = prev.tasks.findIndex((t) => t.id === task.id);
+      if (idx === -1) {
+        return { ...prev, tasks: [task, ...prev.tasks] };
+      }
+      const merged: Task = { ...prev.tasks[idx], ...task };
+      if (shallowEqual(prev.tasks[idx], merged)) {
+        return prev;
+      }
+      const nextTasks = prev.tasks.slice();
+      nextTasks[idx] = merged;
+      return { ...prev, tasks: nextTasks };
+    });
+  };
+
+  const patchTask = (taskId: string, patch: Partial<Task>) => {
+    setState((prev) => {
+      const idx = prev.tasks.findIndex((t) => t.id === taskId);
+      if (idx === -1) return prev;
+      const merged: Task = { ...prev.tasks[idx], ...patch, id: taskId };
+      if (shallowEqual(prev.tasks[idx], merged)) {
+        return prev;
+      }
+      const nextTasks = prev.tasks.slice();
+      nextTasks[idx] = merged;
+      return { ...prev, tasks: nextTasks };
+    });
+  };
+
+  const removeTask = (taskId: string) => {
+    setState((prev) => {
+      const exists = prev.tasks.some((t) => t.id === taskId);
+      const hasStream = taskId in prev.taskStreams;
+      const isActive = prev.activeTaskId === taskId;
+      if (!exists && !hasStream && !isActive) return prev;
+
+      let nextStreams = prev.taskStreams;
+      if (hasStream) {
+        nextStreams = { ...prev.taskStreams };
+        delete nextStreams[taskId];
+      }
+
+      return {
+        ...prev,
+        tasks: exists ? prev.tasks.filter((t) => t.id !== taskId) : prev.tasks,
+        taskStreams: nextStreams,
+        activeTaskId: isActive ? null : prev.activeTaskId,
+      };
+    });
+  };
+
+  const setMasterMessages = (masterMessages: MasterMessage[]) => {
+    setState((prev) =>
+      Object.is(prev.masterMessages, masterMessages)
+        ? prev
+        : { ...prev, masterMessages }
+    );
+  };
+
+  const appendMasterMessage = (message: MasterMessage) => {
+    setState((prev) => {
+      if (prev.masterMessages.some((m) => m.id === message.id)) {
+        return prev;
+      }
+      return { ...prev, masterMessages: [...prev.masterMessages, message] };
+    });
+  };
+
+  const setSettings = (settings: AppSettings) => {
+    setState((prev) =>
+      shallowEqual(prev.settings, settings) ? prev : { ...prev, settings }
+    );
+  };
+
+  const patchSettings = (patch: Partial<AppSettings>) => {
+    setState((prev) => {
+      const nextSettings: AppSettings = { ...prev.settings, ...patch };
+      return shallowEqual(prev.settings, nextSettings)
+        ? prev
+        : { ...prev, settings: nextSettings };
+    });
+  };
+
+  const setHealth = (health: HealthStatus | null) => {
+    setState((prev) =>
+      Object.is(prev.health, health) ? prev : { ...prev, health }
+    );
+  };
+
+  const setAvailableModels = (availableModels: ModelInfo[]) => {
+    setState((prev) =>
+      Object.is(prev.availableModels, availableModels)
+        ? prev
+        : { ...prev, availableModels }
+    );
+  };
+
+  const setMasterBusy = (
+    busyOrEvent: boolean | MasterBusyEvent,
+    statusText?: string
+  ) => {
+    const busy = typeof busyOrEvent === "boolean" ? busyOrEvent : busyOrEvent.busy;
+    const nextStatusText =
+      typeof busyOrEvent === "boolean"
+        ? (statusText ?? (busy ? state.masterStatusText : ""))
+        : busyOrEvent.statusText;
+
+    setState((prev) =>
+      prev.masterBusy === busy && prev.masterStatusText === nextStatusText
+        ? prev
+        : { ...prev, masterBusy: busy, masterStatusText: nextStatusText }
+    );
+  };
+
+  const setMasterStream = (masterStream: MasterStreamEvent) => {
+    setState((prev) =>
+      shallowEqual(prev.masterStream, masterStream)
+        ? prev
+        : { ...prev, masterStream }
+    );
+  };
+
+  const setMasterTrace = (masterTrace: MasterTraceEvent) => {
+    setState((prev) =>
+      Object.is(prev.masterTrace, masterTrace) ? prev : { ...prev, masterTrace }
+    );
+  };
+
+  const setTaskStream = (event: TaskStreamEvent) => {
+    setState((prev) => {
+      if (!event.active) {
+        if (!(event.taskId in prev.taskStreams)) return prev;
+        const nextStreams = { ...prev.taskStreams };
+        delete nextStreams[event.taskId];
+        return { ...prev, taskStreams: nextStreams };
+      }
+      if (prev.taskStreams[event.taskId] === event.text) return prev;
+      return {
+        ...prev,
+        taskStreams: { ...prev.taskStreams, [event.taskId]: event.text },
+      };
+    });
+  };
+
+  const pushToast = (input: PushToastInput): string => {
+    const id = input.id ?? `toast-${++toastSeq}-${Date.now()}`;
+    const toast: AppToast = {
+      id,
+      type: input.type,
+      text: input.text,
+      createdAt: Date.now(),
+    };
+    setState((prev) => {
+      const filtered = prev.toasts.filter((t) => t.id !== id);
+      const nextToasts = [...filtered, toast].slice(-MAX_TOASTS);
+      return { ...prev, toasts: nextToasts };
+    });
+    return id;
+  };
+
+  const dismissToast = (id: string) => {
+    setState((prev) => {
+      if (!prev.toasts.some((t) => t.id === id)) return prev;
+      return { ...prev, toasts: prev.toasts.filter((t) => t.id !== id) };
+    });
+  };
+
+  const clearToasts = () => {
+    setState((prev) => (prev.toasts.length === 0 ? prev : { ...prev, toasts: [] }));
+  };
+
+  const setActiveTaskId = (activeTaskId: string | null) => {
+    setState((prev) =>
+      prev.activeTaskId === activeTaskId ? prev : { ...prev, activeTaskId }
+    );
+  };
+
+  const setSettingsOpen = (settingsOpen: boolean) => {
+    setState((prev) =>
+      prev.settingsOpen === settingsOpen ? prev : { ...prev, settingsOpen }
+    );
+  };
+
+  const setCompactMode = (compactMode: boolean) => {
+    setState((prev) =>
+      prev.compactMode === compactMode ? prev : { ...prev, compactMode }
+    );
+  };
+
+  const toggleCompactMode = () => {
+    setState((prev) => ({ ...prev, compactMode: !prev.compactMode }));
+  };
+
+  const resetStore = () => {
+    toastSeq = 0;
+    state = initialSnapshot();
+    emit();
+  };
+
+  return {
+    getState,
+    getInitialState,
+    subscribe,
+    subscribeSelector,
+    setProjects,
+    setTasks,
+    upsertTask,
+    patchTask,
+    removeTask,
+    setMasterMessages,
+    appendMasterMessage,
+    setSettings,
+    patchSettings,
+    setHealth,
+    setAvailableModels,
+    setMasterBusy,
+    setMasterStream,
+    setMasterTrace,
+    setTaskStream,
+    pushToast,
+    dismissToast,
+    clearToasts,
+    setActiveTaskId,
+    setSettingsOpen,
+    setCompactMode,
+    toggleCompactMode,
+    resetStore,
+  };
+}
+
+export const appStore: AppStore = createAppStore();
+
+export const appStoreActions: AppStoreActions = {
+  setProjects: appStore.setProjects,
+  setTasks: appStore.setTasks,
+  upsertTask: appStore.upsertTask,
+  patchTask: appStore.patchTask,
+  removeTask: appStore.removeTask,
+  setMasterMessages: appStore.setMasterMessages,
+  appendMasterMessage: appStore.appendMasterMessage,
+  setSettings: appStore.setSettings,
+  patchSettings: appStore.patchSettings,
+  setHealth: appStore.setHealth,
+  setAvailableModels: appStore.setAvailableModels,
+  setMasterBusy: appStore.setMasterBusy,
+  setMasterStream: appStore.setMasterStream,
+  setMasterTrace: appStore.setMasterTrace,
+  setTaskStream: appStore.setTaskStream,
+  pushToast: appStore.pushToast,
+  dismissToast: appStore.dismissToast,
+  clearToasts: appStore.clearToasts,
+  setActiveTaskId: appStore.setActiveTaskId,
+  setSettingsOpen: appStore.setSettingsOpen,
+  setCompactMode: appStore.setCompactMode,
+  toggleCompactMode: appStore.toggleCompactMode,
+  resetStore: appStore.resetStore,
+};
+
+/**
+ * Fine-grained React 19 store selector hook backed by native useSyncExternalStore.
+ * Uses shallow equality caching by default to prevent redundant re-renders.
+ */
+export function useAppStore(): AppState;
+export function useAppStore<T>(
+  selector: (state: AppState) => T,
+  isEqual?: EqualityFn<T>
+): T;
+export function useAppStore<T = AppState>(
+  selector?: (state: AppState) => T,
+  isEqual: EqualityFn<T> = shallowEqual
+): T {
+  const selectorRef = useRef(selector);
+  selectorRef.current = selector;
+
+  const isEqualRef = useRef(isEqual);
+  isEqualRef.current = isEqual;
+
+  const cacheRef = useRef<{
+    hasValue: boolean;
+    state?: AppState;
+    selector?: (state: AppState) => T;
+    value?: T;
+  }>({ hasValue: false });
+
+  const getSnapshot = useCallback((): T => {
+    const currentState = appStore.getState();
+    const sel = selectorRef.current;
+    if (!sel) {
+      return currentState as unknown as T;
+    }
+
+    const cache = cacheRef.current;
+    if (
+      cache.hasValue &&
+      Object.is(cache.state, currentState) &&
+      Object.is(cache.selector, sel)
+    ) {
+      return cache.value as T;
+    }
+
+    const nextValue = sel(currentState);
+    cache.state = currentState;
+    cache.selector = sel;
+    if (cache.hasValue && isEqualRef.current(cache.value as T, nextValue)) {
+      return cache.value as T;
+    }
+
+    cache.hasValue = true;
+    cache.value = nextValue;
+    return nextValue;
+  }, []);
+
+  return useSyncExternalStore(appStore.subscribe, getSnapshot, getSnapshot);
+}
