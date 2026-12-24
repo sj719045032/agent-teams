@@ -340,14 +340,16 @@ pub fn get_diff(
                         let lines: Vec<&str> = text.lines().collect();
                         line_count = lines.len() as i64;
                         total_additions += line_count;
-                        raw_diff.push_str(&format!(
-                            "\ndiff --git a/{0} b/{0}\nnew file mode 100644\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
-                            rel, line_count
-                        ));
-                        for l in lines {
-                            raw_diff.push('+');
-                            raw_diff.push_str(l);
-                            raw_diff.push('\n');
+                        if line_count > 0 {
+                            raw_diff.push_str(&format!(
+                                "\ndiff --git a/{0} b/{0}\nnew file mode 100644\n--- /dev/null\n+++ b/{0}\n@@ -0,0 +1,{1} @@\n",
+                                rel, line_count
+                            ));
+                            for l in lines {
+                                raw_diff.push('+');
+                                raw_diff.push_str(l);
+                                raw_diff.push('\n');
+                            }
                         }
                     }
                 }

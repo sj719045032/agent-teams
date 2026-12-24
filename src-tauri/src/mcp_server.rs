@@ -120,8 +120,19 @@ async fn handle_mcp_post(
 fn tool_definitions() -> Value {
     json!([
         {
+            "name": "scan_local_repos",
+            "description": "扫描本地目录（如 ~/work 或 ~/learn，默认 ~）下包含 .git 的代码仓库，方便发现并一键接入项目。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "root": { "type": "string", "description": "要扫描的根目录路径，支持 ~，默认 ~" },
+                    "max_depth": { "type": "integer", "description": "最大扫描层级（1~3，默认 2）" }
+                }
+            }
+        },
+        {
             "name": "list_projects",
-            "description": "列出所有已注册的项目（ID、名称、路径、简介、默认权限模式、当前活跃任务数）。",
+            "description": "列出所有已接入项目（ID、名称、本地路径、可选备注、活跃任务数）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -129,16 +140,72 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "register_project",
-            "description": "注册一个新的本地代码项目。",
+            "description": "接入一个新的本地代码项目（只需 path，支持 ~；省略 name 时自动取目录名）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "项目简称" },
-                    "path": { "type": "string", "description": "项目本地绝对路径" },
-                    "description": { "type": "string", "description": "项目简短说明（可选）" },
-                    "default_mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "默认权限模式，默认 turbo" }
+                    "path": { "type": "string", "description": "项目本地路径（支持 ~）" },
+                    "name": { "type": "string", "description": "可选简称，不填则用目录名" },
+                    "note": { "type": "string", "description": "可选一句话备注（如前端/后端，非必填）" }
                 },
-                "required": ["name", "path"]
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "update_project",
+            "description": "重命名已接入项目或更新一句话备注。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目 ID 或名称" },
+                    "name": { "type": "string", "description": "新的项目简称" },
+                    "note": { "type": "string", "description": "一句话备注，传空字符串可清空" }
+                },
+                "required": ["project"]
+            }
+        },
+        {
+            "name": "delete_project",
+            "description": "从 Agent Teams 中移除一个已接入项目（不会删除本地磁盘源码，仅清理记录及关联 worktree）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目 ID 或名称" }
+                },
+                "required": ["project"]
+            }
+        },
+        {
+            "name": "get_settings",
+            "description": "读取当前全局偏好配置与系统健康状态。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "update_settings",
+            "description": "修改全局偏好设置（默认权限模式、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 打开命令）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "default_worker_mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"] },
+                    "master_model": { "type": "string", "description": "总控模型 ID，传空字符串使用 agy 默认" },
+                    "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随 agy 默认" },
+                    "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
+                    "notifications_enabled": { "type": "boolean", "description": "macOS 桌面通知开关" },
+                    "ide_command": { "type": "string", "description": "外部 IDE 命令，如 code、cursor 或 open -a Cursor" }
+                }
+            }
+        },
+        {
+            "name": "list_available_models",
+            "description": "列出当前 agy CLI 支持的所有可用模型 ID 与可读名称。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "force_refresh": { "type": "boolean", "description": "是否强制重新拉取，默认 false" }
+                }
             }
         },
         {
@@ -275,13 +342,56 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "unarchive_task",
-            "description": "取消指定任务的归档状态，还原回主看板。",
+            "description": "取消指定任务的归档状态，还原回活跃列表。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" }
                 },
                 "required": ["task_id"]
+            }
+        },
+        {
+            "name": "archive_completed_tasks",
+            "description": "一键批量归档所有已完成的任务（可选按项目过滤）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "可选：只归档指定项目（ID 或名称）的已完成任务" }
+                }
+            }
+        },
+        {
+            "name": "delete_task",
+            "description": "永久删除指定任务记录（若是 worktree 任务会一并安全清理隔离目录与临时分支）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" }
+                },
+                "required": ["task_id"]
+            }
+        },
+        {
+            "name": "open_in_ide",
+            "description": "使用用户配置的外部 IDE 打开指定任务工作区或项目目录。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "task_id（或前 6+ 位）或项目名称/ID" }
+                },
+                "required": ["target"]
+            }
+        },
+        {
+            "name": "open_in_terminal",
+            "description": "在系统 Terminal 中打开指定任务工作区或项目目录。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "description": "task_id（或前 6+ 位）或项目名称/ID" }
+                },
+                "required": ["target"]
             }
         }
     ])
@@ -343,8 +453,17 @@ fn parse_attachment_ids(args: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result<String> {
+fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::Result<String> {
     match name {
+        "scan_local_repos" => {
+            let root = args.get("root").and_then(|v| v.as_str());
+            let max_depth = args
+                .get("max_depth")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2) as usize;
+            let repos = orch.scan_local_repos(root, max_depth)?;
+            Ok(serde_json::to_string_pretty(&repos)?)
+        }
         "list_projects" => {
             let projects = orch.db.list_projects()?;
             let counts = orch.project_summary_map();
@@ -352,14 +471,16 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .into_iter()
                 .map(|p| {
                     let active = counts.get(&p.id).copied().unwrap_or(0);
-                    json!({
+                    let mut obj = json!({
                         "id": p.id,
                         "name": p.name,
                         "path": p.path,
-                        "description": p.description,
-                        "default_mode": p.default_mode,
                         "active_tasks": active
-                    })
+                    });
+                    if !p.description.trim().is_empty() {
+                        obj["note"] = json!(p.description);
+                    }
+                    obj
                 })
                 .collect();
             Ok(serde_json::to_string_pretty(&list)?)
@@ -368,26 +489,161 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 name"))?
+                .unwrap_or("")
                 .to_string();
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 path"))?
                 .to_string();
-            let description = args
-                .get("description")
+            let note = args
+                .get("note")
+                .or_else(|| args.get("description"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let default_mode = args
-                .get("default_mode")
+            let default_mode = orch
+                .db
+                .load_settings()
+                .map(|s| s.default_worker_mode)
+                .unwrap_or_else(|_| "turbo".to_string());
+            let p = orch.register_project(
+                None,
+                name,
+                path,
+                note,
+                default_mode,
+                None,
+                String::new(),
+            )?;
+            let mut out = json!({
+                "id": p.id,
+                "name": p.name,
+                "path": p.path
+            });
+            if !p.description.trim().is_empty() {
+                out["note"] = json!(p.description);
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        "update_project" => {
+            let proj_key = args
+                .get("project")
                 .and_then(|v| v.as_str())
-                .map(normalize_mode)
-                .unwrap_or("turbo")
-                .to_string();
-            let p = orch.register_project(None, name, path, description, default_mode, None, String::new())?;
-            Ok(serde_json::to_string_pretty(&p)?)
+                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?;
+            let existing = orch
+                .db
+                .find_project_by_name_or_id(proj_key)?
+                .ok_or_else(|| anyhow::anyhow!("找不到项目: {}", proj_key))?;
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or(existing.name);
+            let note = args
+                .get("note")
+                .or_else(|| args.get("description"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or(existing.description);
+            let updated = orch.register_project(
+                Some(existing.id),
+                name,
+                existing.path,
+                note,
+                existing.default_mode,
+                existing.init_script,
+                existing.default_instructions,
+            )?;
+            let mut out = json!({
+                "id": updated.id,
+                "name": updated.name,
+                "path": updated.path
+            });
+            if !updated.description.trim().is_empty() {
+                out["note"] = json!(updated.description);
+            }
+            Ok(serde_json::to_string_pretty(&out)?)
+        }
+        "delete_project" => {
+            let proj_key = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?;
+            let existing = orch
+                .db
+                .find_project_by_name_or_id(proj_key)?
+                .ok_or_else(|| anyhow::anyhow!("找不到项目: {}", proj_key))?;
+            orch.delete_project(&existing.id)?;
+            Ok(format!("已移除项目「{}」({})。", existing.name, existing.path))
+        }
+        "get_settings" => {
+            let settings = orch.db.load_settings()?;
+            let health = orch.check_health();
+            Ok(serde_json::to_string_pretty(&json!({
+                "settings": settings,
+                "health": health
+            }))?)
+        }
+        "update_settings" => {
+            let mut settings = orch.db.load_settings()?;
+            let mut mode_changed = false;
+            let mut master_model_changed: Option<String> = None;
+
+            if let Some(m) = args.get("default_worker_mode").and_then(|v| v.as_str()) {
+                settings.default_worker_mode = normalize_mode(m).to_string();
+                mode_changed = true;
+            }
+            if let Some(m) = args.get("master_model").and_then(|v| v.as_str()) {
+                let trimmed = m.trim().to_string();
+                if settings.master_model != trimmed {
+                    settings.master_model = trimmed.clone();
+                    master_model_changed = Some(trimmed);
+                }
+            }
+            if let Some(m) = args.get("worker_model").and_then(|v| v.as_str()) {
+                settings.worker_model = m.trim().to_string();
+            }
+            if let Some(mins) = args.get("stall_timeout_minutes").and_then(|v| v.as_i64()) {
+                settings.stall_timeout_minutes = mins.clamp(1, 120);
+            }
+            if let Some(notif) = args.get("notifications_enabled").and_then(|v| v.as_bool()) {
+                settings.notifications_enabled = notif;
+            }
+            if let Some(ide) = args.get("ide_command").and_then(|v| v.as_str()) {
+                crate::orchestrator::parse_ide_command(ide)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                settings.ide_command = ide.trim().to_string();
+            }
+
+            let saved = orch.update_settings(settings)?;
+            if mode_changed {
+                let apply_all = args
+                    .get("apply_mode_to_projects")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if apply_all {
+                    let _ = orch
+                        .db
+                        .update_all_projects_default_mode(&saved.default_worker_mode);
+                    orch.emit_projects_changed();
+                }
+            }
+            if let Some(new_master_model) = master_model_changed {
+                let orch_clone = Arc::clone(orch);
+                tauri::async_runtime::spawn(async move {
+                    crate::master::sync_master_model(&orch_clone, &new_master_model).await;
+                });
+            }
+            Ok(serde_json::to_string_pretty(&saved)?)
+        }
+        "list_available_models" => {
+            let force = args
+                .get("force_refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let models = orch.list_available_models(force);
+            Ok(serde_json::to_string_pretty(&models)?)
         }
         "set_default_worker_mode" => {
             let mode = args
@@ -444,6 +700,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 model,
                 attachment_ids,
             })?;
+            orch.record_turn_touched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -503,18 +760,19 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
+            orch.record_turn_touched_task(&task_id);
             let task = orch
                 .db
                 .get_task(&task_id)?
                 .ok_or_else(|| anyhow::anyhow!("找不到任务"))?;
-            let events = orch.db.list_task_events(&task_id, 12)?;
+            let events = orch.db.list_task_events(&task_id, 16)?;
             let recent_steps: Vec<String> = events
                 .into_iter()
                 .map(|e| {
                     format!(
                         "[{}] {}",
                         e.event_type,
-                        e.content.chars().take(180).collect::<String>()
+                        e.content.chars().take(320).collect::<String>()
                     )
                 })
                 .collect();
@@ -559,6 +817,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .unwrap_or(false);
             let attachment_ids = parse_attachment_ids(args);
             let task = orch.send_to_task(&task_id, message, mode, model, approve, attachment_ids)?;
+            orch.record_turn_touched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -574,6 +833,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
+            orch.record_turn_touched_task(&task_id);
             let diff = orch.get_task_diff(&task_id)?;
             let preview_diff: String = diff.raw_diff.chars().take(6000).collect();
             Ok(serde_json::to_string_pretty(&json!({
@@ -591,6 +851,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.stop_task(&task_id)?;
+            orch.record_turn_touched_task(&task_id);
             Ok(format!("任务 {} 已停止。", task_id))
         }
         "merge_task_worktree" => {
@@ -600,6 +861,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             let res = orch.merge_task_worktree(&task_id)?;
+            orch.record_turn_touched_task(&task_id);
             Ok(serde_json::to_string_pretty(&res)?)
         }
         "cleanup_task_worktree" => {
@@ -631,7 +893,63 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.unarchive_task(&task_id)?;
-            Ok(format!("任务 {} 已取消归档并还原到主看板。", task_id))
+            Ok(format!("任务 {} 已取消归档。", task_id))
+        }
+        "archive_completed_tasks" => {
+            let project_filter = args.get("project").and_then(|v| v.as_str());
+            let tasks = orch.db.list_tasks(false)?;
+            let mut archived_ids = Vec::new();
+            for t in tasks {
+                if t.status != "done" {
+                    continue;
+                }
+                if let Some(pf) = project_filter {
+                    if t.project_id != pf && !t.project_name.eq_ignore_ascii_case(pf) {
+                        continue;
+                    }
+                }
+                if orch.archive_task(&t.id).is_ok() {
+                    archived_ids.push(t.id);
+                }
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "archived_count": archived_ids.len(),
+                "task_ids": archived_ids
+            }))?)
+        }
+        "delete_task" => {
+            let raw_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
+            let task_id = resolve_task_id(orch, raw_id)?;
+            orch.delete_task(&task_id)?;
+            Ok(format!("已永久删除任务 {}。", task_id))
+        }
+        "open_in_ide" | "open_in_terminal" => {
+            let target = args
+                .get("target")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 target"))?
+                .trim();
+            let resolved_path = if let Ok(tid) = resolve_task_id(orch, target) {
+                orch.record_turn_touched_task(&tid);
+                orch.db
+                    .get_task(&tid)?
+                    .ok_or_else(|| anyhow::anyhow!("找不到任务"))?
+                    .workdir
+            } else if let Some(proj) = orch.db.find_project_by_name_or_id(target)? {
+                proj.path
+            } else {
+                return Err(anyhow::anyhow!("找不到匹配的任务或项目: {}", target));
+            };
+            if name == "open_in_ide" {
+                orch.open_path_in_ide(&resolved_path)?;
+                Ok(format!("已在外部 IDE 中打开：{}", resolved_path))
+            } else {
+                orch.open_path_in_terminal(&resolved_path)?;
+                Ok(format!("已在系统终端中打开：{}", resolved_path))
+            }
         }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }

@@ -1,0 +1,232 @@
+import React from "react";
+import {
+  AlertTriangle,
+  Archive,
+  CheckCircle2,
+  CornerDownLeft,
+  Eye,
+  FileDiff,
+  GitBranch,
+  GitMerge,
+  PauseCircle,
+  Play,
+  ShieldCheck,
+  Square,
+  XCircle,
+} from "lucide-react";
+import type { Task } from "../types";
+import type { ArtifactTab } from "./TaskArtifactDrawer";
+
+interface InlineTaskCardProps {
+  task: Task;
+  onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onStopTask: (taskId: string) => void;
+  onResumeTask: (task: Task) => void;
+  onQuickApprove: (taskId: string) => void;
+  onQuickMerge: (taskId: string) => void;
+  onArchiveTask: (taskId: string) => void;
+  onQuoteTaskToMaster: (task: Task) => void;
+}
+
+export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
+  ({
+    task,
+    onInspectTask,
+    onStopTask,
+    onResumeTask,
+    onQuickApprove,
+    onQuickMerge,
+    onArchiveTask,
+    onQuoteTaskToMaster,
+  }) => {
+    const isRunning = task.status === "running" || task.status === "queued";
+    const isWaiting = task.status === "waiting_input";
+    const isError = task.status === "error";
+    const isDone = task.status === "done";
+    const isStopped = task.status === "stopped";
+    const isArchived = task.status === "archived";
+    const hasDiff =
+      task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
+
+    const borderTone = isWaiting
+      ? "border-amber-400/35 bg-amber-500/[0.06]"
+      : isError
+      ? "border-rose-500/30 bg-rose-500/[0.05]"
+      : isRunning
+      ? "border-sky-400/30 bg-sky-500/[0.05]"
+      : isDone
+      ? "border-emerald-400/20 bg-white/[0.03]"
+      : "border-white/[0.08] bg-white/[0.025]";
+
+    return (
+      <div
+        onClick={() => onInspectTask(task.id, isRunning ? "timeline" : "summary")}
+        className={`rounded-xl border px-3 py-2 transition-colors hover:border-indigo-400/40 cursor-pointer ${borderTone}`}
+      >
+        <div className="flex items-center justify-between gap-2.5">
+          {/* Left: Live Status + Project + Title + Diff Badge */}
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            {isRunning && (
+              <span className="w-2 h-2 rounded-full bg-sky-400 status-pulse shrink-0" />
+            )}
+            {isWaiting && (
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            )}
+            {isError && (
+              <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+            )}
+            {isDone && (
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            )}
+            {isStopped && (
+              <PauseCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            )}
+            {isArchived && (
+              <Archive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            )}
+
+            <span className="text-[11px] font-medium px-1.5 py-0.2 rounded bg-indigo-500/18 text-indigo-300 shrink-0">
+              {task.projectName}
+            </span>
+
+            <span className="text-[12.5px] font-medium text-slate-100 truncate">
+              {task.title}
+            </span>
+
+            {task.isolationType === "worktree" && task.branchName && (
+              <span className="hidden sm:inline-flex items-center gap-0.5 text-[10.5px] font-mono text-violet-300/90 shrink-0">
+                <GitBranch className="w-2.5 h-2.5" />
+                <span className="max-w-[110px] truncate">{task.branchName}</span>
+              </span>
+            )}
+
+            {hasDiff && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums shrink-0">
+                <span className="text-emerald-400">+{task.diffAdditions}</span>
+                <span className="text-rose-400">-{task.diffDeletions}</span>
+              </span>
+            )}
+          </div>
+
+          {/* Right: Contextual 1-Click Actions */}
+          <div
+            className="flex items-center gap-1 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {isRunning && (
+              <>
+                <button
+                  onClick={() => onInspectTask(task.id, "timeline")}
+                  title="查看实时执行轨迹"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/25 transition-colors cursor-pointer"
+                >
+                  <Eye className="w-3 h-3" />
+                  看进展
+                </button>
+                <button
+                  onClick={() => onStopTask(task.id)}
+                  title="停止任务"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-rose-300 bg-rose-500/12 hover:bg-rose-500/25 border border-rose-500/20 transition-colors cursor-pointer"
+                >
+                  <Square className="w-2.5 h-2.5 fill-current" />
+                  停止
+                </button>
+              </>
+            )}
+
+            {isWaiting && (
+              <button
+                onClick={() => onQuickApprove(task.id)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-100 bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/35 transition-colors cursor-pointer"
+              >
+                <ShieldCheck className="w-3 h-3" />
+                一键放行
+              </button>
+            )}
+
+            {(isStopped || isError) && (
+              <button
+                onClick={() => onResumeTask(task)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
+              >
+                <Play className="w-2.5 h-2.5 fill-current" />
+                {isError ? "重试" : "续跑"}
+              </button>
+            )}
+
+            {isDone && (
+              <button
+                onClick={() => onInspectTask(task.id, "summary")}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] transition-colors cursor-pointer"
+              >
+                <Eye className="w-3 h-3" />
+                看结论
+              </button>
+            )}
+
+            {isDone && hasDiff && (
+              <button
+                onClick={() => onInspectTask(task.id, "diff")}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 transition-colors cursor-pointer"
+              >
+                <FileDiff className="w-3 h-3" />
+                看 Diff
+              </button>
+            )}
+
+            {isDone && task.isolationType === "worktree" && (
+              <button
+                onClick={() => onQuickMerge(task.id)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/30 transition-colors cursor-pointer"
+              >
+                <GitMerge className="w-3 h-3" />
+                合回主分支
+              </button>
+            )}
+
+            <button
+              onClick={() => onQuoteTaskToMaster(task)}
+              title="引用给总控继续指挥"
+              className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] transition-colors cursor-pointer"
+            >
+              <CornerDownLeft className="w-3.5 h-3.5" />
+            </button>
+
+            {isDone && (
+              <button
+                onClick={() => onArchiveTask(task.id)}
+                title="归档任务"
+                className="p-1 rounded-md text-slate-500 hover:text-slate-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+              >
+                <Archive className="w-3 h-3" />
+              </button>
+            )}
+
+            {isArchived && (
+              <span className="text-[10.5px] text-slate-500 px-1">已归档</span>
+            )}
+          </div>
+        </div>
+
+        {/* Live 1-line status subtitle ONLY when active / attention needed */}
+        {(isRunning || isWaiting || isError) && (
+          <p
+            className={`mt-1 text-[11.5px] truncate pl-4 ${
+              isError
+                ? "text-rose-300/90"
+                : isWaiting
+                ? "text-amber-200/90"
+                : "text-slate-400"
+            }`}
+          >
+            {isError
+              ? task.errorMessage || task.latestStepText
+              : isWaiting
+              ? task.waitingReason || task.latestStepText
+              : task.latestStepText}
+          </p>
+        )}
+      </div>
+    );
+  }
+);

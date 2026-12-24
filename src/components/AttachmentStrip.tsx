@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Image } from "antd";
+import { createPortal } from "react-dom";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ImagePlus, X, Loader2 } from "lucide-react";
 import type { Attachment } from "../types";
@@ -93,11 +93,12 @@ export async function pickAndUploadImages(
   return uploadImagePaths(paths, currentCount);
 }
 
-/** Subscribes to Tauri v2 OS-level file drag-drop events (e.g. Finder image drag) when enabled. */
+/** Subscribes to Tauri v2 OS-level file/folder drag-drop events when enabled. */
 export function useNativeImageDrop(
   enabled: boolean,
   onDropPaths: (paths: string[]) => void,
-  onHoverChange?: (hovering: boolean) => void
+  onHoverChange?: (hovering: boolean) => void,
+  acceptAnyPath = false
 ) {
   const dropRef = useRef(onDropPaths);
   const hoverRef = useRef(onHoverChange);
@@ -117,10 +118,13 @@ export function useNativeImageDrop(
           if (cancelled) return;
           const payload = event.payload;
           if (payload.type === "enter") {
-            const hasImg = payload.paths.some((p) =>
-              /\.(png|jpe?g|webp|gif)$/i.test(p.trim())
-            );
-            if (hasImg) hoverRef.current?.(true);
+            const ok =
+              acceptAnyPath
+                ? payload.paths.length > 0
+                : payload.paths.some((p) =>
+                    /\.(png|jpe?g|webp|gif)$/i.test(p.trim())
+                  );
+            if (ok) hoverRef.current?.(true);
           } else if (payload.type === "drop") {
             hoverRef.current?.(false);
             if (payload.paths.length > 0) {
@@ -146,7 +150,7 @@ export function useNativeImageDrop(
       unlisten?.();
       hoverRef.current?.(false);
     };
-  }, [enabled]);
+  }, [enabled, acceptAnyPath]);
 }
 
 function formatBytes(n: number): string {
@@ -230,6 +234,9 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
   attachments,
 }) => {
   const [urls, setUrls] = useState<Record<string, string>>({});
+  const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(
+    null
+  );
 
   useEffect(() => {
     if (!attachments || attachments.length === 0) return;
@@ -254,34 +261,62 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
     };
   }, [attachments]);
 
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLightbox(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
   if (!attachments || attachments.length === 0) return null;
 
   return (
-    <div className="mt-2 flex flex-wrap gap-2">
-      <Image.PreviewGroup>
+    <>
+      <div className="mt-2 flex flex-wrap gap-2">
         {attachments.map((att) => {
           const src = urls[att.id];
           return (
-            <div
+            <button
               key={att.id}
-              className="rounded-lg overflow-hidden border border-white/[0.12] bg-black/30 w-[84px] h-[64px] flex items-center justify-center"
+              type="button"
+              onClick={() => src && setLightbox({ src, name: att.fileName })}
+              className="rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/50 bg-black/30 w-[84px] h-[64px] flex items-center justify-center cursor-pointer transition-colors"
               title={`${att.fileName} (${formatBytes(att.byteSize)})`}
             >
               {src ? (
-                <Image
+                <img
                   src={src}
                   alt={att.fileName}
-                  width={84}
-                  height={64}
-                  className="object-cover"
+                  className="w-full h-full object-cover"
                 />
               ) : (
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
               )}
-            </div>
+            </button>
           );
         })}
-      </Image.PreviewGroup>
-    </div>
+      </div>
+
+      {lightbox &&
+        createPortal(
+          <div
+            onClick={() => setLightbox(null)}
+            className="fixed inset-0 z-[10000] bg-black/85 flex flex-col items-center justify-center p-6 cursor-zoom-out"
+          >
+            <img
+              src={lightbox.src}
+              alt={lightbox.name}
+              onClick={(e) => e.stopPropagation()}
+              className="max-w-[90vw] max-h-[84vh] rounded-xl border border-white/[0.12] shadow-2xl object-contain cursor-default"
+            />
+            <span className="mt-3 text-[12px] text-slate-400">
+              {lightbox.name} · 点击空白处或按 Esc 关闭
+            </span>
+          </div>,
+          document.body
+        )}
+    </>
   );
 };

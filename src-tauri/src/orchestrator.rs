@@ -2,7 +2,10 @@ use crate::attachments;
 use crate::db::Database;
 use crate::git;
 use crate::logging;
-use crate::master::{self, MasterBusyEvent, MasterStreamEvent, PersistentMasterAcp, TaskStreamEvent};
+use crate::master::{
+    self, MasterBusyEvent, MasterStreamEvent, MasterTraceEvent, PersistentMasterAcp,
+    TaskStreamEvent,
+};
 use crate::models::{
     data_dir, normalize_mode, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
     MasterMessage, MergeResult, ModelInfo, Project, Task, TaskEvent,
@@ -33,6 +36,7 @@ pub struct Orchestrator {
     pub stalled_notified: Mutex<HashSet<String>>,
     pub cached_models: Mutex<Option<Vec<ModelInfo>>>,
     project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    turn_touched_task_ids: Mutex<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +66,7 @@ impl Orchestrator {
             stalled_notified: Mutex::new(HashSet::new()),
             cached_models: Mutex::new(None),
             project_git_locks: Mutex::new(HashMap::new()),
+            turn_touched_task_ids: Mutex::new(Vec::new()),
         });
 
         {
@@ -138,6 +143,39 @@ impl Orchestrator {
         }
     }
 
+    pub fn clear_turn_touched_tasks(&self) {
+        self.turn_touched_task_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn record_turn_touched_task(&self, task_id: &str) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        let mut guard = self
+            .turn_touched_task_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.iter().any(|x| x == task_id) {
+            guard.push(task_id.to_string());
+        }
+    }
+
+    pub fn take_turn_touched_tasks(&self) -> Vec<String> {
+        let mut guard = self
+            .turn_touched_task_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn emit_health_changed(&self) {
+        let status = self.check_health();
+        let _ = self.app.emit("health-updated", status);
+    }
+
     pub fn emit_master_busy(&self, busy: bool, status_text: &str) {
         let _ = self.app.emit(
             "master-busy",
@@ -188,6 +226,13 @@ impl Orchestrator {
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
             kill_process_group(pid);
+            let _ = self.app.emit(
+                "master-trace",
+                MasterTraceEvent {
+                    active: false,
+                    steps: vec![],
+                },
+            );
             self.emit_master_busy(false, "");
             return true;
         }
@@ -225,7 +270,8 @@ impl Orchestrator {
     }
 
     pub fn validate_authorized_path(&self, raw_path: &str) -> Result<std::path::PathBuf> {
-        let target = std::fs::canonicalize(raw_path.trim())
+        let expanded = expand_tilde(raw_path.trim());
+        let target = std::fs::canonicalize(&expanded)
             .map_err(|_| anyhow!("目标目录不存在或无权访问: {}", raw_path))?;
         let projects = self.db.list_projects()?;
         for p in &projects {
@@ -244,6 +290,151 @@ impl Orchestrator {
             }
         }
         Err(anyhow!("安全拦截：路径不在任何已登记项目或任务工作区内"))
+    }
+
+    pub fn open_path_in_terminal(&self, raw_path: &str) -> Result<()> {
+        let safe_path = self.validate_authorized_path(raw_path)?;
+        std::process::Command::new("open")
+            .arg("-a")
+            .arg("Terminal")
+            .arg(&safe_path)
+            .spawn()
+            .map_err(|e| anyhow!("打开终端失败: {}", e))?;
+        Ok(())
+    }
+
+    pub fn open_path_in_ide(&self, raw_path: &str) -> Result<()> {
+        let safe_path = self.validate_authorized_path(raw_path)?;
+        let ide_cmd = self
+            .db
+            .load_settings()
+            .map(|s| s.ide_command)
+            .unwrap_or_else(|_| "code".to_string());
+        let (bin, extra_args) =
+            parse_ide_command(&ide_cmd).map_err(|e| anyhow!(e))?;
+        let res = std::process::Command::new(&bin)
+            .args(&extra_args)
+            .arg(&safe_path)
+            .env("PATH", crate::worker::enriched_path_env())
+            .spawn();
+        if res.is_err() {
+            std::process::Command::new("open")
+                .arg(&safe_path)
+                .spawn()
+                .map_err(|e| anyhow!("打开目录失败: {}", e))?;
+        }
+        Ok(())
+    }
+
+    pub fn scan_local_repos(
+        &self,
+        root: Option<&str>,
+        max_depth: usize,
+    ) -> Result<Vec<serde_json::Value>> {
+        let raw_root = root
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("~");
+        let expanded = expand_tilde(raw_root);
+        let root_path = std::fs::canonicalize(&expanded)
+            .map_err(|_| anyhow!("扫描目录不存在或无权访问: {}", raw_root))?;
+        if !root_path.is_dir() {
+            return Err(anyhow!("目标不是文件夹: {}", raw_root));
+        }
+
+        let depth_limit = max_depth.clamp(1, 3);
+        let existing_paths: HashSet<String> = self
+            .db
+            .list_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| std::fs::canonicalize(&p.path).ok())
+            .map(|p| p.to_string_lossy().to_string())
+            .collect();
+
+        let skip_names: HashSet<&str> = [
+            "node_modules",
+            "target",
+            "dist",
+            "build",
+            "Library",
+            "Applications",
+            "Pictures",
+            "Movies",
+            "Music",
+            "Public",
+            "Downloads",
+            "Desktop",
+            "Documents",
+            "venv",
+            ".venv",
+            "__pycache__",
+        ]
+        .into_iter()
+        .collect();
+
+        let mut found: Vec<(i64, serde_json::Value)> = Vec::new();
+        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root_path, 0)];
+
+        while let Some((dir, depth)) = stack.pop() {
+            if found.len() >= 60 {
+                break;
+            }
+            if dir.join(".git").exists() {
+                let canon_str = dir.to_string_lossy().to_string();
+                let name = dir
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| canon_str.clone());
+                let branch = std::fs::read_to_string(dir.join(".git").join("HEAD"))
+                    .ok()
+                    .and_then(|s| {
+                        s.trim()
+                            .strip_prefix("ref: refs/heads/")
+                            .map(|b| b.to_string())
+                    })
+                    .unwrap_or_default();
+                let mtime = std::fs::metadata(&dir)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                found.push((
+                    mtime,
+                    serde_json::json!({
+                        "name": name,
+                        "path": canon_str,
+                        "branch": branch,
+                        "already_registered": existing_paths.contains(&canon_str),
+                    }),
+                ));
+                continue;
+            }
+
+            if depth >= depth_limit {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.') || skip_names.contains(fname) {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+
+        found.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(found.into_iter().take(40).map(|(_, v)| v).collect())
     }
 
     pub fn save_attachment_bytes(&self, bytes: Vec<u8>, file_name: Option<String>) -> Result<Attachment> {
@@ -276,12 +467,12 @@ impl Orchestrator {
         init_script: Option<String>,
         default_instructions: String,
     ) -> Result<Project> {
-        let trimmed_path = path.trim().to_string();
-        if trimmed_path.is_empty() || !Path::new(&trimmed_path).is_dir() {
-            return Err(anyhow!("项目目录不存在: {}", trimmed_path));
+        let expanded_path = expand_tilde(path.trim());
+        if expanded_path.is_empty() || !Path::new(&expanded_path).is_dir() {
+            return Err(anyhow!("项目目录不存在: {}", path.trim()));
         }
-        let canonical = std::fs::canonicalize(&trimmed_path)
-            .map_err(|_| anyhow!("无法解析项目路径: {}", trimmed_path))?;
+        let canonical = std::fs::canonicalize(&expanded_path)
+            .map_err(|_| anyhow!("无法解析项目路径: {}", path.trim()))?;
         if canonical.parent().is_none() {
             return Err(anyhow!("安全限制：不能将系统根目录注册为项目"));
         }
@@ -297,12 +488,20 @@ impl Orchestrator {
                 }
             }
         }
+        let inferred_name = if name.trim().is_empty() {
+            canonical
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "project".to_string())
+        } else {
+            name.trim().to_string()
+        };
         let proj = Project {
             id: id
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            name: name.trim().to_string(),
-            path: trimmed_path,
+            name: inferred_name,
+            path: canonical.to_string_lossy().to_string(),
             description: description.trim().to_string(),
             default_mode: normalize_mode(&default_mode).to_string(),
             init_script: init_script.and_then(|s| {
@@ -472,13 +671,7 @@ impl Orchestrator {
         let mode = input
             .mode
             .map(|m| normalize_mode(&m).to_string())
-            .unwrap_or_else(|| {
-                if !project.default_mode.is_empty() {
-                    normalize_mode(&project.default_mode).to_string()
-                } else {
-                    normalize_mode(&settings.default_worker_mode).to_string()
-                }
-            });
+            .unwrap_or_else(|| normalize_mode(&settings.default_worker_mode).to_string());
 
         let resolved_attachments = self.db.get_attachments_by_ids(
             &input
@@ -904,6 +1097,7 @@ impl Orchestrator {
         self.emit_master_messages_changed();
 
         let _guard = self.master_lock.lock().await;
+        self.clear_turn_touched_tasks();
         self.emit_master_busy(true, "总控大管家正在调度...");
 
         let reply_res =
@@ -914,16 +1108,17 @@ impl Orchestrator {
             Err(e) => format!("总控执行出错：{}", e),
         };
 
+        let touched_task_ids = self.take_turn_touched_tasks();
         let assistant_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "assistant".to_string(),
             content: reply_text,
-            related_task_ids: vec![],
+            related_task_ids: touched_task_ids,
             attachments: vec![],
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&assistant_msg)?;
-        // Emit persisted message FIRST, then clear stream & busy to prevent UI height-collapse flash
+        // Emit persisted message FIRST, then clear stream, trace & busy to prevent UI height-collapse flash
         self.emit_master_messages_changed();
         let _ = self.app.emit(
             "master-stream",
@@ -931,6 +1126,13 @@ impl Orchestrator {
                 active: false,
                 role: "assistant".to_string(),
                 text: String::new(),
+            },
+        );
+        let _ = self.app.emit(
+            "master-trace",
+            MasterTraceEvent {
+                active: false,
+                steps: vec![],
             },
         );
         self.emit_master_busy(false, "");
@@ -1294,7 +1496,7 @@ impl Orchestrator {
 
             let related_ids: Vec<String> = batch.iter().map(|e| e.task_id.clone()).collect();
             let mut prompt = String::from(
-                "[系统事件自动回调 — 请直接向用户做精炼汇报（无需调用任何工具），每个事件用 2~3 句说清：哪个项目/任务、干了什么或卡在哪、建议下一步动作]\n\n",
+                "[系统事件自动回调 — 请直接向用户做精炼汇报（无需调用任何工具），每个事件用 2~3 句说清：哪个项目/任务、干了什么或卡在哪、建议下一步动作；并在末尾附上 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步快捷动作]\n\n",
             );
             for (idx, ev) in batch.iter().enumerate() {
                 prompt.push_str(&format!(
@@ -1343,6 +1545,13 @@ impl Orchestrator {
                     active: false,
                     role: "system_event".to_string(),
                     text: String::new(),
+                },
+            );
+            let _ = self.app.emit(
+                "master-trace",
+                MasterTraceEvent {
+                    active: false,
+                    steps: vec![],
                 },
             );
             self.emit_master_busy(false, "");
@@ -1421,4 +1630,38 @@ impl Orchestrator {
         }
         map
     }
+}
+
+pub fn expand_tilde(raw: &str) -> String {
+    if raw == "~" {
+        return dirs::home_dir()
+            .map(|h| h.to_string_lossy().to_string())
+            .unwrap_or_else(|| raw.to_string());
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+    }
+    raw.to_string()
+}
+
+pub fn parse_ide_command(raw: &str) -> std::result::Result<(String, Vec<String>), String> {
+    let parts: Vec<String> = raw
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    let bin = parts
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "外部 IDE 命令不能为空".to_string())?;
+    if bin
+        .chars()
+        .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'))
+    {
+        return Err("外部 IDE 命令包含非法字符".to_string());
+    }
+    let extra_args = parts.into_iter().skip(1).collect();
+    Ok((bin, extra_args))
 }

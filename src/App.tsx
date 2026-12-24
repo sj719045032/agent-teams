@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./lib/api";
 import type {
   AppSettings,
@@ -6,6 +6,7 @@ import type {
   MasterBusyEvent,
   MasterMessage,
   MasterStreamEvent,
+  MasterTraceEvent,
   ModelInfo,
   Project,
   Task,
@@ -13,13 +14,15 @@ import type {
 } from "./types";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
-import { TaskBoard } from "./components/TaskBoard";
-import { TaskFocusModal } from "./components/TaskFocusModal";
-import { QuickOutputDrawer } from "./components/QuickOutputDrawer";
-import { ProjectModal } from "./components/ProjectModal";
 import { SettingsModal } from "./components/SettingsModal";
-import { QuickDispatchModal } from "./components/QuickDispatchModal";
+import type { ArtifactTab } from "./components/TaskArtifactDrawer";
 import { AlertTriangle, X } from "lucide-react";
+
+const LazyTaskArtifactDrawer = lazy(() =>
+  import("./components/TaskArtifactDrawer").then((m) => ({
+    default: m.TaskArtifactDrawer,
+  }))
+);
 
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -45,41 +48,37 @@ export function App() {
     role: "assistant",
     text: "",
   });
+  const [masterTrace, setMasterTrace] = useState<MasterTraceEvent>({
+    active: false,
+    steps: [],
+  });
   const [taskStreams, setTaskStreams] = useState<Record<string, string>>({});
 
-  // UI state
+  // Extreme Single-Canvas UI State: Master Console + Optional Read-Only Artifact Drawer + Settings Overview
   const [compact, setCompact] = useState(false);
-  const [leftWidthPct, setLeftWidthPct] = useState<number>(() => {
-    const saved = Number(localStorage.getItem("agent-teams:split-pct"));
-    return saved >= 28 && saved <= 65 ? saved : 44;
-  });
-  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [quickPreviewTaskId, setQuickPreviewTaskId] = useState<string | null>(null);
-  const [selectedTaskEvents, setSelectedTaskEvents] = useState<TaskEvent[]>([]);
+  const [inspectedTask, setInspectedTask] = useState<{
+    id: string;
+    tab?: ArtifactTab;
+  } | null>(null);
+  const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthDismissed, setHealthDismissed] = useState(false);
-  const inspectedTaskIdRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    inspectedTaskIdRef.current = selectedTaskId ?? quickPreviewTaskId;
-  }, [selectedTaskId, quickPreviewTaskId]);
-  const [projectModal, setProjectModal] = useState<{
-    open: boolean;
-    editing: Project | null;
-  }>({ open: false, editing: null });
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [quickDispatch, setQuickDispatch] = useState<{
-    open: boolean;
-    projectId?: string;
-  }>({ open: false });
   const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
   const [toast, setToast] = useState<{
     type: "info" | "success" | "error";
     text: string;
   } | null>(null);
 
-  const draggingRef = useRef(false);
-  const containerRef = useRef<HTMLDivElement>(null);
+  const inspectedTaskIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    inspectedTaskIdRef.current = inspectedTask?.id ?? null;
+  }, [inspectedTask]);
+
+  const modelsRef = useRef(models);
+  modelsRef.current = models;
+  const compactRef = useRef(compact);
+  compactRef.current = compact;
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
@@ -111,13 +110,13 @@ export function App() {
   }, [showToast]);
 
   const loadTaskEvents = useCallback(async (taskId: string) => {
-    setSelectedTaskEvents((prev) =>
+    setInspectedTaskEvents((prev) =>
       prev.length > 0 && prev[0].taskId === taskId ? prev : []
     );
     try {
       const evs = await api.getTaskEvents(taskId);
       if (inspectedTaskIdRef.current === taskId) {
-        setSelectedTaskEvents(evs);
+        setInspectedTaskEvents(evs);
       }
     } catch {
       // ignore
@@ -154,15 +153,19 @@ export function App() {
     register(api.onProjectsUpdated(setProjects));
     register(
       api.onMasterMessagesUpdated((msgs) => {
-        // Atomically swap messages + clear live stream bubble in one batched React commit (zero flash/jump!)
         setMessages(msgs);
         setMasterStream((cur) =>
           cur.active ? { active: false, role: "assistant", text: "" } : cur
+        );
+        setMasterTrace((cur) =>
+          cur.active ? { active: false, steps: [] } : cur
         );
       })
     );
     register(api.onMasterBusy(setMasterBusy));
     register(api.onMasterStream(setMasterStream));
+    register(api.onMasterTrace(setMasterTrace));
+    register(api.onHealthUpdated(setHealth));
     register(api.onSettingsUpdated(setSettings));
     register(
       api.onTaskStream((ev) => {
@@ -179,9 +182,8 @@ export function App() {
     );
     register(
       api.onTaskEvent((ev) => {
-        // Strictly match currently inspected task (FocusModal or QuickOutputDrawer) to avoid cross-task pollution!
         if (inspectedTaskIdRef.current !== ev.taskId) return;
-        setSelectedTaskEvents((prev) => {
+        setInspectedTaskEvents((prev) => {
           if (prev.length > 0 && prev[0].taskId !== ev.taskId) return [ev];
           if (prev.some((x) => x.id === ev.id)) return prev;
           return [...prev, ev];
@@ -195,69 +197,58 @@ export function App() {
     };
   }, [loadAll]);
 
-  // Resizable split drag handlers
-  useEffect(() => {
-    const onMove = (e: MouseEvent) => {
-      if (!draggingRef.current || !containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-      const pct = ((e.clientX - rect.left) / rect.width) * 100;
-      const clamped = Math.min(62, Math.max(30, pct));
-      setLeftWidthPct(clamped);
-    };
-    const onUp = () => {
-      if (draggingRef.current) {
-        draggingRef.current = false;
-        document.body.style.cursor = "";
-        localStorage.setItem(
-          "agent-teams:split-pct",
-          String(Math.round(leftWidthPct))
-        );
-      }
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-    return () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-  }, [leftWidthPct]);
-
-  // Global shortcuts: Cmd+N (Quick Dispatch), Cmd+M (Toggle Compact Mode)
+  // Global shortcut: Cmd+M toggles mini always-on-top mode
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      const k = e.key.toLowerCase();
-      if (k === "n" && projects.length > 0) {
-        e.preventDefault();
-        setQuickDispatch({ open: true });
-      } else if (k === "m") {
+      if (e.key.toLowerCase() === "m") {
         e.preventDefault();
         setCompact((cur) => {
           const next = !cur;
-          api.setCompactMode(next);
+          void api.setCompactMode(next);
           return next;
         });
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [projects.length]);
+  }, []);
 
-  const handleToggleCompact = async () => {
-    const next = !compact;
-    setCompact(next);
-    await api.setCompactMode(next);
-  };
+  const handleToggleCompact = useCallback(() => {
+    setCompact((cur) => {
+      const next = !cur;
+      void api.setCompactMode(next);
+      return next;
+    });
+  }, []);
 
-  const handleSendMaster = async (text: string, attachmentIds: string[]) => {
-    try {
-      await api.sendMasterMessage(text, attachmentIds);
-    } catch (e) {
-      showToast("error", `发送失败: ${String(e)}`);
-    }
-  };
+  const handleOpenSettings = useCallback(() => {
+    setSettingsOpen(true);
+  }, []);
 
-  const handleCancelMaster = async () => {
+  const handleSendMaster = useCallback(
+    async (text: string, attachmentIds: string[]) => {
+      try {
+        await api.sendMasterMessage(text, attachmentIds);
+      } catch (e) {
+        showToast("error", `发送失败: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handlePromptMaster = useCallback(
+    (text: string, autoSend = false) => {
+      if (autoSend) {
+        void handleSendMaster(text, []);
+      } else {
+        setChatPrefill(text);
+      }
+    },
+    [handleSendMaster]
+  );
+
+  const handleCancelMaster = useCallback(async () => {
     try {
       const cancelled = await api.cancelMasterTurn();
       if (cancelled) {
@@ -266,179 +257,220 @@ export function App() {
     } catch (e) {
       showToast("error", String(e));
     }
-  };
+  }, [showToast]);
 
-  const handleChangeMasterModel = async (model: string) => {
-    try {
-      const updated = await api.setMasterModel(model);
-      setSettings(updated);
-      const label = models.find((m) => m.id === model)?.label || model || "默认模型";
-      showToast("success", `总控大管家已切换为 ${label}`);
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
+  const handleChangeMasterModel = useCallback(
+    async (model: string) => {
+      try {
+        const updated = await api.setMasterModel(model);
+        setSettings(updated);
+        const label =
+          modelsRef.current.find((m) => m.id === model)?.label ||
+          model ||
+          "默认模型";
+        showToast("success", `总控大管家已切换为 ${label}`);
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
 
-  const handleResetMaster = async () => {
+  const handleResetMaster = useCallback(async () => {
     try {
       await api.resetMasterContext();
       showToast("info", "总控对话已重置，项目与任务进度均保留。");
     } catch (e) {
       showToast("error", String(e));
     }
-  };
+  }, [showToast]);
 
-  const handleStopTask = async (taskId: string) => {
-    try {
-      await api.stopTask(taskId);
-      showToast("info", "已请求停止该任务。");
-    } catch (e) {
-      showToast("error", String(e));
+  const handleInspectTask = useCallback((taskId: string, tab?: ArtifactTab) => {
+    if (compactRef.current) {
+      setCompact(false);
+      void api.setCompactMode(false);
     }
-  };
+    setInspectedTask({ id: taskId, tab });
+  }, []);
 
-  const handleResumeTask = async (task: Task) => {
-    try {
-      const msg = task.agyConversationId
-        ? "上次执行被中断，请从中断处继续完成剩余任务。"
-        : task.prompt;
-      await api.sendToTask(
-        task.id,
-        msg,
-        task.mode,
-        task.mode === "turbo",
-        task.model || undefined
-      );
-      showToast("success", `已恢复任务「${task.title}」继续执行`);
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const handleResumeAllStopped = async (stopped: Task[]) => {
-    let ok = 0;
-    for (const t of stopped) {
+  const handleStopTask = useCallback(
+    async (taskId: string) => {
       try {
-        const msg = t.agyConversationId
+        await api.stopTask(taskId);
+        showToast("info", "已请求停止该任务。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleResumeTask = useCallback(
+    async (task: Task) => {
+      try {
+        const msg = task.agyConversationId
           ? "上次执行被中断，请从中断处继续完成剩余任务。"
-          : t.prompt;
+          : task.prompt;
         await api.sendToTask(
-          t.id,
+          task.id,
           msg,
-          t.mode,
-          t.mode === "turbo",
-          t.model || undefined
+          task.mode,
+          task.mode === "turbo",
+          task.model || undefined
         );
-        ok++;
-      } catch {
-        // continue resuming remaining tasks
+        showToast("success", `已恢复任务「${task.title}」继续执行`);
+      } catch (e) {
+        showToast("error", String(e));
       }
-    }
-    showToast("success", `已恢复 ${ok} 个中断任务继续执行`);
-  };
+    },
+    [showToast]
+  );
 
-  const handleArchiveAllDone = async (done: Task[]) => {
-    let ok = 0;
-    for (const t of done) {
-      try {
-        await api.archiveTask(t.id);
-        ok++;
-      } catch {
-        // continue
+  const handleArchiveAllDone = useCallback(
+    async (done: Task[]) => {
+      let ok = 0;
+      for (const t of done) {
+        try {
+          await api.archiveTask(t.id);
+          ok++;
+        } catch {
+          // continue
+        }
       }
-    }
-    showToast(
-      ok === done.length ? "info" : "error",
-      ok === done.length
-        ? `已批量归档 ${ok} 个已完成任务`
-        : `已归档 ${ok}/${done.length} 个任务，部分归档失败`
-    );
-  };
-
-  const handleArchiveTask = async (taskId: string) => {
-    try {
-      await api.archiveTask(taskId);
-      showToast("info", "已归档到看板底部，可随时取消归档。");
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const handleUnarchiveTask = async (taskId: string) => {
-    try {
-      await api.unarchiveTask(taskId);
-      showToast("success", "已取消归档，任务已还原到主看板。");
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const handleDeleteTask = async (taskId: string) => {
-    try {
-      await api.deleteTask(taskId);
-      showToast("info", "已删除任务记录。");
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const handleQuickMerge = async (taskId: string) => {
-    try {
-      const res = await api.mergeTaskWorktree(taskId);
-      showToast(res.success ? "success" : "error", res.message);
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const handleQuickApprove = async (taskId: string) => {
-    try {
-      await api.sendToTask(
-        taskId,
-        "我已确认批准，请切 Turbo 模式继续完成剩余工作。",
-        "turbo",
-        true
+      showToast(
+        ok === done.length ? "info" : "error",
+        ok === done.length
+          ? `已批量归档 ${ok} 个已完成任务`
+          : `已归档 ${ok}/${done.length} 个任务`
       );
-      showToast("success", "已切换为 Turbo 权限并恢复执行。");
-    } catch (e) {
-      showToast("error", String(e));
+    },
+    [showToast]
+  );
+
+  const handleArchiveTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.archiveTask(taskId);
+        showToast("info", "任务已归档，可在顶栏任务胶囊的「已归档」中随时查看。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleUnarchiveTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.unarchiveTask(taskId);
+        showToast("success", "已取消归档，任务已还原。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.deleteTask(taskId);
+        showToast("info", "已删除任务记录。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleQuickMerge = useCallback(
+    async (taskId: string) => {
+      try {
+        const res = await api.mergeTaskWorktree(taskId);
+        showToast(res.success ? "success" : "error", res.message);
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleQuickApprove = useCallback(
+    async (taskId: string) => {
+      try {
+        await api.sendToTask(
+          taskId,
+          "我已确认批准，请切 Turbo 模式继续完成剩余工作。",
+          "turbo",
+          true
+        );
+        showToast("success", "已切换为 Turbo 权限并恢复执行。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleQuoteTaskToMaster = useCallback((t: Task, hint?: string) => {
+    const prefix = `针对 [${t.projectName}] 任务「${t.title}」(${t.id.slice(0, 8)}) `;
+    setChatPrefill(hint ? `${prefix}${hint}` : `${prefix}：`);
+  }, []);
+
+  const handleDeleteProject = useCallback(
+    async (projectId: string) => {
+      try {
+        await api.deleteProject(projectId);
+        showToast("info", "已移除项目。");
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleClearPrefill = useCallback(() => {
+    setChatPrefill(undefined);
+  }, []);
+
+  const { runningCount, attentionCount } = useMemo(() => {
+    let running = 0;
+    let attention = 0;
+    for (const t of tasks) {
+      if (t.status === "running" || t.status === "queued") running++;
+      else if (t.status === "waiting_input" || t.status === "error") attention++;
     }
-  };
+    return { runningCount: running, attentionCount: attention };
+  }, [tasks]);
 
-  const handleDeleteProject = async (projectId: string) => {
-    try {
-      await api.deleteProject(projectId);
-      showToast("info", "已移除项目。");
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  };
-
-  const activeTasks = tasks.filter((t) => t.status !== "archived");
-  const runningCount = activeTasks.filter(
-    (t) => t.status === "running" || t.status === "queued"
-  ).length;
-  const attentionCount = activeTasks.filter(
-    (t) => t.status === "waiting_input" || t.status === "error"
-  ).length;
-
-  const selectedTask = selectedTaskId
-    ? tasks.find((t) => t.id === selectedTaskId) ?? null
+  const activeArtifactTask = inspectedTask
+    ? tasks.find((t) => t.id === inspectedTask.id) ?? null
     : null;
-  const quickPreviewTask =
-    !selectedTask && quickPreviewTaskId
-      ? tasks.find((t) => t.id === quickPreviewTaskId) ?? null
-      : null;
+
+  const nativeDropEnabled = !activeArtifactTask && !settingsOpen;
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
       <TopBar
+        tasks={tasks}
+        projects={projects}
         runningCount={runningCount}
         attentionCount={attentionCount}
         compact={compact}
         onToggleCompact={handleToggleCompact}
-        onAddProject={() => setProjectModal({ open: true, editing: null })}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={handleOpenSettings}
+        onInspectTask={handleInspectTask}
+        onStopTask={handleStopTask}
+        onResumeTask={handleResumeTask}
+        onQuickApprove={handleQuickApprove}
+        onQuickMerge={handleQuickMerge}
+        onArchiveTask={handleArchiveTask}
+        onArchiveAllDone={handleArchiveAllDone}
+        onUnarchiveTask={handleUnarchiveTask}
+        onDeleteTask={handleDeleteTask}
+        onQuoteTaskToMaster={handleQuoteTaskToMaster}
+        onDeleteProject={handleDeleteProject}
+        onPromptMaster={handlePromptMaster}
       />
 
       {/* Health Diagnostic Warning Strip */}
@@ -450,7 +482,7 @@ export function App() {
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
-              onClick={() => setSettingsOpen(true)}
+              onClick={handleOpenSettings}
               className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-medium cursor-pointer"
             >
               前往设置
@@ -466,153 +498,58 @@ export function App() {
         </div>
       )}
 
-      {/* Main Split Body */}
-      <main ref={containerRef} className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left: Single Master Chat */}
-        <div
-          style={{ width: compact ? "100%" : `${leftWidthPct}%` }}
-          className="h-full min-w-0 shrink-0"
-        >
-          <MasterChat
-            messages={messages}
-            tasks={activeTasks}
-            projects={projects}
-            busy={masterBusy}
-            stream={masterStream}
-            models={models}
-            masterModel={settings.masterModel}
-            compact={compact}
-            nativeDropEnabled={
-              !selectedTask &&
-              !quickPreviewTask &&
-              !quickDispatch.open &&
-              !projectModal.open &&
-              !settingsOpen
-            }
-            onChangeMasterModel={handleChangeMasterModel}
-            onSend={handleSendMaster}
-            onCancelMaster={handleCancelMaster}
-            onReset={handleResetMaster}
-            onSelectTask={(tid) => {
-              if (compact) {
-                setCompact(false);
-                api.setCompactMode(false);
-              }
-              setQuickPreviewTaskId(null);
-              setSelectedTaskId(tid);
-            }}
-            onQuickPreviewTask={(tid) => {
-              if (compact) {
-                setCompact(false);
-                api.setCompactMode(false);
-              }
-              setSelectedTaskId(null);
-              setQuickPreviewTaskId(tid);
-            }}
-            onAddProject={() => setProjectModal({ open: true, editing: null })}
-            prefillInput={chatPrefill}
-            onClearPrefill={() => setChatPrefill(undefined)}
-          />
-        </div>
-
-        {/* Drag Handle + Right Board (Hidden in Compact Mode) */}
-        {!compact && (
-          <>
-            <div
-              onMouseDown={() => {
-                draggingRef.current = true;
-                document.body.style.cursor = "col-resize";
-              }}
-              className="w-1 shrink-0 bg-white/[0.05] hover:bg-indigo-500/50 active:bg-indigo-500/70 transition-colors cursor-col-resize"
-              title="拖拽调整分栏宽度"
-            />
-
-            <div className="flex-1 h-full min-w-0">
-              <TaskBoard
-                projects={projects}
-                tasks={tasks}
-                models={models}
-                taskStreams={taskStreams}
-                onSelectTask={(tid) => {
-                  setQuickPreviewTaskId(null);
-                  setSelectedTaskId(tid);
-                }}
-                onQuickPreviewTask={(tid) => {
-                  setSelectedTaskId(null);
-                  setQuickPreviewTaskId(tid);
-                }}
-                onStopTask={handleStopTask}
-                onResumeTask={handleResumeTask}
-                onResumeAllStopped={handleResumeAllStopped}
-                onArchiveTask={handleArchiveTask}
-                onArchiveAllDone={handleArchiveAllDone}
-                onUnarchiveTask={handleUnarchiveTask}
-                onDeleteTask={handleDeleteTask}
-                onQuickMerge={handleQuickMerge}
-                onQuickApprove={handleQuickApprove}
-                onReplyViaMaster={(t) =>
-                  setChatPrefill(`针对 [${t.projectName}] 任务「${t.title}」：`)
-                }
-                onAddProject={() =>
-                  setProjectModal({ open: true, editing: null })
-                }
-                onEditProject={(p) =>
-                  setProjectModal({ open: true, editing: p })
-                }
-                onDeleteProject={handleDeleteProject}
-                onQuickDispatch={(pid) =>
-                  setQuickDispatch({ open: true, projectId: pid })
-                }
-              />
-            </div>
-          </>
-        )}
+      {/* Single-Canvas Master Console */}
+      <main className="flex-1 min-h-0 overflow-hidden">
+        <MasterChat
+          messages={messages}
+          tasks={tasks}
+          projects={projects}
+          busy={masterBusy}
+          stream={masterStream}
+          trace={masterTrace}
+          models={models}
+          masterModel={settings.masterModel}
+          nativeDropEnabled={nativeDropEnabled}
+          onChangeMasterModel={handleChangeMasterModel}
+          onSend={handleSendMaster}
+          onCancelMaster={handleCancelMaster}
+          onReset={handleResetMaster}
+          onInspectTask={handleInspectTask}
+          onStopTask={handleStopTask}
+          onResumeTask={handleResumeTask}
+          onQuickApprove={handleQuickApprove}
+          onQuickMerge={handleQuickMerge}
+          onArchiveTask={handleArchiveTask}
+          onQuoteTaskToMaster={handleQuoteTaskToMaster}
+          prefillInput={chatPrefill}
+          onClearPrefill={handleClearPrefill}
+        />
       </main>
 
-      {/* Non-blocking Quick Output Drawer on Right Side */}
-      {quickPreviewTask && (
-        <QuickOutputDrawer
-          task={quickPreviewTask}
-          events={selectedTaskEvents}
-          liveStreamText={taskStreams[quickPreviewTask.id] || ""}
-          onClose={() => setQuickPreviewTaskId(null)}
-          onOpenFullModal={(tid) => {
-            setQuickPreviewTaskId(null);
-            setSelectedTaskId(tid);
-          }}
-          onRefreshEvents={loadTaskEvents}
-          onStopTask={handleStopTask}
-          onResumeTask={handleResumeTask}
-        />
+      {/* Lazy Read-Only Output & Diff Drawer (Zero Sub-Agent Chat Box!) */}
+      {activeArtifactTask && (
+        <Suspense fallback={null}>
+          <LazyTaskArtifactDrawer
+            key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
+            task={activeArtifactTask}
+            events={inspectedTaskEvents}
+            liveStreamText={taskStreams[activeArtifactTask.id] || ""}
+            initialTab={inspectedTask?.tab}
+            onClose={() => setInspectedTask(null)}
+            onRefreshEvents={loadTaskEvents}
+            onStopTask={handleStopTask}
+            onResumeTask={handleResumeTask}
+            onQuickApprove={handleQuickApprove}
+            onQuickMerge={handleQuickMerge}
+            onArchiveTask={handleArchiveTask}
+            onUnarchiveTask={handleUnarchiveTask}
+            onDeleteTask={handleDeleteTask}
+            onQuoteToMaster={handleQuoteTaskToMaster}
+          />
+        </Suspense>
       )}
 
-      {/* Focus Review Modal (90% width) */}
-      {selectedTask && (
-        <TaskFocusModal
-          task={selectedTask}
-          events={selectedTaskEvents}
-          liveStreamText={taskStreams[selectedTask.id] || ""}
-          models={models}
-          onClose={() => setSelectedTaskId(null)}
-          onRefreshEvents={loadTaskEvents}
-          onStopTask={handleStopTask}
-          onResumeTask={handleResumeTask}
-          onArchiveTask={handleArchiveTask}
-          onUnarchiveTask={handleUnarchiveTask}
-          onDeleteTask={handleDeleteTask}
-        />
-      )}
-
-      {/* Project Modal */}
-      {projectModal.open && (
-        <ProjectModal
-          initial={projectModal.editing}
-          onClose={() => setProjectModal({ open: false, editing: null })}
-          onSaved={loadAll}
-        />
-      )}
-
-      {/* Settings Modal */}
+      {/* Discoverable Settings Overview (Synced with AI) */}
       {settingsOpen && (
         <SettingsModal
           settings={settings}
@@ -633,26 +570,15 @@ export function App() {
         />
       )}
 
-      {/* Quick Direct Dispatch Modal */}
-      {quickDispatch.open && (
-        <QuickDispatchModal
-          projects={projects}
-          models={models}
-          defaultModel={settings.workerModel}
-          defaultProjectId={quickDispatch.projectId}
-          onClose={() => setQuickDispatch({ open: false })}
-        />
-      )}
-
       {/* Subtle Floating Toast */}
       {toast && (
         <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-[12.5px] font-medium shadow-xl border backdrop-blur-md transition-all ${
+          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-[12.5px] font-medium shadow-xl border transition-all ${
             toast.type === "success"
-              ? "bg-emerald-950/90 text-emerald-200 border-emerald-500/35"
+              ? "bg-emerald-950/95 text-emerald-200 border-emerald-500/35"
               : toast.type === "error"
-              ? "bg-rose-950/90 text-rose-200 border-rose-500/35"
-              : "bg-[#151a28]/95 text-slate-200 border-indigo-400/30"
+              ? "bg-rose-950/95 text-rose-200 border-rose-500/35"
+              : "bg-[#151a28] text-slate-200 border-indigo-400/30"
           }`}
         >
           {toast.text}

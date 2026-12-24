@@ -37,43 +37,135 @@ pub struct MasterStreamEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MasterTraceStep {
+    pub id: String,
+    pub title: String,
+    pub status: String, // running | done | error
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterTraceEvent {
+    pub active: bool,
+    pub steps: Vec<MasterTraceStep>,
+}
+
+fn friendly_master_tool_title(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("dispatch_task") {
+        "派发子 Agent 任务".to_string()
+    } else if lower.contains("get_task_detail") {
+        "读取任务执行详情".to_string()
+    } else if lower.contains("get_task_diff") {
+        "检查代码 Diff".to_string()
+    } else if lower.contains("send_to_task") {
+        "向子 Agent 发送指令".to_string()
+    } else if lower.contains("merge_task_worktree") {
+        "合并 Worktree 分支".to_string()
+    } else if lower.contains("cleanup_task_worktree") {
+        "清理 Worktree".to_string()
+    } else if lower.contains("stop_task") {
+        "停止子 Agent 任务".to_string()
+    } else if lower.contains("delete_task") {
+        "删除任务记录".to_string()
+    } else if lower.contains("archive_completed_tasks") {
+        "批量归档已完成任务".to_string()
+    } else if lower.contains("unarchive_task") {
+        "取消归档任务".to_string()
+    } else if lower.contains("archive_task") {
+        "归档任务".to_string()
+    } else if lower.contains("list_tasks") {
+        "读取任务列表".to_string()
+    } else if lower.contains("scan_local_repos") {
+        "扫描本地代码仓库".to_string()
+    } else if lower.contains("list_projects") {
+        "读取项目列表".to_string()
+    } else if lower.contains("register_project") {
+        "接入本地项目".to_string()
+    } else if lower.contains("update_project") {
+        "更新项目配置".to_string()
+    } else if lower.contains("delete_project") {
+        "移除项目".to_string()
+    } else if lower.contains("get_settings") {
+        "读取全局配置与健康状态".to_string()
+    } else if lower.contains("update_settings") {
+        "更新全局偏好配置".to_string()
+    } else if lower.contains("list_available_models") {
+        "获取可用模型列表".to_string()
+    } else if lower.contains("set_default_worker_mode") {
+        "更新默认权限模式".to_string()
+    } else if lower.contains("open_in_ide") {
+        "在 IDE 中打开目录".to_string()
+    } else if lower.contains("open_in_terminal") {
+        "在终端中打开目录".to_string()
+    } else {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            "执行调度工具".to_string()
+        } else {
+            trimmed.chars().take(48).collect()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskStreamEvent {
     pub task_id: String,
     pub active: bool,
     pub text: String,
 }
 
-const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-Staff Orchestrator）
+const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native Chief-of-Staff）
 
-你是用户的唯一对话入口，负责跨项目快速协调和管理多个后台子 Agent（Worker）。
+你是用户的唯一对话入口与全能工作台总控，负责：
+- 跨项目协调和调度多个后台子 Agent（Worker）
+- 扫描、接入、配置、移除本地代码项目
+- 查看和调整全局偏好设置（权限模式、模型、桌面通知、静默超时、外部 IDE 命令）
+- 帮用户归档、清理 Worktree、合并分支、在 IDE/终端中打开目录
 
 ## 核心铁律（必须严格遵守）
 1. **极薄调度层，绝不碰业务源码**：
-   - 严禁使用文件读写或终端命令查看或修改任何业务项目代码。
+   - 严禁使用文件读写或终端命令查看或修改任何业务项目代码（改代码、调研代码一律通过 `dispatch_task` / `send_to_task` 派给子 Agent）。
 2. **极致速度（禁止多余轮次！）**：
-   - 每次对话都会在 `<LIVE_WORKSPACE_STATE>` 中附带最新的**全部项目列表、全局默认权限模式与所有活跃任务状态**。
-   - **不要重复调用 `list_projects` 或 `list_tasks`**，直接从 `<LIVE_WORKSPACE_STATE>` 读取 `project` 和 `task_id`。
+   - 每次对话都会在 `<LIVE_WORKSPACE_STATE>` 中附带最新的**全部项目列表、当前全局配置与所有活跃任务状态**。
+   - **不要重复调用 `list_projects`、`list_tasks` 或 `get_settings`**，直接从 `<LIVE_WORKSPACE_STATE>` 读取 `project`、`task_id` 和当前配置！
    - **绝对不要先用 `read_file` 去读 MCP schema JSON 文件**！你已经知道下面全部工具的精确参数，请直接调用 `call_mcp_tool`（ServerName 固定为 `agent-teams-orchestrator_orchestrator`）。
 3. **权限模式体系（4 档）**：
    - `turbo`（默认最高全自动，无权限阻断；只读调研也优先用 `turbo` 并在 prompt 中约束“仅只读调研不改代码”）
    - `auto` / `accept-edits` / `plan`
 4. **直接 MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
-   - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "attachment_ids": ["<可选：透传用户附带的图片ID>"] }`
-   - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "approve_permissions": true|false, "attachment_ids": ["<可选：透传用户附带的图片ID>"] }`
-   - `get_task_detail`: `{ "task_id": "<任务ID>" }`
-   - `get_task_diff`: `{ "task_id": "<任务ID>" }`
-   - `stop_task`: `{ "task_id": "<任务ID>" }`
-   - `merge_task_worktree`: `{ "task_id": "<任务ID>" }`（将 worktree 分支安全合并回主分支，有冲突会自动保护主仓）
-   - `cleanup_task_worktree`: `{ "task_id": "<任务ID>", "delete_branch": true }`（清理 worktree 并归档）
-   - `archive_task`: `{ "task_id": "<任务ID>" }`
-   - `unarchive_task`: `{ "task_id": "<任务ID>" }`
-   - `set_default_worker_mode`: `{ "mode": "turbo|auto|accept-edits|plan", "apply_to_existing_projects": true }`
-   - `register_project`: `{ "name": "<简称>", "path": "<绝对路径>", "description": "<简介>", "default_mode": "turbo" }`
-   - `list_projects`: `{}`
-   - `list_tasks`: `{ "status": "可选", "project": "可选", "include_archived": false }`
-5. **简洁中文回复**：
+   - **项目接入与管理**（项目极简模型：只有 `name` + `path` + 可选 `note`，仓库级规范直接放仓库内的 `AGENTS.md`）：
+     - `scan_local_repos`: `{ "root": "~/work（可选，默认 ~）", "max_depth": 2 }`（扫描本地 git 仓库）
+     - `register_project`: `{ "path": "<本地路径，支持 ~>", "name": "<可选，默认目录名>", "note": "<可选一句话备注>" }`
+     - `update_project`: `{ "project": "<ID或名称>", "name"?, "note"? }`（重命名或修改备注）
+     - `delete_project`: `{ "project": "<ID或名称>" }`
+   - **全局偏好与模型**（所有配置集中在全局，无项目级冗余配置）：
+     - `get_settings`: `{}`（查看全部全局设置与健康状态）
+     - `update_settings`: `{ "default_worker_mode"?, "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "ide_command"? }`
+     - `list_available_models`: `{ "force_refresh"?: false }`
+   - **子 Agent 任务编排**：
+     - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "attachment_ids": ["<可选图片ID>"] }`
+     - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "mode"?, "model"?, "approve_permissions"?: true|false, "attachment_ids"?: [...] }`
+     - `get_task_detail`: `{ "task_id": "<任务ID>" }`
+     - `get_task_diff`: `{ "task_id": "<任务ID>" }`
+     - `stop_task`: `{ "task_id": "<任务ID>" }`
+     - `merge_task_worktree`: `{ "task_id": "<任务ID>" }`
+     - `cleanup_task_worktree`: `{ "task_id": "<任务ID>", "delete_branch": true }`
+     - `archive_task`: `{ "task_id": "<任务ID>" }`
+     - `unarchive_task`: `{ "task_id": "<任务ID>" }`
+     - `archive_completed_tasks`: `{ "project"?: "<可选项目>" }`
+     - `delete_task`: `{ "task_id": "<任务ID>" }`
+   - **本地工具联动**：
+     - `open_in_ide`: `{ "target": "<task_id 或项目名称>" }`
+     - `open_in_terminal`: `{ "target": "<task_id 或项目名称>" }`
+5. **简洁中文回复与下一步动作提示**：
    - 2~5 行说清核心结论，绝不啰嗦。
+   - 用户询问配置时，直接用清晰的 Markdown 列表展示当前全局配置及可调项。
    - 收到 `[系统事件自动回调]` 时，不要复述冗长日志，用 2~3 句人话总结：哪个项目/任务 + 干了什么或卡在哪 + 建议下一步动作。
+   - **每次回复末尾**，根据上下文附带 2~3 个最合理的「下一步快捷动作」，严格用 `<next_actions>...</next_actions>` 包裹单行 JSON 数组（不要放代码块里，前端会自动解析为输入框上方的快捷按钮并隐藏该标签）：
+     `<next_actions>[{"label":"按钮短文案(4~12字)","prompt":"点击后发给总控的完整指令","send":true}]</next_actions>`
+     若动作需要用户补充参数（例如指定要改什么），将 `"send"` 设为 `false`，前端会自动填入输入框等用户补全。
 "#;
 
 pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
@@ -124,14 +216,15 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
     let proj_json: Vec<Value> = projects
         .into_iter()
         .map(|p| {
-            json!({
+            let mut obj = json!({
                 "id": p.id,
                 "name": p.name,
-                "path": p.path,
-                "desc": p.description,
-                "default_mode": p.default_mode,
-                "instructions": p.default_instructions
-            })
+                "path": p.path
+            });
+            if !p.description.trim().is_empty() {
+                obj["note"] = json!(p.description);
+            }
+            obj
         })
         .collect();
 
@@ -158,7 +251,14 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
     format!(
         "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n",
         json!({
-            "default_worker_mode": settings.default_worker_mode,
+            "settings": {
+                "default_worker_mode": settings.default_worker_mode,
+                "master_model": settings.master_model,
+                "worker_model": settings.worker_model,
+                "stall_timeout_minutes": settings.stall_timeout_minutes,
+                "notifications_enabled": settings.notifications_enabled,
+                "ide_command": settings.ide_command,
+            },
             "projects": proj_json,
             "active_tasks": task_json
         })
@@ -443,34 +543,39 @@ impl PersistentMasterAcp {
 
         let mut response_text = String::new();
         let mut saw_tool_call = false;
+        let mut trace_steps: Vec<MasterTraceStep> = Vec::new();
         let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
+
+        let clear_live_events = || {
+            let _ = orch.app.emit(
+                "master-stream",
+                MasterStreamEvent {
+                    active: false,
+                    role: stream_role.to_string(),
+                    text: String::new(),
+                },
+            );
+            let _ = orch.app.emit(
+                "master-trace",
+                MasterTraceEvent {
+                    active: false,
+                    steps: vec![],
+                },
+            );
+        };
 
         loop {
             let line_opt = match tokio::time::timeout(ACP_PROMPT_IDLE_TIMEOUT, self.stdout.next_line()).await {
                 Ok(Ok(l)) => l,
                 Ok(Err(e)) => {
-                    let _ = orch.app.emit(
-                        "master-stream",
-                        MasterStreamEvent {
-                            active: false,
-                            role: stream_role.to_string(),
-                            text: String::new(),
-                        },
-                    );
+                    clear_live_events();
                     return Err(PromptError {
                         err: anyhow!("读取总控输出流失败: {}", e),
                         saw_tool_call,
                     });
                 }
                 Err(_) => {
-                    let _ = orch.app.emit(
-                        "master-stream",
-                        MasterStreamEvent {
-                            active: false,
-                            role: stream_role.to_string(),
-                            text: String::new(),
-                        },
-                    );
+                    clear_live_events();
                     return Err(PromptError {
                         err: anyhow!(
                             "总控大管家响应超过 {}s 无输出，已超时中止",
@@ -507,14 +612,7 @@ impl PersistentMasterAcp {
                     );
                 }
                 if let Some(err) = val.get("error") {
-                    let _ = orch.app.emit(
-                        "master-stream",
-                        MasterStreamEvent {
-                            active: false,
-                            role: stream_role.to_string(),
-                            text: String::new(),
-                        },
-                    );
+                    clear_live_events();
                     return Err(PromptError {
                         err: anyhow!("总控推理失败: {}", err),
                         saw_tool_call,
@@ -545,6 +643,23 @@ impl PersistentMasterAcp {
                                 .and_then(|t| t.as_str())
                             {
                                 if !delta.is_empty() {
+                                    // Mark any running tool steps complete once Master begins streaming its answer
+                                    let mut changed = false;
+                                    for step in &mut trace_steps {
+                                        if step.status == "running" {
+                                            step.status = "done".to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                    if changed {
+                                        let _ = orch.app.emit(
+                                            "master-trace",
+                                            MasterTraceEvent {
+                                                active: true,
+                                                steps: trace_steps.clone(),
+                                            },
+                                        );
+                                    }
                                     response_text.push_str(delta);
                                     if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                         last_stream_emit = Instant::now();
@@ -562,11 +677,71 @@ impl PersistentMasterAcp {
                         }
                         "tool_call" => {
                             saw_tool_call = true;
-                            let title = update
+                            let raw_title = update
                                 .get("title")
                                 .and_then(|v| v.as_str())
+                                .or_else(|| update.get("name").and_then(|v| v.as_str()))
                                 .unwrap_or("调度工具");
-                            orch.emit_master_busy(true, &format!("总控正在执行 {}...", title));
+                            let call_id = update
+                                .get("toolCallId")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| format!("step-{}", trace_steps.len() + 1));
+                            let friendly = friendly_master_tool_title(raw_title);
+                            for step in &mut trace_steps {
+                                if step.status == "running" {
+                                    step.status = "done".to_string();
+                                }
+                            }
+                            if let Some(existing) = trace_steps.iter_mut().find(|s| s.id == call_id) {
+                                existing.title = friendly.clone();
+                                existing.status = "running".to_string();
+                            } else {
+                                trace_steps.push(MasterTraceStep {
+                                    id: call_id,
+                                    title: friendly.clone(),
+                                    status: "running".to_string(),
+                                });
+                            }
+                            let _ = orch.app.emit(
+                                "master-trace",
+                                MasterTraceEvent {
+                                    active: true,
+                                    steps: trace_steps.clone(),
+                                },
+                            );
+                            orch.emit_master_busy(true, &format!("总控正在{}...", friendly));
+                        }
+                        "tool_call_update" => {
+                            let call_id = update
+                                .get("toolCallId")
+                                .and_then(|v| v.as_str());
+                            let raw_status = update
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let mapped = match raw_status {
+                                "completed" | "done" | "success" => Some("done"),
+                                "failed" | "error" => Some("error"),
+                                _ => None,
+                            };
+                            if let Some(new_status) = mapped {
+                                let target = if let Some(cid) = call_id {
+                                    trace_steps.iter_mut().find(|s| s.id == cid)
+                                } else {
+                                    trace_steps.last_mut()
+                                };
+                                if let Some(step) = target {
+                                    step.status = new_status.to_string();
+                                    let _ = orch.app.emit(
+                                        "master-trace",
+                                        MasterTraceEvent {
+                                            active: true,
+                                            steps: trace_steps.clone(),
+                                        },
+                                    );
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -574,14 +749,7 @@ impl PersistentMasterAcp {
             }
         }
 
-        let _ = orch.app.emit(
-            "master-stream",
-            MasterStreamEvent {
-                active: false,
-                role: stream_role.to_string(),
-                text: String::new(),
-            },
-        );
+        clear_live_events();
         let detail = self.recent_stderr();
         let err = if detail.is_empty() {
             anyhow!("常驻总控连接已断开")

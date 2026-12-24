@@ -135,6 +135,17 @@ export interface MasterStreamEvent {
   text: string;
 }
 
+export interface MasterTraceStep {
+  id: string;
+  title: string;
+  status: "running" | "done" | "error" | string;
+}
+
+export interface MasterTraceEvent {
+  active: boolean;
+  steps: MasterTraceStep[];
+}
+
 export interface TaskStreamEvent {
   taskId: string;
   active: boolean;

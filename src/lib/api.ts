@@ -10,6 +10,7 @@ import type {
   MasterBusyEvent,
   MasterMessage,
   MasterStreamEvent,
+  MasterTraceEvent,
   MergeResult,
   ModelInfo,
   Project,
@@ -122,6 +123,11 @@ export const api = {
     invoke<Attachment>("save_attachment_path", { path }),
   readAttachmentDataUrl: (attachmentId: string) =>
     invoke<string>("read_attachment_data_url", { attachmentId }),
+  classifyDroppedPaths: (paths: string[]) =>
+    invoke<{ directories: string[]; images: string[] }>(
+      "classify_dropped_paths",
+      { paths }
+    ),
 
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInIde: (path: string) => invoke<void>("open_in_ide", { path }),
@@ -182,6 +188,10 @@ export const api = {
     listen<MasterBusyEvent>("master-busy", (e) => cb(e.payload)),
   onMasterStream: (cb: (evt: MasterStreamEvent) => void): Promise<UnlistenFn> =>
     listen<MasterStreamEvent>("master-stream", (e) => cb(e.payload)),
+  onMasterTrace: (cb: (evt: MasterTraceEvent) => void): Promise<UnlistenFn> =>
+    listen<MasterTraceEvent>("master-trace", (e) => cb(e.payload)),
+  onHealthUpdated: (cb: (h: HealthStatus) => void): Promise<UnlistenFn> =>
+    listen<HealthStatus>("health-updated", (e) => cb(e.payload)),
   onSettingsUpdated: (cb: (s: AppSettings) => void): Promise<UnlistenFn> =>
     listen<AppSettings>("settings-updated", (e) => cb(e.payload)),
   onTaskEvent: (cb: (evt: TaskEvent) => void): Promise<UnlistenFn> =>

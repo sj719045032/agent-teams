@@ -1,9 +1,49 @@
-import React, { Suspense, lazy } from "react";
+import React, { Suspense, lazy, useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { CodeHighlighter } from "@ant-design/x";
+import hljs from "highlight.js/lib/core";
+import typescript from "highlight.js/lib/languages/typescript";
+import javascript from "highlight.js/lib/languages/javascript";
+import rust from "highlight.js/lib/languages/rust";
+import python from "highlight.js/lib/languages/python";
+import bash from "highlight.js/lib/languages/bash";
+import json from "highlight.js/lib/languages/json";
+import css from "highlight.js/lib/languages/css";
+import xml from "highlight.js/lib/languages/xml";
+import sql from "highlight.js/lib/languages/sql";
+import yaml from "highlight.js/lib/languages/yaml";
+import diff from "highlight.js/lib/languages/diff";
+import go from "highlight.js/lib/languages/go";
+import markdown from "highlight.js/lib/languages/markdown";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ErrorBoundary } from "./ErrorBoundary";
+import { CopyButton } from "./CopyButton";
+
+hljs.registerLanguage("typescript", typescript);
+hljs.registerLanguage("ts", typescript);
+hljs.registerLanguage("tsx", typescript);
+hljs.registerLanguage("javascript", javascript);
+hljs.registerLanguage("js", javascript);
+hljs.registerLanguage("jsx", javascript);
+hljs.registerLanguage("rust", rust);
+hljs.registerLanguage("rs", rust);
+hljs.registerLanguage("python", python);
+hljs.registerLanguage("py", python);
+hljs.registerLanguage("bash", bash);
+hljs.registerLanguage("sh", bash);
+hljs.registerLanguage("zsh", bash);
+hljs.registerLanguage("shell", bash);
+hljs.registerLanguage("json", json);
+hljs.registerLanguage("css", css);
+hljs.registerLanguage("html", xml);
+hljs.registerLanguage("xml", xml);
+hljs.registerLanguage("sql", sql);
+hljs.registerLanguage("yaml", yaml);
+hljs.registerLanguage("yml", yaml);
+hljs.registerLanguage("diff", diff);
+hljs.registerLanguage("go", go);
+hljs.registerLanguage("markdown", markdown);
+hljs.registerLanguage("md", markdown);
 
 const LazyMermaid = lazy(() => import("./LazyMermaid"));
 
@@ -22,6 +62,46 @@ function extractText(node: React.ReactNode): string {
   }
   return "";
 }
+
+const FastCodeBlock: React.FC<{
+  lang: string;
+  code: string;
+  isStreaming: boolean;
+}> = React.memo(({ lang, code, isStreaming }) => {
+  const highlightedHtml = useMemo(() => {
+    // Skip syntax highlighting during active streaming or on huge blocks for 60fps rendering
+    if (isStreaming || code.length > 20000) return null;
+    const normalized = lang.toLowerCase().trim();
+    if (!normalized || !hljs.getLanguage(normalized)) return null;
+    try {
+      return hljs.highlight(code, { language: normalized, ignoreIllegals: true })
+        .value;
+    } catch {
+      return null;
+    }
+  }, [lang, code, isStreaming]);
+
+  return (
+    <div className="my-2.5 rounded-xl overflow-hidden border border-white/[0.08] bg-[#0a0d14]">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-white/[0.03] border-b border-white/[0.06] text-[11px] text-slate-400">
+        <span className="font-mono uppercase tracking-wider text-[10px] text-slate-400">
+          {lang || "text"}
+        </span>
+        {!isStreaming && <CopyButton text={code} label="复制代码" />}
+      </div>
+      <pre className="p-3 overflow-x-auto text-[12px] leading-[1.6] font-mono text-slate-200 m-0">
+        {highlightedHtml ? (
+          <code
+            className="hljs"
+            dangerouslySetInnerHTML={{ __html: highlightedHtml }}
+          />
+        ) : (
+          <code>{code}</code>
+        )}
+      </pre>
+    </div>
+  );
+});
 
 const REMARK_PLUGINS = [remarkGfm];
 
@@ -145,9 +225,7 @@ function buildMarkdownComponents(isStreaming: boolean): Components {
 
       if (isBlock) {
         return (
-          <div className="my-2.5 rounded-xl overflow-hidden border border-white/[0.08]">
-            <CodeHighlighter lang={lang || "text"}>{raw}</CodeHighlighter>
-          </div>
+          <FastCodeBlock lang={lang} code={raw} isStreaming={isStreaming} />
         );
       }
 

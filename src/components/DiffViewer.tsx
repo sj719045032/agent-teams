@@ -9,6 +9,8 @@ interface DiffViewerProps {
   loading: boolean;
 }
 
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
 function inferLang(filePath: string): string {
   const ext = filePath.split(".").pop()?.toLowerCase() || "";
   const map: Record<string, string> = {
@@ -45,8 +47,9 @@ function splitRawDiffByFile(rawDiff: string): Map<string, string> {
       if (currentPath && buf.length > 0) {
         map.set(currentPath, buf.join("\n"));
       }
+      // Handle both unquoted `a/foo b/foo` and quoted paths cleanly
       const match = line.match(/ b\/(.+)$/);
-      currentPath = match ? match[1] : line;
+      currentPath = match ? match[1].replace(/^"|"$/g, "") : line;
       buf = [line];
     } else if (currentPath) {
       buf.push(line);
@@ -56,6 +59,123 @@ function splitRawDiffByFile(rawDiff: string): Map<string, string> {
     map.set(currentPath, buf.join("\n"));
   }
   return map;
+}
+
+/**
+ * Extracts strictly valid unified-diff hunks for @git-diff-view/react.
+ * Avoids `Invalid hunk header format` crashes on binary files, pure renames,
+ * mode-only changes, empty files, or truncated diffs.
+ */
+function extractSafeHunks(patch: string): {
+  hunks: string[];
+  isBinary: boolean;
+  truncated: boolean;
+} {
+  const isBinary =
+    /^Binary files /m.test(patch) || /^GIT binary patch$/m.test(patch);
+  if (isBinary) {
+    return { hunks: [], isBinary: true, truncated: false };
+  }
+
+  const lines = patch.split("\n");
+  const hunks: string[] = [];
+  let cur: string[] | null = null;
+  let truncated = false;
+
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\r$/, "");
+    if (HUNK_HEADER_RE.test(line)) {
+      if (cur && cur.length > 1) {
+        hunks.push(cur.join("\n"));
+      }
+      cur = [line];
+      continue;
+    }
+    if (!cur) continue;
+
+    if (
+      line.startsWith("+") ||
+      line.startsWith("-") ||
+      line.startsWith(" ") ||
+      line.startsWith("\\")
+    ) {
+      cur.push(line);
+    } else if (line === "") {
+      // Trailing empty line at EOF or empty context line
+      continue;
+    } else {
+      // Hit truncation notice or non-diff trailer; stop cleanly
+      truncated = true;
+      break;
+    }
+  }
+
+  if (cur && cur.length > 1) {
+    hunks.push(cur.join("\n"));
+  }
+
+  return { hunks, isBinary: false, truncated };
+}
+
+/** Lightweight colored raw-diff fallback when @git-diff-view cannot parse an exotic patch. */
+const RawDiffFallback: React.FC<{ patch: string; wrapLines: boolean }> = ({
+  patch,
+  wrapLines,
+}) => (
+  <pre
+    className={`p-3.5 text-[12px] leading-[1.55] font-mono bg-[#0b0e15] overflow-x-auto ${
+      wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+    }`}
+  >
+    {patch.split("\n").map((line, i) => {
+      const cls = line.startsWith("@@")
+        ? "text-sky-300 bg-sky-500/10 block px-1 -mx-1"
+        : line.startsWith("+") && !line.startsWith("+++")
+        ? "text-emerald-300 bg-emerald-500/10 block px-1 -mx-1"
+        : line.startsWith("-") && !line.startsWith("---")
+        ? "text-rose-300 bg-rose-500/10 block px-1 -mx-1"
+        : line.startsWith("diff --git") ||
+          line.startsWith("index ") ||
+          line.startsWith("---") ||
+          line.startsWith("+++")
+        ? "text-slate-500 block"
+        : "text-slate-300 block";
+      return (
+        <span key={i} className={cls}>
+          {line || " "}
+        </span>
+      );
+    })}
+  </pre>
+);
+
+class DiffFileErrorBoundary extends React.Component<
+  { patch: string; wrapLines: boolean; children: React.ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidUpdate(prevProps: { patch: string }) {
+    if (prevProps.patch !== this.props.patch && this.state.failed) {
+      this.setState({ failed: false });
+    }
+  }
+
+  render() {
+    if (this.state.failed) {
+      return (
+        <RawDiffFallback
+          patch={this.props.patch}
+          wrapLines={this.props.wrapLines}
+        />
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
@@ -108,9 +228,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
             return (
               <button
                 key={f.path}
-                onClick={() =>
-                  setSelectedFile(active ? null : f.path)
-                }
+                onClick={() => setSelectedFile(active ? null : f.path)}
                 className={`w-full text-left px-2.5 py-2 rounded-lg text-[12px] transition-colors cursor-pointer ${
                   active
                     ? "bg-indigo-500/20 text-white border border-indigo-400/30"
@@ -203,6 +321,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
             visibleFiles.map((f) => {
               const patch = patchByFile.get(f.path);
               const lang = inferLang(f.path);
+              const parsed = patch ? extractSafeHunks(patch) : null;
               return (
                 <div
                   key={f.path}
@@ -243,24 +362,37 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
                     </div>
                   </div>
 
-                  {patch ? (
-                    <DiffView
-                      data={{
-                        oldFile: { fileName: f.path, fileLang: lang },
-                        newFile: { fileName: f.path, fileLang: lang },
-                        hunks: [patch],
-                      }}
-                      diffViewMode={
-                        splitView ? DiffModeEnum.Split : DiffModeEnum.Unified
-                      }
-                      diffViewTheme="dark"
-                      diffViewHighlight
-                      diffViewWrap={wrapLines}
-                      diffViewFontSize={12}
-                    />
+                  {parsed && parsed.hunks.length > 0 ? (
+                    <DiffFileErrorBoundary patch={patch!} wrapLines={wrapLines}>
+                      <DiffView
+                        data={{
+                          oldFile: { fileName: f.path, fileLang: lang },
+                          newFile: { fileName: f.path, fileLang: lang },
+                          hunks: parsed.hunks,
+                        }}
+                        diffViewMode={
+                          splitView ? DiffModeEnum.Split : DiffModeEnum.Unified
+                        }
+                        diffViewTheme="dark"
+                        diffViewHighlight
+                        diffViewWrap={wrapLines}
+                        diffViewFontSize={12}
+                      />
+                      {parsed.truncated && (
+                        <div className="px-3.5 py-1.5 text-[11px] text-amber-300/80 bg-amber-500/[0.06] border-t border-white/[0.05]">
+                          Diff 内容较长，超出 300KB 上限的部分已截断（可在 IDE 中查看完整变更）
+                        </div>
+                      )}
+                    </DiffFileErrorBoundary>
+                  ) : parsed?.isBinary ? (
+                    <div className="p-4 text-[12px] text-slate-500">
+                      二进制文件变更（无文本差异预览）
+                    </div>
+                  ) : patch ? (
+                    <RawDiffFallback patch={patch} wrapLines={wrapLines} />
                   ) : (
                     <div className="p-4 text-[12px] text-slate-500">
-                      二进制文件或无文本差异预览
+                      空文件、重命名、权限变更或 Diff 超长未包含预览
                     </div>
                   )}
                 </div>

@@ -86,6 +86,24 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Native offscreen layout skipping for long chat / timeline lists */
+.cv-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+/* Lightweight dark syntax theme for highlight.js/lib/core */
+.hljs { color: #e2e8f0; }
+.hljs-comment, .hljs-quote { color: #64748b; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-subst { color: #c084fc; }
+.hljs-literal, .hljs-number, .hljs-tag .hljs-attr, .hljs-template-variable, .hljs-variable { color: #f59e0b; }
+.hljs-string, .hljs-doctag { color: #34d399; }
+.hljs-title, .hljs-section, .hljs-selector-id { color: #60a5fa; }
+.hljs-type, .hljs-class .hljs-title, .hljs-built_in { color: #38bdf8; }
+.hljs-attr, .hljs-attribute, .hljs-name { color: #a5b4fc; }
+.hljs-addition { color: #4ade80; background: rgba(74, 222, 128, 0.12); }
+.hljs-deletion { color: #fb7185; background: rgba(251, 113, 133, 0.12); }
+
 .card-surface {
   background: linear-gradient(180deg, rgba(24, 29, 43, 0.72) 0%, rgba(17, 20, 30, 0.78) 100%);
   border: 1px solid rgba(255, 255, 255, 0.065);

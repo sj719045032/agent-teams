@@ -14,7 +14,7 @@ use models::{
     MergeResult, ModelInfo, Project, Task, TaskEvent,
 };
 use orchestrator::Orchestrator;
-use std::process::Command;
+use serde::Serialize;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, State};
 
@@ -313,67 +313,45 @@ fn save_settings(
         .map_err(|e| e.to_string())
 }
 
-fn parse_ide_command(raw: &str) -> Result<(String, Vec<String>), String> {
-    let parts: Vec<String> = raw
-        .split_whitespace()
-        .map(|s| s.to_string())
-        .collect();
-    let bin = parts
-        .first()
-        .cloned()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "外部 IDE 命令不能为空".to_string())?;
-    // Disallow shell metacharacters in executable name
-    if bin
-        .chars()
-        .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'))
-    {
-        return Err("外部 IDE 命令包含非法字符".to_string());
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DroppedPathsClassification {
+    directories: Vec<String>,
+    images: Vec<String>,
+}
+
+#[tauri::command]
+fn classify_dropped_paths(paths: Vec<String>) -> DroppedPathsClassification {
+    let mut directories = Vec::new();
+    let mut images = Vec::new();
+    for raw in paths {
+        let p = std::path::Path::new(raw.trim());
+        if p.is_dir() {
+            directories.push(raw.trim().to_string());
+        } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+            let low = ext.to_ascii_lowercase();
+            if matches!(low.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
+                images.push(raw.trim().to_string());
+            }
+        }
     }
-    let extra_args = parts.into_iter().skip(1).collect();
-    Ok((bin, extra_args))
+    DroppedPathsClassification {
+        directories,
+        images,
+    }
 }
 
 #[tauri::command]
 fn open_in_terminal(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let safe_path = state
+    state
         .orch
-        .validate_authorized_path(&path)
-        .map_err(|e| e.to_string())?;
-    Command::new("open")
-        .arg("-a")
-        .arg("Terminal")
-        .arg(&safe_path)
-        .spawn()
-        .map_err(|e| format!("打开终端失败: {}", e))?;
-    Ok(())
+        .open_path_in_terminal(&path)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
-    let safe_path = state
-        .orch
-        .validate_authorized_path(&path)
-        .map_err(|e| e.to_string())?;
-    let ide_cmd = state
-        .orch
-        .db
-        .load_settings()
-        .map(|s| s.ide_command)
-        .unwrap_or_else(|_| "code".to_string());
-    let (bin, extra_args) = parse_ide_command(&ide_cmd)?;
-    let res = Command::new(&bin)
-        .args(&extra_args)
-        .arg(&safe_path)
-        .env("PATH", worker::enriched_path_env())
-        .spawn();
-    if res.is_err() {
-        Command::new("open")
-            .arg(&safe_path)
-            .spawn()
-            .map_err(|e| format!("打开目录失败: {}", e))?;
-    }
-    Ok(())
+    state.orch.open_path_in_ide(&path).map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -397,10 +375,12 @@ pub fn run() {
                         orch_for_mcp.set_mcp_url(url.clone());
                         logging::info("mcp", "内置 MCP Server 已启动");
                         let _ = master::prepare_master_workspace(&url);
+                        orch_for_mcp.emit_health_changed();
                         // Pre-warm persistent ACP Master Agent so even the 1st message has 0 cold-start!
                         if let Err(e) = master::prewarm_master(&orch_for_mcp).await {
                             logging::warn("master-acp", &format!("预热常驻总控警告: {}", e));
                         }
+                        orch_for_mcp.emit_health_changed();
                     }
                     Err(e) => {
                         logging::error("mcp", &format!("启动内置 MCP Server 失败: {}", e));
@@ -441,6 +421,7 @@ pub fn run() {
             save_attachment_bytes,
             save_attachment_path,
             read_attachment_data_url,
+            classify_dropped_paths,
             open_in_terminal,
             open_in_ide,
         ])
@@ -458,7 +439,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::orchestrator::parse_ide_command;
 
     #[test]
     fn test_parse_ide_command_blocks_shell_injection() {

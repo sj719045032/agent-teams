@@ -34,9 +34,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onResetMaster,
 }) => {
   const [form, setForm] = useState<AppSettings>({ ...settings });
-  const [applyModeToProjects, setApplyModeToProjects] = useState(true);
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
+
+  useEffect(() => {
+    setForm({ ...settings });
+  }, [settings]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -51,9 +54,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setSaving(true);
     try {
       const updated = await api.saveSettings(form);
-      if (applyModeToProjects && form.defaultWorkerMode !== settings.defaultWorkerMode) {
-        await api.setDefaultWorkerMode(form.defaultWorkerMode, true);
-      }
       onSaved(updated);
       onClose();
     } finally {
@@ -84,6 +84,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <form onSubmit={handleSave} className="p-5 space-y-4 overflow-y-auto">
+          <div className="px-3 py-2 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 text-[11.5px] text-indigo-200/90 leading-relaxed">
+            所有偏好项一目了然：你可以直接在这里修改，也可以随时在总控台对话修改（例如「把 IDE 改成 cursor」「超时改 15 分钟」），两边实时同步。
+          </div>
+
           {/* Default Worker Permission Mode */}
           <div className="p-3.5 rounded-xl bg-amber-500/[0.05] border border-amber-400/20 space-y-2.5">
             <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-amber-200">
@@ -102,15 +106,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <option value="accept-edits">Accept-Edits（自动改文件，高危命令询问）</option>
               <option value="plan">Plan（仅规划方案，不动代码）</option>
             </select>
-            <label className="flex items-center gap-2 text-[11.5px] text-slate-400 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={applyModeToProjects}
-                onChange={(e) => setApplyModeToProjects(e.target.checked)}
-                className="accent-amber-500 cursor-pointer"
-              />
-              修改时同步更新所有已注册项目的默认权限模式
-            </label>
           </div>
 
           {/* Model Selection for Speed */}
