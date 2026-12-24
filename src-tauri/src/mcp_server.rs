@@ -122,11 +122,11 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "scan_local_repos",
-            "description": "扫描本地目录（如 ~/work 或 ~/learn，默认 ~）下包含 .git 的代码仓库，方便发现并一键接入项目。",
+            "description": "扫描用户指定本地目录下包含 .git 的代码仓库（2 层深度，自动跳过隐藏目录和系统目录），方便发现并一键接入项目。若用户未指定具体目录，请先询问目标目录再调用。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "root": { "type": "string", "description": "要扫描的根目录路径，支持 ~，默认 ~" },
+                    "root": { "type": "string", "description": "用户指定的要扫描的根目录路径，支持 ~" },
                     "max_depth": { "type": "integer", "description": "最大扫描层级（1~3，默认 2）" }
                 }
             }
@@ -309,11 +309,6 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选：透传用户附带的图片附件 ID 列表"
-                    },
-                    "depends_on": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
                     }
                 },
                 "required": ["task_id", "message"]

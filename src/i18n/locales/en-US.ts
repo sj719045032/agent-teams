@@ -241,7 +241,7 @@ export const enUS = {
         label: "Scan or connect local projects",
         desc: "Discover local Git repositories or connect by path",
         template:
-          "Scan ~/work and ~/learn for local Git repositories and list which ones can be connected.",
+          "Scan local Git repositories in this directory: ~/",
       },
       config: {
         label: "View & update global settings",
@@ -414,6 +414,8 @@ export const enUS = {
       connectBtn: "Connect",
       connectSelected: "Connect Selected ({count})",
       connectAllNew: "Connect All ({count})",
+      filterPlaceholder: "Filter repositories by name, path, or branch...",
+      filterEmpty: "No matching repositories",
     },
     gitLog: {
       title: "Recent Git Commits",

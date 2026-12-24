@@ -1,12 +1,14 @@
 use crate::diagnostics::DiagnosticExportResult;
 use crate::guardrails::{self, AuditEntry, GuardrailDecision, GuardrailMode, GuardrailPolicy};
 use crate::logging;
+use crate::master;
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::data_dir;
 use crate::orchestrator::Orchestrator;
 use crate::scheduler::SchedulerSnapshot;
 use anyhow::{anyhow, Result};
 use std::path::Path;
+use std::sync::Arc;
 
 impl Orchestrator {
     pub fn export_diagnostics(&self) -> Result<DiagnosticExportResult> {
@@ -35,8 +37,35 @@ impl Orchestrator {
         self.db.list_master_sessions(include_archived)
     }
 
-    pub fn create_master_session(&self, title: Option<String>) -> Result<MasterSession> {
-        // Preserve any legacy unscoped messages inside an initial default session before creating a new one
+    fn sync_active_session_conversation_id(&self) {
+        let Ok(Some(active_id)) = self.db.get_setting("active_master_session_id") else {
+            return;
+        };
+        let active_id = active_id.trim();
+        if active_id.is_empty() {
+            return;
+        }
+        let Ok(cur_settings) = self.db.load_settings() else {
+            return;
+        };
+        if let Ok(Some(cur_session)) = self.db.get_master_session(active_id) {
+            if cur_session.conversation_id != cur_settings.master_conversation_id {
+                let _ = self.db.update_master_session_conversation_id(
+                    active_id,
+                    cur_settings.master_conversation_id.as_deref(),
+                );
+            }
+        }
+    }
+
+    pub async fn create_master_session(
+        self: &Arc<Self>,
+        title: Option<String>,
+    ) -> Result<MasterSession> {
+        let _guard = self.master_lock.lock().await;
+
+        // Preserve any legacy unscoped messages inside an initial default session before creating a new one,
+        // or sync the currently active session's latest conversation_id back to master_sessions.
         let existing = self.db.list_master_sessions(true)?;
         if existing.is_empty() {
             let cur_settings = self.db.load_settings().unwrap_or_default();
@@ -46,6 +75,8 @@ impl Orchestrator {
             let _ = self
                 .db
                 .assign_unscoped_messages_to_session(&default_session.id);
+        } else {
+            self.sync_active_session_conversation_id();
         }
 
         let session_title = title
@@ -60,12 +91,21 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
+        let _ = master::reset_warm_master(self).await;
         self.emit_master_messages_changed();
         Ok(session)
     }
 
-    pub fn switch_master_session(&self, session_id: &str) -> Result<MasterSession> {
+    pub async fn switch_master_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<MasterSession> {
+        let _guard = self.master_lock.lock().await;
         let trimmed = session_id.trim();
+
+        // Persist the outgoing session's latest conversation_id before switching
+        self.sync_active_session_conversation_id();
+
         let session = self
             .db
             .get_master_session(trimmed)?
@@ -76,6 +116,7 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = session.conversation_id.clone();
         self.db.save_settings(&settings)?;
+        let _ = master::reset_warm_master(self).await;
         self.emit_master_messages_changed();
         Ok(session)
     }

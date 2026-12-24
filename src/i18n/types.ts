@@ -382,6 +382,8 @@ export interface TranslationDict {
       connectBtn: string;
       connectSelected: string;
       connectAllNew: string;
+      filterPlaceholder: string;
+      filterEmpty: string;
     };
     gitLog: {
       title: string;

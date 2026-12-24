@@ -760,6 +760,20 @@ impl Database {
         migrations::assign_unscoped_messages_to_session(&conn, session_id)
     }
 
+    pub fn update_master_session_conversation_id(
+        &self,
+        session_id: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE master_sessions SET conversation_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![conversation_id, now, session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn export_diagnostics(
         &self,
         log_path: Option<&Path>,

@@ -64,7 +64,7 @@ interface PromptTemplate {
 }
 
 const SCAN_REPOS_PROMPT =
-  "请帮我扫描本地常用目录（如 ~/work 和 ~/learn）下的 git 仓库，列出可接入的项目。";
+  "请扫描以下目录中的 Git 仓库并列出可接入项目：~/";
 
 export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
   React.memo(
@@ -346,7 +346,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void handleTriggerSend(SCAN_REPOS_PROMPT)}
+                    onClick={() => onFillPrompt(SCAN_REPOS_PROMPT)}
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all cursor-pointer disabled:opacity-45 ${
                       hasProject
                         ? "text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30"

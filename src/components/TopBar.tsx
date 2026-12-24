@@ -687,7 +687,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         type="button"
                         onClick={() => {
                           setOpenMenu(null);
-                          onPromptMaster(t("composer.slash.add.template"), true);
+                          onPromptMaster(t("composer.slash.add.template"), false);
                         }}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-indigo-200 bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 cursor-pointer"
                       >

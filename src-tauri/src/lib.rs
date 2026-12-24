@@ -450,24 +450,26 @@ fn list_master_sessions(
 }
 
 #[tauri::command]
-fn create_master_session(
+async fn create_master_session(
     state: State<'_, AppState>,
     title: Option<String>,
 ) -> Result<MasterSession, String> {
     state
         .orch
         .create_master_session(title)
+        .await
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn switch_master_session(
+async fn switch_master_session(
     state: State<'_, AppState>,
     session_id: String,
 ) -> Result<MasterSession, String> {
     state
         .orch
         .switch_master_session(&session_id)
+        .await
         .map_err(|e| e.to_string())
 }
 

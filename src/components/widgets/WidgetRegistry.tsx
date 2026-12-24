@@ -16,9 +16,11 @@ import {
   History,
   ListChecks,
   Loader2,
+  Search,
   SlidersHorizontal,
   Terminal,
   Trash2,
+  X,
   Zap,
 } from "lucide-react";
 import type {
@@ -356,7 +358,7 @@ const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         <button
           type="button"
           onClick={() =>
-            ctx.onPromptMaster(t("composer.slash.add.template"), true)
+            ctx.onPromptMaster(t("composer.slash.add.template"), false)
           }
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:text-indigo-100 bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 cursor-pointer"
         >
@@ -960,12 +962,28 @@ interface ScannedRepoItem {
 const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t } = useI18n();
   const [addingPath, setAddingPath] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState("");
   const root = typeof card.root === "string" ? card.root : "~";
-  const repos = Array.isArray(card.repos)
-    ? (card.repos as ScannedRepoItem[]).filter(
-        (r) => r && typeof r.path === "string"
-      )
-    : [];
+  const repos = useMemo(
+    () =>
+      Array.isArray(card.repos)
+        ? (card.repos as ScannedRepoItem[]).filter(
+            (r) => r && typeof r.path === "string"
+          )
+        : [],
+    [card.repos]
+  );
+
+  const trimmedQuery = filterQuery.trim().toLowerCase();
+  const filteredRepos = useMemo(() => {
+    if (!trimmedQuery) return repos;
+    return repos.filter(
+      (r) =>
+        (r.name || "").toLowerCase().includes(trimmedQuery) ||
+        r.path.toLowerCase().includes(trimmedQuery) ||
+        (r.branch || "").toLowerCase().includes(trimmedQuery)
+    );
+  }, [repos, trimmedQuery]);
 
   const registeredByPath = useMemo(() => {
     const map = new Map<string, Project>();
@@ -990,25 +1008,61 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
       <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <FolderPlus className="w-3.5 h-3.5 text-emerald-400" />
-          <span className="text-[12px] font-medium text-slate-200">
+        <div className="flex items-center gap-2 min-w-0">
+          <FolderPlus className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+          <span className="text-[12px] font-medium text-slate-200 shrink-0">
             {t("widgets.repos.title")}
           </span>
-          <span className="text-[10.5px] font-mono text-slate-500">{root}</span>
+          <span
+            className="text-[10.5px] font-mono text-slate-500 truncate"
+            title={root}
+          >
+            {root}
+          </span>
         </div>
-        <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-          {t("widgets.common.itemsCount", { count: repos.length })}
+        <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
+          {trimmedQuery
+            ? `${filteredRepos.length} / ${repos.length}`
+            : t("widgets.common.itemsCount", { count: repos.length })}
         </span>
       </div>
+
+      {repos.length > 6 && (
+        <div className="px-2.5 py-1.5 border-b border-white/[0.05] bg-[#0c101b]">
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={filterQuery}
+              onChange={(e) => setFilterQuery(e.target.value)}
+              placeholder={t("widgets.repos.filterPlaceholder")}
+              className="w-full pl-7 pr-7 py-1 text-[11.5px] rounded-md bg-white/[0.04] border border-white/[0.07] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/50 transition-colors"
+            />
+            {filterQuery && (
+              <button
+                type="button"
+                onClick={() => setFilterQuery("")}
+                className="absolute right-2 p-0.5 rounded text-slate-500 hover:text-slate-300 cursor-pointer"
+                aria-label="Clear filter"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="p-2 space-y-1 max-h-[300px] overflow-y-auto">
         {repos.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
             {t("widgets.repos.empty")}
           </div>
+        ) : filteredRepos.length === 0 ? (
+          <div className="py-5 text-center text-[12px] text-slate-500">
+            {t("widgets.repos.filterEmpty")}
+          </div>
         ) : (
-          repos.map((r) => {
+          filteredRepos.map((r) => {
             const normPath = r.path.replace(/\/+$/, "");
             const existingProj = registeredByPath.get(normPath);
             const isRegistered = Boolean(existingProj);

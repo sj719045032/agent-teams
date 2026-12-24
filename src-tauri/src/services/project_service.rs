@@ -105,6 +105,7 @@ impl Orchestrator {
             "Downloads",
             "Desktop",
             "Documents",
+            ".Trash",
             "venv",
             ".venv",
             "__pycache__",
@@ -113,10 +114,12 @@ impl Orchestrator {
         .collect();
 
         let mut found: Vec<(i64, serde_json::Value)> = Vec::new();
-        let mut stack: Vec<(std::path::PathBuf, usize)> = vec![(root_path, 0)];
+        let mut queue: std::collections::VecDeque<(std::path::PathBuf, usize)> =
+            std::collections::VecDeque::new();
+        queue.push_back((root_path, 0));
 
-        while let Some((dir, depth)) = stack.pop() {
-            if found.len() >= 60 {
+        while let Some((dir, depth)) = queue.pop_front() {
+            if found.len() >= 200 {
                 break;
             }
             if dir.join(".git").exists() {
@@ -168,12 +171,12 @@ impl Orchestrator {
                 if fname.starts_with('.') || skip_names.contains(fname) {
                     continue;
                 }
-                stack.push((path, depth + 1));
+                queue.push_back((path, depth + 1));
             }
         }
 
         found.sort_by(|a, b| b.0.cmp(&a.0));
-        Ok(found.into_iter().take(40).map(|(_, v)| v).collect())
+        Ok(found.into_iter().take(80).map(|(_, v)| v).collect())
     }
 
     pub fn save_attachment_bytes(
@@ -266,25 +269,54 @@ impl Orchestrator {
     pub fn delete_project(&self, id: &str) -> Result<()> {
         let proj_opt = self.db.get_project(id)?;
         let tasks = self.db.list_tasks_for_project(id)?;
-        let git_lock = self.project_git_lock(id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut promoted_other_projects: Vec<String> = Vec::new();
+        let mut seen_promoted: HashSet<String> = HashSet::new();
 
-        for t in &tasks {
-            self.workers.detach_and_stop(&t.id);
-            let _ = self.scheduler.cancel(&t.id);
-            if t.isolation_type == "worktree" {
-                if let Some(ref proj) = proj_opt {
-                    let _ = git::cleanup_worktree(
-                        &proj.path,
-                        &t.workdir,
-                        t.branch_name.as_deref(),
-                        true,
-                    );
+        {
+            let git_lock = self.project_git_lock(id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            for t in &tasks {
+                self.workers.detach_and_stop(&t.id);
+                self.queued_launches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&t.id);
+                self.task_started_at
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&t.id);
+                self.stalled_notified
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&t.id);
+
+                let cancel_res = self.scheduler.cancel(&t.id);
+                for promoted in cancel_res.promoted {
+                    if promoted.project_id != id && seen_promoted.insert(promoted.task_id.clone()) {
+                        promoted_other_projects.push(promoted.task_id);
+                    }
+                }
+
+                if t.isolation_type == "worktree" {
+                    if let Some(ref proj) = proj_opt {
+                        let _ = git::cleanup_worktree(
+                            &proj.path,
+                            &t.workdir,
+                            t.branch_name.as_deref(),
+                            true,
+                        );
+                    }
                 }
             }
+
+            self.db.delete_project(id)?;
         }
 
-        self.db.delete_project(id)?;
+        for task_id in promoted_other_projects {
+            self.launch_promoted_task(&task_id);
+        }
+
         self.emit_projects_changed();
         self.emit_tasks_changed();
         Ok(())

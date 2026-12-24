@@ -174,43 +174,23 @@ impl Orchestrator {
             }
         }
 
-        // 3. Determine concurrency scheduling (DAG-blocked stays queued; otherwise ask TaskScheduler)
-        let (initial_status, initial_step_text, should_spawn_now, reserved_in_scheduler) =
-            if pending_deps_count > 0 {
-                (
-                    "queued".to_string(),
-                    format!("等待 {} 个前置依赖任务完成...", pending_deps_count),
-                    false,
-                    false,
-                )
-            } else {
-                match self
-                    .scheduler
-                    .enqueue(&task_id, &project.id, TaskPriority::Normal)
-                {
-                    ScheduleDecision::RunNow => (
-                        "running".to_string(),
-                        format!("正在启动 {} 子 Agent...", provider),
-                        true,
-                        true,
-                    ),
-                    ScheduleDecision::Queued { position } => (
-                        "queued".to_string(),
-                        format!("并发槽位已满，排队等待中（第 {} 位）...", position),
-                        false,
-                        true,
-                    ),
-                }
-            };
+        // 3. Persist task in initial `queued` state + dependencies + launch spec BEFORE
+        //    entering TaskScheduler to eliminate any enqueue/promotion race condition.
+        let initial_step_text = if pending_deps_count > 0 {
+            format!("等待 {} 个前置依赖任务完成...", pending_deps_count)
+        } else {
+            format!("准备调度 {} 子 Agent...", provider)
+        };
 
         // Hold per-project git lock across running_count check + worktree creation + task insert
         // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode.
-        let (task, init_warning) = {
+        // Note: `count_running_tasks_for_project` counts both `running` and `queued` tasks.
+        let (mut task, init_warning) = {
             let git_lock = self.project_git_lock(&project.id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
             let running_count = self.db.count_running_tasks_for_project(&project.id)?;
 
-            let prepared = match git::prepare_workdir(
+            let prepared = git::prepare_workdir(
                 &project.path,
                 &project.name,
                 &task_id,
@@ -218,18 +198,7 @@ impl Orchestrator {
                 req_iso,
                 running_count,
                 effective_init_script,
-            ) {
-                Ok(p) => p,
-                Err(e) => {
-                    if reserved_in_scheduler {
-                        let cancel_res = self.scheduler.cancel(&task_id);
-                        for promoted in cancel_res.promoted {
-                            self.launch_promoted_task(&promoted.task_id);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
+            )?;
 
             let now = Utc::now().timestamp_millis();
             let task = Task {
@@ -238,7 +207,7 @@ impl Orchestrator {
                 project_name: project.name.clone(),
                 title: input.title.trim().to_string(),
                 prompt: input.prompt.trim().to_string(),
-                status: initial_status,
+                status: "queued".to_string(),
                 mode: mode.clone(),
                 model,
                 provider: provider.clone(),
@@ -261,12 +230,6 @@ impl Orchestrator {
             };
 
             if let Err(e) = self.db.insert_task(&task) {
-                if reserved_in_scheduler {
-                    let cancel_res = self.scheduler.cancel(&task_id);
-                    for promoted in cancel_res.promoted {
-                        self.launch_promoted_task(&promoted.task_id);
-                    }
-                }
                 if task.isolation_type == "worktree" {
                     let _ = git::cleanup_worktree(
                         &project.path,
@@ -320,7 +283,6 @@ impl Orchestrator {
                 &format!("Worktree 初始化脚本警告：{}", warn_msg),
             );
         }
-        self.emit_tasks_changed();
 
         let mut effective_prompt = if project.default_instructions.trim().is_empty() {
             task.prompt.clone()
@@ -340,108 +302,176 @@ impl Orchestrator {
             .map(|a| a.storage_path.clone())
             .collect();
 
-        if should_spawn_now {
-            if let Err(e) = self.spawn_worker_run(&task, effective_prompt, false, att_paths) {
-                let err_str = e.to_string();
-                let _ = self.db.update_task_status(
-                    &task.id,
-                    "error",
-                    Some("启动子 Agent 失败"),
-                    None,
-                    Some(&err_str),
-                    None,
-                );
-                self.on_task_terminal_state(Some(&task), &task.id, "error", None, true);
-                self.emit_tasks_changed();
-                return Err(e);
+        // Store launch spec BEFORE enqueuing so any concurrent promotion always sees
+        // both the DB row and full attachment/handoff context.
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                task.id.clone(),
+                QueuedLaunchSpec {
+                    prompt: effective_prompt,
+                    force_skip_permissions: false,
+                    attachment_paths: att_paths,
+                },
+            );
+
+        // 4. Now enqueue into TaskScheduler if there are no pending DAG dependencies.
+        if pending_deps_count == 0 {
+            match self
+                .scheduler
+                .enqueue(&task.id, &project.id, TaskPriority::Normal)
+            {
+                ScheduleDecision::RunNow => {
+                    let spec = self
+                        .queued_launches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task.id);
+                    let step = format!("正在启动 {} 子 Agent...", provider);
+                    let _ = self.db.update_task_status(
+                        &task.id,
+                        "running",
+                        Some(&step),
+                        None,
+                        None,
+                        None,
+                    );
+                    task.status = "running".to_string();
+                    task.latest_step_text = step;
+                    self.emit_tasks_changed();
+
+                    if let Some(spec) = spec {
+                        if let Err(e) = self.spawn_worker_run(
+                            &task,
+                            spec.prompt,
+                            spec.force_skip_permissions,
+                            spec.attachment_paths,
+                        ) {
+                            let err_str = e.to_string();
+                            let _ = self.db.update_task_status(
+                                &task.id,
+                                "error",
+                                Some("启动子 Agent 失败"),
+                                None,
+                                Some(&err_str),
+                                None,
+                            );
+                            self.on_task_terminal_state(Some(&task), &task.id, "error", None, true);
+                            self.emit_tasks_changed();
+                            return Err(e);
+                        }
+                    }
+                }
+                ScheduleDecision::Queued { position } => {
+                    // Guard against concurrent promotion between `enqueue` and this status update.
+                    if let Ok(Some(cur)) = self.db.get_task(&task.id) {
+                        if cur.status == "queued" {
+                            let step = format!("并发槽位已满，排队等待中（第 {} 位）...", position);
+                            let _ = self.db.update_task_status(
+                                &task.id,
+                                "queued",
+                                Some(&step),
+                                None,
+                                None,
+                                None,
+                            );
+                            task.latest_step_text = step;
+                        } else {
+                            task = cur;
+                        }
+                    }
+                    self.emit_tasks_changed();
+                }
             }
         } else {
-            self.queued_launches
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(
-                    task.id.clone(),
-                    QueuedLaunchSpec {
-                        prompt: effective_prompt,
-                        force_skip_permissions: false,
-                        attachment_paths: att_paths,
-                    },
-                );
+            self.emit_tasks_changed();
         }
 
         Ok(task)
     }
 
-    pub(crate) fn launch_promoted_task(&self, task_id: &str) {
-        let Some(task) = self.db.get_task(task_id).ok().flatten() else {
-            let _ = self.scheduler.cancel(task_id);
-            return;
-        };
-        if task.status != "queued" {
-            let _ = self.scheduler.cancel(task_id);
-            return;
-        }
+    pub(crate) fn launch_promoted_task(&self, initial_task_id: &str) {
+        let mut pending: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        pending.push_back(initial_task_id.to_string());
 
-        let spec = self
-            .queued_launches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id)
-            .unwrap_or_else(|| {
-                let default_inst = self
-                    .db
-                    .get_project(&task.project_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.default_instructions)
-                    .unwrap_or_default();
-                let prompt = if default_inst.trim().is_empty() {
-                    task.prompt.clone()
-                } else {
-                    format!(
-                        "{}\n\n[项目默认规范与约束]\n{}",
-                        task.prompt,
-                        default_inst.trim()
-                    )
-                };
-                QueuedLaunchSpec {
-                    prompt,
-                    force_skip_permissions: false,
-                    attachment_paths: vec![],
+        while let Some(task_id) = pending.pop_front() {
+            let Some(task) = self.db.get_task(&task_id).ok().flatten() else {
+                let cancel_res = self.scheduler.cancel(&task_id);
+                for next in cancel_res.promoted {
+                    pending.push_back(next.task_id);
                 }
-            });
+                continue;
+            };
+            if task.status != "queued" {
+                let cancel_res = self.scheduler.cancel(&task_id);
+                for next in cancel_res.promoted {
+                    pending.push_back(next.task_id);
+                }
+                continue;
+            }
 
-        let step = format!("已获得并发槽位，正在启动 {} 子 Agent...", task.provider);
-        let _ = self
-            .db
-            .update_task_status(task_id, "running", Some(&step), None, None, None);
-        let _ = self
-            .db
-            .append_task_event(task_id, "scheduled", None, Some("scheduler"), &step);
+            let spec = self
+                .queued_launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&task_id)
+                .unwrap_or_else(|| {
+                    let default_inst = self
+                        .db
+                        .get_project(&task.project_id)
+                        .ok()
+                        .flatten()
+                        .map(|p| p.default_instructions)
+                        .unwrap_or_default();
+                    let prompt = if default_inst.trim().is_empty() {
+                        task.prompt.clone()
+                    } else {
+                        format!(
+                            "{}\n\n[项目默认规范与约束]\n{}",
+                            task.prompt,
+                            default_inst.trim()
+                        )
+                    };
+                    QueuedLaunchSpec {
+                        prompt,
+                        force_skip_permissions: false,
+                        attachment_paths: vec![],
+                    }
+                });
 
-        let refreshed = self.db.get_task(task_id).ok().flatten().unwrap_or(task);
-        self.emit_tasks_changed();
-
-        if let Err(e) = self.spawn_worker_run(
-            &refreshed,
-            spec.prompt,
-            spec.force_skip_permissions,
-            spec.attachment_paths,
-        ) {
-            let err_msg = e.to_string();
-            let _ = self.db.update_task_status(
-                task_id,
-                "error",
-                Some("排队任务启动失败"),
-                None,
-                Some(&err_msg),
-                None,
-            );
+            let step = format!("已获得并发槽位，正在启动 {} 子 Agent...", task.provider);
             let _ = self
                 .db
-                .append_task_event(task_id, "error", None, None, &err_msg);
-            self.on_task_terminal_state(Some(&refreshed), task_id, "error", None, true);
+                .update_task_status(&task_id, "running", Some(&step), None, None, None);
+            let _ = self
+                .db
+                .append_task_event(&task_id, "scheduled", None, Some("scheduler"), &step);
+
+            let refreshed = self.db.get_task(&task_id).ok().flatten().unwrap_or(task);
             self.emit_tasks_changed();
+
+            if let Err(e) = self.spawn_worker_run(
+                &refreshed,
+                spec.prompt,
+                spec.force_skip_permissions,
+                spec.attachment_paths,
+            ) {
+                let err_msg = e.to_string();
+                let _ = self.db.update_task_status(
+                    &task_id,
+                    "error",
+                    Some("排队任务启动失败"),
+                    None,
+                    Some(&err_msg),
+                    None,
+                );
+                let _ = self
+                    .db
+                    .append_task_event(&task_id, "error", None, None, &err_msg);
+                self.on_task_terminal_state(Some(&refreshed), &task_id, "error", None, true);
+                self.emit_tasks_changed();
+            }
         }
     }
 

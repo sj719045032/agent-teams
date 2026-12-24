@@ -84,7 +84,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
    - `auto` / `accept-edits` / `plan`
 4. **直接 MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
    - **项目接入与管理**（项目极简模型：只有 `name` + `path` + 可选 `note`，仓库级规范直接放仓库内的 `AGENTS.md`）：
-     - `scan_local_repos`: `{ "root": "~/work（可选，默认 ~）", "max_depth": 2 }`（扫描本地 git 仓库）
+     - `scan_local_repos`: `{ "root": "<用户指定的目录路径，支持 ~>", "max_depth": 2 }`（扫描指定目录下的 Git 仓库，自动跳过隐藏目录和系统目录；**当用户要求扫描本地仓库但未指定具体目录、或只输入了空的 `~/` 时，不要盲扫整个家目录，请简短反问用户想扫描哪个代码目录，并附带一个 `send: false` 的 `<next_actions>` 快捷补全按钮；当用户指定了一个或多个具体目录时，再精准调用 `scan_local_repos`**）
      - `register_project`: `{ "path": "<本地路径，支持 ~>", "name": "<可选，默认目录名>", "note": "<可选一句话备注>" }`
      - `update_project`: `{ "project": "<ID或名称>", "name"?, "note"? }`（重命名或修改备注）
      - `delete_project`: `{ "project": "<ID或名称>" }`

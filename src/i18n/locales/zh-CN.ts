@@ -233,7 +233,7 @@ export const zhCN = {
         label: "扫描或接入本地项目",
         desc: "自动扫描本地 git 仓库或按路径接入项目",
         template:
-          "请扫描本地目录 ~/work 和 ~/learn 下的 git 仓库，列出可接入的项目。",
+          "请扫描以下目录中的 Git 仓库并列出可接入项目：~/",
       },
       config: {
         label: "查看与调整全局配置",
@@ -404,6 +404,8 @@ export const zhCN = {
       connectBtn: "一键接入",
       connectSelected: "接入所选 ({count})",
       connectAllNew: "全部接入 ({count})",
+      filterPlaceholder: "按名称、路径或分支筛选仓库...",
+      filterEmpty: "没有匹配的仓库",
     },
     gitLog: {
       title: "最近 Git 提交",

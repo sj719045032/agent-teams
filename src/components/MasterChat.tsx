@@ -621,7 +621,6 @@ const MasterComposer = React.memo<MasterComposerProps>(
           desc: t("composer.slash.add.desc"),
           icon: <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />,
           template: t("composer.slash.add.template"),
-          autoSend: true,
         },
         {
           cmd: "/config",
@@ -705,7 +704,11 @@ const MasterComposer = React.memo<MasterComposerProps>(
 
     const focusComposer = useCallback(() => {
       requestAnimationFrame(() => {
-        textareaRef.current?.focus();
+        const ta = textareaRef.current;
+        if (!ta) return;
+        ta.focus();
+        const len = ta.value.length;
+        ta.setSelectionRange(len, len);
       });
     }, []);
 
@@ -1554,7 +1557,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       onClick={() =>
-                        void handleQuickSend(t("composer.slash.add.template"))
+                        setLocalPrefill(t("composer.slash.add.template"))
                       }
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-white bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 shadow-[0_6px_24px_rgba(99,102,241,0.35)] transition-all cursor-pointer"
                     >
