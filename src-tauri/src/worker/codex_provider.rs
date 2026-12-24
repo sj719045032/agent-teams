@@ -216,12 +216,23 @@ fn parse_codex_item_event(event_type: &str, item: &Value) -> Vec<NormalizedStrea
             }]
         }
         "error" => {
+            // In Codex CLI `ThreadItem::Error`, `item.type == "error"` is used for
+            // non-fatal turn notices (e.g. unrecognized `~/.codex/config.toml` keys,
+            // deprecation warnings) while the turn continues normally. Fatal turn
+            // failures are emitted via top-level `turn.failed`.
             let message = item
                 .get("message")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Codex 执行错误")
+                .unwrap_or("Codex 提示警告")
                 .to_string();
-            vec![NormalizedStreamEvent::Error { message }]
+            let first_line = message.lines().next().unwrap_or(&message).trim();
+            vec![NormalizedStreamEvent::Step {
+                step_index: None,
+                step_type: "warning".to_string(),
+                summary_text: format!("⚠ {}", truncate_hint(first_line, 80)),
+                raw_content: message,
+                total_tokens: None,
+            }]
         }
         _ => vec![],
     }
@@ -806,5 +817,15 @@ mod tests {
                 message: "auth failed".into(),
             }]
         );
+
+        // Non-fatal config warning emitted as `item.completed` with `item.type == "error"`
+        // MUST map to a non-terminal warning Step so the Codex turn can keep running.
+        let cfg_warn = provider.parse_stream_line(
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting.\n  user (~/.codex/config.toml): `mcp_servers.chrome-devtools.type` is ignored."}}"#,
+        );
+        assert!(matches!(
+            cfg_warn.as_slice(),
+            [NormalizedStreamEvent::Step { step_type, .. }] if step_type == "warning"
+        ));
     }
 }

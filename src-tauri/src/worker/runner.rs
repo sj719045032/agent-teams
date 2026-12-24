@@ -125,6 +125,7 @@ pub async fn run_provider_worker(
 
     let mut reader = BufReader::new(stdout).lines();
     let mut saw_terminal = false;
+    let mut pending_error: Option<String> = None;
     let mut emitted_init = false;
     let mut accumulated_response = String::new();
     let mut response_buffers: HashMap<i64, String> = HashMap::new();
@@ -351,6 +352,7 @@ pub async fn run_provider_worker(
                                     session_id,
                                 } => {
                                     saw_terminal = true;
+                                    pending_error = None;
                                     if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
                                         if !emitted_init {
                                             emitted_init = true;
@@ -394,18 +396,23 @@ pub async fn run_provider_worker(
                                     });
                                 }
                                 NormalizedStreamEvent::Error { message } => {
-                                    saw_terminal = true;
-                                    let _ = event_tx.send(WorkerEvent::Stream {
+                                    // Record the error instead of aborting immediately: some CLIs
+                                    // (e.g. Codex) emit transient mid-stream error/reconnect notices
+                                    // and still succeed with a final Result event. If the process
+                                    // exits without a Result, `pending_error` becomes WorkerEvent::Error.
+                                    let first_line =
+                                        message.lines().next().unwrap_or(&message).trim();
+                                    let preview: String = first_line.chars().take(80).collect();
+                                    let _ = event_tx.send(WorkerEvent::Step {
                                         task_id: task_id.clone(),
                                         run_id,
-                                        active: false,
-                                        text: String::new(),
+                                        step_index: None,
+                                        step_type: "warning".to_string(),
+                                        summary_text: format!("⚠ {}", preview),
+                                        raw_content: message.clone(),
+                                        total_tokens: last_tokens,
                                     });
-                                    let _ = event_tx.send(WorkerEvent::Error {
-                                        task_id: task_id.clone(),
-                                        run_id,
-                                        message,
-                                    });
+                                    pending_error = Some(message);
                                 }
                             }
                         }
@@ -427,6 +434,14 @@ pub async fn run_provider_worker(
             active: false,
             text: String::new(),
         });
+        if let Some(err_msg) = pending_error {
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id,
+                run_id,
+                message: err_msg,
+            });
+            return;
+        }
         match exit_status {
             Ok(st) if st.success() => {
                 let _ = event_tx.send(WorkerEvent::Done {
@@ -596,6 +611,111 @@ mod tests {
             e,
             WorkerEvent::Done { response, total_tokens, .. }
                 if response == "Hello from mock" && *total_tokens == Some(42)
+        )));
+    }
+
+    struct TransientErrorThenDoneProvider;
+
+    impl AgentCliProvider for TransientErrorThenDoneProvider {
+        fn kind(&self) -> AgentCliKind {
+            AgentCliKind::Custom("mock-transient".into())
+        }
+        fn id(&self) -> &str {
+            "mock-transient"
+        }
+        fn display_name(&self) -> &str {
+            "Mock Transient"
+        }
+        fn capabilities(&self) -> AgentProviderCapabilities {
+            AgentProviderCapabilities::default()
+        }
+        fn default_binary_candidates(&self) -> Vec<String> {
+            vec!["/bin/sh".into()]
+        }
+        fn list_models(&self, _binary_path: Option<&str>) -> Vec<ModelInfo> {
+            vec![]
+        }
+        fn map_permission_mode(&self, mode: &str, skip: bool) -> PermissionModeMapping {
+            PermissionModeMapping {
+                normalized_mode: mode.to_string(),
+                cli_args: vec![],
+                auto_skip_permissions: skip || mode == "turbo",
+                description: "mock".into(),
+            }
+        }
+        fn build_worker_command(&self, req: &ProviderRunRequest) -> Result<ProviderCommandSpec> {
+            Ok(ProviderCommandSpec {
+                program: "/bin/sh".to_string(),
+                args: vec![
+                    "-c".to_string(),
+                    r#"printf '{"kind":"err","msg":"Reconnecting... 1/5"}\n{"kind":"text","delta":"Recovered answer"}\n{"kind":"done"}\n'"#
+                        .to_string(),
+                ],
+                env: HashMap::new(),
+                stdin_payload: None,
+                workdir: req.workdir.clone(),
+            })
+        }
+        fn parse_stream_line(&self, line: &str) -> Vec<NormalizedStreamEvent> {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return vec![];
+            };
+            match v.get("kind").and_then(|k| k.as_str()) {
+                Some("err") => vec![NormalizedStreamEvent::Error {
+                    message: v["msg"].as_str().unwrap_or_default().to_string(),
+                }],
+                Some("text") => vec![NormalizedStreamEvent::TextDelta {
+                    step_index: Some(1),
+                    delta: v["delta"].as_str().unwrap_or_default().to_string(),
+                    is_final: true,
+                }],
+                Some("done") => vec![NormalizedStreamEvent::Result {
+                    response: String::new(),
+                    total_tokens: None,
+                    denied_actions: vec![],
+                    session_id: None,
+                }],
+                _ => vec![],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_runner_tolerates_transient_error_before_result() {
+        let workers = Arc::new(WorkerPool::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("task-2".to_string(), cancel_tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let req = ProviderRunRequest {
+            task_id: "task-2".to_string(),
+            run_id,
+            workdir: std::env::temp_dir().to_string_lossy().to_string(),
+            prompt: "test".to_string(),
+            mode: "turbo".to_string(),
+            ..Default::default()
+        };
+
+        run_provider_worker(
+            Arc::new(TransientErrorThenDoneProvider),
+            req,
+            "task-2".to_string(),
+            run_id,
+            workers,
+            tx,
+            cancel_rx,
+        )
+        .await;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        assert!(!events.iter().any(|e| matches!(e, WorkerEvent::Error { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Done { response, .. } if response == "Recovered answer"
         )));
     }
 }
