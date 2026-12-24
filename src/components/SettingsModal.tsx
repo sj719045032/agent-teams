@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Zap,
   Cpu,
+  RefreshCw,
 } from "lucide-react";
 import type { AppSettings, ModelInfo } from "../types";
 import { api } from "../lib/api";
@@ -16,6 +17,8 @@ import { api } from "../lib/api";
 interface SettingsModalProps {
   settings: AppSettings;
   models: ModelInfo[];
+  logFile?: string;
+  onRefreshModels: () => Promise<void>;
   onClose: () => void;
   onSaved: (s: AppSettings) => void;
   onResetMaster: () => Promise<void>;
@@ -24,6 +27,8 @@ interface SettingsModalProps {
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   models,
+  logFile,
+  onRefreshModels,
   onClose,
   onSaved,
   onResetMaster,
@@ -31,6 +36,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [applyModeToProjects, setApplyModeToProjects] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -108,7 +114,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
           {/* Model Selection for Speed */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="text-[11.5px] text-slate-400">模型配置</span>
+              <button
+                type="button"
+                disabled={refreshingModels}
+                onClick={async () => {
+                  setRefreshingModels(true);
+                  try {
+                    await onRefreshModels();
+                  } finally {
+                    setRefreshingModels(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:bg-indigo-500/15 cursor-pointer disabled:opacity-40"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${refreshingModels ? "animate-spin" : ""}`}
+                />
+                刷新可用模型
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Cpu className="w-3.5 h-3.5 text-indigo-400" />
@@ -146,6 +174,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ))}
               </select>
             </div>
+          </div>
           </div>
 
           {/* Native Notifications */}
@@ -220,6 +249,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onChange={(e) => setForm({ ...form, agyPath: e.target.value })}
               className="w-full bg-[#0a0d14] text-slate-100 text-[12px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
             />
+            {logFile && (
+              <p className="text-[11px] text-slate-500 font-mono mt-1.5 truncate" title={logFile}>
+                诊断日志：{logFile}
+              </p>
+            )}
           </div>
 
           {/* Footer */}

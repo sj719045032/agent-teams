@@ -1,15 +1,19 @@
-use crate::models::{AppSettings, MasterMessage, Project, Task, TaskEvent};
+use crate::models::{AppSettings, Attachment, MasterMessage, Project, Task, TaskEvent};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub struct Database {
     conn: Mutex<Connection>,
 }
 
 impl Database {
+    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn open(db_path: PathBuf) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -19,6 +23,7 @@ impl Database {
             "
             PRAGMA journal_mode = WAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS projects (
                 id TEXT PRIMARY KEY,
@@ -65,6 +70,7 @@ impl Database {
                 step_index INTEGER,
                 step_type TEXT,
                 content TEXT NOT NULL,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
             );
@@ -74,6 +80,16 @@ impl Database {
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
                 related_task_ids TEXT NOT NULL DEFAULT '[]',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS attachments (
+                id TEXT PRIMARY KEY,
+                file_name TEXT NOT NULL,
+                mime_type TEXT NOT NULL,
+                storage_path TEXT NOT NULL,
+                byte_size INTEGER NOT NULL,
                 created_at INTEGER NOT NULL
             );
 
@@ -97,6 +113,14 @@ impl Database {
             "ALTER TABLE projects ADD COLUMN default_instructions TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE master_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE task_events ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
 
         // Any tasks left as 'running' or 'queued' from a previous crash/quit become 'stopped'
         let now = Utc::now().timestamp_millis();
@@ -113,7 +137,7 @@ impl Database {
     // ---------- Projects ----------
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects ORDER BY created_at ASC",
         )?;
@@ -133,7 +157,7 @@ impl Database {
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects WHERE id = ?1",
         )?;
@@ -154,7 +178,7 @@ impl Database {
     }
 
     pub fn find_project_by_name_or_id(&self, query: &str) -> Result<Option<Project>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at
              FROM projects
@@ -178,7 +202,7 @@ impl Database {
     }
 
     pub fn upsert_project(&self, p: &Project) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO projects (id, name, path, description, default_mode, init_script, default_instructions, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -204,7 +228,7 @@ impl Database {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -241,7 +265,7 @@ impl Database {
     }
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO tasks (
                 id, project_id, title, prompt, status, mode, model, isolation_type,
@@ -286,7 +310,7 @@ impl Database {
     }
 
     pub fn list_tasks(&self, include_archived: bool) -> Result<Vec<Task>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let sql = if include_archived {
             "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
@@ -313,7 +337,7 @@ impl Database {
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
@@ -327,8 +351,24 @@ impl Database {
         Ok(stmt.query_row(params![id], Self::map_task_row).optional()?)
     }
 
+    pub fn list_tasks_for_project(&self, project_id: &str) -> Result<Vec<Task>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.project_id = ?1",
+        )?;
+        let rows = stmt.query_map(params![project_id], Self::map_task_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn count_running_tasks_for_project(&self, project_id: &str) -> Result<i64> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let count: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND status IN ('running', 'queued')",
             params![project_id],
@@ -338,7 +378,7 @@ impl Database {
     }
 
     pub fn update_task_mode(&self, id: &str, mode: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET mode = ?1, updated_at = ?2 WHERE id = ?3",
@@ -348,7 +388,7 @@ impl Database {
     }
 
     pub fn update_task_model(&self, id: &str, model: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET model = ?1, updated_at = ?2 WHERE id = ?3",
@@ -358,13 +398,13 @@ impl Database {
     }
 
     pub fn update_all_projects_default_mode(&self, mode: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("UPDATE projects SET default_mode = ?1", params![mode])?;
         Ok(())
     }
 
     pub fn update_task_conversation_id(&self, id: &str, conv_id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET agy_conversation_id = ?1, updated_at = ?2 WHERE id = ?3",
@@ -379,7 +419,7 @@ impl Database {
         latest_step_text: &str,
         total_tokens: Option<i64>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         if let Some(tok) = total_tokens {
             conn.execute(
@@ -404,7 +444,7 @@ impl Database {
         error_message: Option<&str>,
         waiting_reason: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET
@@ -436,7 +476,7 @@ impl Database {
         additions: i64,
         deletions: i64,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET diff_files_count = ?1, diff_additions = ?2, diff_deletions = ?3, updated_at = ?4 WHERE id = ?5",
@@ -452,7 +492,7 @@ impl Database {
         workdir: &str,
         branch_name: Option<&str>,
     ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         conn.execute(
             "UPDATE tasks SET isolation_type = ?1, workdir = ?2, branch_name = ?3, updated_at = ?4 WHERE id = ?5",
@@ -462,7 +502,7 @@ impl Database {
     }
 
     pub fn delete_task(&self, id: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -477,12 +517,32 @@ impl Database {
         step_type: Option<&str>,
         content: &str,
     ) -> Result<TaskEvent> {
-        let conn = self.conn.lock().unwrap();
+        self.append_task_event_with_attachments(
+            task_id,
+            event_type,
+            step_index,
+            step_type,
+            content,
+            &[],
+        )
+    }
+
+    pub fn append_task_event_with_attachments(
+        &self,
+        task_id: &str,
+        event_type: &str,
+        step_index: Option<i64>,
+        step_type: Option<&str>,
+        content: &str,
+        attachments: &[Attachment],
+    ) -> Result<TaskEvent> {
+        let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
+        let att_json = serde_json::to_string(attachments)?;
         conn.execute(
-            "INSERT INTO task_events (task_id, event_type, step_index, step_type, content, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![task_id, event_type, step_index, step_type, content, now],
+            "INSERT INTO task_events (task_id, event_type, step_index, step_type, content, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task_id, event_type, step_index, step_type, content, att_json, now],
         )?;
         let id = conn.last_insert_rowid();
         Ok(TaskEvent {
@@ -492,16 +552,17 @@ impl Database {
             step_index,
             step_type: step_type.map(|s| s.to_string()),
             content: content.to_string(),
+            attachments: attachments.to_vec(),
             created_at: now,
         })
     }
 
     pub fn list_task_events(&self, task_id: &str, limit: i64) -> Result<Vec<TaskEvent>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, task_id, event_type, step_index, step_type, content, created_at
+            "SELECT id, task_id, event_type, step_index, step_type, content, attachments_json, created_at
              FROM (
-                SELECT id, task_id, event_type, step_index, step_type, content, created_at
+                SELECT id, task_id, event_type, step_index, step_type, content, attachments_json, created_at
                 FROM task_events
                 WHERE task_id = ?1
                 ORDER BY id DESC
@@ -510,6 +571,8 @@ impl Database {
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![task_id, limit], |row| {
+            let att_raw: String = row.get(6).unwrap_or_else(|_| "[]".to_string());
+            let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
             Ok(TaskEvent {
                 id: row.get(0)?,
                 task_id: row.get(1)?,
@@ -517,31 +580,93 @@ impl Database {
                 step_index: row.get(3)?,
                 step_type: row.get(4)?,
                 content: row.get(5)?,
-                created_at: row.get(6)?,
+                attachments,
+                created_at: row.get(7)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    // ---------- Attachments ----------
+
+    pub fn insert_attachment(&self, att: &Attachment) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT OR REPLACE INTO attachments (id, file_name, mime_type, storage_path, byte_size, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                att.id,
+                att.file_name,
+                att.mime_type,
+                att.storage_path,
+                att.byte_size,
+                att.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_attachment(&self, id: &str) -> Result<Option<Attachment>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, file_name, mime_type, storage_path, byte_size, created_at
+             FROM attachments WHERE id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![id], |row| {
+                Ok(Attachment {
+                    id: row.get(0)?,
+                    file_name: row.get(1)?,
+                    mime_type: row.get(2)?,
+                    storage_path: row.get(3)?,
+                    byte_size: row.get(4)?,
+                    created_at: row.get(5)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub fn get_attachments_by_ids(&self, ids: &[String]) -> Result<Vec<Attachment>> {
+        let mut out = Vec::new();
+        for id in ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(att) = self.get_attachment(trimmed)? {
+                out.push(att);
+            }
+        }
+        Ok(out)
+    }
+
     // ---------- Master Messages ----------
 
     pub fn append_master_message(&self, msg: &MasterMessage) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let related_json = serde_json::to_string(&msg.related_task_ids)?;
+        let att_json = serde_json::to_string(&msg.attachments)?;
         conn.execute(
-            "INSERT INTO master_messages (id, role, content, related_task_ids, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![msg.id, msg.role, msg.content, related_json, msg.created_at],
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                msg.id,
+                msg.role,
+                msg.content,
+                related_json,
+                att_json,
+                msg.created_at
+            ],
         )?;
         Ok(())
     }
 
     pub fn list_master_messages(&self, limit: i64) -> Result<Vec<MasterMessage>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, related_task_ids, created_at
+            "SELECT id, role, content, related_task_ids, attachments_json, created_at
              FROM (
-               SELECT id, role, content, related_task_ids, created_at
+               SELECT id, role, content, related_task_ids, attachments_json, created_at
                FROM master_messages
                ORDER BY created_at DESC
                LIMIT ?1
@@ -551,19 +676,22 @@ impl Database {
         let rows = stmt.query_map(params![limit], |row| {
             let related_raw: String = row.get(3)?;
             let related: Vec<String> = serde_json::from_str(&related_raw).unwrap_or_default();
+            let att_raw: String = row.get(4).unwrap_or_else(|_| "[]".to_string());
+            let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
             Ok(MasterMessage {
                 id: row.get(0)?,
                 role: row.get(1)?,
                 content: row.get(2)?,
                 related_task_ids: related,
-                created_at: row.get(4)?,
+                attachments,
+                created_at: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn clear_master_messages(&self) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM master_messages", [])?;
         Ok(())
     }
@@ -571,7 +699,7 @@ impl Database {
     // ---------- Settings ----------
 
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         Ok(conn
             .query_row(
                 "SELECT value FROM app_settings WHERE key = ?1",
@@ -582,7 +710,7 @@ impl Database {
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -592,7 +720,7 @@ impl Database {
     }
 
     pub fn delete_setting(&self, key: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
+        let conn = self.lock_conn();
         conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
         Ok(())
     }
@@ -657,5 +785,45 @@ impl Database {
         self.set_setting("master_model", &s.master_model)?;
         self.set_setting("worker_model", &s.worker_model)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_db_attachments_and_message_event_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("agent-teams-db-test-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let att = Attachment {
+            id: "att_test123".to_string(),
+            file_name: "screenshot.png".to_string(),
+            mime_type: "image/png".to_string(),
+            storage_path: "/tmp/att_test123.png".to_string(),
+            byte_size: 2048,
+            created_at: 1000,
+        };
+        db.insert_attachment(&att).unwrap();
+        let fetched = db.get_attachments_by_ids(&["att_test123".to_string()]).unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].file_name, "screenshot.png");
+
+        let msg = MasterMessage {
+            id: "msg-1".to_string(),
+            role: "user".to_string(),
+            content: "看下这张截图".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![att.clone()],
+            created_at: 2000,
+        };
+        db.append_master_message(&msg).unwrap();
+        let msgs = db.list_master_messages(10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].attachments.len(), 1);
+        assert_eq!(msgs[0].attachments[0].id, "att_test123");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

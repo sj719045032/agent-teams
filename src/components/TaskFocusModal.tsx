@@ -23,12 +23,22 @@ import {
   ArrowUp,
   ArrowDown,
   Sparkles,
+  ImagePlus,
 } from "lucide-react";
 import type { DiffResult, MergeResult, ModelInfo, Task, TaskEvent } from "../types";
 import { api } from "../lib/api";
 import { formatDuration, formatTokens } from "../lib/format";
 import { AgentTimeline } from "./AgentTimeline";
 import { CopyButton } from "./CopyButton";
+import { ErrorBoundary } from "./ErrorBoundary";
+import {
+  PendingAttachmentBar,
+  pickAndUploadImages,
+  uploadImageFiles,
+  uploadImagePaths,
+  useNativeImageDrop,
+  type PendingAttachment,
+} from "./AttachmentStrip";
 
 const LazyDiffViewer = lazy(() =>
   import("./DiffViewer").then((m) => ({ default: m.DiffViewer }))
@@ -74,6 +84,8 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
   const [followup, setFollowup] = useState("");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [followupMode, setFollowupMode] = useState<string>(task.mode);
   const [followupModel, setFollowupModel] = useState<string>(task.model);
   const [sending, setSending] = useState(false);
@@ -166,7 +178,11 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
       const distFromBottom =
         container.scrollHeight - container.scrollTop - container.clientHeight;
       if (distFromBottom < 140) {
-        logEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+        // Instant rAF scroll avoids 120ms smooth-scroll animation fighting / bouncy jitter
+        const raf = requestAnimationFrame(() => {
+          container.scrollTop = container.scrollHeight;
+        });
+        return () => cancelAnimationFrame(raf);
       }
     }
   }, [events.length, liveStreamText, tab, task.id, task.status]);
@@ -190,12 +206,46 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
     }
   };
 
+  const handlePickImages = async () => {
+    setUploadingImage(true);
+    try {
+      const { added, error } = await pickAndUploadImages(attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setActionBanner({ type: "error", text: error });
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handlePasteFiles = async (files: FileList) => {
+    setUploadingImage(true);
+    try {
+      const { added, error } = await uploadImageFiles(files, attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setActionBanner({ type: "error", text: error });
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  useNativeImageDrop(true, async (paths) => {
+    setUploadingImage(true);
+    try {
+      const { added, error } = await uploadImagePaths(paths, attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setActionBanner({ type: "error", text: error });
+    } finally {
+      setUploadingImage(false);
+    }
+  });
+
   const handleSendFollowup = async (forceApprove = false, val?: string) => {
     const raw = val ?? followup;
+    const attIds = attachments.map((a) => a.meta.id);
     const msg = forceApprove
       ? raw.trim() || "我已确认授权，请切 Turbo 模式继续完成剩余任务。"
       : raw.trim();
-    if (!msg || sending) return;
+    if ((!msg && attIds.length === 0) || sending) return;
     setSending(true);
     setActionBanner(null);
     try {
@@ -205,9 +255,11 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
         msg,
         modeToSend,
         forceApprove || modeToSend === "turbo",
-        followupModel
+        followupModel,
+        attIds
       );
       setFollowup("");
+      setAttachments([]);
       setTab("logs");
     } catch (e) {
       setActionBanner({ type: "error", text: String(e) });
@@ -580,26 +632,30 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
           {tab === "logs" ? (
             <div
               ref={logContainerRef}
-              className="flex-1 overflow-y-auto px-6 py-5 bg-[#0a0d14]"
+              className="flex-1 overflow-y-auto px-6 py-5 bg-[#0a0d14] scroll-stable no-scroll-anchor"
             >
-              <AgentTimeline
-                task={task}
-                events={events}
-                liveStreamText={liveStreamText}
-              />
+              <ErrorBoundary fallbackTitle="执行日志渲染异常">
+                <AgentTimeline
+                  task={task}
+                  events={events}
+                  liveStreamText={liveStreamText}
+                />
+              </ErrorBoundary>
               <div ref={logEndRef} />
             </div>
           ) : (
-            <Suspense
-              fallback={
-                <div className="flex-1 flex items-center justify-center text-slate-400 text-[13px] gap-2">
-                  <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
-                  正在加载代码 Diff 视图...
-                </div>
-              }
-            >
-              <LazyDiffViewer diff={diff} loading={loadingDiff} />
-            </Suspense>
+            <ErrorBoundary fallbackTitle="代码 Diff 视图渲染异常">
+              <Suspense
+                fallback={
+                  <div className="flex-1 flex items-center justify-center text-slate-400 text-[13px] gap-2">
+                    <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
+                    正在加载代码 Diff 视图...
+                  </div>
+                }
+              >
+                <LazyDiffViewer diff={diff} loading={loadingDiff} />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </div>
 
@@ -646,9 +702,31 @@ export const TaskFocusModal: React.FC<TaskFocusModalProps> = ({
             value={followup}
             onChange={setFollowup}
             onSubmit={(val) => handleSendFollowup(false, val)}
+            onPasteFile={handlePasteFiles}
             loading={sending}
-            placeholder="输入追问或补充指令，直接发给当前子 Agent…"
+            placeholder="输入追问或补充指令，直接发给当前子 Agent（支持粘贴截图 / 选图）…"
             autoSize={{ minRows: 1, maxRows: 4 }}
+            header={
+              <PendingAttachmentBar
+                items={attachments}
+                onRemove={(id) =>
+                  setAttachments((prev) => prev.filter((x) => x.meta.id !== id))
+                }
+                onAddClick={handlePickImages}
+                uploading={uploadingImage}
+              />
+            }
+            prefix={
+              <button
+                type="button"
+                onClick={handlePickImages}
+                disabled={uploadingImage || sending}
+                title="添加图片附件（或直接 Cmd+V 粘贴截图）"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-40"
+              >
+                <ImagePlus className="w-4 h-4" />
+              </button>
+            }
           />
         </div>
       </div>

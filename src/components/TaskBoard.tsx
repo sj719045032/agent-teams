@@ -25,15 +25,40 @@ import {
   PauseCircle,
   Search,
   X,
+  PanelRightOpen,
+  ChevronUp,
 } from "lucide-react";
 import type { ModelInfo, Project, Task } from "../types";
 import { formatDuration, formatRelativeTime, formatTokens } from "../lib/format";
+import { MarkdownBlock } from "./MarkdownBlock";
+import { CopyButton } from "./CopyButton";
+
+/** Isolated 1-second timer leaf so ticking never re-renders the entire TaskBoard */
+const LiveElapsedTimer: React.FC<{ startMs: number }> = React.memo(({ startMs }) => {
+  const [text, setText] = useState(() => formatDuration(startMs));
+  useEffect(() => {
+    setText(formatDuration(startMs));
+    const id = setInterval(() => setText(formatDuration(startMs)), 1000);
+    return () => clearInterval(id);
+  }, [startMs]);
+  return (
+    <span className="inline-flex items-center justify-end gap-1.5 text-sky-300 tabular-nums min-w-[56px]">
+      <span className="w-1.5 h-1.5 rounded-full bg-sky-400 status-pulse shrink-0" />
+      <span>{text}</span>
+    </span>
+  );
+});
+
+const stableCreatedSort = (a: Task, b: Task) =>
+  b.createdAt - a.createdAt || a.id.localeCompare(b.id);
 
 interface TaskBoardProps {
   projects: Project[];
   tasks: Task[];
   models: ModelInfo[];
+  taskStreams: Record<string, string>;
   onSelectTask: (taskId: string) => void;
+  onQuickPreviewTask: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onResumeAllStopped: (tasks: Task[]) => void;
@@ -54,7 +79,9 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   projects,
   tasks,
   models,
+  taskStreams,
   onSelectTask,
+  onQuickPreviewTask,
   onStopTask,
   onResumeTask,
   onResumeAllStopped,
@@ -75,14 +102,11 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [showIdleProjects, setShowIdleProjects] = useState(false);
   const [showArchived, setShowArchived] = useState(false);
-  const [, setTick] = useState(0);
+  const [expandedCardIds, setExpandedCardIds] = useState<Record<string, boolean>>({});
 
-  const hasRunning = tasks.some((t) => t.status === "running");
-  useEffect(() => {
-    if (!hasRunning) return;
-    const id = setInterval(() => setTick((x) => x + 1), 1000);
-    return () => clearInterval(id);
-  }, [hasRunning]);
+  const toggleInlineExpand = (taskId: string) => {
+    setExpandedCardIds((prev) => ({ ...prev, [taskId]: !prev[taskId] }));
+  };
 
   const filteredTasks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -99,14 +123,32 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
   const activeTasks = filteredTasks.filter((t) => t.status !== "archived");
   const archivedTasks = filteredTasks.filter((t) => t.status === "archived");
 
-  const attentionTasks = activeTasks.filter(
-    (t) => t.status === "waiting_input" || t.status === "error"
+  // Stable sort for active/running groups so 550ms progress ticks NEVER make cards jump around!
+  const attentionTasks = useMemo(
+    () =>
+      activeTasks
+        .filter((t) => t.status === "waiting_input" || t.status === "error")
+        .sort(stableCreatedSort),
+    [activeTasks]
   );
-  const runningTasks = activeTasks.filter(
-    (t) => t.status === "running" || t.status === "queued"
+  const runningTasks = useMemo(
+    () =>
+      activeTasks
+        .filter((t) => t.status === "running" || t.status === "queued")
+        .sort(stableCreatedSort),
+    [activeTasks]
   );
-  const stoppedTasks = activeTasks.filter((t) => t.status === "stopped");
-  const doneTasks = activeTasks.filter((t) => t.status === "done");
+  const stoppedTasks = useMemo(
+    () =>
+      activeTasks
+        .filter((t) => t.status === "stopped")
+        .sort(stableCreatedSort),
+    [activeTasks]
+  );
+  const doneTasks = useMemo(
+    () => activeTasks.filter((t) => t.status === "done"),
+    [activeTasks]
+  );
 
   const activeProjectIds = new Set(activeTasks.map((t) => t.projectId));
   const idleProjects = projects.filter((p) => !activeProjectIds.has(p.id));
@@ -163,52 +205,49 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
           <h3 className="text-[14px] font-semibold text-slate-100 group-hover:text-white leading-snug line-clamp-1">
             {task.title}
           </h3>
-          <div className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0 font-mono pt-0.5">
+          <div className="flex items-center gap-1.5 text-[11px] text-slate-400 shrink-0 font-mono tabular-nums pt-0.5">
             {isRunning ? (
-              <span className="inline-flex items-center gap-1.5 text-sky-300">
-                <span className="w-1.5 h-1.5 rounded-full bg-sky-400 status-pulse" />
-                {formatDuration(task.createdAt)}
-              </span>
+              <LiveElapsedTimer startMs={task.createdAt} />
             ) : (
-              <span className="inline-flex items-center gap-1">
-                <Clock className="w-3 h-3 text-slate-500" />
+              <span className="inline-flex items-center justify-end gap-1 min-w-[56px]">
+                <Clock className="w-3 h-3 text-slate-500 shrink-0" />
                 {formatRelativeTime(task.updatedAt)}
               </span>
             )}
           </div>
         </div>
 
-        {/* Row 2: Compact, scannable Metadata Line */}
-        <div className="mt-1.5 flex items-center gap-1.5 flex-wrap text-[11px]">
-          <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-300 font-medium">
+        {/* Row 2: Single-line fixed-height Metadata Line (prevents height wrap jitter) */}
+        <div className="mt-1.5 h-5 flex items-center gap-1.5 flex-nowrap overflow-hidden text-[11px]">
+          <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-indigo-500/15 text-indigo-300 font-medium shrink-0">
             {task.projectName}
           </span>
-          <span className="text-slate-600">·</span>
+          <span className="text-slate-600 shrink-0">·</span>
           <span
-            className={`inline-flex items-center gap-1 font-mono ${
+            className={`inline-flex items-center gap-1 font-mono min-w-0 shrink ${
               task.isolationType === "worktree"
                 ? "text-violet-300"
                 : "text-slate-400"
             }`}
           >
             <GitBranch className="w-2.5 h-2.5 shrink-0" />
-            <span className="max-w-[160px] truncate">
+            <span className="max-w-[140px] truncate">
               {task.branchName || (task.isolationType === "worktree" ? "worktree" : "direct")}
             </span>
           </span>
-          <span className="text-slate-600">·</span>
+          <span className="text-slate-600 shrink-0">·</span>
           <span
-            className={
+            className={`shrink-0 ${
               task.mode === "turbo"
                 ? "text-amber-300 font-medium"
                 : "text-slate-400"
-            }
+            }`}
           >
             {task.mode === "turbo" ? "⚡ turbo" : task.mode}
           </span>
-          <span className="text-slate-600">·</span>
+          <span className="text-slate-600 shrink-0">·</span>
           <span
-            className="inline-flex items-center gap-1 text-sky-300/90 max-w-[170px] truncate"
+            className="inline-flex items-center gap-1 text-sky-300/90 min-w-0 truncate"
             title={`当前模型: ${modelLabel(task.model)}`}
           >
             <Cpu className="w-2.5 h-2.5 shrink-0" />
@@ -216,8 +255,8 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
           </span>
         </div>
 
-        {/* Row 3: Live Status / Latest Step */}
-        <div className="mt-2.5 flex items-center gap-2 text-[12px]">
+        {/* Row 3: Fixed-height Live Status / Latest Step */}
+        <div className="mt-2 h-5 flex items-center gap-2 text-[12px] leading-5">
           {isWaiting && <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
           {isError && <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />}
           {isDone && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
@@ -243,29 +282,103 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
           </p>
         </div>
 
+        {/* Inline Expandable Output Preview (zero page switch!) */}
+        {expandedCardIds[task.id] && (() => {
+          const liveText = taskStreams[task.id] || "";
+          const previewContent =
+            (isRunning && liveText.trim()) ||
+            task.finalSummary?.trim() ||
+            task.errorMessage?.trim() ||
+            task.waitingReason?.trim() ||
+            task.latestStepText;
+          return (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-2.5 rounded-lg bg-[#0b0e16] border border-white/[0.07] p-3 space-y-2"
+            >
+              <div className="flex items-center justify-between text-[11px] text-slate-400 border-b border-white/[0.05] pb-1.5">
+                <span className="font-medium text-indigo-300">
+                  {isRunning && liveText.trim() ? "实时输出预览" : "子 Agent 结果预览"}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <CopyButton text={previewContent} label="复制" />
+                  <button
+                    onClick={() => onQuickPreviewTask(task.id)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 cursor-pointer"
+                  >
+                    <PanelRightOpen className="w-3 h-3" />
+                    侧栏看日志
+                  </button>
+                </div>
+              </div>
+              <div className="max-h-60 overflow-y-auto pr-1 scroll-stable">
+                <MarkdownBlock
+                  content={previewContent}
+                  isStreaming={isRunning && Boolean(liveText.trim())}
+                  className="text-[12.5px]"
+                />
+              </div>
+            </div>
+          );
+        })()}
+
         {/* Row 4: Footer Stats + Contextual Actions */}
         <div
           className="mt-2.5 pt-2 border-t border-white/[0.05] flex items-center justify-between gap-2"
           onClick={(e) => e.stopPropagation()}
         >
-          <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+          <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400 min-w-0">
             {hasDiff ? (
-              <span className="inline-flex items-center gap-1.5">
+              <span className="inline-flex items-center gap-1.5 shrink-0">
                 <span className="text-slate-300">{task.diffFilesCount} 文件</span>
                 <span className="text-emerald-400">+{task.diffAdditions}</span>
                 <span className="text-rose-400">-{task.diffDeletions}</span>
               </span>
             ) : (
-              <span className="text-slate-500">无代码改动</span>
+              <span className="text-slate-500 shrink-0">无代码改动</span>
             )}
             {task.totalTokens > 0 && (
-              <span className="text-slate-500">
+              <span className="text-slate-500 shrink-0">
                 · {formatTokens(task.totalTokens)} tok
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 shrink-0">
+            {(Boolean(task.finalSummary) ||
+              Boolean(task.errorMessage) ||
+              Boolean(task.waitingReason) ||
+              Boolean(taskStreams[task.id])) && (
+              <button
+                onClick={() => toggleInlineExpand(task.id)}
+                title={expandedCardIds[task.id] ? "收起内联结果" : "在卡片内直接展开结果"}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
+                  expandedCardIds[task.id]
+                    ? "bg-indigo-500/20 text-indigo-200 border border-indigo-400/30"
+                    : "text-slate-300 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.07]"
+                }`}
+              >
+                {expandedCardIds[task.id] ? (
+                  <>
+                    <ChevronUp className="w-3 h-3" />
+                    收起
+                  </>
+                ) : (
+                  <>
+                    <ChevronDown className="w-3 h-3" />
+                    展开结果
+                  </>
+                )}
+              </button>
+            )}
+
+            <button
+              onClick={() => onQuickPreviewTask(task.id)}
+              title="右侧抽屉快捷预览完整输出与实时日志（不遮挡总控对话）"
+              className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-indigo-500/15 transition-colors cursor-pointer"
+            >
+              <PanelRightOpen className="w-3.5 h-3.5" />
+            </button>
             {isRunning && (
               <button
                 onClick={() => onStopTask(task.id)}
@@ -447,7 +560,7 @@ export const TaskBoard: React.FC<TaskBoardProps> = ({
       </div>
 
       {/* Main Scrollable Board */}
-      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-5 min-h-0">
+      <div className="flex-1 overflow-y-auto px-4 py-4 space-y-5 min-h-0 scroll-stable">
         {projects.length === 0 ? (
           <div className="h-full flex flex-col items-center justify-center text-center py-12">
             <div className="w-12 h-12 rounded-2xl bg-white/[0.04] border border-white/[0.07] flex items-center justify-center mb-3">

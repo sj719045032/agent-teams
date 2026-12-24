@@ -40,15 +40,15 @@ export const TopBar: React.FC<TopBarProps> = ({
         </span>
 
         {runningCount > 0 && (
-          <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-300/90 ml-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 status-pulse" />
+          <span className="inline-flex items-center gap-1.5 text-[11px] text-sky-300/90 ml-1 tabular-nums min-w-[66px]">
+            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 status-pulse shrink-0" />
             {runningCount} 运行中
           </span>
         )}
 
         {attentionCount > 0 && (
-          <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 ml-1">
-            <AlertTriangle className="w-3 h-3" />
+          <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 ml-1 tabular-nums min-w-[64px]">
+            <AlertTriangle className="w-3 h-3 shrink-0" />
             {attentionCount} 待处理
           </span>
         )}

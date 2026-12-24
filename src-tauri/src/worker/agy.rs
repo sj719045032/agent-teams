@@ -1,7 +1,10 @@
-use crate::worker::{enriched_path_env, WorkerEvent};
+use crate::attachments;
+use crate::logging;
+use crate::worker::{enriched_path_env, kill_process_group, WorkerEvent, WorkerPool};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
@@ -17,6 +20,7 @@ pub struct AgyRunOptions {
     pub model: String,
     pub conversation_id: Option<String>,
     pub skip_permissions: bool,
+    pub attachment_paths: Vec<String>,
 }
 
 fn format_tool_summary(step_obj: &Value) -> (String, String, bool) {
@@ -74,6 +78,7 @@ fn format_tool_summary(step_obj: &Value) -> (String, String, bool) {
 
 pub async fn run_agy_worker(
     opts: AgyRunOptions,
+    workers: Arc<WorkerPool>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
@@ -89,11 +94,27 @@ pub async fn run_agy_worker(
         _ => ("auto", false),
     };
 
+    let effective_prompt = if opts.attachment_paths.is_empty() {
+        opts.prompt.clone()
+    } else {
+        let list = opts
+            .attachment_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{}. {}", i + 1, p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{}\n\n[用户附带了以下图片附件，请先调用 read_file 工具查看图片内容再结合执行]\n{}",
+            opts.prompt, list
+        )
+    };
+
     let mut cmd = Command::new(&opts.agy_path);
     cmd.current_dir(&opts.workdir)
         .env("PATH", enriched_path_env())
         .arg("-p")
-        .arg(&opts.prompt)
+        .arg(&effective_prompt)
         .arg("--output-format")
         .arg("stream-json")
         .arg("--disable-slash-commands")
@@ -101,7 +122,19 @@ pub async fn run_agy_worker(
         .arg(cli_mode)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    if !opts.attachment_paths.is_empty() {
+        let att_dir = attachments::attachments_dir();
+        let _ = std::fs::create_dir_all(&att_dir);
+        cmd.arg("--add-dir").arg(att_dir.to_string_lossy().to_string());
+    }
 
     if !opts.model.trim().is_empty() {
         cmd.arg("--model").arg(opts.model.trim());
@@ -120,14 +153,21 @@ pub async fn run_agy_worker(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            let msg = format!("无法启动 agy ({}): {}", opts.agy_path, e);
+            logging::error("worker", &msg);
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: opts.task_id,
                 run_id: opts.run_id,
-                message: format!("无法启动 agy ({}): {}", opts.agy_path, e),
+                message: msg,
             });
             return;
         }
     };
+
+    let child_pid = child.id().unwrap_or(0);
+    if child_pid > 0 {
+        workers.set_pid(&opts.task_id, opts.run_id, child_pid);
+    }
 
     let stdout = match child.stdout.take() {
         Some(s) => s,
@@ -141,12 +181,17 @@ pub async fn run_agy_worker(
         }
     };
 
+    let task_id_for_stderr = opts.task_id.clone();
     let stderr = child.stderr.take();
     let stderr_handle = tokio::spawn(async move {
         let mut buf = String::new();
         if let Some(se) = stderr {
             let mut reader = BufReader::new(se).lines();
             while let Ok(Some(line)) = reader.next_line().await {
+                logging::warn(
+                    "worker-stderr",
+                    &format!("[{}] {}", task_id_for_stderr, line),
+                );
                 if buf.len() < 8000 {
                     buf.push_str(&line);
                     buf.push('\n');
@@ -168,6 +213,7 @@ pub async fn run_agy_worker(
     loop {
         tokio::select! {
             _ = &mut cancel_rx => {
+                kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = event_tx.send(WorkerEvent::Stopped {
                     task_id: opts.task_id.clone(),
@@ -182,7 +228,8 @@ pub async fn run_agy_worker(
                         if trimmed.is_empty() {
                             continue;
                         }
-                        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        match serde_json::from_str::<Value>(trimmed) {
+                            Ok(val) => {
                             let evt_kind = val.get("event").and_then(|v| v.as_str()).unwrap_or("");
                             match evt_kind {
                                 "init" => {
@@ -361,6 +408,17 @@ pub async fn run_agy_worker(
                                     }
                                 }
                                 _ => {}
+                            }
+                            }
+                            Err(_) => {
+                                logging::warn(
+                                    "worker-stdout",
+                                    &format!(
+                                        "[{}] non-json: {}",
+                                        opts.task_id,
+                                        trimmed.chars().take(240).collect::<String>()
+                                    ),
+                                );
                             }
                         }
                     }

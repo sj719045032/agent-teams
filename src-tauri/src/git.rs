@@ -1,7 +1,10 @@
-use crate::models::{DiffFile, DiffResult, MergeResult};
+use crate::models::{data_dir, DiffFile, DiffResult, MergeResult};
 use anyhow::{anyhow, Context, Result};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn git_cmd(dir: &str, args: &[&str]) -> Result<std::process::Output> {
     let out = Command::new("git")
@@ -55,7 +58,10 @@ fn slugify(input: &str, max_len: usize) -> String {
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
-        "task".to_string()
+        let mut hasher = DefaultHasher::new();
+        input.hash(&mut hasher);
+        let h = hasher.finish();
+        format!("item-{:06x}", h & 0xFFFFFF)
     } else {
         trimmed
     }
@@ -66,6 +72,7 @@ pub struct PreparedWorkdir {
     pub workdir: String,
     pub branch_name: Option<String>,
     pub base_branch: Option<String>,
+    pub init_warning: Option<String>,
 }
 
 pub fn prepare_workdir(
@@ -87,6 +94,7 @@ pub fn prepare_workdir(
             workdir: project_path.to_string(),
             branch_name: None,
             base_branch: None,
+            init_warning: None,
         });
     }
 
@@ -103,6 +111,7 @@ pub fn prepare_workdir(
             workdir: project_path.to_string(),
             branch_name: Some(base_branch.clone()),
             base_branch: Some(base_branch),
+            init_warning: None,
         });
     }
 
@@ -116,6 +125,7 @@ pub fn prepare_workdir(
             workdir: project_path.to_string(),
             branch_name: Some(base_branch.clone()),
             base_branch: Some(base_branch),
+            init_warning: None,
         });
     }
 
@@ -124,11 +134,7 @@ pub fn prepare_workdir(
     let task_slug = slugify(task_title, 24);
     let branch_name = format!("agent/{}-{}", task_slug, short_id);
 
-    let base_dir: PathBuf = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".agent-teams")
-        .join("worktrees")
-        .join(&proj_slug);
+    let base_dir: PathBuf = data_dir().join("worktrees").join(&proj_slug);
     std::fs::create_dir_all(&base_dir)?;
 
     let wt_path = base_dir.join(&short_id);
@@ -143,15 +149,11 @@ pub fn prepare_workdir(
         return Err(anyhow!("创建 git worktree 失败: {}", stderr.trim()));
     }
 
+    let mut init_warning: Option<String> = None;
     if let Some(script) = init_script {
         let trimmed = script.trim();
         if !trimmed.is_empty() {
-            let _ = Command::new("sh")
-                .arg("-lc")
-                .arg(trimmed)
-                .current_dir(&wt_path)
-                .env("REPO_ROOT", project_path)
-                .output();
+            init_warning = run_init_script_with_timeout(trimmed, &wt_path, project_path, Duration::from_secs(60));
         }
     }
 
@@ -160,7 +162,85 @@ pub fn prepare_workdir(
         workdir: wt_path_str,
         branch_name: Some(branch_name),
         base_branch: Some(base_branch),
+        init_warning,
     })
+}
+
+fn run_init_script_with_timeout(
+    script: &str,
+    wt_path: &Path,
+    project_path: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-lc")
+        .arg(script)
+        .current_dir(wt_path)
+        .env("REPO_ROOT", project_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let msg = format!("init_script 启动失败: {}", e);
+            crate::logging::warn("git", &msg);
+            return Some(msg);
+        }
+    };
+
+    let pid = child.id();
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return None;
+                }
+                let output = child.wait_with_output().ok();
+                let stderr = output
+                    .as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
+                    .unwrap_or_default();
+                let msg = if stderr.is_empty() {
+                    format!("init_script 执行失败 (exit: {:?})", status.code())
+                } else {
+                    format!(
+                        "init_script 执行失败 (exit: {:?}): {}",
+                        status.code(),
+                        stderr.chars().take(240).collect::<String>()
+                    )
+                };
+                crate::logging::warn("git", &msg);
+                return Some(msg);
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    crate::worker::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let msg = format!(
+                        "init_script 执行超过 {}s 已强制中止",
+                        timeout.as_secs()
+                    );
+                    crate::logging::warn("git", &msg);
+                    return Some(msg);
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => {
+                let msg = format!("等待 init_script 失败: {}", e);
+                crate::logging::warn("git", &msg);
+                return Some(msg);
+            }
+        }
+    }
 }
 
 pub fn get_diff(
@@ -281,11 +361,8 @@ pub fn get_diff(
         }
     }
 
-    // Cap raw diff at ~300KB so UI stays snappy
-    if raw_diff.len() > 300_000 {
-        raw_diff.truncate(300_000);
-        raw_diff.push_str("\n\n... [Diff 过大，已截断，请在 IDE/终端中查看完整变更] ...\n");
-    }
+    // Cap raw diff at ~300KB using UTF-8 char-boundary-safe truncation
+    truncate_utf8_safely(&mut raw_diff, 300_000);
 
     Ok(DiffResult {
         files,
@@ -295,6 +372,14 @@ pub fn get_diff(
         branch,
         is_git_repo: true,
     })
+}
+
+pub fn truncate_utf8_safely(s: &mut String, max_bytes: usize) {
+    if s.len() > max_bytes {
+        let boundary = s.floor_char_boundary(max_bytes);
+        s.truncate(boundary);
+        s.push_str("\n\n... [Diff 过大，已截断，请在 IDE/终端中查看完整变更] ...\n");
+    }
 }
 
 pub fn merge_worktree(
@@ -462,6 +547,27 @@ mod tests {
         assert!(!Path::new(&p2.workdir).exists());
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_truncate_utf8_safely_multibyte_chinese() {
+        // Each Chinese char is 3 bytes; 300_001 bytes puts index 300_000 inside a multi-byte char
+        let mut s = String::from("a");
+        while s.len() < 305_000 {
+            s.push_str("中文测试字符");
+        }
+        assert!(!s.is_char_boundary(300_000));
+        truncate_utf8_safely(&mut s, 300_000);
+        assert!(s.contains("已截断"));
+    }
+
+    #[test]
+    fn test_slugify_distinct_non_ascii_names() {
+        let a = slugify("前端项目", 24);
+        let b = slugify("后端项目", 24);
+        assert_ne!(a, b);
+        assert!(a.starts_with("item-"));
+        assert!(b.starts_with("item-"));
     }
 }
 

@@ -1,4 +1,28 @@
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("AGENT_TEAMS_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".agent-teams")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Attachment {
+    pub id: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub storage_path: String,
+    pub byte_size: i64,
+    pub created_at: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -52,6 +76,8 @@ pub struct TaskEvent {
     pub step_index: Option<i64>,
     pub step_type: Option<String>,
     pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub created_at: i64,
 }
 
@@ -62,6 +88,8 @@ pub struct MasterMessage {
     pub role: String, // user | assistant | system_event
     pub content: String,
     pub related_task_ids: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub created_at: i64,
 }
 
@@ -175,4 +203,17 @@ pub struct DispatchTaskInput {
     pub isolation: Option<String>, // auto | direct | worktree
     pub mode: Option<String>,      // turbo | auto | accept-edits | plan
     pub model: Option<String>,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthStatus {
+    pub agy_found: bool,
+    pub agy_path: String,
+    pub mcp_ready: bool,
+    pub master_connected: bool,
+    pub log_file: String,
+    pub warnings: Vec<String>,
 }

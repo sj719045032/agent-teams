@@ -57,12 +57,29 @@ pub enum WorkerEvent {
 
 struct RunningEntry {
     run_id: u64,
+    pid: Option<u32>,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
 
 pub struct WorkerPool {
     next_run_id: AtomicU64,
     entries: Mutex<HashMap<String, RunningEntry>>,
+}
+
+/// Synchronously terminate a process group (POSIX) or process so no grandchild/orphan survives.
+pub fn kill_process_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    unsafe {
+        let pgid = -(pid as libc::pid_t);
+        let _ = libc::kill(pgid, libc::SIGTERM);
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = libc::kill(pgid, libc::SIGKILL);
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
 }
 
 impl WorkerPool {
@@ -73,26 +90,43 @@ impl WorkerPool {
         }
     }
 
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, RunningEntry>> {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Allocates a new monotonically increasing run_id for `task_id` and cancels any previous run.
     pub fn start_new_run(&self, task_id: String, cancel_tx: oneshot::Sender<()>) -> u64 {
         let run_id = self.next_run_id.fetch_add(1, Ordering::SeqCst);
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         if let Some(mut old) = map.insert(
             task_id,
             RunningEntry {
                 run_id,
+                pid: None,
                 cancel_tx: Some(cancel_tx),
             },
         ) {
             if let Some(tx) = old.cancel_tx.take() {
                 let _ = tx.send(());
             }
+            if let Some(pid) = old.pid {
+                kill_process_group(pid);
+            }
         }
         run_id
     }
 
+    pub fn set_pid(&self, task_id: &str, run_id: u64, pid: u32) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.pid = Some(pid);
+            }
+        }
+    }
+
     pub fn is_current_run(&self, task_id: &str, run_id: u64) -> bool {
-        let map = self.entries.lock().unwrap();
+        let map = self.lock_entries();
         match map.get(task_id) {
             Some(entry) => entry.run_id == run_id,
             None => false,
@@ -100,7 +134,7 @@ impl WorkerPool {
     }
 
     pub fn finish_run(&self, task_id: &str, run_id: u64) {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         if let Some(entry) = map.get(task_id) {
             if entry.run_id == run_id {
                 map.remove(task_id);
@@ -108,22 +142,56 @@ impl WorkerPool {
         }
     }
 
+    /// Stops a running task while keeping its run_id registered until Stopped event arrives.
     pub fn stop(&self, task_id: &str) -> bool {
-        let mut map = self.entries.lock().unwrap();
+        let mut map = self.lock_entries();
         if let Some(entry) = map.get_mut(task_id) {
-            if let Some(tx) = entry.cancel_tx.take() {
+            let pid = entry.pid.take();
+            let sent = if let Some(tx) = entry.cancel_tx.take() {
                 let _ = tx.send(());
+                true
+            } else {
+                false
+            };
+            drop(map);
+            if let Some(p) = pid {
+                kill_process_group(p);
                 return true;
             }
+            return sent;
+        }
+        false
+    }
+
+    /// Detaches the run immediately (so late Stopped events cannot overwrite archived/deleted status)
+    /// and terminates its process group.
+    pub fn detach_and_stop(&self, task_id: &str) -> bool {
+        let mut map = self.lock_entries();
+        if let Some(mut entry) = map.remove(task_id) {
+            let pid = entry.pid.take();
+            if let Some(tx) = entry.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            drop(map);
+            if let Some(p) = pid {
+                kill_process_group(p);
+            }
+            return true;
         }
         false
     }
 
     pub fn stop_all(&self) {
-        let mut map = self.entries.lock().unwrap();
-        for (_, mut entry) in map.drain() {
+        let drained: Vec<RunningEntry> = {
+            let mut map = self.lock_entries();
+            map.drain().map(|(_, v)| v).collect()
+        };
+        for mut entry in drained {
             if let Some(tx) = entry.cancel_tx.take() {
                 let _ = tx.send(());
+            }
+            if let Some(pid) = entry.pid.take() {
+                kill_process_group(pid);
             }
         }
     }

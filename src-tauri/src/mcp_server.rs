@@ -71,15 +71,26 @@ async fn handle_mcp_post(
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(json!({}));
-            let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let tool_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            match execute_tool(&state.orch, tool_name, &args) {
-                Ok(text) => Ok(json!({
+            let orch = Arc::clone(&state.orch);
+            let exec_res =
+                tokio::task::spawn_blocking(move || execute_tool(&orch, &tool_name, &args)).await;
+            match exec_res {
+                Ok(Ok(text)) => Ok(json!({
                     "content": [{ "type": "text", "text": text }],
                     "isError": false
                 })),
-                Err(err) => Ok(json!({
+                Ok(Err(err)) => Ok(json!({
                     "content": [{ "type": "text", "text": format!("错误: {}", err) }],
+                    "isError": true
+                })),
+                Err(join_err) => Ok(json!({
+                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
                     "isError": true
                 })),
             }
@@ -153,7 +164,12 @@ fn tool_definitions() -> Value {
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
                     "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "权限模式，省略则用项目/全局默认值（默认 turbo）" },
-                    "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" }
+                    "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
+                    "attachment_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：透传用户附带的图片附件 ID 列表"
+                    }
                 },
                 "required": ["project", "title", "prompt"]
             }
@@ -191,7 +207,12 @@ fn tool_definitions() -> Value {
                     "message": { "type": "string" },
                     "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "可选切换并持久化该任务的权限模式" },
                     "model": { "type": "string", "description": "可选切换并持久化该任务使用的模型 ID" },
-                    "approve_permissions": { "type": "boolean", "description": "授权并跳过权限拦截继续执行" }
+                    "approve_permissions": { "type": "boolean", "description": "授权并跳过权限拦截继续执行" },
+                    "attachment_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：透传用户附带的图片附件 ID 列表"
+                    }
                 },
                 "required": ["task_id", "message"]
             }
@@ -266,17 +287,60 @@ fn tool_definitions() -> Value {
     ])
 }
 
+pub fn resolve_task_id_from_list(all_ids: &[String], raw: &str) -> anyhow::Result<String> {
+    let q = raw.trim();
+    if q.is_empty() {
+        return Err(anyhow::anyhow!("task_id 不能为空"));
+    }
+    if all_ids.iter().any(|id| id == q) {
+        return Ok(q.to_string());
+    }
+    if q.len() < 6 {
+        return Err(anyhow::anyhow!(
+            "task_id 前缀过短（至少需要 6 个字符或完整 ID）: {}",
+            q
+        ));
+    }
+    let matches: Vec<&String> = all_ids.iter().filter(|id| id.starts_with(q)).collect();
+    match matches.len() {
+        0 => Err(anyhow::anyhow!("找不到任务: {}", q)),
+        1 => Ok(matches[0].clone()),
+        n => Err(anyhow::anyhow!(
+            "task_id 前缀 '{}' 匹配到 {} 个任务，存在歧义，请提供更长的 ID",
+            q,
+            n
+        )),
+    }
+}
+
 fn resolve_task_id(orch: &Orchestrator, id_or_prefix: &str) -> anyhow::Result<String> {
-    if let Some(t) = orch.db.get_task(id_or_prefix)? {
+    let q = id_or_prefix.trim();
+    if q.is_empty() {
+        return Err(anyhow::anyhow!("task_id 不能为空"));
+    }
+    if let Some(t) = orch.db.get_task(q)? {
         return Ok(t.id);
     }
-    let all = orch.db.list_tasks(true)?;
-    for t in all {
-        if t.id.starts_with(id_or_prefix) {
-            return Ok(t.id);
-        }
-    }
-    Err(anyhow::anyhow!("找不到任务: {}", id_or_prefix))
+    let all: Vec<String> = orch
+        .db
+        .list_tasks(true)?
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    resolve_task_id_from_list(&all, q)
+}
+
+fn parse_attachment_ids(args: &Value) -> Vec<String> {
+    args.get("attachment_ids")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .take(crate::attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result<String> {
@@ -369,6 +433,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .get("model")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let attachment_ids = parse_attachment_ids(args);
 
             let task = orch.dispatch_task(DispatchTaskInput {
                 project_id: project,
@@ -377,6 +442,7 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 isolation,
                 mode,
                 model,
+                attachment_ids,
             })?;
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
@@ -491,7 +557,8 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
                 .get("approve_permissions")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let task = orch.send_to_task(&task_id, message, mode, model, approve)?;
+            let attachment_ids = parse_attachment_ids(args);
+            let task = orch.send_to_task(&task_id, message, mode, model, approve, attachment_ids)?;
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -567,5 +634,37 @@ fn execute_tool(orch: &Orchestrator, name: &str, args: &Value) -> anyhow::Result
             Ok(format!("任务 {} 已取消归档并还原到主看板。", task_id))
         }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_task_id_prevents_empty_short_and_ambiguous_matches() {
+        let ids = vec![
+            "abcdef12-0000-0000-0000-000000000001".to_string(),
+            "abcdef12-0000-0000-0000-000000000002".to_string(),
+            "99887766-1111-2222-3333-444444444444".to_string(),
+        ];
+
+        // Empty or short prefixes must fail
+        assert!(resolve_task_id_from_list(&ids, "").is_err());
+        assert!(resolve_task_id_from_list(&ids, "   ").is_err());
+        assert!(resolve_task_id_from_list(&ids, "9988").is_err());
+
+        // Ambiguous prefix must fail
+        assert!(resolve_task_id_from_list(&ids, "abcdef12").is_err());
+
+        // Unique prefix (>= 6 chars) and exact match succeed
+        assert_eq!(
+            resolve_task_id_from_list(&ids, "998877").unwrap(),
+            "99887766-1111-2222-3333-444444444444"
+        );
+        assert_eq!(
+            resolve_task_id_from_list(&ids, "abcdef12-0000-0000-0000-000000000002").unwrap(),
+            "abcdef12-0000-0000-0000-000000000002"
+        );
     }
 }

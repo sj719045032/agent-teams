@@ -47,6 +47,24 @@ export interface Task {
   updatedAt: number;
 }
 
+export interface Attachment {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  storagePath: string;
+  byteSize: number;
+  createdAt: number;
+}
+
+export interface HealthStatus {
+  agyFound: boolean;
+  agyPath: string;
+  mcpReady: boolean;
+  masterConnected: boolean;
+  logFile: string;
+  warnings: string[];
+}
+
 export interface TaskEvent {
   id: number;
   taskId: string;
@@ -54,6 +72,7 @@ export interface TaskEvent {
   stepIndex: number | null;
   stepType: string | null;
   content: string;
+  attachments?: Attachment[];
   createdAt: number;
 }
 
@@ -62,6 +81,7 @@ export interface MasterMessage {
   role: "user" | "assistant" | "system_event";
   content: string;
   relatedTaskIds: string[];
+  attachments?: Attachment[];
   createdAt: number;
 }
 

@@ -1,15 +1,19 @@
+use crate::attachments;
 use crate::db::Database;
 use crate::git;
-use crate::master::{self, MasterBusyEvent, PersistentMasterAcp, TaskStreamEvent};
+use crate::logging;
+use crate::master::{self, MasterBusyEvent, MasterStreamEvent, PersistentMasterAcp, TaskStreamEvent};
 use crate::models::{
-    normalize_mode, AppSettings, DiffResult, DispatchTaskInput, MasterMessage, MergeResult,
-    ModelInfo, Project, Task, TaskEvent,
+    data_dir, normalize_mode, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
+    MasterMessage, MergeResult, ModelInfo, Project, Task, TaskEvent,
 };
 use crate::worker::agy::{run_agy_worker, AgyRunOptions};
-use crate::worker::{WorkerEvent, WorkerPool};
+use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
@@ -24,9 +28,11 @@ pub struct Orchestrator {
     pub system_callback_tx: mpsc::UnboundedSender<SystemCallbackEvent>,
     pub master_lock: Arc<AsyncMutex<()>>,
     pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
+    pub master_acp_pid: Arc<AtomicU32>,
     pub mcp_url: Mutex<String>,
     pub stalled_notified: Mutex<HashSet<String>>,
     pub cached_models: Mutex<Option<Vec<ModelInfo>>>,
+    project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,9 +57,11 @@ impl Orchestrator {
             system_callback_tx,
             master_lock: Arc::new(AsyncMutex::new(())),
             master_acp: Arc::new(AsyncMutex::new(None)),
+            master_acp_pid: Arc::new(AtomicU32::new(0)),
             mcp_url: Mutex::new(String::new()),
             stalled_notified: Mutex::new(HashSet::new()),
             cached_models: Mutex::new(None),
+            project_git_locks: Mutex::new(HashMap::new()),
         });
 
         {
@@ -82,18 +90,39 @@ impl Orchestrator {
         orch
     }
 
+    fn project_git_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self
+            .project_git_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(project_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
     pub fn set_mcp_url(&self, url: String) {
-        let mut guard = self.mcp_url.lock().unwrap();
+        let mut guard = self.mcp_url.lock().unwrap_or_else(|e| e.into_inner());
         *guard = url;
     }
 
     pub fn get_mcp_url(&self) -> String {
-        self.mcp_url.lock().unwrap().clone()
+        self.mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn emit_tasks_changed(&self) {
         if let Ok(tasks) = self.db.list_tasks(true) {
             let _ = self.app.emit("tasks-updated", tasks);
+        }
+    }
+
+    /// Lightweight incremental update for a single task (avoids full-table reload + full-board churn).
+    pub fn emit_task_updated(&self, task_id: &str) {
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            let _ = self.app.emit("task-updated", task);
         }
     }
 
@@ -140,13 +169,101 @@ impl Orchestrator {
     // ---------- Core Operations ----------
 
     pub fn shutdown_all(&self) {
+        logging::info("orchestrator", "正在关闭所有 Worker 与常驻总控进程...");
         self.workers.stop_all();
+        let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);
+        if pid > 0 {
+            kill_process_group(pid);
+        }
         if let Ok(mut guard) = self.master_acp.try_lock() {
             if let Some(ref mut client) = *guard {
                 client.kill();
             }
             *guard = None;
         }
+    }
+
+    pub fn cancel_master_turn(&self) -> bool {
+        let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);
+        if pid > 0 {
+            logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
+            kill_process_group(pid);
+            self.emit_master_busy(false, "");
+            return true;
+        }
+        false
+    }
+
+    pub fn check_health(&self) -> HealthStatus {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let agy_found = std::process::Command::new(&settings.agy_path)
+            .arg("--help")
+            .env("PATH", crate::worker::enriched_path_env())
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let mcp_ready = !self.get_mcp_url().is_empty();
+        let master_connected = self.master_acp_pid.load(Ordering::SeqCst) > 0;
+        let mut warnings = Vec::new();
+        if !agy_found {
+            warnings.push(format!(
+                "未检测到可执行 agy CLI ({})，请在设置中检查 agy 路径或安装 agy CLI。",
+                settings.agy_path
+            ));
+        }
+        if !mcp_ready {
+            warnings.push("内置 MCP 控制面尚未就绪，总控工具调度不可用。".to_string());
+        }
+        HealthStatus {
+            agy_found,
+            agy_path: settings.agy_path,
+            mcp_ready,
+            master_connected,
+            log_file: logging::log_file_path().to_string_lossy().to_string(),
+            warnings,
+        }
+    }
+
+    pub fn validate_authorized_path(&self, raw_path: &str) -> Result<std::path::PathBuf> {
+        let target = std::fs::canonicalize(raw_path.trim())
+            .map_err(|_| anyhow!("目标目录不存在或无权访问: {}", raw_path))?;
+        let projects = self.db.list_projects()?;
+        for p in &projects {
+            if let Ok(base) = std::fs::canonicalize(&p.path) {
+                if target == base || target.starts_with(&base) {
+                    return Ok(target);
+                }
+            }
+        }
+        let tasks = self.db.list_tasks(true)?;
+        for t in &tasks {
+            if let Ok(wt) = std::fs::canonicalize(&t.workdir) {
+                if target == wt || target.starts_with(&wt) {
+                    return Ok(target);
+                }
+            }
+        }
+        Err(anyhow!("安全拦截：路径不在任何已登记项目或任务工作区内"))
+    }
+
+    pub fn save_attachment_bytes(&self, bytes: Vec<u8>, file_name: Option<String>) -> Result<Attachment> {
+        let att = attachments::save_image_bytes(&bytes, file_name.as_deref())?;
+        self.db.insert_attachment(&att)?;
+        Ok(att)
+    }
+
+    pub fn save_attachment_path(&self, path: String) -> Result<Attachment> {
+        let att = attachments::save_image_from_path(&path)?;
+        self.db.insert_attachment(&att)?;
+        Ok(att)
+    }
+
+    pub fn read_attachment_data_url(&self, attachment_id: &str) -> Result<String> {
+        let att = self
+            .db
+            .get_attachment(attachment_id)?
+            .ok_or_else(|| anyhow!("找不到附件: {}", attachment_id))?;
+        attachments::read_attachment_data_url(&att)
     }
 
     pub fn register_project(
@@ -160,8 +277,25 @@ impl Orchestrator {
         default_instructions: String,
     ) -> Result<Project> {
         let trimmed_path = path.trim().to_string();
-        if trimmed_path.is_empty() || !std::path::Path::new(&trimmed_path).exists() {
-            return Err(anyhow!("项目路径不存在: {}", trimmed_path));
+        if trimmed_path.is_empty() || !Path::new(&trimmed_path).is_dir() {
+            return Err(anyhow!("项目目录不存在: {}", trimmed_path));
+        }
+        let canonical = std::fs::canonicalize(&trimmed_path)
+            .map_err(|_| anyhow!("无法解析项目路径: {}", trimmed_path))?;
+        if canonical.parent().is_none() {
+            return Err(anyhow!("安全限制：不能将系统根目录注册为项目"));
+        }
+        let app_data = data_dir();
+        if canonical == app_data || canonical.starts_with(&app_data) {
+            return Err(anyhow!("安全限制：不能将 Agent Teams 内部数据目录注册为项目"));
+        }
+        if let Some(home) = dirs::home_dir() {
+            for forbidden in [".ssh", ".gnupg", ".aws"] {
+                let fp = home.join(forbidden);
+                if canonical == fp || canonical.starts_with(&fp) {
+                    return Err(anyhow!("安全限制：不能将敏感凭据目录注册为项目"));
+                }
+            }
         }
         let proj = Project {
             id: id
@@ -188,6 +322,25 @@ impl Orchestrator {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
+        let proj_opt = self.db.get_project(id)?;
+        let tasks = self.db.list_tasks_for_project(id)?;
+        let git_lock = self.project_git_lock(id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        for t in &tasks {
+            self.workers.detach_and_stop(&t.id);
+            if t.isolation_type == "worktree" {
+                if let Some(ref proj) = proj_opt {
+                    let _ = git::cleanup_worktree(
+                        &proj.path,
+                        &t.workdir,
+                        t.branch_name.as_deref(),
+                        true,
+                    );
+                }
+            }
+        }
+
         self.db.delete_project(id)?;
         self.emit_projects_changed();
         self.emit_tasks_changed();
@@ -243,7 +396,7 @@ impl Orchestrator {
 
     pub fn list_available_models(&self, force_refresh: bool) -> Vec<ModelInfo> {
         if !force_refresh {
-            if let Some(cached) = self.cached_models.lock().unwrap().clone() {
+            if let Some(cached) = self.cached_models.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 if !cached.is_empty() {
                     return cached;
                 }
@@ -303,7 +456,7 @@ impl Orchestrator {
             ];
         }
 
-        *self.cached_models.lock().unwrap() = Some(parsed.clone());
+        *self.cached_models.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed.clone());
         parsed
     }
 
@@ -314,7 +467,6 @@ impl Orchestrator {
             .ok_or_else(|| anyhow!("找不到项目: {}", input.project_id))?;
 
         let settings = self.db.load_settings().unwrap_or_default();
-        let running_count = self.db.count_running_tasks_for_project(&project.id)?;
         let task_id = Uuid::new_v4().to_string();
         let req_iso = input.isolation.as_deref().unwrap_or("auto");
         let mode = input
@@ -328,14 +480,12 @@ impl Orchestrator {
                 }
             });
 
-        let prepared = git::prepare_workdir(
-            &project.path,
-            &project.name,
-            &task_id,
-            &input.title,
-            req_iso,
-            running_count,
-            project.init_script.as_deref(),
+        let resolved_attachments = self.db.get_attachments_by_ids(
+            &input
+                .attachment_ids
+                .into_iter()
+                .take(attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                .collect::<Vec<_>>(),
         )?;
 
         let model = input
@@ -344,36 +494,66 @@ impl Orchestrator {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| settings.worker_model.clone());
 
-        let now = Utc::now().timestamp_millis();
-        let task = Task {
-            id: task_id.clone(),
-            project_id: project.id.clone(),
-            project_name: project.name.clone(),
-            title: input.title.trim().to_string(),
-            prompt: input.prompt.trim().to_string(),
-            status: "running".to_string(),
-            mode: mode.clone(),
-            model,
-            isolation_type: prepared.isolation_type,
-            workdir: prepared.workdir.clone(),
-            branch_name: prepared.branch_name,
-            base_branch: prepared.base_branch,
-            agy_conversation_id: None,
-            latest_step_text: "正在启动 agy 子 Agent...".to_string(),
-            final_summary: None,
-            error_message: None,
-            waiting_reason: None,
-            total_tokens: 0,
-            diff_files_count: 0,
-            diff_additions: 0,
-            diff_deletions: 0,
-            last_activity_at: now,
-            created_at: now,
-            updated_at: now,
+        // Hold per-project git lock across running_count check + worktree creation + task insert
+        // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode.
+        let (task, init_warning) = {
+            let git_lock = self.project_git_lock(&project.id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let running_count = self.db.count_running_tasks_for_project(&project.id)?;
+
+            let prepared = git::prepare_workdir(
+                &project.path,
+                &project.name,
+                &task_id,
+                &input.title,
+                req_iso,
+                running_count,
+                project.init_script.as_deref(),
+            )?;
+
+            let now = Utc::now().timestamp_millis();
+            let task = Task {
+                id: task_id.clone(),
+                project_id: project.id.clone(),
+                project_name: project.name.clone(),
+                title: input.title.trim().to_string(),
+                prompt: input.prompt.trim().to_string(),
+                status: "running".to_string(),
+                mode: mode.clone(),
+                model,
+                isolation_type: prepared.isolation_type,
+                workdir: prepared.workdir.clone(),
+                branch_name: prepared.branch_name,
+                base_branch: prepared.base_branch,
+                agy_conversation_id: None,
+                latest_step_text: "正在启动 agy 子 Agent...".to_string(),
+                final_summary: None,
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 0,
+                diff_additions: 0,
+                diff_deletions: 0,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            };
+
+            if let Err(e) = self.db.insert_task(&task) {
+                if task.isolation_type == "worktree" {
+                    let _ = git::cleanup_worktree(
+                        &project.path,
+                        &task.workdir,
+                        task.branch_name.as_deref(),
+                        true,
+                    );
+                }
+                return Err(e);
+            }
+            (task, prepared.init_warning)
         };
 
-        self.db.insert_task(&task)?;
-        let _ = self.db.append_task_event(
+        let _ = self.db.append_task_event_with_attachments(
             &task.id,
             "dispatch",
             None,
@@ -382,7 +562,17 @@ impl Orchestrator {
                 "派发任务到 {} [{} | {}]\n指令：{}",
                 task.workdir, task.isolation_type, task.mode, task.prompt
             ),
+            &resolved_attachments,
         );
+        if let Some(warn_msg) = init_warning {
+            let _ = self.db.append_task_event(
+                &task.id,
+                "waiting_input",
+                None,
+                None,
+                &format!("Worktree 初始化脚本警告：{}", warn_msg),
+            );
+        }
         self.emit_tasks_changed();
 
         let effective_prompt = if project.default_instructions.trim().is_empty() {
@@ -395,7 +585,11 @@ impl Orchestrator {
             )
         };
 
-        self.spawn_worker_run(&task, effective_prompt, false)?;
+        let att_paths: Vec<String> = resolved_attachments
+            .iter()
+            .map(|a| a.storage_path.clone())
+            .collect();
+        self.spawn_worker_run(&task, effective_prompt, false, att_paths)?;
         Ok(task)
     }
 
@@ -406,13 +600,24 @@ impl Orchestrator {
         override_mode: Option<String>,
         override_model: Option<String>,
         force_skip_permissions: bool,
+        attachment_ids: Vec<String>,
     ) -> Result<Task> {
         let _ = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
 
-        self.stalled_notified.lock().unwrap().remove(task_id);
+        let resolved_attachments = self.db.get_attachments_by_ids(
+            &attachment_ids
+                .into_iter()
+                .take(attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                .collect::<Vec<_>>(),
+        )?;
+
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
 
         // Persist updated mode into SQLite BEFORE spawning!
         if let Some(m) = override_mode {
@@ -427,6 +632,12 @@ impl Orchestrator {
             self.db.update_task_model(task_id, mdl.trim())?;
         }
 
+        let effective_msg = if message.trim().is_empty() && !resolved_attachments.is_empty() {
+            "请查看我新附带的图片并结合上下文继续处理。".to_string()
+        } else {
+            message
+        };
+
         self.db.update_task_status(
             task_id,
             "running",
@@ -435,20 +646,27 @@ impl Orchestrator {
             None,
             None,
         )?;
-        let _ = self.db.append_task_event(
+        if let Ok(ev) = self.db.append_task_event_with_attachments(
             task_id,
             "followup",
             None,
             Some("user_input"),
-            &format!("追问/批复：{}", message),
-        );
+            &format!("追问/批复：{}", effective_msg),
+            &resolved_attachments,
+        ) {
+            let _ = self.app.emit("task-event", ev);
+        }
 
         let refreshed = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
         self.emit_tasks_changed();
-        self.spawn_worker_run(&refreshed, message, force_skip_permissions)?;
+        let att_paths: Vec<String> = resolved_attachments
+            .iter()
+            .map(|a| a.storage_path.clone())
+            .collect();
+        self.spawn_worker_run(&refreshed, effective_msg, force_skip_permissions, att_paths)?;
         Ok(refreshed)
     }
 
@@ -457,6 +675,7 @@ impl Orchestrator {
         task: &Task,
         prompt: String,
         force_skip_permissions: bool,
+        attachment_paths: Vec<String>,
     ) -> Result<()> {
         let settings = self.db.load_settings().unwrap_or_default();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -479,17 +698,19 @@ impl Orchestrator {
             model: effective_model,
             conversation_id: task.agy_conversation_id.clone(),
             skip_permissions: force_skip_permissions || task.mode == "turbo",
+            attachment_paths,
         };
         let tx = self.worker_event_tx.clone();
+        let workers = Arc::clone(&self.workers);
         tauri::async_runtime::spawn(async move {
-            run_agy_worker(opts, tx, cancel_rx).await;
+            run_agy_worker(opts, workers, tx, cancel_rx).await;
         });
         Ok(())
     }
 
     pub fn stop_task(&self, task_id: &str) -> Result<()> {
         let stopped = self.workers.stop(task_id);
-        self.stalled_notified.lock().unwrap().remove(task_id);
+        self.stalled_notified.lock().unwrap_or_else(|e| e.into_inner()).remove(task_id);
         if !stopped {
             self.db.update_task_status(
                 task_id,
@@ -508,7 +729,8 @@ impl Orchestrator {
     }
 
     pub fn archive_task(&self, task_id: &str) -> Result<()> {
-        self.workers.stop(task_id);
+        // Detach run BEFORE writing archived status so late WorkerEvent::Stopped cannot overwrite it
+        self.workers.detach_and_stop(task_id);
         self.db
             .update_task_status(task_id, "archived", None, None, None, None)?;
         self.emit_tasks_changed();
@@ -520,7 +742,12 @@ impl Orchestrator {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        let target_status = if task.final_summary.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        let target_status = if task
+            .final_summary
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
             "done"
         } else {
             "stopped"
@@ -532,9 +759,11 @@ impl Orchestrator {
     }
 
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
-        self.workers.stop(task_id);
+        self.workers.detach_and_stop(task_id);
         if let Ok(Some(task)) = self.db.get_task(task_id) {
             if task.isolation_type == "worktree" {
+                let git_lock = self.project_git_lock(&task.project_id);
+                let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(Some(project)) = self.db.get_project(&task.project_id) {
                     let _ = git::cleanup_worktree(
                         &project.path,
@@ -566,7 +795,7 @@ impl Orchestrator {
             diff.total_additions,
             diff.total_deletions,
         );
-        self.emit_tasks_changed();
+        self.emit_task_updated(task_id);
         Ok(diff)
     }
 
@@ -588,11 +817,13 @@ impl Orchestrator {
             .ok_or_else(|| anyhow!("任务没有记录分支名"))?;
         let base = task.base_branch.as_deref().unwrap_or("main");
 
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
         let res = git::merge_worktree(&project.path, &task.workdir, branch, base, &task.title)?;
         let _ = self
             .db
             .append_task_event(task_id, "merge", None, None, &res.message);
-        self.emit_tasks_changed();
+        self.emit_task_updated(task_id);
         Ok(res)
     }
 
@@ -609,6 +840,9 @@ impl Orchestrator {
             .get_project(&task.project_id)?
             .ok_or_else(|| anyhow!("找不到所属项目"))?;
 
+        self.workers.detach_and_stop(task_id);
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
         let msg = git::cleanup_worktree(
             &project.path,
             &task.workdir,
@@ -639,17 +873,31 @@ impl Orchestrator {
     pub async fn send_master_user_message(
         self: &Arc<Self>,
         content: String,
+        attachment_ids: Vec<String>,
     ) -> Result<MasterMessage> {
+        let resolved_attachments = self.db.get_attachments_by_ids(
+            &attachment_ids
+                .into_iter()
+                .take(attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                .collect::<Vec<_>>(),
+        )?;
+
         let trimmed = content.trim().to_string();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && resolved_attachments.is_empty() {
             return Err(anyhow!("消息不能为空"));
         }
+        let display_text = if trimmed.is_empty() {
+            "请查看附带的图片".to_string()
+        } else {
+            trimmed
+        };
 
         let user_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
-            content: trimmed.clone(),
+            content: display_text.clone(),
             related_task_ids: vec![],
+            attachments: resolved_attachments.clone(),
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&user_msg)?;
@@ -658,8 +906,8 @@ impl Orchestrator {
         let _guard = self.master_lock.lock().await;
         self.emit_master_busy(true, "总控大管家正在调度...");
 
-        let reply_res = master::run_master_turn(self, &trimmed, false).await;
-        self.emit_master_busy(false, "");
+        let reply_res =
+            master::run_master_turn(self, &display_text, &resolved_attachments, false).await;
 
         let reply_text = match reply_res {
             Ok(text) => text,
@@ -671,10 +919,21 @@ impl Orchestrator {
             role: "assistant".to_string(),
             content: reply_text,
             related_task_ids: vec![],
+            attachments: vec![],
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&assistant_msg)?;
+        // Emit persisted message FIRST, then clear stream & busy to prevent UI height-collapse flash
         self.emit_master_messages_changed();
+        let _ = self.app.emit(
+            "master-stream",
+            MasterStreamEvent {
+                active: false,
+                role: "assistant".to_string(),
+                text: String::new(),
+            },
+        );
+        self.emit_master_busy(false, "");
         self.emit_tasks_changed();
         self.emit_projects_changed();
         Ok(assistant_msg)
@@ -740,7 +999,7 @@ impl Orchestrator {
                         None,
                         &format!("会话已建立 ({}){}", conversation_id, model_note),
                     );
-                    self.emit_tasks_changed();
+                    self.emit_task_updated(&task_id);
                 }
                 WorkerEvent::Preview {
                     task_id,
@@ -751,11 +1010,14 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
-                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    self.stalled_notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task_id);
                     let _ = self
                         .db
                         .update_task_progress(&task_id, &summary_text, total_tokens);
-                    self.emit_tasks_changed();
+                    self.emit_task_updated(&task_id);
                 }
                 WorkerEvent::Stream {
                     task_id,
@@ -787,7 +1049,10 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
-                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    self.stalled_notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task_id);
                     let _ = self
                         .db
                         .update_task_progress(&task_id, &summary_text, total_tokens);
@@ -800,7 +1065,7 @@ impl Orchestrator {
                     ) {
                         let _ = self.app.emit("task-event", ev);
                     }
-                    self.emit_tasks_changed();
+                    self.emit_task_updated(&task_id);
                 }
                 WorkerEvent::Done {
                     task_id,
@@ -813,15 +1078,10 @@ impl Orchestrator {
                         continue;
                     }
                     self.workers.finish_run(&task_id, run_id);
-                    self.stalled_notified.lock().unwrap().remove(&task_id);
-                    let _ = self.app.emit(
-                        "task-stream",
-                        TaskStreamEvent {
-                            task_id: task_id.clone(),
-                            active: false,
-                            text: String::new(),
-                        },
-                    );
+                    self.stalled_notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&task_id);
 
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     let mode = task_opt
@@ -833,12 +1093,16 @@ impl Orchestrator {
                         let _ = self.db.update_task_progress(&task_id, "处理完成", Some(tok));
                     }
 
+                    // Run git diff on blocking pool so worker event loop stays responsive
                     if let Some(ref t) = task_opt {
-                        if let Ok(diff) = git::get_diff(
-                            &t.workdir,
-                            t.base_branch.as_deref(),
-                            &t.isolation_type,
-                        ) {
+                        let workdir = t.workdir.clone();
+                        let base_branch = t.base_branch.clone();
+                        let isolation_type = t.isolation_type.clone();
+                        if let Ok(Ok(diff)) = tokio::task::spawn_blocking(move || {
+                            git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
+                        })
+                        .await
+                        {
                             let _ = self.db.update_task_diff_stats(
                                 &task_id,
                                 diff.files.len() as i64,
@@ -892,6 +1156,15 @@ impl Orchestrator {
                     ) {
                         let _ = self.app.emit("task-event", ev);
                     }
+                    // Clear stream AFTER persisting done event to prevent UI collapse flash
+                    let _ = self.app.emit(
+                        "task-stream",
+                        TaskStreamEvent {
+                            task_id: task_id.clone(),
+                            active: false,
+                            text: String::new(),
+                        },
+                    );
                     self.emit_tasks_changed();
 
                     if let Some(t) = self.db.get_task(&task_id).ok().flatten() {
@@ -933,7 +1206,7 @@ impl Orchestrator {
                         continue;
                     }
                     self.workers.finish_run(&task_id, run_id);
-                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    self.stalled_notified.lock().unwrap_or_else(|e| e.into_inner()).remove(&task_id);
                     let _ = self.app.emit(
                         "task-stream",
                         TaskStreamEvent {
@@ -982,7 +1255,7 @@ impl Orchestrator {
                         continue;
                     }
                     self.workers.finish_run(&task_id, run_id);
-                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    self.stalled_notified.lock().unwrap_or_else(|e| e.into_inner()).remove(&task_id);
                     let _ = self.app.emit(
                         "task-stream",
                         TaskStreamEvent {
@@ -1037,7 +1310,7 @@ impl Orchestrator {
 
             let _guard = self.master_lock.lock().await;
             self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
-            let summary = match master::run_master_turn(&self, &prompt, true).await {
+            let summary = match master::run_master_turn(&self, &prompt, &[], true).await {
                 Ok(text) if !text.trim().is_empty() => text,
                 _ => batch
                     .iter()
@@ -1053,17 +1326,26 @@ impl Orchestrator {
                     .collect::<Vec<_>>()
                     .join("\n"),
             };
-            self.emit_master_busy(false, "");
 
             let msg = MasterMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "system_event".to_string(),
                 content: summary,
                 related_task_ids: related_ids,
+                attachments: vec![],
                 created_at: Utc::now().timestamp_millis(),
             };
             let _ = self.db.append_master_message(&msg);
             self.emit_master_messages_changed();
+            let _ = self.app.emit(
+                "master-stream",
+                MasterStreamEvent {
+                    active: false,
+                    role: "system_event".to_string(),
+                    text: String::new(),
+                },
+            );
+            self.emit_master_busy(false, "");
         }
     }
 
@@ -1083,7 +1365,7 @@ impl Orchestrator {
             if let Ok(tasks) = self.db.list_tasks(false) {
                 let mut to_notify = Vec::new();
                 {
-                    let mut notified = self.stalled_notified.lock().unwrap();
+                    let mut notified = self.stalled_notified.lock().unwrap_or_else(|e| e.into_inner());
                     let active_ids: HashSet<String> = tasks
                         .iter()
                         .filter(|t| t.status == "running")
