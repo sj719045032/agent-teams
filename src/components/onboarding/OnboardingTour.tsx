@@ -174,7 +174,14 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
       return;
     }
     const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) {
+    if (
+      r.width <= 0 ||
+      r.height <= 0 ||
+      r.right <= 0 ||
+      r.bottom <= 0 ||
+      r.left >= vw ||
+      r.top >= vh
+    ) {
       setTargetRect(null);
       return;
     }
@@ -184,11 +191,16 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     const right = Math.min(vw - 4, r.right + SPOTLIGHT_PADDING);
     const bottom = Math.min(vh - 4, r.bottom + SPOTLIGHT_PADDING);
 
+    if (right <= left || bottom <= top) {
+      setTargetRect(null);
+      return;
+    }
+
     setTargetRect({
       left,
       top,
-      width: Math.max(0, right - left),
-      height: Math.max(0, bottom - top),
+      width: right - left,
+      height: bottom - top,
     });
   }, [open, step.target]);
 

@@ -27,6 +27,7 @@ export interface OnboardingPersistedState {
   tourCompleted: boolean;
   firstCommandSent: boolean;
   hasOpenedDiff: boolean;
+  explicitlyOpened: boolean;
   updatedAt: number;
 }
 
@@ -36,6 +37,7 @@ export const DEFAULT_ONBOARDING_STATE: OnboardingPersistedState = {
   tourCompleted: false,
   firstCommandSent: false,
   hasOpenedDiff: false,
+  explicitlyOpened: false,
   updatedAt: 0,
 };
 
@@ -86,6 +88,7 @@ function sanitizeState(raw: unknown): OnboardingPersistedState {
     tourCompleted: Boolean(obj.tourCompleted),
     firstCommandSent: Boolean(obj.firstCommandSent),
     hasOpenedDiff: Boolean(obj.hasOpenedDiff),
+    explicitlyOpened: Boolean(obj.explicitlyOpened),
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : 0,
   };
 }
@@ -138,6 +141,7 @@ export function resetOnboarding(): OnboardingPersistedState {
     tourCompleted: false,
     firstCommandSent: false,
     hasOpenedDiff: false,
+    explicitlyOpened: true,
     updatedAt: Date.now(),
   };
   if (isBrowserStorageAvailable()) {
@@ -270,7 +274,11 @@ export function useOnboarding(
 
   useEffect(() => {
     if (hasObservedCommand && !syncedCommandRef.current) {
-      const next = saveOnboardingState({ firstCommandSent: true });
+      // Passive observation preserves current updatedAt so veteran implicit-skip is not broken
+      const next = saveOnboardingState({
+        firstCommandSent: true,
+        updatedAt: loadOnboardingState().updatedAt,
+      });
       setState(next);
     }
   }, [hasObservedCommand]);
@@ -280,9 +288,10 @@ export function useOnboarding(
     [ctx.projects, ctx.tasks, ctx.health, ctx.messages, ctx.settings?.defaultWorkerMode, state]
   );
 
-  // Existing veteran users (never saw onboarding yet, already have projects + messages + healthy CLI)
-  // are not interrupted by the quickstart card unless they reopen via `?` or `/guide`.
+  // Existing veteran users (never interacted with onboarding yet, already have projects + messages + healthy CLI)
+  // are not interrupted by the quickstart card unless they explicitly reopen via `?` or `/guide`.
   const isVeteranImplicitSkip =
+    !state.explicitlyOpened &&
     state.updatedAt === 0 &&
     ctx.projects.length > 0 &&
     ctx.messages.length > 0 &&
@@ -295,7 +304,13 @@ export function useOnboarding(
   }, []);
 
   const reopenQuickstart = useCallback(() => {
-    setState(saveOnboardingState({ dismissed: false, collapsed: false }));
+    setState(
+      saveOnboardingState({
+        dismissed: false,
+        collapsed: false,
+        explicitlyOpened: true,
+      })
+    );
   }, []);
 
   const toggleCollapsed = useCallback(() => {
