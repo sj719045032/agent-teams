@@ -1,0 +1,349 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_SETTINGS,
+  MAX_TOASTS,
+  appStore,
+  createAppStore,
+  createSelectorSnapshot,
+  shallowEqual,
+  useAppStore,
+} from "../store/appStore";
+import type { MasterMessage, Project, Task } from "../types";
+
+function makeProject(overrides: Partial<Project> = {}): Project {
+  return {
+    id: overrides.id ?? "proj-1",
+    name: overrides.name ?? "agent-teams",
+    path: overrides.path ?? "/workspace/agent-teams",
+    description: overrides.description ?? "Desktop orchestrator",
+    defaultMode: overrides.defaultMode ?? "turbo",
+    initScript: overrides.initScript ?? null,
+    defaultInstructions: overrides.defaultInstructions ?? "",
+    createdAt: overrides.createdAt ?? 1_700_000_000_000,
+  };
+}
+
+function makeTask(overrides: Partial<Task> = {}): Task {
+  return {
+    id: overrides.id ?? "task-1",
+    projectId: overrides.projectId ?? "proj-1",
+    projectName: overrides.projectName ?? "agent-teams",
+    title: overrides.title ?? "Implement store",
+    prompt: overrides.prompt ?? "Build centralized store",
+    status: overrides.status ?? "running",
+    mode: overrides.mode ?? "turbo",
+    model: overrides.model ?? "gemini-4-hydrogen-low",
+    isolationType: overrides.isolationType ?? "worktree",
+    workdir: overrides.workdir ?? "/workspace/wt-1",
+    branchName: overrides.branchName ?? "agent/task-1",
+    baseBranch: overrides.baseBranch ?? "main",
+    agyConversationId: overrides.agyConversationId ?? null,
+    latestStepText: overrides.latestStepText ?? "Starting...",
+    finalSummary: overrides.finalSummary ?? null,
+    errorMessage: overrides.errorMessage ?? null,
+    waitingReason: overrides.waitingReason ?? null,
+    totalTokens: overrides.totalTokens ?? 0,
+    diffFilesCount: overrides.diffFilesCount ?? 0,
+    diffAdditions: overrides.diffAdditions ?? 0,
+    diffDeletions: overrides.diffDeletions ?? 0,
+    lastActivityAt: overrides.lastActivityAt ?? 1_700_000_001_000,
+    createdAt: overrides.createdAt ?? 1_700_000_000_000,
+    updatedAt: overrides.updatedAt ?? 1_700_000_001_000,
+  };
+}
+
+describe("appStore", () => {
+  beforeEach(() => {
+    appStore.resetStore();
+  });
+
+  it("initializes with complete workbench default state", () => {
+    const state = appStore.getState();
+
+    expect(state.projects).toEqual([]);
+    expect(state.tasks).toEqual([]);
+    expect(state.masterMessages).toEqual([]);
+    expect(state.settings).toEqual(DEFAULT_SETTINGS);
+    expect(state.health).toBeNull();
+    expect(state.availableModels).toEqual([]);
+    expect(state.masterBusy).toBe(false);
+    expect(state.masterStatusText).toBe("");
+    expect(state.masterStream).toEqual({
+      active: false,
+      role: "assistant",
+      text: "",
+    });
+    expect(state.masterTrace).toEqual({ active: false, steps: [] });
+    expect(state.taskStreams).toEqual({});
+    expect(state.toasts).toEqual([]);
+    expect(state.activeTaskId).toBeNull();
+    expect(state.settingsOpen).toBe(false);
+    expect(state.compactMode).toBe(false);
+  });
+
+  it("updates core workbench slices cleanly", () => {
+    const proj = makeProject();
+    const msg: MasterMessage = {
+      id: "msg-1",
+      role: "assistant",
+      content: "Ready",
+      relatedTaskIds: ["task-1"],
+      createdAt: 1_700_000_002_000,
+    };
+
+    appStore.setProjects([proj]);
+    appStore.setMasterMessages([msg]);
+    appStore.patchSettings({ masterModel: "claude-opus-4", stallTimeoutMinutes: 12 });
+    appStore.setHealth({
+      agyFound: true,
+      agyPath: "/usr/local/bin/agy",
+      mcpReady: true,
+      masterConnected: true,
+      logFile: "/tmp/app.log",
+      warnings: [],
+    });
+    appStore.setAvailableModels([{ id: "m1", label: "Model 1" }]);
+    appStore.setMasterBusy(true, "Planning tasks...");
+    appStore.setMasterStream({ active: true, role: "assistant", text: "Hello" });
+    appStore.setMasterTrace({
+      active: true,
+      steps: [{ id: "s1", title: "Dispatch worker", status: "running" }],
+    });
+    appStore.setTaskStream({ taskId: "task-1", active: true, text: "chunk-1" });
+    appStore.setActiveTaskId("task-1");
+    appStore.setSettingsOpen(true);
+    appStore.toggleCompactMode();
+
+    const state = appStore.getState();
+    expect(state.projects).toEqual([proj]);
+    expect(state.masterMessages).toEqual([msg]);
+    expect(state.settings.masterModel).toBe("claude-opus-4");
+    expect(state.settings.stallTimeoutMinutes).toBe(12);
+    expect(state.health?.agyFound).toBe(true);
+    expect(state.availableModels).toEqual([{ id: "m1", label: "Model 1" }]);
+    expect(state.masterBusy).toBe(true);
+    expect(state.masterStatusText).toBe("Planning tasks...");
+    expect(state.masterStream.text).toBe("Hello");
+    expect(state.masterTrace.steps).toHaveLength(1);
+    expect(state.taskStreams["task-1"]).toBe("chunk-1");
+    expect(state.activeTaskId).toBe("task-1");
+    expect(state.settingsOpen).toBe(true);
+    expect(state.compactMode).toBe(true);
+
+    // Turning off task stream cleans up its key
+    appStore.setTaskStream({ taskId: "task-1", active: false, text: "" });
+    expect("task-1" in appStore.getState().taskStreams).toBe(false);
+
+    // Clearing masterBusy clears statusText by default
+    appStore.setMasterBusy(false);
+    expect(appStore.getState().masterBusy).toBe(false);
+    expect(appStore.getState().masterStatusText).toBe("");
+  });
+
+  describe("upsertTask incremental merge & task lifecycle", () => {
+    it("prepends new tasks and merges updates to existing tasks in place", () => {
+      const t1 = makeTask({ id: "t1", title: "Task 1", status: "queued" });
+      const t2 = makeTask({ id: "t2", title: "Task 2", status: "running" });
+
+      appStore.setTasks([t1, t2]);
+
+      // New task is prepended
+      const t3 = makeTask({ id: "t3", title: "Task 3", status: "queued" });
+      appStore.upsertTask(t3);
+      expect(appStore.getState().tasks.map((t) => t.id)).toEqual(["t3", "t1", "t2"]);
+
+      // Existing task is updated in-place without reordering
+      const t1Updated = makeTask({
+        ...t1,
+        status: "done",
+        finalSummary: "All tests green",
+        diffFilesCount: 3,
+        diffAdditions: 120,
+        diffDeletions: 14,
+      });
+      appStore.upsertTask(t1Updated);
+
+      const tasks = appStore.getState().tasks;
+      expect(tasks.map((t) => t.id)).toEqual(["t3", "t1", "t2"]);
+      expect(tasks[1].status).toBe("done");
+      expect(tasks[1].finalSummary).toBe("All tests green");
+      expect(tasks[1].diffFilesCount).toBe(3);
+
+      // Identical upsert does not notify listeners or mutate reference
+      const listener = vi.fn();
+      const unsub = appStore.subscribe(listener);
+      const prevTasksRef = appStore.getState().tasks;
+      appStore.upsertTask({ ...t1Updated });
+      expect(listener).not.toHaveBeenCalled();
+      expect(appStore.getState().tasks).toBe(prevTasksRef);
+      unsub();
+    });
+
+    it("supports partial patchTask and cleans up activeTaskId/taskStreams on removeTask", () => {
+      const t1 = makeTask({ id: "t1", totalTokens: 100, latestStepText: "Step 1" });
+      appStore.setTasks([t1]);
+      appStore.setActiveTaskId("t1");
+      appStore.setTaskStream({ taskId: "t1", active: true, text: "streaming..." });
+
+      appStore.patchTask("t1", { totalTokens: 450, latestStepText: "Step 2" });
+      expect(appStore.getState().tasks[0].totalTokens).toBe(450);
+      expect(appStore.getState().tasks[0].latestStepText).toBe("Step 2");
+      expect(appStore.getState().tasks[0].title).toBe(t1.title);
+
+      appStore.removeTask("t1");
+      expect(appStore.getState().tasks).toEqual([]);
+      expect(appStore.getState().activeTaskId).toBeNull();
+      expect(appStore.getState().taskStreams).toEqual({});
+    });
+  });
+
+  describe("toast queue", () => {
+    it("pushes, dismisses, caps at MAX_TOASTS, and clears toasts", () => {
+      const id1 = appStore.pushToast({ type: "info", text: "Loaded" });
+      const id2 = appStore.pushToast({ type: "success", text: "Saved" });
+
+      expect(appStore.getState().toasts).toHaveLength(2);
+      expect(appStore.getState().toasts.map((t) => t.id)).toEqual([id1, id2]);
+
+      appStore.dismissToast(id1);
+      expect(appStore.getState().toasts.map((t) => t.id)).toEqual([id2]);
+
+      // Exceed MAX_TOASTS: oldest items should be evicted
+      for (let i = 0; i < MAX_TOASTS + 2; i++) {
+        appStore.pushToast({ id: `t-${i}`, type: "info", text: `Toast ${i}` });
+      }
+      const queued = appStore.getState().toasts;
+      expect(queued).toHaveLength(MAX_TOASTS);
+      expect(queued[0].id).toBe("t-2");
+      expect(queued[queued.length - 1].id).toBe(`t-${MAX_TOASTS + 1}`);
+
+      appStore.clearToasts();
+      expect(appStore.getState().toasts).toEqual([]);
+    });
+  });
+
+  describe("selectors, shallow equality & React 19 integration", () => {
+    it("shallowEqual compares primitives, arrays, and plain objects accurately", () => {
+      expect(shallowEqual(1, 1)).toBe(true);
+      expect(shallowEqual(NaN, NaN)).toBe(true);
+      expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "x" })).toBe(true);
+      expect(shallowEqual({ a: 1, b: "x" }, { a: 1, b: "y" })).toBe(false);
+      expect(shallowEqual([1, 2, 3], [1, 2, 3])).toBe(true);
+      expect(shallowEqual([1, 2], [1, 2, 3])).toBe(false);
+      expect(shallowEqual(null, {})).toBe(false);
+    });
+
+    it("triggers subscribeSelector only when selected slice actually changes", () => {
+      const store = createAppStore();
+      const onBusySlice = vi.fn();
+
+      const unsub = store.subscribeSelector(
+        (s) => ({ busy: s.masterBusy, text: s.masterStatusText }),
+        onBusySlice
+      );
+
+      // Unrelated updates must not fire selector listener
+      store.setCompactMode(true);
+      store.setSettingsOpen(true);
+      store.pushToast({ type: "info", text: "unrelated" });
+      expect(onBusySlice).not.toHaveBeenCalled();
+
+      // Relevant update fires listener once with (next, prev)
+      store.setMasterBusy(true, "Thinking");
+      expect(onBusySlice).toHaveBeenCalledTimes(1);
+      expect(onBusySlice).toHaveBeenCalledWith(
+        { busy: true, text: "Thinking" },
+        { busy: false, text: "" }
+      );
+
+      // Same values again must not fire
+      store.setMasterBusy(true, "Thinking");
+      expect(onBusySlice).toHaveBeenCalledTimes(1);
+
+      unsub();
+    });
+
+    it("createSelectorSnapshot preserves object reference across unrelated mutations", () => {
+      const store = createAppStore();
+      const getSnapshot = createSelectorSnapshot(
+        store.getState,
+        (s) => ({
+          compact: s.compactMode,
+          settingsOpen: s.settingsOpen,
+        })
+      );
+
+      const first = getSnapshot();
+      store.pushToast({ type: "success", text: "Toast only" });
+      const afterUnrelated = getSnapshot();
+      expect(afterUnrelated).toBe(first);
+
+      store.setCompactMode(true);
+      const afterRelated = getSnapshot();
+      expect(afterRelated).not.toBe(first);
+      expect(afterRelated).toEqual({ compact: true, settingsOpen: false });
+    });
+
+    it("useAppStore reads selected slices cleanly inside React 19 components including prop-dependent selectors", () => {
+      appStore.setCompactMode(true);
+      appStore.setMasterBusy(true, "Syncing");
+      appStore.setTasks([
+        makeTask({ id: "t-1", title: "Alpha", status: "running" }),
+        makeTask({ id: "t-2", title: "Beta", status: "done" }),
+      ]);
+
+      const Probe: React.FC<{ targetId: string }> = ({ targetId }) => {
+        const summary = useAppStore((s) => ({
+          compact: s.compactMode,
+          statusText: s.masterStatusText,
+          taskTitle: s.tasks.find((t) => t.id === targetId)?.title ?? "none",
+        }));
+        return React.createElement(
+          "div",
+          null,
+          `${summary.compact}:${summary.statusText}:${summary.taskTitle}`
+        );
+      };
+
+      expect(
+        renderToStaticMarkup(React.createElement(Probe, { targetId: "t-1" }))
+      ).toBe("<div>true:Syncing:Alpha</div>");
+      expect(
+        renderToStaticMarkup(React.createElement(Probe, { targetId: "t-2" }))
+      ).toBe("<div>true:Syncing:Beta</div>");
+    });
+  });
+
+  describe("resetStore", () => {
+    it("restores all fields to defaults and notifies subscribers", () => {
+      appStore.setProjects([makeProject()]);
+      appStore.setTasks([makeTask()]);
+      appStore.setMasterBusy(true, "Working");
+      appStore.pushToast({ type: "error", text: "Boom" });
+      appStore.setActiveTaskId("task-1");
+      appStore.setSettingsOpen(true);
+      appStore.setCompactMode(true);
+
+      const listener = vi.fn();
+      const unsub = appStore.subscribe(listener);
+
+      appStore.resetStore();
+      expect(listener).toHaveBeenCalledTimes(1);
+
+      const state = appStore.getState();
+      expect(state.projects).toEqual([]);
+      expect(state.tasks).toEqual([]);
+      expect(state.masterBusy).toBe(false);
+      expect(state.masterStatusText).toBe("");
+      expect(state.toasts).toEqual([]);
+      expect(state.activeTaskId).toBeNull();
+      expect(state.settingsOpen).toBe(false);
+      expect(state.compactMode).toBe(false);
+      expect(state.settings).toEqual(DEFAULT_SETTINGS);
+
+      unsub();
+    });
+  });
+});

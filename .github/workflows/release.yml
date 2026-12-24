@@ -1,0 +1,104 @@
+name: Release Desktop (macOS)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Release tag name (e.g. v0.2.0)"
+        required: false
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish macOS (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            target: aarch64-apple-darwin
+          - runner: macos-latest
+            target: x86_64-apple-darwin
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust toolchain & macOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies & verify tests
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          pnpm test
+
+      # Detect optional signing/updater secrets so the workflow runs cleanly even
+      # before Apple Developer notarization or Tauri Updater keys are configured.
+      - name: Detect optional signing & updater configuration
+        id: signing
+        env:
+          TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+        run: |
+          if [ -n "$TAURI_KEY" ]; then
+            echo "updater_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "Updater signing enabled: latest.json will be generated."
+          else
+            echo "updater_enabled=false" >> "$GITHUB_OUTPUT"
+            echo "TAURI_SIGNING_PRIVATE_KEY not set: skipping updater signature & latest.json."
+          fi
+
+          if [ -n "$APPLE_CERT" ]; then
+            echo "Apple Developer certificate detected: code signing & notarization active."
+          else
+            echo "APPLE_CERTIFICATE not set: producing unsigned macOS artifacts."
+          fi
+
+      - name: Build & Upload Tauri v2 macOS Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Optional Apple Developer signing & notarization secrets
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          # Optional Tauri v2 Updater signing keypair (see docs/ARCHITECTURE_ROADMAP.md)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+          releaseName: "Agent Teams ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          releaseBody: "Desktop build for macOS (Apple Silicon & Intel). See release assets below."
+          releaseDraft: true
+          prerelease: false
+          args: --target ${{ matrix.target }}
+          includeUpdaterJson: ${{ steps.signing.outputs.updater_enabled == 'true' }}
