@@ -1,0 +1,929 @@
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+pub const LATEST_SCHEMA_VERSION: u32 = 4;
+
+/// A single versioned, idempotent database schema migration.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: u32,
+    pub name: &'static str,
+    pub up: fn(&Connection) -> Result<()>,
+}
+
+/// Summary of what `run_migrations` executed on a SQLite connection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MigrationReport {
+    pub from_version: u32,
+    pub to_version: u32,
+    pub latest_version: u32,
+    pub applied_versions: Vec<u32>,
+    pub applied_names: Vec<String>,
+}
+
+/// Persistent master-orchestrator conversation session (schema v3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterSession {
+    pub id: String,
+    pub title: String,
+    pub summary: String,
+    pub conversation_id: Option<String>,
+    pub archived: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Lightweight message projection used to construct session compaction prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessage {
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+/// Audit log row for guardrail / tool permission decisions (schema v4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLogEntry {
+    pub id: i64,
+    pub task_id: Option<String>,
+    pub action: String,
+    pub target: String,
+    pub decision: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+/// Single model/CLI invocation telemetry record (schema v4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryRun {
+    pub id: String,
+    pub task_id: Option<String>,
+    pub project_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub status: String,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub duration_ms: i64,
+    pub created_at: i64,
+}
+
+/// Aggregated telemetry bucket (by project, provider, or model).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetryBreakdown {
+    pub key: String,
+    pub run_count: i64,
+    pub success_count: i64,
+    pub error_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+}
+
+/// Overall telemetry aggregation across projects, providers, and models.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TelemetrySummary {
+    pub total_runs: i64,
+    pub success_runs: i64,
+    pub error_runs: i64,
+    pub total_input_tokens: i64,
+    pub total_output_tokens: i64,
+    pub total_tokens: i64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+    pub by_project: Vec<TelemetryBreakdown>,
+    pub by_provider: Vec<TelemetryBreakdown>,
+    pub by_model: Vec<TelemetryBreakdown>,
+}
+
+static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "baseline_core_tables",
+        up: migrate_v1_baseline,
+    },
+    Migration {
+        version: 2,
+        name: "multi_cli_i18n_concurrency",
+        up: migrate_v2_multi_cli_i18n_concurrency,
+    },
+    Migration {
+        version: 3,
+        name: "master_sessions_and_compaction",
+        up: migrate_v3_master_sessions,
+    },
+    Migration {
+        version: 4,
+        name: "task_dag_audit_and_telemetry",
+        up: migrate_v4_dag_audit_telemetry,
+    },
+];
+
+/// Returns the ordered list of all built-in schema migrations.
+pub fn all_migrations() -> &'static [Migration] {
+    MIGRATIONS
+}
+
+/// Reads SQLite `PRAGMA user_version` for the given connection.
+pub fn current_schema_version(conn: &Connection) -> Result<u32> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    u32::try_from(version).map_err(|_| anyhow!("invalid negative PRAGMA user_version: {version}"))
+}
+
+/// Applies all pending migrations up to `LATEST_SCHEMA_VERSION`.
+///
+/// Each migration runs inside its own atomic SQLite savepoint together with
+/// updating `PRAGMA user_version`. Repeated invocations are 100% idempotent.
+pub fn run_migrations(conn: &Connection) -> Result<MigrationReport> {
+    run_migration_list(conn, MIGRATIONS)
+}
+
+/// Applies a custom ordered list of migrations (useful for testing rollback behavior).
+pub fn run_migration_list(conn: &Connection, migrations: &[Migration]) -> Result<MigrationReport> {
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+    let latest_version = migrations.iter().map(|m| m.version).max().unwrap_or(0);
+    let from_version = current_schema_version(conn)?;
+
+    if from_version > latest_version {
+        bail!(
+            "database schema version ({from_version}) is newer than supported version ({latest_version})"
+        );
+    }
+
+    let mut current = from_version;
+    let mut applied_versions = Vec::new();
+    let mut applied_names = Vec::new();
+
+    for migration in migrations {
+        if migration.version <= current {
+            continue;
+        }
+
+        let sp_name = format!("migration_v{}", migration.version);
+        conn.execute_batch(&format!("SAVEPOINT {sp_name};"))?;
+
+        let result = (migration.up)(conn).and_then(|()| {
+            conn.execute_batch(&format!("PRAGMA user_version = {};", migration.version))
+                .with_context(|| {
+                    format!("failed to update PRAGMA user_version to {}", migration.version)
+                })
+        });
+
+        match result {
+            Ok(()) => {
+                conn.execute_batch(&format!("RELEASE SAVEPOINT {sp_name};"))?;
+                current = migration.version;
+                applied_versions.push(migration.version);
+                applied_names.push(migration.name.to_string());
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(&format!(
+                    "ROLLBACK TO SAVEPOINT {sp_name}; RELEASE SAVEPOINT {sp_name};"
+                ));
+                return Err(err).with_context(|| {
+                    format!(
+                        "migration v{} ({}) failed and was rolled back",
+                        migration.version, migration.name
+                    )
+                });
+            }
+        }
+    }
+
+    Ok(MigrationReport {
+        from_version,
+        to_version: current,
+        latest_version,
+        applied_versions,
+        applied_names,
+    })
+}
+
+fn validate_sql_ident(ident: &str) -> Result<()> {
+    if ident.is_empty()
+        || !ident
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("invalid SQL identifier: {ident:?}");
+    }
+    Ok(())
+}
+
+/// Checks whether a table exists in the connected SQLite database.
+pub fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        params![table],
+        |row| row.get(0),
+    )?;
+    Ok(exists > 0)
+}
+
+/// Checks whether a column exists on the given table.
+pub fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    validate_sql_ident(table)?;
+    validate_sql_ident(column)?;
+    if !table_exists(conn, table)? {
+        return Ok(false);
+    }
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Safely adds a column to an existing table only if it does not already exist.
+pub fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    column_def: &str,
+) -> Result<bool> {
+    validate_sql_ident(table)?;
+    validate_sql_ident(column)?;
+    if column_exists(conn, table, column)? {
+        return Ok(false);
+    }
+    let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {column_def}");
+    conn.execute(&sql, [])?;
+    Ok(true)
+}
+
+fn migrate_v1_baseline(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            path TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            default_mode TEXT NOT NULL DEFAULT 'turbo',
+            init_script TEXT,
+            default_instructions TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            prompt TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'queued',
+            mode TEXT NOT NULL DEFAULT 'turbo',
+            model TEXT NOT NULL DEFAULT '',
+            isolation_type TEXT NOT NULL DEFAULT 'direct',
+            workdir TEXT NOT NULL,
+            branch_name TEXT,
+            base_branch TEXT,
+            agy_conversation_id TEXT,
+            latest_step_text TEXT NOT NULL DEFAULT '准备启动...',
+            final_summary TEXT,
+            error_message TEXT,
+            waiting_reason TEXT,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            diff_files_count INTEGER NOT NULL DEFAULT 0,
+            diff_additions INTEGER NOT NULL DEFAULT 0,
+            diff_deletions INTEGER NOT NULL DEFAULT 0,
+            last_activity_at INTEGER NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS task_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            step_index INTEGER,
+            step_type TEXT,
+            content TEXT NOT NULL,
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS master_messages (
+            id TEXT PRIMARY KEY,
+            role TEXT NOT NULL,
+            content TEXT NOT NULL,
+            related_task_ids TEXT NOT NULL DEFAULT '[]',
+            attachments_json TEXT NOT NULL DEFAULT '[]',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS attachments (
+            id TEXT PRIMARY KEY,
+            file_name TEXT NOT NULL,
+            mime_type TEXT NOT NULL,
+            storage_path TEXT NOT NULL,
+            byte_size INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+        CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id);
+        ",
+    )?;
+
+    // Backfill columns that older pre-migration databases may be missing.
+    ensure_column(conn, "tasks", "model", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "projects",
+        "default_instructions",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "master_messages",
+        "attachments_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "task_events",
+        "attachments_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+
+    Ok(())
+}
+
+fn migrate_v2_multi_cli_i18n_concurrency(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "tasks", "provider", "TEXT NOT NULL DEFAULT 'agy'")?;
+    ensure_column(conn, "tasks", "duration_ms", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(
+        conn,
+        "tasks",
+        "estimated_cost_usd",
+        "REAL NOT NULL DEFAULT 0.0",
+    )?;
+    ensure_column(conn, "tasks", "parent_task_id", "TEXT")?;
+
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);
+        CREATE INDEX IF NOT EXISTS idx_tasks_provider ON tasks(provider);
+        ",
+    )?;
+
+    // Seed v2 settings without overwriting any user-configured values.
+    let defaults = [
+        ("language", "zh-CN"),
+        ("default_worker_provider", "agy"),
+        ("master_provider", "agy"),
+        ("max_concurrent_workers", "4"),
+    ];
+    for (key, value) in defaults {
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+
+    Ok(())
+}
+
+fn migrate_v3_master_sessions(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS master_sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            conversation_id TEXT,
+            archived INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_master_sessions_archived
+            ON master_sessions(archived, updated_at DESC);
+        ",
+    )?;
+
+    ensure_column(conn, "master_messages", "session_id", "TEXT")?;
+
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_master_messages_session
+            ON master_messages(session_id, created_at ASC);
+        ",
+    )?;
+
+    Ok(())
+}
+
+fn migrate_v4_dag_audit_telemetry(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+            task_id TEXT NOT NULL,
+            depends_on_task_id TEXT NOT NULL,
+            handoff_mode TEXT NOT NULL DEFAULT 'summary',
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (task_id, depends_on_task_id),
+            CHECK (task_id != depends_on_task_id),
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+            FOREIGN KEY (depends_on_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on
+            ON task_dependencies(depends_on_task_id);
+
+        CREATE TABLE IF NOT EXISTS audit_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            task_id TEXT,
+            action TEXT NOT NULL,
+            target TEXT NOT NULL DEFAULT '',
+            decision TEXT NOT NULL,
+            detail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_task
+            ON audit_logs(task_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_audit_logs_created
+            ON audit_logs(created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS telemetry_runs (
+            id TEXT PRIMARY KEY,
+            task_id TEXT,
+            project_id TEXT,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_telemetry_project
+            ON telemetry_runs(project_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_provider
+            ON telemetry_runs(provider, model);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_task
+            ON telemetry_runs(task_id);
+        ",
+    )?;
+
+    Ok(())
+}
+
+// ---------- Master Sessions CRUD & Compaction ----------
+
+pub fn create_master_session(
+    conn: &Connection,
+    title: &str,
+    conversation_id: Option<&str>,
+) -> Result<MasterSession> {
+    let trimmed = title.trim();
+    let title = if trimmed.is_empty() {
+        "未命名会话".to_string()
+    } else {
+        trimmed.to_string()
+    };
+    let now = Utc::now().timestamp_millis();
+    let session = MasterSession {
+        id: Uuid::new_v4().to_string(),
+        title,
+        summary: String::new(),
+        conversation_id: conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        archived: false,
+        created_at: now,
+        updated_at: now,
+    };
+
+    conn.execute(
+        "INSERT INTO master_sessions (id, title, summary, conversation_id, archived, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            session.id,
+            session.title,
+            session.summary,
+            session.conversation_id,
+            0_i64,
+            session.created_at,
+            session.updated_at,
+        ],
+    )?;
+
+    Ok(session)
+}
+
+fn map_master_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<MasterSession> {
+    let archived_int: i64 = row.get(4)?;
+    Ok(MasterSession {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        summary: row.get(2)?,
+        conversation_id: row.get(3)?,
+        archived: archived_int != 0,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+pub fn get_master_session(conn: &Connection, id: &str) -> Result<Option<MasterSession>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, summary, conversation_id, archived, created_at, updated_at
+         FROM master_sessions
+         WHERE id = ?1",
+    )?;
+    Ok(stmt.query_row(params![id], map_master_session).optional()?)
+}
+
+pub fn list_master_sessions(
+    conn: &Connection,
+    include_archived: bool,
+) -> Result<Vec<MasterSession>> {
+    let sql = if include_archived {
+        "SELECT id, title, summary, conversation_id, archived, created_at, updated_at
+         FROM master_sessions
+         ORDER BY archived ASC, updated_at DESC, id ASC"
+    } else {
+        "SELECT id, title, summary, conversation_id, archived, created_at, updated_at
+         FROM master_sessions
+         WHERE archived = 0
+         ORDER BY updated_at DESC, id ASC"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], map_master_session)?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+pub fn update_master_session(
+    conn: &Connection,
+    id: &str,
+    title: Option<&str>,
+    summary: Option<&str>,
+    conversation_id: Option<Option<&str>>,
+    archived: Option<bool>,
+) -> Result<bool> {
+    let Some(mut existing) = get_master_session(conn, id)? else {
+        return Ok(false);
+    };
+
+    if let Some(t) = title {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            existing.title = trimmed.to_string();
+        }
+    }
+    if let Some(s) = summary {
+        existing.summary = s.to_string();
+    }
+    if let Some(cid_opt) = conversation_id {
+        existing.conversation_id = cid_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(a) = archived {
+        existing.archived = a;
+    }
+    let now = Utc::now().timestamp_millis();
+
+    let affected = conn.execute(
+        "UPDATE master_sessions
+         SET title = ?1, summary = ?2, conversation_id = ?3, archived = ?4, updated_at = ?5
+         WHERE id = ?6",
+        params![
+            existing.title,
+            existing.summary,
+            existing.conversation_id,
+            if existing.archived { 1_i64 } else { 0_i64 },
+            now,
+            id,
+        ],
+    )?;
+
+    Ok(affected > 0)
+}
+
+pub fn delete_master_session(conn: &Connection, id: &str) -> Result<bool> {
+    conn.execute(
+        "UPDATE master_messages SET session_id = NULL WHERE session_id = ?1",
+        params![id],
+    )?;
+    let affected = conn.execute("DELETE FROM master_sessions WHERE id = ?1", params![id])?;
+    Ok(affected > 0)
+}
+
+/// Backfills any legacy `master_messages` rows with `session_id IS NULL` into the given session.
+pub fn assign_unscoped_messages_to_session(conn: &Connection, session_id: &str) -> Result<usize> {
+    let affected = conn.execute(
+        "UPDATE master_messages SET session_id = ?1 WHERE session_id IS NULL",
+        params![session_id],
+    )?;
+    Ok(affected)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut iter = text.chars();
+    let taken: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{taken}...(truncated)")
+    } else {
+        taken
+    }
+}
+
+/// Builds a concise, structured prompt for compacting a long Master session history.
+pub fn build_compaction_prompt(messages: &[SessionMessage]) -> String {
+    if messages.is_empty() {
+        return String::new();
+    }
+
+    const MAX_PER_MESSAGE_CHARS: usize = 600;
+    const MAX_TOTAL_TRANSCRIPT_CHARS: usize = 12_000;
+
+    let mut out = String::new();
+    out.push_str("请将以下总控会话历史压缩为一份结构化、可续跑的上下文摘要，严格保留关键事实：\n");
+    out.push_str("1. 当前目标与已确认需求\n");
+    out.push_str("2. 涉及的项目、关键任务 ID / 分支与最新状态\n");
+    out.push_str("3. 已达成的架构或实现决策与约束\n");
+    out.push_str("4. 未完成事项、阻塞点与下一步建议\n\n");
+    out.push_str(&format!(
+        "<SESSION_TRANSCRIPT count=\"{}\">\n",
+        messages.len()
+    ));
+
+    let mut used_chars = 0usize;
+    let mut omitted = 0usize;
+    for (idx, msg) in messages.iter().enumerate() {
+        let role_lower = msg.role.trim().to_ascii_lowercase();
+        let role = match role_lower.as_str() {
+            "user" => "USER",
+            "assistant" => "ASSISTANT",
+            "system_event" | "system" => "SYSTEM",
+            other => other,
+        };
+        let cleaned = msg.content.trim().replace('\r', "");
+        let excerpt = truncate_chars(&cleaned, MAX_PER_MESSAGE_CHARS);
+        let entry = format!("[#{} {}] {}\n", idx + 1, role, excerpt);
+        let entry_chars = entry.chars().count();
+        if used_chars + entry_chars > MAX_TOTAL_TRANSCRIPT_CHARS {
+            omitted = messages.len().saturating_sub(idx);
+            break;
+        }
+        out.push_str(&entry);
+        used_chars += entry_chars;
+    }
+
+    if omitted > 0 {
+        out.push_str(&format!(
+            "... ({omitted} additional messages omitted due to compaction budget)\n"
+        ));
+    }
+    out.push_str("</SESSION_TRANSCRIPT>\n");
+    out.push_str("请直接输出压缩后的 Markdown 摘要，不要复述原始对话。");
+    out
+}
+
+// ---------- Audit Logs & Telemetry Helpers ----------
+
+pub fn record_audit_log(
+    conn: &Connection,
+    task_id: Option<&str>,
+    action: &str,
+    target: &str,
+    decision: &str,
+    detail: &str,
+) -> Result<i64> {
+    let now = Utc::now().timestamp_millis();
+    conn.execute(
+        "INSERT INTO audit_logs (task_id, action, target, decision, detail, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![task_id, action, target, decision, detail, now],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+pub fn list_audit_logs(
+    conn: &Connection,
+    task_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<AuditLogEntry>> {
+    let limit = limit.max(1);
+    let mut out = Vec::new();
+    if let Some(tid) = task_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, action, target, decision, detail, created_at
+             FROM audit_logs
+             WHERE task_id = ?1
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![tid, limit], map_audit_log)?;
+        for row in rows {
+            out.push(row?);
+        }
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, action, target, decision, detail, created_at
+             FROM audit_logs
+             ORDER BY created_at DESC, id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], map_audit_log)?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+fn map_audit_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
+    Ok(AuditLogEntry {
+        id: row.get(0)?,
+        task_id: row.get(1)?,
+        action: row.get(2)?,
+        target: row.get(3)?,
+        decision: row.get(4)?,
+        detail: row.get(5)?,
+        created_at: row.get(6)?,
+    })
+}
+
+pub fn record_telemetry_run(conn: &Connection, run: &TelemetryRun) -> Result<()> {
+    let id = if run.id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        run.id.clone()
+    };
+    let total_tokens = if run.total_tokens > 0 {
+        run.total_tokens
+    } else {
+        run.input_tokens.saturating_add(run.output_tokens)
+    };
+    conn.execute(
+        "INSERT INTO telemetry_runs (
+            id, task_id, project_id, provider, model, status,
+            input_tokens, output_tokens, total_tokens, duration_ms, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            run.task_id,
+            run.project_id,
+            run.provider,
+            run.model,
+            run.status,
+            run.input_tokens,
+            run.output_tokens,
+            total_tokens,
+            run.duration_ms,
+            run.created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn query_breakdown(
+    conn: &Connection,
+    group_expr: &str,
+    since_ms: Option<i64>,
+) -> Result<Vec<TelemetryBreakdown>> {
+    let sql = format!(
+        "SELECT
+            {group_expr} AS bucket_key,
+            COUNT(*) AS run_count,
+            SUM(CASE WHEN lower(status) IN ('done', 'ok', 'success', 'completed') THEN 1 ELSE 0 END) AS success_count,
+            SUM(CASE WHEN lower(status) IN ('error', 'failed', 'timeout') THEN 1 ELSE 0 END) AS error_count,
+            COALESCE(SUM(input_tokens), 0) AS input_tokens,
+            COALESCE(SUM(output_tokens), 0) AS output_tokens,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(duration_ms), 0) AS total_duration_ms
+         FROM telemetry_runs
+         WHERE (?1 IS NULL OR created_at >= ?1)
+         GROUP BY bucket_key
+         ORDER BY total_tokens DESC, run_count DESC, bucket_key ASC"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![since_ms], |row| {
+        let run_count: i64 = row.get(1)?;
+        let total_duration_ms: i64 = row.get(7)?;
+        let avg_duration_ms = if run_count > 0 {
+            total_duration_ms / run_count
+        } else {
+            0
+        };
+        Ok(TelemetryBreakdown {
+            key: row.get(0)?,
+            run_count,
+            success_count: row.get(2)?,
+            error_count: row.get(3)?,
+            input_tokens: row.get(4)?,
+            output_tokens: row.get(5)?,
+            total_tokens: row.get(6)?,
+            total_duration_ms,
+            avg_duration_ms,
+        })
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Computes overall and per-project / per-provider / per-model telemetry statistics.
+pub fn summarize_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<TelemetrySummary> {
+    let (
+        total_runs,
+        success_runs,
+        error_runs,
+        total_input_tokens,
+        total_output_tokens,
+        total_tokens,
+        total_duration_ms,
+    ): (i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('done', 'ok', 'success', 'completed') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('error', 'failed', 'timeout') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(input_tokens), 0),
+            COALESCE(SUM(output_tokens), 0),
+            COALESCE(SUM(total_tokens), 0),
+            COALESCE(SUM(duration_ms), 0)
+         FROM telemetry_runs
+         WHERE (?1 IS NULL OR created_at >= ?1)",
+        params![since_ms],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        },
+    )?;
+
+    let avg_duration_ms = if total_runs > 0 {
+        total_duration_ms / total_runs
+    } else {
+        0
+    };
+
+    let by_project = query_breakdown(
+        conn,
+        "COALESCE(NULLIF(TRIM(project_id), ''), 'unassigned')",
+        since_ms,
+    )?;
+    let by_provider = query_breakdown(
+        conn,
+        "COALESCE(NULLIF(TRIM(provider), ''), 'unknown')",
+        since_ms,
+    )?;
+    let by_model = query_breakdown(
+        conn,
+        "COALESCE(NULLIF(TRIM(model), ''), 'default')",
+        since_ms,
+    )?;
+
+    Ok(TelemetrySummary {
+        total_runs,
+        success_runs,
+        error_runs,
+        total_input_tokens,
+        total_output_tokens,
+        total_tokens,
+        total_duration_ms,
+        avg_duration_ms,
+        by_project,
+        by_provider,
+        by_model,
+    })
+}
