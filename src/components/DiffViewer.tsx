@@ -62,19 +62,22 @@ function splitRawDiffByFile(rawDiff: string): Map<string, string> {
 }
 
 /**
- * Extracts strictly valid unified-diff hunks for @git-diff-view/react.
- * Avoids `Invalid hunk header format` crashes on binary files, pure renames,
- * mode-only changes, empty files, or truncated diffs.
+ * Reconstructs a strictly valid unified-diff string for @git-diff-view/react.
+ * @git-diff-view/core's DiffParser requires a `---` / `+++` header followed by
+ * valid `@@ -a,b +c,d @@` hunks with no trailing blank lines or truncation text.
  */
-function extractSafeHunks(patch: string): {
-  hunks: string[];
+function buildSafeDiffPatch(
+  patch: string,
+  filePath: string
+): {
+  cleanPatch: string | null;
   isBinary: boolean;
   truncated: boolean;
 } {
   const isBinary =
     /^Binary files /m.test(patch) || /^GIT binary patch$/m.test(patch);
   if (isBinary) {
-    return { hunks: [], isBinary: true, truncated: false };
+    return { cleanPatch: null, isBinary: true, truncated: false };
   }
 
   const lines = patch.split("\n");
@@ -85,8 +88,9 @@ function extractSafeHunks(patch: string): {
   for (const rawLine of lines) {
     const line = rawLine.replace(/\r$/, "");
     if (HUNK_HEADER_RE.test(line)) {
-      if (cur && cur.length > 1) {
-        hunks.push(cur.join("\n"));
+      if (cur) {
+        while (cur.length > 1 && cur[cur.length - 1] === "") cur.pop();
+        if (cur.length > 1) hunks.push(cur.join("\n"));
       }
       cur = [line];
       continue;
@@ -101,8 +105,7 @@ function extractSafeHunks(patch: string): {
     ) {
       cur.push(line);
     } else if (line === "") {
-      // Trailing empty line at EOF or empty context line
-      continue;
+      cur.push("");
     } else {
       // Hit truncation notice or non-diff trailer; stop cleanly
       truncated = true;
@@ -110,11 +113,17 @@ function extractSafeHunks(patch: string): {
     }
   }
 
-  if (cur && cur.length > 1) {
-    hunks.push(cur.join("\n"));
+  if (cur) {
+    while (cur.length > 1 && cur[cur.length - 1] === "") cur.pop();
+    if (cur.length > 1) hunks.push(cur.join("\n"));
   }
 
-  return { hunks, isBinary: false, truncated };
+  if (hunks.length === 0) {
+    return { cleanPatch: null, isBinary: false, truncated };
+  }
+
+  const cleanPatch = `--- a/${filePath}\n+++ b/${filePath}\n${hunks.join("\n")}`;
+  return { cleanPatch, isBinary: false, truncated };
 }
 
 /** Lightweight colored raw-diff fallback when @git-diff-view cannot parse an exotic patch. */
@@ -321,7 +330,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
             visibleFiles.map((f) => {
               const patch = patchByFile.get(f.path);
               const lang = inferLang(f.path);
-              const parsed = patch ? extractSafeHunks(patch) : null;
+              const parsed = patch ? buildSafeDiffPatch(patch, f.path) : null;
               return (
                 <div
                   key={f.path}
@@ -362,13 +371,13 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({ diff, loading }) => {
                     </div>
                   </div>
 
-                  {parsed && parsed.hunks.length > 0 ? (
+                  {parsed?.cleanPatch ? (
                     <DiffFileErrorBoundary patch={patch!} wrapLines={wrapLines}>
                       <DiffView
                         data={{
                           oldFile: { fileName: f.path, fileLang: lang },
                           newFile: { fileName: f.path, fileLang: lang },
-                          hunks: parsed.hunks,
+                          hunks: [parsed.cleanPatch],
                         }}
                         diffViewMode={
                           splitView ? DiffModeEnum.Split : DiffModeEnum.Unified
