@@ -783,6 +783,18 @@ pub async fn reset_warm_master(orch: &Orchestrator) -> Result<()> {
     Ok(())
 }
 
+/// Drops the warm ACP master client without creating a new session or touching
+/// `master_conversation_id`, so the next turn accurately resumes or creates the
+/// session configured in `app_settings`.
+pub async fn drop_warm_master(orch: &Orchestrator) {
+    let mut guard = orch.master_acp.lock().await;
+    if let Some(ref mut client) = *guard {
+        client.kill();
+    }
+    orch.master_acp_pid.store(0, Ordering::SeqCst);
+    *guard = None;
+}
+
 pub async fn sync_master_model(orch: &Orchestrator, model: &str) {
     let mut guard = orch.master_acp.lock().await;
     if let Some(ref mut client) = *guard {
