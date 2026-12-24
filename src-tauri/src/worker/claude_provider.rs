@@ -11,9 +11,9 @@ use crate::attachments;
 use crate::models::ModelInfo;
 use crate::worker::provider::{
     append_image_attachment_instructions, default_provider_env, localize_tool_label,
-    normalize_worker_mode, select_program_binary, truncate_hint, AgentCliKind, AgentCliProvider,
-    AgentProviderCapabilities, NormalizedStreamEvent, PermissionModeMapping, ProviderCommandSpec,
-    ProviderRunRequest,
+    normalize_worker_mode, select_program_binary, split_model_and_effort, truncate_hint,
+    AgentCliKind, AgentCliProvider, AgentProviderCapabilities, NormalizedStreamEvent,
+    PermissionModeMapping, ProviderCommandSpec, ProviderRunRequest,
 };
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -336,9 +336,14 @@ impl AgentCliProvider for ClaudeProvider {
         ];
         args.extend(perm.cli_args);
 
-        if !req.model.trim().is_empty() {
+        let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
+        if !base_model.is_empty() {
             args.push("--model".to_string());
-            args.push(req.model.trim().to_string());
+            args.push(base_model.to_string());
+        }
+        if let Some(effort) = reasoning_effort {
+            args.push("--effort".to_string());
+            args.push(effort.to_string());
         }
 
         if let Some(ref sid) = req.session_id {

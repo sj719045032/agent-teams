@@ -418,6 +418,34 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleChangeMasterProvider = useCallback(
+    async (provider: string) => {
+      try {
+        const current = settingsRef.current;
+        const next: AppSettings = {
+          ...current,
+          masterProvider: provider,
+          masterModel:
+            (current.masterProvider || "agy") === provider
+              ? current.masterModel
+              : "",
+        };
+        const saved = await api.saveSettings(next);
+        appStoreActions.setSettings(saved);
+        api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
+        showToast(
+          "success",
+          tRef.current("common.toast.masterProviderSwitched", {
+            provider: saved.masterProvider || provider,
+          })
+        );
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleChangeDefaultWorkerProvider = useCallback(
     async (provider: string) => {
       try {
@@ -920,11 +948,13 @@ function AppWorkspace({
           stream={masterStream}
           trace={masterTrace}
           models={models}
+          masterProvider={settings.masterProvider || "agy"}
           masterModel={settings.masterModel}
           providers={providers}
           defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
+          onChangeMasterProvider={handleChangeMasterProvider}
           onChangeMasterModel={handleChangeMasterModel}
           onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
           onSend={handleSendMaster}

@@ -67,7 +67,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   }, [settings]);
 
+  const activeMasterProvider = normalizeProviderId(form.masterProvider);
   const activeWorkerProvider = normalizeProviderId(form.defaultWorkerProvider);
+  const { models: masterModels, refresh: refreshMasterModels } =
+    useProviderModels(activeMasterProvider, models);
   const { models: workerModels, refresh: refreshWorkerModels } =
     useProviderModels(activeWorkerProvider, models);
 
@@ -109,8 +112,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setRefreshingModels(true);
     try {
       await onRefreshModels();
-      if (activeWorkerProvider !== "agy") {
-        await refreshWorkerModels();
+      const tasks: Promise<unknown>[] = [];
+      if (activeMasterProvider !== "agy") {
+        tasks.push(refreshMasterModels());
+      }
+      if (
+        activeWorkerProvider !== "agy" &&
+        activeWorkerProvider !== activeMasterProvider
+      ) {
+        tasks.push(refreshWorkerModels());
+      }
+      if (tasks.length > 0) {
+        await Promise.all(tasks);
       }
     } finally {
       setRefreshingModels(false);
@@ -235,7 +248,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <EnginesModelsTab
               form={form}
               providers={providers}
-              masterModels={models}
+              masterModels={masterModels}
               workerModels={workerModels}
               refreshingProviders={refreshingProviders}
               refreshingModels={refreshingModels}
@@ -268,7 +281,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="px-6 py-3.5 border-t border-white/[0.07] bg-[#121726] flex items-center justify-between gap-4 shrink-0">
           <div className="text-[11.5px] text-slate-400 font-mono truncate">
             {t("settings.footerSummary", {
-              provider: activeWorkerProvider,
+              masterProvider: activeMasterProvider,
+              workerProvider: activeWorkerProvider,
               mode: activeModeLabel,
             })}
           </div>

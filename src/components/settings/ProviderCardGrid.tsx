@@ -1,5 +1,5 @@
 import React from "react";
-import { Check, CheckCircle2, RefreshCw, Terminal, XCircle } from "lucide-react";
+import { CheckCircle2, RefreshCw, Terminal, XCircle } from "lucide-react";
 import type { ProviderBinaryStatus } from "../../types";
 import { useI18n } from "../../i18n";
 import {
@@ -12,23 +12,26 @@ import {
 
 interface ProviderCardGridProps {
   providers: ProviderBinaryStatus[];
-  selectedProvider: string;
+  masterProvider: string;
+  workerProvider: string;
   refreshing: boolean;
-  onSelectProvider: (providerId: string) => void;
+  onSelectWorkerProvider: (providerId: string) => void;
   onRefresh?: () => Promise<void>;
 }
 
 export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
   ({
     providers,
-    selectedProvider,
+    masterProvider,
+    workerProvider,
     refreshing,
-    onSelectProvider,
+    onSelectWorkerProvider,
     onRefresh,
   }) => {
     const { t } = useI18n();
     const statuses = resolveProviderStatuses(providers);
-    const activeId = normalizeProviderId(selectedProvider);
+    const activeMasterId = normalizeProviderId(masterProvider);
+    const activeWorkerId = normalizeProviderId(workerProvider);
 
     return (
       <section className="space-y-2.5">
@@ -60,7 +63,9 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           {statuses.map((p) => {
             const descriptor = getProviderDescriptor(p.providerId);
-            const selected = activeId === descriptor.id;
+            const isMaster = activeMasterId === descriptor.id;
+            const isWorker = activeWorkerId === descriptor.id;
+            const highlighted = isMaster || isWorker;
             const compactVer = descriptor.formatVersion(p.version);
             const shortName = formatProviderShortName(
               p.displayName,
@@ -74,9 +79,9 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
               <button
                 key={p.providerId}
                 type="button"
-                onClick={() => onSelectProvider(p.providerId)}
+                onClick={() => onSelectWorkerProvider(p.providerId)}
                 className={`text-left p-3 rounded-xl border transition-all flex flex-col justify-between min-h-[118px] cursor-pointer ${
-                  selected
+                  highlighted
                     ? descriptor.selectedCardClassName
                     : "bg-[#0a0d14] border-white/[0.07] hover:border-white/[0.16] hover:bg-white/[0.03]"
                 }`}
@@ -93,14 +98,18 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
                         {shortName}
                       </span>
                     </div>
-                    {selected && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium shrink-0 ${descriptor.selectedBadgeClassName}`}
-                      >
-                        <Check className="w-2.5 h-2.5" />
-                        {t("settings.provider.defaultBadge")}
-                      </span>
-                    )}
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isMaster && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-indigo-500/25 text-indigo-200 text-[9.5px] font-medium">
+                          {t("settings.provider.masterBadge")}
+                        </span>
+                      )}
+                      {isWorker && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-200 text-[9.5px] font-medium">
+                          {t("settings.provider.workerBadge")}
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <div className="flex items-center gap-1.5 min-w-0">

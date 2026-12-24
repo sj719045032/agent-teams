@@ -374,14 +374,31 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn save_settings(
+async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> Result<AppSettings, String> {
-    state
+    let prev = state.orch.db.load_settings().ok();
+    let saved = state
         .orch
         .update_settings(settings)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let prev_master_provider = prev
+        .as_ref()
+        .map(|s| models::normalize_provider_id(&s.master_provider))
+        .unwrap_or_else(|| "agy".to_string());
+    let next_master_provider = models::normalize_provider_id(&saved.master_provider);
+    if prev_master_provider != next_master_provider {
+        master::drop_warm_master(&state.orch).await;
+    } else if next_master_provider == "agy"
+        && prev
+            .as_ref()
+            .map(|s| s.master_model != saved.master_model)
+            .unwrap_or(false)
+    {
+        master::sync_master_model(&state.orch, &saved.master_model).await;
+    }
+    Ok(saved)
 }
 
 #[derive(Serialize)]

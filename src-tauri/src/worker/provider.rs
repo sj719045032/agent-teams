@@ -246,6 +246,27 @@ pub fn normalize_worker_mode(mode: &str) -> &'static str {
     }
 }
 
+/// Splits an optional `<model>@<effort>` specification (used for `codex` and `claude`
+/// where reasoning effort is passed as a separate CLI flag) into `(base_model, effort)`.
+/// Valid effort tiers: `low`, `medium`, `high`, `xhigh`, `max`.
+pub fn split_model_and_effort(raw: &str) -> (&str, Option<&'static str>) {
+    let trimmed = raw.trim();
+    if let Some((base, suffix)) = trimmed.rsplit_once('@') {
+        let effort = match suffix.trim().to_ascii_lowercase().as_str() {
+            "low" => Some("low"),
+            "medium" => Some("medium"),
+            "high" => Some("high"),
+            "xhigh" => Some("xhigh"),
+            "max" => Some("max"),
+            _ => None,
+        };
+        if effort.is_some() {
+            return (base.trim(), effort);
+        }
+    }
+    (trimmed, None)
+}
+
 /// Expands a leading `~/` to the user's home directory.
 pub fn expand_tilde_path(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -452,6 +473,17 @@ mod tests {
         assert_eq!(normalize_worker_mode("acceptEdits"), "accept-edits");
         assert_eq!(normalize_worker_mode("plan"), "plan");
         assert_eq!(normalize_worker_mode("unknown"), "auto");
+
+        assert_eq!(
+            split_model_and_effort("gpt-6-luna@high"),
+            ("gpt-6-luna", Some("high"))
+        );
+        assert_eq!(split_model_and_effort("@xhigh"), ("", Some("xhigh")));
+        assert_eq!(split_model_and_effort("sonnet"), ("sonnet", None));
+        assert_eq!(
+            split_model_and_effort("gemini-4-hydrogen-low"),
+            ("gemini-4-hydrogen-low", None)
+        );
 
         let chinese = "这是一个很长的中文参数提示字符串用于验证截断不会产生非法切片";
         let truncated = truncate_hint(chinese, 10);

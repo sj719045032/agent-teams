@@ -650,6 +650,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
         }
         "update_settings" => {
             let mut settings = orch.db.load_settings()?;
+            let prev_master_provider = normalize_provider_id(&settings.master_provider);
             let mut mode_changed = false;
             let mut master_model_changed: Option<String> = None;
 
@@ -711,7 +712,12 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                     orch.emit_projects_changed();
                 }
             }
-            if let Some(new_master_model) = master_model_changed {
+            if prev_master_provider != normalize_provider_id(&saved.master_provider) {
+                let orch_clone = Arc::clone(orch);
+                tauri::async_runtime::spawn(async move {
+                    crate::master::drop_warm_master(&orch_clone).await;
+                });
+            } else if let Some(new_master_model) = master_model_changed {
                 let orch_clone = Arc::clone(orch);
                 tauri::async_runtime::spawn(async move {
                     crate::master::sync_master_model(&orch_clone, &new_master_model).await;

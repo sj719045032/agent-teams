@@ -14,27 +14,41 @@ use tauri::Emitter;
 impl Orchestrator {
     pub fn check_health(&self) -> HealthStatus {
         let settings = self.db.load_settings().unwrap_or_default();
-        let agy_found = std::process::Command::new(&settings.agy_path)
-            .arg("--help")
-            .env("PATH", crate::worker::enriched_path_env())
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let master_provider_id = normalize_provider_id(&settings.master_provider);
+        let custom_paths = self.effective_provider_paths(&settings);
+        let statuses = self.provider_registry.detect_all_providers(&custom_paths);
+        let active_master = statuses
+            .iter()
+            .find(|s| s.provider_id == master_provider_id);
+        let master_found = active_master.map(|s| s.installed).unwrap_or(false);
+        let resolved_master_path = active_master
+            .and_then(|s| s.resolved_path.clone())
+            .unwrap_or_else(|| {
+                if master_provider_id == "agy" {
+                    settings.agy_path.clone()
+                } else {
+                    master_provider_id.clone()
+                }
+            });
         let mcp_ready = !self.get_mcp_url().is_empty();
-        let master_connected = self.master_acp_pid.load(Ordering::SeqCst) > 0;
+        let master_connected = if master_provider_id == "agy" {
+            self.master_acp_pid.load(Ordering::SeqCst) > 0
+        } else {
+            master_found && mcp_ready
+        };
         let mut warnings = Vec::new();
-        if !agy_found {
+        if !master_found {
             warnings.push(format!(
-                "未检测到可执行 agy CLI ({})，请在设置中检查 agy 路径或安装 agy CLI。",
-                settings.agy_path
+                "未检测到当前总控 CLI {} ({})，请在设置中切换其他可用引擎或检查安装路径。",
+                master_provider_id, resolved_master_path
             ));
         }
         if !mcp_ready {
             warnings.push("内置 MCP 控制面尚未就绪，总控工具调度不可用。".to_string());
         }
         HealthStatus {
-            agy_found,
-            agy_path: settings.agy_path,
+            agy_found: master_found,
+            agy_path: resolved_master_path,
             mcp_ready,
             master_connected,
             log_file: logging::log_file_path().to_string_lossy().to_string(),
@@ -165,15 +179,28 @@ impl Orchestrator {
             .max_concurrent_workers
             .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
 
-        // Guard against stale cross-CLI worker_model when switching default_worker_provider
+        // Guard against stale cross-CLI worker_model / master_model / master_conversation_id
+        let mut master_provider_changed = false;
         if let Some(ref cur) = prev {
-            let prev_prov = normalize_provider_id(&cur.default_worker_provider);
-            if prev_prov != settings.default_worker_provider
+            let prev_worker_prov = normalize_provider_id(&cur.default_worker_provider);
+            if prev_worker_prov != settings.default_worker_provider
                 && !settings.worker_model.trim().is_empty()
                 && settings.worker_model == cur.worker_model
             {
                 settings.worker_model.clear();
             }
+
+            let prev_master_prov = normalize_provider_id(&cur.master_provider);
+            if prev_master_prov != settings.master_provider {
+                master_provider_changed = true;
+                settings.master_conversation_id = None;
+                if !settings.master_model.trim().is_empty()
+                    && settings.master_model == cur.master_model
+                {
+                    settings.master_model.clear();
+                }
+            }
+
             if cur.agy_path != settings.agy_path || cur.provider_paths != settings.provider_paths {
                 *self
                     .cached_providers
@@ -190,6 +217,10 @@ impl Orchestrator {
         ));
         for task in promoted {
             self.launch_promoted_task(&task.task_id);
+        }
+
+        if master_provider_changed {
+            self.emit_health_changed();
         }
 
         let _ = self.app.emit("settings-updated", settings.clone());

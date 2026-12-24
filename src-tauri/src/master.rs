@@ -1,8 +1,10 @@
 use crate::attachments;
 use crate::i18n;
 use crate::logging;
-use crate::models::{data_dir, Attachment};
+use crate::models::{data_dir, normalize_provider_id, Attachment};
 use crate::orchestrator::Orchestrator;
+use crate::worker::provider::{NormalizedStreamEvent, ProviderRunRequest};
+use crate::worker::runner::is_broken_session_resume_error;
 use crate::worker::{enriched_path_env, kill_process_group};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -78,7 +80,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
 2. **极致速度（禁止多余轮次！）**：
    - 每次对话都会在 `<LIVE_WORKSPACE_STATE>` 中附带最新的**全部项目列表、当前全局配置与所有活跃任务状态**。
    - **不要重复调用 `list_projects`、`list_tasks` 或 `get_settings`**，直接从 `<LIVE_WORKSPACE_STATE>` 读取 `project`、`task_id` 和当前配置！
-   - **绝对不要先用 `read_file` 去读 MCP schema JSON 文件**！你已经知道下面全部工具的精确参数，请直接调用 `call_mcp_tool`（ServerName 固定为 `agent-teams-orchestrator_orchestrator`）。
+   - **绝对不要先用 `read_file` 去读 MCP schema JSON 文件**！你已经知道下面全部工具的精确参数，请直接调用已挂载的 `orchestrator` MCP Server 工具（若使用 `agy`，通过 `call_mcp_tool` 且 ServerName 固定为 `agent-teams-orchestrator_orchestrator`；若使用 Claude Code / Codex，直接调用 `orchestrator` MCP 提供的同名工具如 `dispatch_task`、`open_diff_view` 等）。
 3. **权限模式体系（4 档）**：
    - `turbo`（默认最高全自动，无权限阻断；只读调研也优先用 `turbo` 并在 prompt 中约束“仅只读调研不改代码”）
    - `auto` / `accept-edits` / `plan`
@@ -136,6 +138,7 @@ pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
 
     std::fs::write(ws.join("AGENTS.md"), MASTER_SYSTEM_RULES)?;
     std::fs::write(ws.join("GEMINI.md"), MASTER_SYSTEM_RULES)?;
+    std::fs::write(ws.join("CLAUDE.md"), MASTER_SYSTEM_RULES)?;
 
     let plugin_json = json!({
         "name": "agent-teams-orchestrator",
@@ -781,6 +784,9 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     }
     let ws = prepare_master_workspace(&mcp_url)?;
     let settings = orch.db.load_settings().unwrap_or_default();
+    if normalize_provider_id(&settings.master_provider) != "agy" {
+        return Ok(());
+    }
     let mut guard = orch.master_acp.lock().await;
     if guard.is_none() {
         let client = PersistentMasterAcp::spawn(
@@ -802,6 +808,14 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
 pub async fn reset_warm_master(orch: &Orchestrator) -> Result<()> {
     let settings = orch.db.load_settings().unwrap_or_default();
     let mut guard = orch.master_acp.lock().await;
+    if normalize_provider_id(&settings.master_provider) != "agy" {
+        if let Some(ref mut client) = *guard {
+            client.kill();
+        }
+        orch.master_acp_pid.store(0, Ordering::SeqCst);
+        *guard = None;
+        return Ok(());
+    }
     if let Some(ref mut client) = *guard {
         if client.new_session(&settings.master_model).await.is_ok() {
             let _ = orch
@@ -829,6 +843,10 @@ pub async fn drop_warm_master(orch: &Orchestrator) {
 }
 
 pub async fn sync_master_model(orch: &Orchestrator, model: &str) {
+    let settings = orch.db.load_settings().unwrap_or_default();
+    if normalize_provider_id(&settings.master_provider) != "agy" {
+        return;
+    }
     let mut guard = orch.master_acp.lock().await;
     if let Some(ref mut client) = *guard {
         if client.ensure_model(model).await.is_err() {
@@ -836,6 +854,449 @@ pub async fn sync_master_model(orch: &Orchestrator, model: &str) {
             orch.master_acp_pid.store(0, Ordering::SeqCst);
             *guard = None;
         }
+    }
+}
+
+fn build_master_recent_history_block(orch: &Orchestrator) -> String {
+    let msgs = orch.db.list_master_messages(10).unwrap_or_default();
+    if msgs.len() <= 1 {
+        return String::new();
+    }
+    // Exclude the very last message if it's the current user turn just persisted before run_master_turn
+    let prior = &msgs[..msgs.len().saturating_sub(1)];
+    if prior.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for m in prior.iter().rev().take(6).rev() {
+        let role = match m.role.as_str() {
+            "user" => "User",
+            "system_event" => "SystemReport",
+            _ => "Master",
+        };
+        let snippet: String = m.content.trim().chars().take(420).collect();
+        if !snippet.is_empty() {
+            lines.push(format!("[{}] {}", role, snippet));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<RECENT_MASTER_HISTORY>\n{}\n</RECENT_MASTER_HISTORY>\n\n",
+        lines.join("\n---\n")
+    )
+}
+
+async fn run_provider_master_attempt(
+    orch: &Orchestrator,
+    provider: Arc<dyn crate::worker::provider::AgentCliProvider>,
+    req: &ProviderRunRequest,
+    stream_role: &str,
+    locale: i18n::Locale,
+) -> std::result::Result<PromptOutcome, PromptError> {
+    let provider_id = provider.id().to_string();
+    let spec = provider.build_worker_command(req).map_err(|err| PromptError {
+        err: anyhow!("构造 {} 总控命令失败: {}", provider_id, err),
+        saw_tool_call: false,
+        cancelled: false,
+    })?;
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.current_dir(&spec.workdir)
+        .args(&spec.args)
+        .envs(&spec.env)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(if spec.stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| PromptError {
+        err: anyhow!("无法启动 {} 总控 ({}): {}", provider_id, spec.program, err),
+        saw_tool_call: false,
+        cancelled: false,
+    })?;
+
+    let child_pid = child.id().unwrap_or(0);
+    if child_pid > 0 {
+        orch.master_acp_pid.store(child_pid, Ordering::SeqCst);
+    }
+
+    if let Some(payload) = spec.stdin_payload {
+        if let Some(mut stdin) = child.stdin.take() {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| PromptError {
+        err: anyhow!("无法捕获 {} 总控输出", provider_id),
+        saw_tool_call: false,
+        cancelled: false,
+    })?;
+
+    let stderr = child.stderr.take();
+    let stderr_provider = provider_id.clone();
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut reader = BufReader::new(se).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                logging::warn("master-cli-stderr", &format!("[{}] {}", stderr_provider, line));
+                if buf.len() < 4000 {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+        }
+        buf
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let mut accumulated = String::new();
+    let mut final_result: Option<String> = None;
+    let mut pending_error: Option<String> = None;
+    let mut trace_steps: Vec<MasterTraceStep> = Vec::new();
+    let mut saw_tool_call = false;
+    let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
+
+    let clear_live_events = || {
+        let _ = orch.app.emit(
+            "master-stream",
+            MasterStreamEvent {
+                active: false,
+                role: stream_role.to_string(),
+                text: String::new(),
+            },
+        );
+        let _ = orch.app.emit(
+            "master-trace",
+            MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            },
+        );
+    };
+
+    loop {
+        let next_line = tokio::time::timeout(ACP_PROMPT_IDLE_TIMEOUT, reader.next_line()).await;
+        match next_line {
+            Err(_) => {
+                if child_pid > 0 {
+                    kill_process_group(child_pid);
+                }
+                let _ = child.kill().await;
+                orch.master_acp_pid.store(0, Ordering::SeqCst);
+                clear_live_events();
+                return Err(PromptError {
+                    err: anyhow!("{} 总控响应超时（超过 180 秒无输出）", provider_id),
+                    saw_tool_call,
+                    cancelled: false,
+                });
+            }
+            Ok(Err(e)) => {
+                if child_pid > 0 {
+                    kill_process_group(child_pid);
+                }
+                let _ = child.kill().await;
+                orch.master_acp_pid.store(0, Ordering::SeqCst);
+                clear_live_events();
+                let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
+                return Err(PromptError {
+                    err: anyhow!("读取 {} 总控输出失败: {}", provider_id, e),
+                    saw_tool_call,
+                    cancelled,
+                });
+            }
+            Ok(Ok(None)) => break,
+            Ok(Ok(Some(line))) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let events = provider.parse_stream_line(trimmed);
+                for evt in events {
+                    match evt {
+                        NormalizedStreamEvent::Init { session_id, .. } => {
+                            if !session_id.trim().is_empty() {
+                                let _ = orch
+                                    .db
+                                    .set_setting("master_conversation_id", session_id.trim());
+                            }
+                        }
+                        NormalizedStreamEvent::Thinking { .. } => {
+                            if accumulated.is_empty() {
+                                orch.emit_master_busy(
+                                    true,
+                                    &format!("{} 总控正在思考与调度...", provider_id),
+                                );
+                            }
+                        }
+                        NormalizedStreamEvent::TextDelta {
+                            delta, is_final, ..
+                        } => {
+                            if delta.is_empty() {
+                                continue;
+                            }
+                            if is_final {
+                                accumulated = delta;
+                            } else {
+                                accumulated.push_str(&delta);
+                            }
+                            if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
+                                last_stream_emit = Instant::now();
+                                let _ = orch.app.emit(
+                                    "master-stream",
+                                    MasterStreamEvent {
+                                        active: true,
+                                        role: stream_role.to_string(),
+                                        text: accumulated.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        NormalizedStreamEvent::ToolUse {
+                            call_id,
+                            tool_name,
+                            state,
+                            is_error,
+                            ..
+                        } => {
+                            saw_tool_call = true;
+                            let title = friendly_master_tool_title(&tool_name, locale);
+                            let step_status = if is_error || state.eq_ignore_ascii_case("ERROR") {
+                                "error"
+                            } else if state.eq_ignore_ascii_case("DONE") {
+                                "done"
+                            } else {
+                                "running"
+                            };
+                            let cid = call_id.unwrap_or_else(|| {
+                                format!("cli-tool-{}", trace_steps.len() + 1)
+                            });
+                            if let Some(existing) =
+                                trace_steps.iter_mut().find(|s| s.id == cid)
+                            {
+                                existing.status = step_status.to_string();
+                            } else {
+                                trace_steps.push(MasterTraceStep {
+                                    id: cid,
+                                    title: title.clone(),
+                                    status: step_status.to_string(),
+                                });
+                            }
+                            if step_status == "running" {
+                                orch.emit_master_busy(true, &format!("{}...", title));
+                            }
+                            let _ = orch.app.emit(
+                                "master-trace",
+                                MasterTraceEvent {
+                                    active: true,
+                                    steps: trace_steps.clone(),
+                                },
+                            );
+                        }
+                        NormalizedStreamEvent::Result {
+                            response,
+                            session_id,
+                            ..
+                        } => {
+                            if let Some(sid) = session_id {
+                                if !sid.trim().is_empty() {
+                                    let _ = orch
+                                        .db
+                                        .set_setting("master_conversation_id", sid.trim());
+                                }
+                            }
+                            if !response.trim().is_empty() {
+                                final_result = Some(response);
+                            }
+                        }
+                        NormalizedStreamEvent::Error { message } => {
+                            pending_error = Some(message);
+                        }
+                        NormalizedStreamEvent::Step { .. } => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let status = child.wait().await;
+    orch.master_acp_pid.store(0, Ordering::SeqCst);
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+    let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
+
+    if cancelled {
+        clear_live_events();
+        return Err(PromptError {
+            err: anyhow!("已手动取消本轮请求"),
+            saw_tool_call,
+            cancelled: true,
+        });
+    }
+
+    let best_text = final_result
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(accumulated);
+
+    if !best_text.trim().is_empty() {
+        let _ = orch.app.emit(
+            "master-stream",
+            MasterStreamEvent {
+                active: true,
+                role: stream_role.to_string(),
+                text: best_text.clone(),
+            },
+        );
+        return Ok(PromptOutcome { text: best_text });
+    }
+
+    clear_live_events();
+    let exit_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+    if let Some(err_msg) = pending_error {
+        return Err(PromptError {
+            err: anyhow!("{} 总控报错: {}", provider_id, err_msg),
+            saw_tool_call,
+            cancelled: false,
+        });
+    }
+    if !exit_ok {
+        let detail = stderr_text.trim();
+        let err = if detail.is_empty() {
+            anyhow!("{} 总控异常退出", provider_id)
+        } else {
+            anyhow!("{} 总控异常退出: {}", provider_id, detail)
+        };
+        return Err(PromptError {
+            err,
+            saw_tool_call,
+            cancelled: false,
+        });
+    }
+
+    Ok(PromptOutcome {
+        text: "已处理完成。".to_string(),
+    })
+}
+
+async fn run_provider_master_turn(
+    orch: &Orchestrator,
+    settings: &crate::models::AppSettings,
+    master_provider_id: &str,
+    mcp_url: &str,
+    ws: &PathBuf,
+    full_prompt: &str,
+    att_list: &[Attachment],
+    stream_role: &str,
+) -> Result<String> {
+    // Ensure any lingering agy ACP process is stopped when Master uses another CLI
+    drop_warm_master(orch).await;
+
+    let custom_paths = orch.effective_provider_paths(settings);
+    let provider = orch
+        .provider_registry
+        .resolve_provider(Some(master_provider_id), &custom_paths)
+        .ok_or_else(|| anyhow!("找不到已注册的总控 CLI Provider: {}", master_provider_id))?;
+
+    let loc = i18n::normalize_locale(&settings.language);
+    let bin_override = custom_paths
+        .get(provider.id())
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let attachment_paths: Vec<String> = att_list
+        .iter()
+        .map(|a| a.storage_path.clone())
+        .collect();
+
+    let saved_session_id = settings
+        .master_conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    // When starting a brand-new CLI session (e.g. right after switching Master CLI),
+    // prepend compact recent Master chat history so context continuity isn't lost.
+    let initial_prompt = if saved_session_id.is_none() {
+        format!("{}{}", build_master_recent_history_block(orch), full_prompt)
+    } else {
+        full_prompt.to_string()
+    };
+
+    let mut req = ProviderRunRequest {
+        task_id: "master".to_string(),
+        run_id: 0,
+        workdir: ws.to_string_lossy().to_string(),
+        prompt: initial_prompt,
+        mode: "turbo".to_string(),
+        model: settings.master_model.clone(),
+        session_id: saved_session_id.clone(),
+        fresh_retry_prompt: None,
+        skip_permissions: true,
+        attachment_paths,
+        mcp_url: Some(mcp_url.to_string()),
+        extra_dirs: vec![],
+        binary_override: bin_override,
+    };
+
+    orch.emit_master_busy(
+        true,
+        &format!("{} 总控大管家正在调度...", master_provider_id),
+    );
+
+    match run_provider_master_attempt(orch, Arc::clone(&provider), &req, stream_role, loc).await {
+        Ok(outcome) => Ok(outcome.text),
+        Err(pe) if pe.cancelled || orch.master_cancel_requested.load(Ordering::SeqCst) => {
+            let msg = if pe.saw_tool_call {
+                match loc {
+                    i18n::Locale::EnUs => "Cancelled this Master turn (some tool calls may have started before cancellation — check the task board).".to_string(),
+                    i18n::Locale::ZhCn => "已手动取消本轮请求（取消前可能已触发部分工具调用，请留意任务看板）。".to_string(),
+                }
+            } else {
+                match loc {
+                    i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                    i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                }
+            };
+            Ok(msg)
+        }
+        Err(pe)
+            if saved_session_id.is_some()
+                && !pe.saw_tool_call
+                && is_broken_session_resume_error(&pe.err.to_string()) =>
+        {
+            logging::warn(
+                "master",
+                &format!(
+                    "[{}] 总控历史会话续跑失败，自动新建会话重试: {}",
+                    master_provider_id, pe.err
+                ),
+            );
+            let _ = orch.db.set_setting("master_conversation_id", "");
+            req.session_id = None;
+            req.prompt = format!("{}{}", build_master_recent_history_block(orch), full_prompt);
+            match run_provider_master_attempt(orch, provider, &req, stream_role, loc).await {
+                Ok(outcome) => Ok(outcome.text),
+                Err(retry_err) if retry_err.cancelled => Ok(match loc {
+                    i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                    i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                }),
+                Err(retry_err) => Err(retry_err.err),
+            }
+        }
+        Err(pe) => Err(pe.err),
     }
 }
 
@@ -850,11 +1311,9 @@ pub async fn run_master_turn(
         return Err(anyhow!("内置 MCP Server 尚未就绪"));
     }
 
-    let ws = data_dir().join("master-workspace");
-    if !ws.join("AGENTS.md").exists() {
-        let _ = prepare_master_workspace(&mcp_url);
-    }
+    let ws = prepare_master_workspace(&mcp_url)?;
     let settings = orch.db.load_settings().unwrap_or_default();
+    let master_provider_id = normalize_provider_id(&settings.master_provider);
 
     let att_manifest = if att_list.is_empty() {
         String::new()
@@ -882,7 +1341,21 @@ pub async fn run_master_turn(
         "assistant"
     };
 
-    // Attempt 1 on warm persistent ACP process; only auto-retry once if NO tool_call occurred (idempotency!)
+    if master_provider_id != "agy" {
+        return run_provider_master_turn(
+            orch,
+            &settings,
+            &master_provider_id,
+            &mcp_url,
+            &ws,
+            &full_prompt,
+            att_list,
+            stream_role,
+        )
+        .await;
+    }
+
+    // Attempt 1 on warm persistent ACP process (`agy`); only auto-retry once if NO tool_call occurred (idempotency!)
     for attempt in 0..2 {
         if orch.master_cancel_requested.load(Ordering::SeqCst) {
             let loc = i18n::normalize_locale(&settings.language);

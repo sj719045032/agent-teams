@@ -83,6 +83,8 @@ export const enUS = {
       sendFailed: "Failed to send: {error}",
       masterCancelled: "Cancelled current Master turn.",
       masterModelSwitched: "Master model switched to {model}",
+      masterProviderSwitched:
+        "Master CLI switched to {provider} (recent chat context carries over automatically)",
       workerProviderSwitched:
         "Default Worker CLI switched to {provider} (you can still assign any CLI per task in chat)",
       taskProviderSwitched:
@@ -217,6 +219,8 @@ export const enUS = {
       "Start here: dispatch tasks, manage projects, tune settings · Type / for commands · Drop a folder to connect",
     searchModelPlaceholder: "Search models...",
     defaultModelLabel: "Default Model",
+    masterCliTooltip:
+      "Master Orchestrator CLI (agy uses fast persistent ACP; claude/codex attach built-in MCP with session resume)",
     workerCliLabel: "Worker CLI",
     workerCliTooltip:
       "Default Worker CLI engine (click to switch; you can also say 'use codex / claude ...' in chat to assign per task)",
@@ -453,9 +457,13 @@ export const enUS = {
       enUS: "English",
     },
     provider: {
-      sectionTitle: "CLI Engines & Default Worker",
-      clickToSelect: "Click a card to set the default Worker CLI (tasks can still override per run)",
+      sectionTitle: "Detected Local CLI Engines",
+      clickToSelect: "Click a card to set default Worker CLI, or assign Master & Worker engines below",
       defaultBadge: "Default",
+      masterBadge: "Master",
+      workerBadge: "Worker",
+      acpFastHint: "Persistent ACP · instant",
+      cliResumeHint: "MCP attached · session resume",
       masterProvider: "Master CLI Provider",
       workerProvider: "Default Worker Provider",
       binaryPath: "CLI Binary Path",
@@ -506,6 +514,8 @@ export const enUS = {
       workerDefault: "Follow CLI default config",
       searchOrCustomPlaceholder: "Search models or enter custom model ID...",
       useCustomModel: "Use custom model: {model}",
+      effortDefault: "Default",
+      effortTooltip: "Reasoning effort level (Low / Medium / High / XHigh)",
     },
     notifications: {
       label: "Native Desktop Notifications",
@@ -537,7 +547,7 @@ export const enUS = {
     },
     resetMaster: "Reset Master Context",
     resetMasterDesc: "Clear Master conversation history and memory without affecting connected projects or background tasks.",
-    footerSummary: "Default: {provider} · {mode}",
+    footerSummary: "Master: {masterProvider} · Worker: {workerProvider} · {mode}",
   },
 
   onboarding: {

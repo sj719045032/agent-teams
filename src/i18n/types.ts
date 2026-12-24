@@ -104,6 +104,7 @@ export interface TranslationDict {
       sendFailed: string;
       masterCancelled: string;
       masterModelSwitched: string;
+      masterProviderSwitched: string;
       workerProviderSwitched: string;
       taskProviderSwitched: string;
       masterReset: string;
@@ -225,6 +226,7 @@ export interface TranslationDict {
     placeholder: string;
     searchModelPlaceholder: string;
     defaultModelLabel: string;
+    masterCliTooltip: string;
     workerCliLabel: string;
     workerCliTooltip: string;
     workerCliNotInstalled: string;
@@ -420,6 +422,10 @@ export interface TranslationDict {
       sectionTitle: string;
       clickToSelect: string;
       defaultBadge: string;
+      masterBadge: string;
+      workerBadge: string;
+      acpFastHint: string;
+      cliResumeHint: string;
       masterProvider: string;
       workerProvider: string;
       binaryPath: string;
@@ -453,6 +459,8 @@ export interface TranslationDict {
       workerDefault: string;
       searchOrCustomPlaceholder: string;
       useCustomModel: string;
+      effortDefault: string;
+      effortTooltip: string;
     };
     notifications: {
       label: string;

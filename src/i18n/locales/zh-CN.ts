@@ -80,6 +80,8 @@ export const zhCN = {
       sendFailed: "发送失败：{error}",
       masterCancelled: "已中止当前总控推理轮次。",
       masterModelSwitched: "总控大管家已切换为 {model}",
+      masterProviderSwitched:
+        "总控大管家 CLI 已切换为 {provider}（历史对话上下文将自动接续）",
       workerProviderSwitched:
         "默认工作 CLI 已切换为 {provider}（对话中也可随时指定其他 CLI）",
       taskProviderSwitched:
@@ -209,6 +211,8 @@ export const zhCN = {
       "一切从这里开始：派发任务、管理项目、调整配置 · 输入 / 看全部能力 · 拖入文件夹接入项目",
     searchModelPlaceholder: "搜索模型...",
     defaultModelLabel: "默认模型",
+    masterCliTooltip:
+      "总控大管家 CLI 引擎（agy 走常驻 ACP 零冷启动；claude / codex 自动挂载内置 MCP 并支持会话续跑）",
     workerCliLabel: "工作 CLI",
     workerCliTooltip:
       "默认工作子 Agent CLI 引擎（点击切换；也可直接在对话里说「用 codex / claude ...」按任务自由指派）",
@@ -443,9 +447,13 @@ export const zhCN = {
       enUS: "English",
     },
     provider: {
-      sectionTitle: "CLI 引擎与默认工作引擎",
-      clickToSelect: "点击卡片设为默认工作引擎（任务仍可随时单独指派）",
+      sectionTitle: "本机 CLI 引擎检测",
+      clickToSelect: "点击卡片设为默认工作引擎，或在下方分别指定总控与工作引擎",
       defaultBadge: "默认",
+      masterBadge: "总控",
+      workerBadge: "工作",
+      acpFastHint: "常驻 ACP · 零冷启动",
+      cliResumeHint: "MCP 直连 · 会话续跑",
       masterProvider: "总控 CLI 引擎",
       workerProvider: "工作 Agent 默认引擎",
       binaryPath: "CLI 可执行路径",
@@ -494,6 +502,8 @@ export const zhCN = {
       workerDefault: "跟随引擎默认配置",
       searchOrCustomPlaceholder: "搜索模型，或输入自定义模型 ID 回车...",
       useCustomModel: "使用自定义模型：{model}",
+      effortDefault: "默认强度",
+      effortTooltip: "推理强度（Reasoning Effort：Low / Medium / High / XHigh）",
     },
     notifications: {
       label: "系统原生通知",
@@ -525,7 +535,7 @@ export const zhCN = {
     },
     resetMaster: "清空总控上下文",
     resetMasterDesc: "重置总控大管家当前对话历史与记忆，不影响已接入项目和后台任务。",
-    footerSummary: "当前默认：{provider} · {mode}",
+    footerSummary: "总控：{masterProvider} · 工作：{workerProvider} · {mode}",
   },
 
   onboarding: {

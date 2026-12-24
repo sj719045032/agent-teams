@@ -9,8 +9,9 @@
 use crate::models::ModelInfo;
 use crate::worker::provider::{
     default_provider_env, localize_tool_label, normalize_worker_mode, select_program_binary,
-    truncate_hint, AgentCliKind, AgentCliProvider, AgentProviderCapabilities,
-    NormalizedStreamEvent, PermissionModeMapping, ProviderCommandSpec, ProviderRunRequest,
+    split_model_and_effort, truncate_hint, AgentCliKind, AgentCliProvider,
+    AgentProviderCapabilities, NormalizedStreamEvent, PermissionModeMapping, ProviderCommandSpec,
+    ProviderRunRequest,
 };
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -493,6 +494,12 @@ impl AgentCliProvider for CodexProvider {
         let mut args: Vec<String> = Vec::new();
         args.extend(perm.cli_args);
 
+        let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
+        if let Some(effort) = reasoning_effort {
+            args.push("-c".to_string());
+            args.push(format!("model_reasoning_effort=\"{}\"", effort));
+        }
+
         if let Some(mcp_url) = req
             .mcp_url
             .as_deref()
@@ -512,9 +519,9 @@ impl AgentCliProvider for CodexProvider {
             args.push("--json".to_string());
             args.push("--skip-git-repo-check".to_string());
 
-            if !req.model.trim().is_empty() {
+            if !base_model.is_empty() {
                 args.push("-m".to_string());
-                args.push(req.model.trim().to_string());
+                args.push(base_model.to_string());
             }
 
             for img in &req.attachment_paths {
@@ -535,9 +542,9 @@ impl AgentCliProvider for CodexProvider {
             args.push("-C".to_string());
             args.push(req.workdir.clone());
 
-            if !req.model.trim().is_empty() {
+            if !base_model.is_empty() {
                 args.push("-m".to_string());
-                args.push(req.model.trim().to_string());
+                args.push(base_model.to_string());
             }
 
             let mut added_dirs: HashSet<String> = HashSet::new();

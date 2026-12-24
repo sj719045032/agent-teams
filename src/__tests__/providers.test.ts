@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   KNOWN_PROVIDERS,
+  buildEffortOptions,
   buildModelSelectOptions,
+  composeModelEffort,
   formatProviderShortName,
   getProviderCapabilityBadges,
   getProviderDescriptor,
+  groupModelsByBase,
   normalizeProviderId,
+  parseSelectedModelEffort,
   resolveProviderStatuses,
 } from "../providers";
 
@@ -55,5 +59,47 @@ describe("Frontend Provider Registry Abstraction", () => {
       "gpt-6.2-astra",
       "my-custom-model-v2",
     ]);
+  });
+
+  it("groups agy models into compact base families + reasoning effort tiers", () => {
+    const agyModels = [
+      { id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen (Low)" },
+      { id: "gemini-4-hydrogen-medium", label: "Gemini Hydrogen (Medium)" },
+      { id: "gemini-4-hydrogen-high", label: "Gemini Hydrogen (High)" },
+      { id: "gemini-4-hydrogen-xhigh", label: "Gemini Hydrogen (XHigh)" },
+      { id: "gemini-pro-orchestrator", label: "Orchestrator (Carbon)" },
+    ];
+    const families = groupModelsByBase("agy", agyModels);
+    expect(families).toHaveLength(2);
+    expect(families[0].baseId).toBe("gemini-4-hydrogen");
+    expect(families[0].baseLabel).toBe("Gemini Hydrogen");
+    expect(families[0].efforts).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(families[1].efforts).toEqual([]);
+
+    expect(
+      parseSelectedModelEffort("agy", "gemini-4-hydrogen-high", families)
+    ).toEqual({ baseId: "gemini-4-hydrogen", effort: "high" });
+    expect(
+      composeModelEffort("agy", "gemini-4-hydrogen", "xhigh", families)
+    ).toBe("gemini-4-hydrogen-xhigh");
+    expect(
+      composeModelEffort("agy", "gemini-pro-orchestrator", "high", families)
+    ).toBe("gemini-pro-orchestrator");
+    expect(
+      buildEffortOptions("agy", "gemini-pro-orchestrator", families, "默认")
+    ).toEqual([]);
+  });
+
+  it("encodes and decodes model@effort for codex and claude", () => {
+    const codexModels = [{ id: "gpt-6-luna", label: "GPT-6 Luna" }];
+    const families = groupModelsByBase("codex", codexModels);
+    expect(
+      parseSelectedModelEffort("codex", "gpt-6-luna@high", families)
+    ).toEqual({ baseId: "gpt-6-luna", effort: "high" });
+    expect(
+      composeModelEffort("codex", "gpt-6-luna", "xhigh", families)
+    ).toBe("gpt-6-luna@xhigh");
+    expect(composeModelEffort("claude", "", "high", [])).toBe("@high");
+    expect(composeModelEffort("claude", "sonnet", "", [])).toBe("sonnet");
   });
 });

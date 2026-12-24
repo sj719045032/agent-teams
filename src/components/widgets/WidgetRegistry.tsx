@@ -35,12 +35,11 @@ import type {
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
 import { ConfirmPopover } from "../ConfirmPopover";
-import { DarkSelect } from "../DarkSelect";
 import { InlineTaskCard } from "../InlineTaskCard";
+import { ModelEffortPicker } from "../ModelEffortPicker";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import {
   KNOWN_PROVIDERS,
-  buildModelSelectOptions,
   getProviderDescriptor,
   normalizeProviderId,
   useProviderModels,
@@ -506,16 +505,6 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
     ctx.models
   );
 
-  const workerModelOptions = useMemo(
-    () =>
-      buildModelSelectOptions(
-        workerModels,
-        ctx.settings.workerModel,
-        t("settings.models.workerDefault")
-      ),
-    [workerModels, ctx.settings.workerModel, t]
-  );
-
   useEffect(() => {
     setIdeDraft(ctx.settings.ideCommand);
   }, [ctx.settings.ideCommand]);
@@ -587,8 +576,49 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           </div>
         </div>
 
-        {/* Default Worker CLI Provider + Detected status pills */}
-        <div className="space-y-1.5">
+        {/* Master CLI Provider + Default Worker CLI Provider */}
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <Terminal className="w-3.5 h-3.5 text-indigo-400" />
+              <span>{t("settings.provider.masterProvider")}</span>
+            </div>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+              {providerIds.map((pid) => {
+                const active =
+                  normalizeProviderId(ctx.settings.masterProvider) === pid;
+                const status = providers.find((p) => p.providerId === pid);
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    disabled={savingField !== null}
+                    onClick={() =>
+                      void patchSettings("masterProvider", {
+                        masterProvider: pid,
+                        masterModel: active ? ctx.settings.masterModel : "",
+                      })
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "bg-indigo-500/22 text-indigo-100 border border-indigo-400/35"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    {status && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          status.installed ? "bg-emerald-400" : "bg-slate-600"
+                        }`}
+                      />
+                    )}
+                    <span>{pid}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           <div className="flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-1.5 text-slate-300">
               <Terminal className="w-3.5 h-3.5 text-emerald-400" />
@@ -708,23 +738,17 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
               {t("widgets.settings.workerModel")} ({activeWorkerProvider})
             </label>
-            <DarkSelect
+            <ModelEffortPicker
+              providerId={activeWorkerProvider}
+              models={workerModels}
               value={ctx.settings.workerModel}
-              options={workerModelOptions}
               disabled={savingField !== null}
               onChange={(val) =>
                 void patchSettings("workerModel", {
                   workerModel: val,
                 })
               }
-              searchable
-              allowCustom
-              searchPlaceholder={t("settings.models.searchOrCustomPlaceholder")}
-              customOptionLabel={(q) =>
-                t("settings.models.useCustomModel", { model: q })
-              }
-              dropdownWidth={280}
-              className="w-full h-8 px-2.5 rounded-lg bg-[#090c14] text-[12px]"
+              defaultModelLabel={t("settings.models.workerDefault")}
             />
           </div>
 

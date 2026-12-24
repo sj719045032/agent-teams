@@ -45,9 +45,11 @@ import type {
 } from "../types";
 import {
   KNOWN_PROVIDERS,
-  getProviderActiveButtonStyle,
+  getProviderDescriptor,
   normalizeProviderId,
-} from "./ProviderBadge";
+  useProviderModels,
+} from "../providers";
+import { ModelEffortPicker } from "./ModelEffortPicker";
 import { api } from "../lib/api";
 import { useI18n, type Locale } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -79,11 +81,13 @@ interface MasterChatProps {
   stream: MasterStreamEvent;
   trace: MasterTraceEvent;
   models: ModelInfo[];
+  masterProvider?: string;
   masterModel: string;
   providers?: ProviderBinaryStatus[];
   defaultWorkerProvider?: string;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
+  onChangeMasterProvider?: (provider: string) => void;
   onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
@@ -575,6 +579,7 @@ interface MasterComposerProps {
   projects: Project[];
   activeTasks: Task[];
   models: ModelInfo[];
+  masterProvider?: string;
   masterModel: string;
   providers: ProviderBinaryStatus[];
   defaultWorkerProvider: string;
@@ -584,6 +589,7 @@ interface MasterComposerProps {
   nextActions: NextActionChip[];
   prefillInput?: string;
   onClearPrefill?: () => void;
+  onChangeMasterProvider?: (provider: string) => void;
   onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
@@ -600,6 +606,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
     projects,
     activeTasks,
     models,
+    masterProvider = "agy",
     masterModel,
     providers,
     defaultWorkerProvider,
@@ -609,6 +616,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
     nextActions,
     prefillInput,
     onClearPrefill,
+    onChangeMasterProvider,
     onChangeMasterModel,
     onChangeDefaultWorkerProvider,
     onSend,
@@ -1015,13 +1023,37 @@ const MasterComposer = React.memo<MasterComposerProps>(
       focusComposer();
     };
 
-    const modelOptions = useMemo(
-      () => [
-        { value: "", label: t("composer.defaultModelLabel") },
-        ...models.map((m) => ({ value: m.id, label: m.label })),
-      ],
-      [models, t]
+    const activeMasterProvider = normalizeProviderId(masterProvider);
+    const activeWorkerProvider = normalizeProviderId(defaultWorkerProvider);
+    const { models: activeMasterModels } = useProviderModels(
+      activeMasterProvider,
+      models
     );
+
+    const masterProviderOptions = useMemo(() => {
+      const ids =
+        providers.length > 0
+          ? providers.map((p) => p.providerId)
+          : [...KNOWN_PROVIDERS];
+      return ids.map((pid) => {
+        const st = providers.find((p) => p.providerId === pid);
+        const suffix =
+          pid === "agy" ? " · ACP" : st && !st.installed ? " (!)" : "";
+        return { value: pid, label: `${pid}${suffix}` };
+      });
+    }, [providers]);
+
+    const workerProviderOptions = useMemo(() => {
+      const ids =
+        providers.length > 0
+          ? providers.map((p) => p.providerId)
+          : [...KNOWN_PROVIDERS];
+      return ids.map((pid) => {
+        const st = providers.find((p) => p.providerId === pid);
+        const suffix = st && !st.installed ? " (!)" : "";
+        return { value: pid, label: `${pid}${suffix}` };
+      });
+    }, [providers]);
 
     const canSend = Boolean(input.trim() || attachments.length > 0);
 
@@ -1233,69 +1265,55 @@ const MasterComposer = React.memo<MasterComposerProps>(
             />
 
             <div className="px-2.5 pb-2 pt-1 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1 min-w-0 flex-wrap">
-                <DarkSelect
-                  searchable
-                  searchPlaceholder={t("composer.searchModelPlaceholder")}
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                {onChangeMasterProvider && (
+                  <div title={t("composer.masterCliTooltip")}>
+                    <DarkSelect
+                      value={activeMasterProvider}
+                      onChange={onChangeMasterProvider}
+                      disabled={isWorking}
+                      options={masterProviderOptions}
+                      dropdownWidth={160}
+                      placement="top"
+                      prefix={
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            getProviderDescriptor(activeMasterProvider)
+                              .dotClassName
+                          }`}
+                        />
+                      }
+                      className="min-w-[78px] max-w-[100px] font-mono"
+                      variant="filled"
+                    />
+                  </div>
+                )}
+
+                <ModelEffortPicker
+                  providerId={activeMasterProvider}
+                  models={activeMasterModels}
                   value={masterModel}
                   onChange={onChangeMasterModel}
+                  defaultModelLabel={t("composer.defaultModelLabel")}
                   disabled={isWorking}
-                  options={modelOptions}
-                  dropdownWidth={250}
                   placement="top"
-                  prefix={<Cpu className="w-3 h-3 text-indigo-400" />}
-                  className="min-w-[148px] max-w-[200px]"
-                  variant="filled"
+                  compact
                 />
 
                 {onChangeDefaultWorkerProvider && (
-                  <div
-                    title={t("composer.workerCliTooltip")}
-                    className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.08]"
-                  >
-                    <Terminal className="w-3 h-3 text-emerald-400/90 ml-1 mr-0.5 shrink-0" />
-                    {(providers.length > 0
-                      ? providers.map((p) => p.providerId)
-                      : [...KNOWN_PROVIDERS]
-                    ).map((pid) => {
-                      const active =
-                        normalizeProviderId(defaultWorkerProvider) === pid;
-                      const status = providers.find(
-                        (x) => x.providerId === pid
-                      );
-                      return (
-                        <button
-                          key={pid}
-                          type="button"
-                          onClick={() => {
-                            if (!active) onChangeDefaultWorkerProvider(pid);
-                          }}
-                          title={
-                            status && !status.installed
-                              ? t("composer.workerCliNotInstalled", {
-                                  provider: pid,
-                                })
-                              : t("composer.workerCliTooltip")
-                          }
-                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer ${
-                            active
-                              ? getProviderActiveButtonStyle(pid)
-                              : "text-slate-400 hover:text-slate-200 border-transparent"
-                          }`}
-                        >
-                          {status && (
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full ${
-                                status.installed
-                                  ? "bg-emerald-400"
-                                  : "bg-slate-600"
-                              }`}
-                            />
-                          )}
-                          <span>{pid}</span>
-                        </button>
-                      );
-                    })}
+                  <div title={t("composer.workerCliTooltip")}>
+                    <DarkSelect
+                      value={activeWorkerProvider}
+                      onChange={onChangeDefaultWorkerProvider}
+                      options={workerProviderOptions}
+                      dropdownWidth={150}
+                      placement="top"
+                      prefix={
+                        <Terminal className="w-3 h-3 text-emerald-400/90" />
+                      }
+                      className="min-w-[82px] max-w-[104px] font-mono"
+                      variant="filled"
+                    />
                   </div>
                 )}
 
@@ -1404,11 +1422,13 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     stream,
     trace,
     models,
+    masterProvider = "agy",
     masterModel,
     providers = [],
     defaultWorkerProvider = "agy",
     widgetContext,
     nativeDropEnabled = true,
+    onChangeMasterProvider,
     onChangeMasterModel,
     onChangeDefaultWorkerProvider,
     onSend,
@@ -1736,6 +1756,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           projects={projects}
           activeTasks={activeTasks}
           models={models}
+          masterProvider={masterProvider}
           masterModel={masterModel}
           providers={providers}
           defaultWorkerProvider={defaultWorkerProvider}
@@ -1745,6 +1766,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           nextActions={nextActions}
           prefillInput={effectivePrefill}
           onClearPrefill={clearEffectivePrefill}
+          onChangeMasterProvider={onChangeMasterProvider}
           onChangeMasterModel={onChangeMasterModel}
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onSend={onSend}
