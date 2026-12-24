@@ -398,75 +398,80 @@ impl AgentCliProvider for CodexProvider {
 
     fn map_permission_mode(&self, mode: &str, skip_permissions: bool) -> PermissionModeMapping {
         let normalized = normalize_worker_mode(mode);
+        // NOTE: In codex-cli 0.180+, `codex exec` / `codex exec resume` ignores top-level
+        // `--ask-for-approval` and immediately rejects human approval prompts in non-interactive
+        // mode ("interactive approval is not available in exec mode"). Passing
+        // `--dangerously-bypass-approvals-and-sandbox` and/or `-c approval_policy=...` /
+        // `-c sandbox_mode=...` directly on `exec` / `exec resume` enforces the exact policy
+        // even when resuming an existing thread.
         if skip_permissions || normalized == "turbo" {
             return PermissionModeMapping {
                 normalized_mode: normalized.to_string(),
                 cli_args: vec![
-                    "--ask-for-approval".to_string(),
-                    "never".to_string(),
-                    "--sandbox".to_string(),
-                    "danger-full-access".to_string(),
+                    "--dangerously-bypass-approvals-and-sandbox".to_string(),
+                    "-c".to_string(),
+                    r#"approval_policy="never""#.to_string(),
                 ],
                 auto_skip_permissions: true,
                 description:
-                    "Full autonomous without approval prompts (--ask-for-approval never --sandbox danger-full-access)"
+                    "Full autonomous without approval prompts or sandbox (--dangerously-bypass-approvals-and-sandbox -c approval_policy=\"never\")"
                         .to_string(),
             };
         }
 
         match normalized {
-            // Equivalent to legacy `--full-auto` (`--ask-for-approval never --sandbox workspace-write`),
-            // compatible with modern codex-cli (0.172+) where `--full-auto` was replaced by explicit flags.
             "auto" => PermissionModeMapping {
                 normalized_mode: "auto".to_string(),
                 cli_args: vec![
-                    "--ask-for-approval".to_string(),
-                    "never".to_string(),
-                    "--sandbox".to_string(),
-                    "workspace-write".to_string(),
+                    "-c".to_string(),
+                    r#"approval_policy="never""#.to_string(),
+                    "-c".to_string(),
+                    r#"sandbox_mode="workspace-write""#.to_string(),
                 ],
                 auto_skip_permissions: false,
                 description:
-                    "Workspace-sandboxed auto mode (--ask-for-approval never --sandbox workspace-write)"
+                    "Workspace-sandboxed auto mode (-c approval_policy=\"never\" -c sandbox_mode=\"workspace-write\")"
                         .to_string(),
             },
             "accept-edits" => PermissionModeMapping {
                 normalized_mode: "accept-edits".to_string(),
                 cli_args: vec![
-                    "--ask-for-approval".to_string(),
-                    "on-request".to_string(),
-                    "--sandbox".to_string(),
-                    "workspace-write".to_string(),
+                    "-c".to_string(),
+                    r#"approval_policy="on-request""#.to_string(),
+                    "--approvals-reviewer".to_string(),
+                    "auto-review".to_string(),
+                    "-c".to_string(),
+                    r#"sandbox_mode="workspace-write""#.to_string(),
                 ],
                 auto_skip_permissions: false,
                 description:
-                    "Workspace write with approval on request (--ask-for-approval on-request --sandbox workspace-write)"
+                    "Workspace write with non-interactive auto-review approvals (-c approval_policy=\"on-request\" --approvals-reviewer auto-review -c sandbox_mode=\"workspace-write\")"
                         .to_string(),
             },
             "plan" => PermissionModeMapping {
                 normalized_mode: "plan".to_string(),
                 cli_args: vec![
-                    "--ask-for-approval".to_string(),
-                    "on-request".to_string(),
-                    "--sandbox".to_string(),
-                    "read-only".to_string(),
+                    "-c".to_string(),
+                    r#"approval_policy="never""#.to_string(),
+                    "-c".to_string(),
+                    r#"sandbox_mode="read-only""#.to_string(),
                 ],
                 auto_skip_permissions: false,
                 description:
-                    "Read-only planning sandbox (--ask-for-approval on-request --sandbox read-only)"
+                    "Read-only planning sandbox (-c approval_policy=\"never\" -c sandbox_mode=\"read-only\")"
                         .to_string(),
             },
             _ => PermissionModeMapping {
                 normalized_mode: "auto".to_string(),
                 cli_args: vec![
-                    "--ask-for-approval".to_string(),
-                    "never".to_string(),
-                    "--sandbox".to_string(),
-                    "workspace-write".to_string(),
+                    "-c".to_string(),
+                    r#"approval_policy="never""#.to_string(),
+                    "-c".to_string(),
+                    r#"sandbox_mode="workspace-write""#.to_string(),
                 ],
                 auto_skip_permissions: false,
                 description:
-                    "Workspace-sandboxed auto mode (--ask-for-approval never --sandbox workspace-write)"
+                    "Workspace-sandboxed auto mode (-c approval_policy=\"never\" -c sandbox_mode=\"workspace-write\")"
                         .to_string(),
             },
         }
@@ -490,11 +495,18 @@ impl AgentCliProvider for CodexProvider {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty());
 
-        // Global approval + sandbox flags placed before `exec` work for both `exec` and `exec resume`.
-        let mut args: Vec<String> = Vec::new();
+        let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
+
+        // Place subcommand (`exec` / `exec resume`) first, then subcommand-scoped
+        // approval/sandbox/config flags so `codex exec` and `codex exec resume`
+        // both honor them (including overriding a resumed thread's saved policy).
+        let mut args: Vec<String> = vec!["exec".to_string()];
+        if session_id.is_some() {
+            args.push("resume".to_string());
+        }
+
         args.extend(perm.cli_args);
 
-        let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
         if let Some(effort) = reasoning_effort {
             args.push("-c".to_string());
             args.push(format!("model_reasoning_effort=\"{}\"", effort));
@@ -512,10 +524,7 @@ impl AgentCliProvider for CodexProvider {
             }
         }
 
-        args.push("exec".to_string());
-
         if let Some(sid) = session_id {
-            args.push("resume".to_string());
             args.push("--json".to_string());
             args.push("--skip-git-repo-check".to_string());
 
@@ -689,10 +698,9 @@ mod tests {
         assert_eq!(
             turbo.cli_args,
             vec![
-                "--ask-for-approval",
-                "never",
-                "--sandbox",
-                "danger-full-access"
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                r#"approval_policy="never""#,
             ]
         );
 
@@ -700,24 +708,36 @@ mod tests {
         assert!(!auto.auto_skip_permissions);
         assert_eq!(
             auto.cli_args,
-            vec!["--ask-for-approval", "never", "--sandbox", "workspace-write"]
+            vec![
+                "-c",
+                r#"approval_policy="never""#,
+                "-c",
+                r#"sandbox_mode="workspace-write""#,
+            ]
         );
 
         let accept = provider.map_permission_mode("accept-edits", false);
         assert_eq!(
             accept.cli_args,
             vec![
-                "--ask-for-approval",
-                "on-request",
-                "--sandbox",
-                "workspace-write"
+                "-c",
+                r#"approval_policy="on-request""#,
+                "--approvals-reviewer",
+                "auto-review",
+                "-c",
+                r#"sandbox_mode="workspace-write""#,
             ]
         );
 
         let plan = provider.map_permission_mode("plan", false);
         assert_eq!(
             plan.cli_args,
-            vec!["--ask-for-approval", "on-request", "--sandbox", "read-only"]
+            vec![
+                "-c",
+                r#"approval_policy="never""#,
+                "-c",
+                r#"sandbox_mode="read-only""#,
+            ]
         );
     }
 
@@ -733,19 +753,19 @@ mod tests {
 
         assert_eq!(spec.program, "/opt/homebrew/bin/codex");
         assert_eq!(spec.workdir, "/tmp/codex-repo");
+        assert_eq!(spec.args[0], "exec");
         assert!(spec
             .args
             .windows(2)
-            .any(|w| w == ["--ask-for-approval", "never"]));
+            .any(|w| w == ["-c", r#"approval_policy="never""#]));
         assert!(spec
             .args
             .windows(2)
-            .any(|w| w == ["--sandbox", "workspace-write"]));
+            .any(|w| w == ["-c", r#"sandbox_mode="workspace-write""#]));
         assert!(spec
             .args
             .windows(2)
             .any(|w| w == ["-c", r#"mcp_servers.orchestrator.url="http://127.0.0.1:43210/mcp""#]));
-        assert!(spec.args.contains(&"exec".to_string()));
         assert!(spec.args.contains(&"--json".to_string()));
         assert!(spec.args.windows(2).any(|w| w == ["-C", "/tmp/codex-repo"]));
         assert!(spec.args.windows(2).any(|w| w == ["-m", "gpt-5.4"]));
@@ -761,10 +781,14 @@ mod tests {
         resume_req.attachment_paths = vec!["/tmp/img2.png".into()];
         let resume_spec = provider.build_worker_command(&resume_req).unwrap();
 
+        assert_eq!(&resume_spec.args[..2], &["exec", "resume"]);
+        assert!(resume_spec
+            .args
+            .contains(&"--dangerously-bypass-approvals-and-sandbox".to_string()));
         assert!(resume_spec
             .args
             .windows(2)
-            .any(|w| w == ["exec", "resume"]));
+            .any(|w| w == ["-c", r#"approval_policy="never""#]));
         assert!(resume_spec.args.contains(&"--json".to_string()));
         assert!(!resume_spec.args.contains(&"-C".to_string()));
         assert_eq!(
@@ -880,16 +904,15 @@ mod tests {
         bad_req.workdir = "".into();
         assert!(provider.build_worker_command(&bad_req).is_err());
 
-        // skip_permissions upgrades plan mode to danger-full-access
+        // skip_permissions upgrades plan mode to bypass approvals & sandbox
         let skip_plan = provider.map_permission_mode("plan", true);
         assert!(skip_plan.auto_skip_permissions);
         assert_eq!(
             skip_plan.cli_args,
             vec![
-                "--ask-for-approval",
-                "never",
-                "--sandbox",
-                "danger-full-access"
+                "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                r#"approval_policy="never""#,
             ]
         );
 
