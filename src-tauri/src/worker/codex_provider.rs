@@ -396,9 +396,8 @@ impl AgentCliProvider for CodexProvider {
                 }
             }
 
-            if req.prompt.starts_with('-') {
-                args.push("--".to_string());
-            }
+            // Always emit `--` before positional [SESSION_ID] [PROMPT] so variadic `-i`/`--image` or dash-prefixed prompts are parsed safely.
+            args.push("--".to_string());
             args.push(sid.to_string());
             args.push(req.prompt.clone());
         } else {
@@ -429,9 +428,8 @@ impl AgentCliProvider for CodexProvider {
                 }
             }
 
-            if req.prompt.starts_with('-') {
-                args.push("--".to_string());
-            }
+            // Always emit `--` before positional [PROMPT] so variadic `-i, --image <FILE>...` never swallows the prompt.
+            args.push("--".to_string());
             args.push(req.prompt.clone());
         }
 
@@ -615,12 +613,15 @@ mod tests {
         assert!(spec.args.windows(2).any(|w| w == ["-C", "/tmp/codex-repo"]));
         assert!(spec.args.windows(2).any(|w| w == ["-m", "gpt-5.4"]));
         assert!(spec.args.windows(2).any(|w| w == ["-i", "/tmp/img1.png"]));
-        assert_eq!(spec.args.last().map(|s| s.as_str()), Some("实现单元测试"));
+        let len = spec.args.len();
+        assert_eq!(spec.args[len - 2], "--");
+        assert_eq!(spec.args[len - 1], "实现单元测试");
 
         // Resume exec
         let mut resume_req = sample_req();
         resume_req.mode = "turbo".into();
         resume_req.session_id = Some("0196-thread-uuid".into());
+        resume_req.attachment_paths = vec!["/tmp/img2.png".into()];
         let resume_spec = provider.build_worker_command(&resume_req).unwrap();
 
         assert!(resume_spec
@@ -630,8 +631,12 @@ mod tests {
         assert!(resume_spec.args.contains(&"--json".to_string()));
         assert!(!resume_spec.args.contains(&"-C".to_string()));
         assert_eq!(
-            &resume_spec.args[resume_spec.args.len() - 2..],
-            &["0196-thread-uuid".to_string(), "实现单元测试".to_string()]
+            &resume_spec.args[resume_spec.args.len() - 3..],
+            &[
+                "--".to_string(),
+                "0196-thread-uuid".to_string(),
+                "实现单元测试".to_string()
+            ]
         );
     }
 

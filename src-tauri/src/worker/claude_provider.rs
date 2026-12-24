@@ -252,9 +252,9 @@ impl AgentCliProvider for ClaudeProvider {
             }
         }
 
-        if effective_prompt.starts_with('-') {
-            args.push("--".to_string());
-        }
+        // Always emit `--` before the positional prompt so variadic options like
+        // `--mcp-config <configs...>` and `--add-dir <directories...>` never swallow it.
+        args.push("--".to_string());
         args.push(effective_prompt);
 
         Ok(ProviderCommandSpec {
@@ -599,11 +599,10 @@ mod tests {
             "http://127.0.0.1:44123/mcp"
         );
         assert!(spec.args.windows(2).any(|w| w == ["--add-dir", "/tmp/shots"]));
-        assert!(spec
-            .args
-            .last()
-            .unwrap()
-            .contains("请先调用 Read 工具查看图片内容"));
+        // Must place `--` right before the positional prompt so variadic `--add-dir` / `--mcp-config` cannot swallow it
+        let len = spec.args.len();
+        assert_eq!(spec.args[len - 2], "--");
+        assert!(spec.args[len - 1].contains("请先调用 Read 工具查看图片内容"));
     }
 
     #[test]
