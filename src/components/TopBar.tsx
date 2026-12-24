@@ -49,6 +49,11 @@ interface TopBarProps {
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
+  onOpenProjectDiff: (
+    projectId: string,
+    scope?: string,
+    commitRef?: string | null
+  ) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
 }
@@ -72,6 +77,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onUnarchiveTask,
     onDeleteTask,
     onQuoteTaskToMaster,
+    onOpenProjectDiff,
     onDeleteProject,
     onPromptMaster,
   }) => {
@@ -569,9 +575,20 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                 </div>
 
                                 <div
-                                  className="flex items-center gap-0.5 opacity-70 group-hover:opacity-100 shrink-0"
+                                  className="flex items-center gap-0.5 opacity-85 group-hover:opacity-100 shrink-0"
                                   onClick={(e) => e.stopPropagation()}
                                 >
+                                  <button
+                                    onClick={() => {
+                                      setOpenMenu(null);
+                                      onOpenProjectDiff(p.id, "auto");
+                                    }}
+                                    title="查看最新代码 Diff"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-indigo-300 hover:text-indigo-100 hover:bg-indigo-500/20 cursor-pointer"
+                                  >
+                                    <FileDiff className="w-3.5 h-3.5" />
+                                    <span>看 Diff</span>
+                                  </button>
                                   <button
                                     onClick={() => api.openInIde(p.path)}
                                     title="在 IDE 中打开"

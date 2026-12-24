@@ -112,6 +112,40 @@ export interface DiffResult {
   isGitRepo: boolean;
 }
 
+export interface GitCommitInfo {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  author: string;
+  relativeTime: string;
+  timestamp: number;
+}
+
+export interface ProjectGitLog {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  branch: string;
+  isGitRepo: boolean;
+  dirtyFilesCount: number;
+  commits: GitCommitInfo[];
+}
+
+export interface ProjectDiffResponse {
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  scope: "working" | "last_commit" | "commit" | string;
+  commitRef: string | null;
+  commitSubject: string | null;
+  diff: DiffResult;
+}
+
+export interface UiActionEvent {
+  kind: "open_diff" | "open_task" | "open_settings" | "toast" | string;
+  payload: Record<string, unknown>;
+}
+
 export interface MergeResult {
   success: boolean;
   message: string;

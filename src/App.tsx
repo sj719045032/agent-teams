@@ -9,6 +9,7 @@ import type {
   MasterTraceEvent,
   ModelInfo,
   Project,
+  ProjectDiffResponse,
   Task,
   TaskEvent,
 } from "./types";
@@ -16,11 +17,19 @@ import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
 import { SettingsModal } from "./components/SettingsModal";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
+import type { DirectDiffTarget } from "./components/DirectDiffDrawer";
+import type { WidgetContext } from "./components/widgets/WidgetRegistry";
 import { AlertTriangle, X } from "lucide-react";
 
 const LazyTaskArtifactDrawer = lazy(() =>
   import("./components/TaskArtifactDrawer").then((m) => ({
     default: m.TaskArtifactDrawer,
+  }))
+);
+
+const LazyDirectDiffDrawer = lazy(() =>
+  import("./components/DirectDiffDrawer").then((m) => ({
+    default: m.DirectDiffDrawer,
   }))
 );
 
@@ -61,6 +70,8 @@ export function App() {
     tab?: ArtifactTab;
   } | null>(null);
   const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
+  const [directDiffTarget, setDirectDiffTarget] =
+    useState<DirectDiffTarget | null>(null);
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthDismissed, setHealthDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -77,6 +88,10 @@ export function App() {
 
   const modelsRef = useRef(models);
   modelsRef.current = models;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const compactRef = useRef(compact);
   compactRef.current = compact;
 
@@ -190,12 +205,94 @@ export function App() {
         });
       })
     );
+    register(
+      api.onUiAction((evt) => {
+        const p = evt.payload || {};
+        switch (evt.kind) {
+          case "open_diff": {
+            const projectId =
+              typeof p.projectId === "string" ? p.projectId : "";
+            const taskId = typeof p.taskId === "string" ? p.taskId : "";
+            if (projectId && p.diff) {
+              const preloaded = p as unknown as ProjectDiffResponse;
+              if (compactRef.current) {
+                setCompact(false);
+                void api.setCompactMode(false);
+              }
+              setInspectedTask(null);
+              setDirectDiffTarget({
+                projectId,
+                projectName: preloaded.projectName,
+                projectPath: preloaded.projectPath,
+                scope: preloaded.scope || "auto",
+                commitRef: preloaded.commitRef ?? null,
+                preloaded,
+              });
+            } else if (projectId) {
+              if (compactRef.current) {
+                setCompact(false);
+                void api.setCompactMode(false);
+              }
+              setInspectedTask(null);
+              const proj = projectsRef.current.find((x) => x.id === projectId);
+              setDirectDiffTarget({
+                projectId,
+                projectName: proj?.name,
+                projectPath: proj?.path,
+                scope: typeof p.scope === "string" ? p.scope : "auto",
+                commitRef:
+                  typeof p.commitRef === "string" ? p.commitRef : null,
+                preloaded: null,
+              });
+            } else if (taskId) {
+              if (compactRef.current) {
+                setCompact(false);
+                void api.setCompactMode(false);
+              }
+              setDirectDiffTarget(null);
+              setInspectedTask({ id: taskId, tab: "diff" });
+            }
+            break;
+          }
+          case "open_task": {
+            const taskId = typeof p.taskId === "string" ? p.taskId : "";
+            const tab =
+              typeof p.tab === "string" ? (p.tab as ArtifactTab) : undefined;
+            if (taskId) {
+              if (compactRef.current) {
+                setCompact(false);
+                void api.setCompactMode(false);
+              }
+              setDirectDiffTarget(null);
+              setInspectedTask({ id: taskId, tab });
+            }
+            break;
+          }
+          case "open_settings": {
+            setSettingsOpen(true);
+            break;
+          }
+          case "toast": {
+            const toastType =
+              p.type === "success" || p.type === "error" ? p.type : "info";
+            const text =
+              typeof p.text === "string"
+                ? p.text
+                : typeof p.message === "string"
+                ? p.message
+                : "";
+            if (text) showToast(toastType, text);
+            break;
+          }
+        }
+      })
+    );
 
     return () => {
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [loadAll]);
+  }, [loadAll, showToast]);
 
   // Global shortcut: Cmd+M toggles mini always-on-top mode
   useEffect(() => {
@@ -290,8 +387,34 @@ export function App() {
       setCompact(false);
       void api.setCompactMode(false);
     }
+    setDirectDiffTarget(null);
     setInspectedTask({ id: taskId, tab });
   }, []);
+
+  const handleOpenProjectDiff = useCallback(
+    (
+      projectId: string,
+      scope = "auto",
+      commitRef?: string | null,
+      preloaded?: ProjectDiffResponse | null
+    ) => {
+      if (compactRef.current) {
+        setCompact(false);
+        void api.setCompactMode(false);
+      }
+      setInspectedTask(null);
+      const proj = projectsRef.current.find((p) => p.id === projectId);
+      setDirectDiffTarget({
+        projectId,
+        projectName: preloaded?.projectName ?? proj?.name,
+        projectPath: preloaded?.projectPath ?? proj?.path,
+        scope: preloaded?.scope ?? scope,
+        commitRef: preloaded?.commitRef ?? commitRef ?? null,
+        preloaded: preloaded ?? null,
+      });
+    },
+    []
+  );
 
   const handleStopTask = useCallback(
     async (taskId: string) => {
@@ -429,9 +552,89 @@ export function App() {
     [showToast]
   );
 
+  const handleSaveInlineSettings = useCallback(
+    async (next: AppSettings) => {
+      try {
+        const modeChanged =
+          next.defaultWorkerMode !== settingsRef.current.defaultWorkerMode;
+        const saved = await api.saveSettings(next);
+        if (modeChanged) {
+          await api.setDefaultWorkerMode(saved.defaultWorkerMode, true);
+        }
+        setSettings(saved);
+        showToast("success", "全局配置已更新。");
+      } catch (e) {
+        showToast("error", `保存配置失败: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleRegisterRepo = useCallback(
+    async (repo: { name: string; path: string }) => {
+      try {
+        const created = await api.saveProject({
+          name: repo.name,
+          path: repo.path,
+          description: "",
+          defaultMode: settingsRef.current.defaultWorkerMode,
+        });
+        showToast("success", `已接入项目「${created.name}」`);
+      } catch (e) {
+        showToast("error", `接入项目失败: ${String(e)}`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleQuoteTextToMaster = useCallback((text: string) => {
+    setChatPrefill(text);
+  }, []);
+
   const handleClearPrefill = useCallback(() => {
     setChatPrefill(undefined);
   }, []);
+
+  const widgetContext = useMemo<WidgetContext>(
+    () => ({
+      tasks,
+      projects,
+      settings,
+      models,
+      onInspectTask: handleInspectTask,
+      onStopTask: handleStopTask,
+      onResumeTask: handleResumeTask,
+      onQuickApprove: handleQuickApprove,
+      onQuickMerge: handleQuickMerge,
+      onArchiveTask: handleArchiveTask,
+      onArchiveAllDone: handleArchiveAllDone,
+      onQuoteTaskToMaster: handleQuoteTaskToMaster,
+      onOpenProjectDiff: handleOpenProjectDiff,
+      onDeleteProject: handleDeleteProject,
+      onPromptMaster: handlePromptMaster,
+      onSaveSettings: handleSaveInlineSettings,
+      onRegisterRepo: handleRegisterRepo,
+    }),
+    [
+      tasks,
+      projects,
+      settings,
+      models,
+      handleInspectTask,
+      handleStopTask,
+      handleResumeTask,
+      handleQuickApprove,
+      handleQuickMerge,
+      handleArchiveTask,
+      handleArchiveAllDone,
+      handleQuoteTaskToMaster,
+      handleOpenProjectDiff,
+      handleDeleteProject,
+      handlePromptMaster,
+      handleSaveInlineSettings,
+      handleRegisterRepo,
+    ]
+  );
 
   const { runningCount, attentionCount } = useMemo(() => {
     let running = 0;
@@ -447,7 +650,8 @@ export function App() {
     ? tasks.find((t) => t.id === inspectedTask.id) ?? null
     : null;
 
-  const nativeDropEnabled = !activeArtifactTask && !settingsOpen;
+  const nativeDropEnabled =
+    !activeArtifactTask && !directDiffTarget && !settingsOpen;
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
@@ -469,6 +673,7 @@ export function App() {
         onUnarchiveTask={handleUnarchiveTask}
         onDeleteTask={handleDeleteTask}
         onQuoteTaskToMaster={handleQuoteTaskToMaster}
+        onOpenProjectDiff={handleOpenProjectDiff}
         onDeleteProject={handleDeleteProject}
         onPromptMaster={handlePromptMaster}
       />
@@ -509,6 +714,7 @@ export function App() {
           trace={masterTrace}
           models={models}
           masterModel={settings.masterModel}
+          widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
           onChangeMasterModel={handleChangeMasterModel}
           onSend={handleSendMaster}
@@ -545,6 +751,18 @@ export function App() {
             onUnarchiveTask={handleUnarchiveTask}
             onDeleteTask={handleDeleteTask}
             onQuoteToMaster={handleQuoteTaskToMaster}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy Direct Project Diff Drawer (0ms Preloaded Dual-Column Diff) */}
+      {directDiffTarget && (
+        <Suspense fallback={null}>
+          <LazyDirectDiffDrawer
+            key={`${directDiffTarget.projectId}-${directDiffTarget.scope}-${directDiffTarget.commitRef ?? ""}`}
+            target={directDiffTarget}
+            onClose={() => setDirectDiffTarget(null)}
+            onQuoteToMaster={handleQuoteTextToMaster}
           />
         </Suspense>
       )}

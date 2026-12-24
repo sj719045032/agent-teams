@@ -14,9 +14,12 @@ import type {
   MergeResult,
   ModelInfo,
   Project,
+  ProjectDiffResponse,
+  ProjectGitLog,
   Task,
   TaskEvent,
   TaskStreamEvent,
+  UiActionEvent,
 } from "../types";
 
 export const api = {
@@ -95,6 +98,18 @@ export const api = {
   deleteTask: (taskId: string) => invoke<void>("delete_task", { taskId }),
   getTaskDiff: (taskId: string) =>
     invoke<DiffResult>("get_task_diff", { taskId }),
+  getProjectDiff: (
+    projectId: string,
+    scope = "auto",
+    commitRef?: string | null
+  ) =>
+    invoke<ProjectDiffResponse>("get_project_diff", {
+      projectId,
+      scope,
+      commitRef: commitRef ?? null,
+    }),
+  getProjectGitLog: (projectId: string, limit = 10) =>
+    invoke<ProjectGitLog>("get_project_git_log", { projectId, limit }),
   mergeTaskWorktree: (taskId: string) =>
     invoke<MergeResult>("merge_task_worktree", { taskId }),
   cleanupTaskWorktree: (taskId: string, deleteBranch = true) =>
@@ -198,4 +213,6 @@ export const api = {
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),
   onTaskStream: (cb: (evt: TaskStreamEvent) => void): Promise<UnlistenFn> =>
     listen<TaskStreamEvent>("task-stream", (e) => cb(e.payload)),
+  onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
+    listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

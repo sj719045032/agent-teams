@@ -11,7 +11,7 @@ mod worker;
 use db::Database;
 use models::{
     data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
-    MergeResult, ModelInfo, Project, Task, TaskEvent,
+    MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task, TaskEvent,
 };
 use orchestrator::Orchestrator;
 use serde::Serialize;
@@ -193,6 +193,37 @@ fn get_task_diff(state: State<'_, AppState>, task_id: String) -> Result<DiffResu
     state
         .orch
         .get_task_diff(&task_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_project_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    scope: Option<String>,
+    commit_ref: Option<String>,
+) -> Result<ProjectDiffResponse, String> {
+    let orch = Arc::clone(&state.orch);
+    let scope = scope.unwrap_or_else(|| "auto".to_string());
+    tokio::task::spawn_blocking(move || {
+        orch.get_project_diff(&project_id, &scope, commit_ref.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_project_git_log(
+    state: State<'_, AppState>,
+    project_id: String,
+    limit: Option<usize>,
+) -> Result<ProjectGitLog, String> {
+    let orch = Arc::clone(&state.orch);
+    let lim = limit.unwrap_or(10);
+    tokio::task::spawn_blocking(move || orch.get_project_git_log(&project_id, lim))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -409,6 +440,8 @@ pub fn run() {
             unarchive_task,
             delete_task,
             get_task_diff,
+            get_project_diff,
+            get_project_git_log,
             merge_task_worktree,
             cleanup_task_worktree,
             list_master_messages,

@@ -27,6 +27,7 @@ import {
   History,
   SlidersHorizontal,
   Trash2,
+  FileDiff,
 } from "lucide-react";
 import type {
   MasterBusyEvent,
@@ -43,6 +44,12 @@ import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
+import {
+  parseMessageDirectives,
+  WidgetList,
+  type NextActionChip,
+  type WidgetContext,
+} from "./widgets/WidgetRegistry";
 import {
   AttachmentGallery,
   PendingAttachmentBar,
@@ -62,6 +69,7 @@ interface MasterChatProps {
   trace: MasterTraceEvent;
   models: ModelInfo[];
   masterModel: string;
+  widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
   onChangeMasterModel: (model: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
@@ -118,6 +126,13 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
     autoSend: true,
   },
   {
+    cmd: "/diff",
+    label: "直出项目最新 Diff",
+    desc: "毫秒级打开工作区改动或最新提交双栏 Diff",
+    icon: <FileDiff className="w-3.5 h-3.5 text-indigo-300" />,
+    template: "直接打开以下项目的最新代码 Diff：",
+  },
+  {
     cmd: "/fix",
     label: "Turbo 修复并验证",
     desc: "自动修改代码并运行测试验证",
@@ -156,62 +171,6 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
     autoSend: true,
   },
 ];
-
-interface NextActionChip {
-  label: string;
-  prompt: string;
-  send: boolean;
-}
-
-/** Strips <next_actions>...</next_actions> (including partial streaming tail) and extracts action chips. */
-function parseNextActions(raw: string): {
-  cleanText: string;
-  actions: NextActionChip[];
-} {
-  const fullRe = /<next_actions>\s*([\s\S]*?)\s*<\/next_actions>/gi;
-  let actions: NextActionChip[] = [];
-  let match: RegExpExecArray | null;
-  while ((match = fullRe.exec(raw)) !== null) {
-    try {
-      const parsed = JSON.parse(match[1].trim());
-      if (Array.isArray(parsed)) {
-        actions = parsed
-          .filter(
-            (x) =>
-              x &&
-              typeof x.label === "string" &&
-              typeof x.prompt === "string" &&
-              x.label.trim() &&
-              x.prompt.trim()
-          )
-          .slice(0, 3)
-          .map((x) => ({
-            label: x.label.trim().slice(0, 20),
-            prompt: x.prompt.trim(),
-            send: x.send !== false,
-          }));
-      }
-    } catch {
-      // ignore malformed JSON
-    }
-  }
-  let cleanText = raw.replace(fullRe, "");
-  // Hide incomplete trailing <next_actions... (or any partial prefix like `<`, `<n`, `<next_`) while streaming
-  const partialIdx = cleanText.lastIndexOf("<next_actions");
-  if (partialIdx !== -1) {
-    cleanText = cleanText.slice(0, partialIdx);
-  } else {
-    const tagPrefix = "<next_actions";
-    const lastLt = cleanText.lastIndexOf("<");
-    if (lastLt !== -1 && cleanText.length - lastLt < tagPrefix.length) {
-      const tail = cleanText.slice(lastLt).toLowerCase();
-      if (tagPrefix.startsWith(tail)) {
-        cleanText = cleanText.slice(0, lastLt);
-      }
-    }
-  }
-  return { cleanText: cleanText.trimEnd(), actions };
-}
 
 /** Zero-latency fallback suggestions for older messages or when Master omits <next_actions>. */
 function inferFallbackActions(
@@ -319,6 +278,7 @@ type PaletteItem =
 interface MessageRowProps {
   msg: MasterMessage;
   taskMap: Map<string, Task>;
+  widgetContext: WidgetContext;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -332,6 +292,7 @@ const MasterMessageRow = React.memo<MessageRowProps>(
   ({
     msg,
     taskMap,
+    widgetContext,
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -369,9 +330,14 @@ const MasterMessageRow = React.memo<MessageRowProps>(
       );
     }
 
-    const { cleanText } = useMemo(
-      () => parseNextActions(msg.content),
+    const { cleanText, cards } = useMemo(
+      () => parseMessageDirectives(msg.content),
       [msg.content]
+    );
+
+    const hasTasksCard = useMemo(
+      () => cards.some((c) => c.type === "tasks"),
+      [cards]
     );
 
     const isSystem = msg.role === "system_event";
@@ -413,9 +379,13 @@ const MasterMessageRow = React.memo<MessageRowProps>(
                 : "rounded-tl-sm border-white/[0.07] bg-[#131724]"
             }`}
           >
-            <MarkdownBlock content={cleanText} />
+            {cleanText && <MarkdownBlock content={cleanText} />}
 
-            {relatedTasks.length > 0 && (
+            {cards.length > 0 && (
+              <WidgetList cards={cards} ctx={widgetContext} />
+            )}
+
+            {!hasTasksCard && relatedTasks.length > 0 && (
               <div className="mt-2.5 space-y-1.5">
                 {relatedTasks.map((t) => (
                   <InlineTaskCard
@@ -443,6 +413,12 @@ const MasterMessageRow = React.memo<MessageRowProps>(
   },
   (prev, next) => {
     if (prev.msg !== next.msg) return false;
+    if (
+      prev.msg.content.toLowerCase().includes("<ui_cards>") &&
+      prev.widgetContext !== next.widgetContext
+    ) {
+      return false;
+    }
     if (prev.msg.relatedTaskIds.length === 0) return true;
     return prev.msg.relatedTaskIds.every(
       (id) => prev.taskMap.get(id) === next.taskMap.get(id)
@@ -509,7 +485,7 @@ const MasterLiveSection = React.memo<{
             </div>
             <div className="rounded-2xl rounded-tl-sm px-4 py-3 border border-indigo-400/25 bg-[#131724]">
               <MarkdownBlock
-                content={parseNextActions(stream.text).cleanText}
+                content={parseMessageDirectives(stream.text).cleanText}
                 isStreaming
               />
             </div>
@@ -1185,6 +1161,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     trace,
     models,
     masterModel,
+    widgetContext,
     nativeDropEnabled = true,
     onChangeMasterModel,
     onSend,
@@ -1225,7 +1202,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       if (messages.length === 0) return [];
       const last = messages[messages.length - 1];
       if (last.role === "user") return [];
-      const { actions } = parseNextActions(last.content);
+      const { actions } = parseMessageDirectives(last.content);
       if (actions.length > 0) return actions;
       return inferFallbackActions(last, taskMap);
     }, [messages, taskMap]);
@@ -1453,6 +1430,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     key={msg.id}
                     msg={msg}
                     taskMap={taskMap}
+                    widgetContext={widgetContext}
                     onInspectTask={onInspectTask}
                     onStopTask={onStopTask}
                     onResumeTask={onResumeTask}

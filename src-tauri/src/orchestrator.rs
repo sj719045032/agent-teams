@@ -8,7 +8,8 @@ use crate::master::{
 };
 use crate::models::{
     data_dir, normalize_mode, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
-    MasterMessage, MergeResult, ModelInfo, Project, Task, TaskEvent,
+    MasterMessage, MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task,
+    TaskEvent, UiActionEvent,
 };
 use crate::worker::agy::{run_agy_worker, AgyRunOptions};
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
@@ -37,6 +38,7 @@ pub struct Orchestrator {
     pub cached_models: Mutex<Option<Vec<ModelInfo>>>,
     project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     turn_touched_task_ids: Mutex<Vec<String>>,
+    turn_ui_cards: Mutex<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +69,7 @@ impl Orchestrator {
             cached_models: Mutex::new(None),
             project_git_locks: Mutex::new(HashMap::new()),
             turn_touched_task_ids: Mutex::new(Vec::new()),
+            turn_ui_cards: Mutex::new(Vec::new()),
         });
 
         {
@@ -169,6 +172,78 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    pub fn clear_turn_ui_cards(&self) {
+        self.turn_ui_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn record_turn_ui_card(&self, card: serde_json::Value) {
+        let card_type = match card.get("type").and_then(|v| v.as_str()) {
+            Some(t) if !t.trim().is_empty() => t.trim(),
+            _ => return,
+        };
+        let mut guard = self
+            .turn_ui_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let is_singleton = matches!(card_type, "tasks" | "projects" | "settings" | "repos");
+        if is_singleton {
+            if let Some(pos) = guard
+                .iter()
+                .position(|c| c.get("type").and_then(|v| v.as_str()) == Some(card_type))
+            {
+                guard[pos] = card;
+                return;
+            }
+        } else if card_type == "diff" {
+            let pid = card.get("projectId").and_then(|v| v.as_str());
+            let tid = card.get("taskId").and_then(|v| v.as_str());
+            let scope = card.get("scope").and_then(|v| v.as_str());
+            let cref = card.get("commitRef").and_then(|v| v.as_str());
+            if let Some(pos) = guard.iter().position(|c| {
+                c.get("type").and_then(|v| v.as_str()) == Some("diff")
+                    && c.get("projectId").and_then(|v| v.as_str()) == pid
+                    && c.get("taskId").and_then(|v| v.as_str()) == tid
+                    && c.get("scope").and_then(|v| v.as_str()) == scope
+                    && c.get("commitRef").and_then(|v| v.as_str()) == cref
+            }) {
+                guard[pos] = card;
+                return;
+            }
+        } else if card_type == "git_log" {
+            let pid = card.get("projectId").and_then(|v| v.as_str());
+            if let Some(pos) = guard.iter().position(|c| {
+                c.get("type").and_then(|v| v.as_str()) == Some("git_log")
+                    && c.get("projectId").and_then(|v| v.as_str()) == pid
+            }) {
+                guard[pos] = card;
+                return;
+            }
+        }
+        guard.push(card);
+    }
+
+    pub fn take_turn_ui_cards(&self) -> Vec<serde_json::Value> {
+        let mut guard = self
+            .turn_ui_cards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn emit_ui_action(&self, kind: &str, payload: serde_json::Value) {
+        let _ = self.app.emit(
+            "ui-action",
+            UiActionEvent {
+                kind: kind.to_string(),
+                payload,
+            },
+        );
     }
 
     pub fn emit_health_changed(&self) {
@@ -992,6 +1067,51 @@ impl Orchestrator {
         Ok(diff)
     }
 
+    pub fn get_project_diff(
+        &self,
+        project_key: &str,
+        scope: &str,
+        commit_ref: Option<&str>,
+    ) -> Result<ProjectDiffResponse> {
+        let project = self
+            .db
+            .find_project_by_name_or_id(project_key)?
+            .ok_or_else(|| anyhow!("找不到项目: {}", project_key))?;
+        let (diff, resolved_scope, resolved_ref, commit_subject) =
+            git::get_project_diff(&project.path, scope, commit_ref)?;
+        Ok(ProjectDiffResponse {
+            project_id: project.id,
+            project_name: project.name,
+            project_path: project.path,
+            scope: resolved_scope,
+            commit_ref: resolved_ref,
+            commit_subject,
+            diff,
+        })
+    }
+
+    pub fn get_project_git_log(
+        &self,
+        project_key: &str,
+        limit: usize,
+    ) -> Result<ProjectGitLog> {
+        let project = self
+            .db
+            .find_project_by_name_or_id(project_key)?
+            .ok_or_else(|| anyhow!("找不到项目: {}", project_key))?;
+        let (branch, is_git_repo, dirty_files_count, commits) =
+            git::get_git_log(&project.path, limit)?;
+        Ok(ProjectGitLog {
+            project_id: project.id,
+            project_name: project.name,
+            project_path: project.path,
+            branch,
+            is_git_repo,
+            dirty_files_count,
+            commits,
+        })
+    }
+
     pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
         let task = self
             .db
@@ -1098,6 +1218,7 @@ impl Orchestrator {
 
         let _guard = self.master_lock.lock().await;
         self.clear_turn_touched_tasks();
+        self.clear_turn_ui_cards();
         self.emit_master_busy(true, "总控大管家正在调度...");
 
         let reply_res =
@@ -1109,10 +1230,12 @@ impl Orchestrator {
         };
 
         let touched_task_ids = self.take_turn_touched_tasks();
+        let turn_cards = self.take_turn_ui_cards();
+        let final_reply_text = merge_turn_ui_cards(&reply_text, turn_cards);
         let assistant_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "assistant".to_string(),
-            content: reply_text,
+            content: final_reply_text,
             related_task_ids: touched_task_ids,
             attachments: vec![],
             created_at: Utc::now().timestamp_millis(),
@@ -1664,4 +1787,118 @@ pub fn parse_ide_command(raw: &str) -> std::result::Result<(String, Vec<String>)
     }
     let extra_args = parts.into_iter().skip(1).collect();
     Ok((bin, extra_args))
+}
+
+fn extract_existing_ui_card_types(text: &str) -> HashSet<String> {
+    let mut existing = HashSet::new();
+    let lower = text.to_ascii_lowercase();
+    let open_tag = "<ui_cards>";
+    let close_tag = "</ui_cards>";
+    let mut search_from = 0usize;
+
+    while let Some(rel_start) = lower[search_from..].find(open_tag) {
+        let content_start = search_from + rel_start + open_tag.len();
+        let Some(rel_end) = lower[content_start..].find(close_tag) else {
+            break;
+        };
+        let content_end = content_start + rel_end;
+        let json_slice = text[content_start..content_end].trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) {
+            if let Some(arr) = parsed.as_array() {
+                for item in arr {
+                    if let Some(t) = item.get("type").and_then(|v| v.as_str()) {
+                        let trimmed = t.trim();
+                        if !trimmed.is_empty() {
+                            existing.insert(trimmed.to_string());
+                        }
+                    }
+                }
+            } else if let Some(t) = parsed.get("type").and_then(|v| v.as_str()) {
+                let trimmed = t.trim();
+                if !trimmed.is_empty() {
+                    existing.insert(trimmed.to_string());
+                }
+            }
+        }
+        search_from = content_end + close_tag.len();
+    }
+    existing
+}
+
+/// Safely merges backend-recorded structured UI cards into the master assistant's reply text
+/// as `\n<ui_cards>[...]</ui_cards>`, skipping any card type that the LLM already included
+/// in its own `<ui_cards>` block.
+pub fn merge_turn_ui_cards(reply_text: &str, auto_cards: Vec<serde_json::Value>) -> String {
+    if auto_cards.is_empty() {
+        return reply_text.to_string();
+    }
+    let existing_types = extract_existing_ui_card_types(reply_text);
+    let filtered: Vec<serde_json::Value> = auto_cards
+        .into_iter()
+        .filter(|card| {
+            card.get("type")
+                .and_then(|v| v.as_str())
+                .map(|t| !t.trim().is_empty() && !existing_types.contains(t.trim()))
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        return reply_text.to_string();
+    }
+
+    match serde_json::to_string(&filtered) {
+        Ok(json_str) => format!("{}\n<ui_cards>{}</ui_cards>", reply_text.trim_end(), json_str),
+        Err(_) => reply_text.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_merge_turn_ui_cards_appends_when_absent() {
+        let out = merge_turn_ui_cards("已打开最新 Diff。", vec![json!({ "type": "diff", "projectName": "demo" })]);
+        assert_eq!(
+            out,
+            "已打开最新 Diff。\n<ui_cards>[{\"projectName\":\"demo\",\"type\":\"diff\"}]</ui_cards>"
+        );
+    }
+
+    #[test]
+    fn test_merge_turn_ui_cards_skips_duplicate_types_from_llm() {
+        let reply = "当前配置如下：\n<ui_cards>[{\"type\":\"settings\"}]</ui_cards>";
+        let out = merge_turn_ui_cards(
+            reply,
+            vec![
+                json!({ "type": "settings" }),
+                json!({ "type": "diff", "projectName": "demo" }),
+            ],
+        );
+        assert!(out.starts_with(reply));
+        // Only the non-duplicate `diff` card should be appended
+        assert!(out.ends_with("\n<ui_cards>[{\"projectName\":\"demo\",\"type\":\"diff\"}]</ui_cards>"));
+    }
+
+    #[test]
+    fn test_merge_turn_ui_cards_all_duplicated_returns_original() {
+        let reply = "任务状态：\n<UI_CARDS>[{\"type\":\"tasks\",\"filter\":\"active\"}]</UI_CARDS>";
+        let out = merge_turn_ui_cards(reply, vec![json!({ "type": "tasks" })]);
+        assert_eq!(out, reply);
+    }
+
+    #[test]
+    fn test_merge_turn_ui_cards_handles_malformed_existing_json() {
+        let reply = "内容\n<ui_cards>{broken json</ui_cards>";
+        let out = merge_turn_ui_cards(reply, vec![json!({ "type": "projects" })]);
+        assert!(out.ends_with("\n<ui_cards>[{\"type\":\"projects\"}]</ui_cards>"));
+    }
+
+    #[test]
+    fn test_merge_turn_ui_cards_empty_auto_cards() {
+        let reply = "纯文本回复";
+        assert_eq!(merge_turn_ui_cards(reply, vec![]), reply);
+    }
 }

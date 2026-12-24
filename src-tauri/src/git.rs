@@ -1,4 +1,4 @@
-use crate::models::{data_dir, DiffFile, DiffResult, MergeResult};
+use crate::models::{data_dir, DiffFile, DiffResult, GitCommitInfo, MergeResult};
 use anyhow::{anyhow, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -384,6 +384,321 @@ pub fn truncate_utf8_safely(s: &mut String, max_bytes: usize) {
     }
 }
 
+pub fn validate_commit_ref(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow!("commit_ref 不能为空"));
+    }
+    if trimmed.len() > 200 {
+        return Err(anyhow!("commit_ref 过长"));
+    }
+    if trimmed.starts_with('-') {
+        return Err(anyhow!("非法 commit_ref：禁止以 '-' 开头"));
+    }
+    if trimmed.contains("..") {
+        return Err(anyhow!("非法 commit_ref：不支持范围语法 '..'"));
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\\' | '\'' | '"' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']' | '!'
+            )
+    }) {
+        return Err(anyhow!("非法 commit_ref：包含空白、控制字符或 shell 特殊字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_name_status_map(stdout: &[u8]) -> std::collections::HashMap<String, String> {
+    let mut status_map = std::collections::HashMap::<String, String>::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() >= 3 {
+            let st = parts[0]
+                .trim()
+                .chars()
+                .next()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "R".to_string());
+            status_map.insert(parts[2].trim().to_string(), st);
+        } else if parts.len() == 2 {
+            status_map.insert(parts[1].trim().to_string(), parts[0].trim().to_string());
+        }
+    }
+    status_map
+}
+
+fn get_commit_diff(
+    project_path: &str,
+    commit_ref: &str,
+) -> Result<(DiffResult, String, String)> {
+    let safe_ref = validate_commit_ref(commit_ref)?;
+    let verify_arg = format!("{}^{{commit}}", safe_ref);
+    let verify = git_cmd(project_path, &["rev-parse", "--verify", &verify_arg])?;
+    if !verify.status.success() {
+        return Err(anyhow!("找不到指定的提交: {}", safe_ref));
+    }
+    let full_hash = String::from_utf8_lossy(&verify.stdout).trim().to_string();
+    let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
+
+    let meta_out = git_cmd(
+        project_path,
+        &["show", "-s", "--format=%h%x1f%s", &full_hash],
+    )?;
+    let meta_str = String::from_utf8_lossy(&meta_out.stdout);
+    let meta_line = meta_str.lines().next().unwrap_or("");
+    let mut meta_parts = meta_line.splitn(2, '\x1f');
+    let short_hash = meta_parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| full_hash.chars().take(7).collect());
+    let subject = meta_parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let numstat = git_cmd(
+        project_path,
+        &["show", "-m", "--first-parent", "--format=", "--numstat", &full_hash],
+    )?;
+    let name_status = git_cmd(
+        project_path,
+        &["show", "-m", "--first-parent", "--format=", "--name-status", &full_hash],
+    )?;
+
+    let status_map = if name_status.status.success() {
+        parse_name_status_map(&name_status.stdout)
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut files: Vec<DiffFile> = Vec::new();
+    let mut seen_paths = std::collections::HashSet::<String>::new();
+    let mut total_additions: i64 = 0;
+    let mut total_deletions: i64 = 0;
+
+    if numstat.status.success() {
+        for line in String::from_utf8_lossy(&numstat.stdout).lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let add = parts[0].trim().parse::<i64>().unwrap_or(0);
+                let del = parts[1].trim().parse::<i64>().unwrap_or(0);
+                let path = parts[2].trim().to_string();
+                if path.is_empty() || !seen_paths.insert(path.clone()) {
+                    continue;
+                }
+                let st = status_map
+                    .get(&path)
+                    .cloned()
+                    .unwrap_or_else(|| "M".to_string());
+                total_additions += add;
+                total_deletions += del;
+                files.push(DiffFile {
+                    path,
+                    status: st,
+                    additions: add,
+                    deletions: del,
+                });
+            }
+        }
+    }
+
+    let mut raw_diff = String::new();
+    let patch_out = git_cmd(
+        project_path,
+        &["show", "-m", "--first-parent", "--format=", "--patch", &full_hash],
+    )?;
+    if patch_out.status.success() {
+        raw_diff = String::from_utf8_lossy(&patch_out.stdout).to_string();
+    }
+    truncate_utf8_safely(&mut raw_diff, 300_000);
+
+    Ok((
+        DiffResult {
+            files,
+            raw_diff,
+            total_additions,
+            total_deletions,
+            branch,
+            is_git_repo: true,
+        },
+        short_hash,
+        subject,
+    ))
+}
+
+pub fn get_project_diff(
+    project_path: &str,
+    scope: &str,
+    commit_ref: Option<&str>,
+) -> Result<(DiffResult, String, Option<String>, Option<String>)> {
+    let trimmed_scope = scope.trim().to_ascii_lowercase();
+    let trimmed_ref = commit_ref.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+    // Always validate commit_ref upfront if provided so malicious refs are rejected immediately
+    if let Some(r) = trimmed_ref {
+        validate_commit_ref(r)?;
+    }
+
+    if !Path::new(project_path).exists() || !is_git_repo(project_path) {
+        let fallback_scope = if trimmed_scope.is_empty() || trimmed_scope == "auto" {
+            "working".to_string()
+        } else {
+            trimmed_scope
+        };
+        return Ok((
+            DiffResult {
+                files: vec![],
+                raw_diff: String::new(),
+                total_additions: 0,
+                total_deletions: 0,
+                branch: String::new(),
+                is_git_repo: false,
+            },
+            fallback_scope,
+            None,
+            None,
+        ));
+    }
+
+    let effective_scope = if trimmed_scope == "commit"
+        || ((trimmed_scope.is_empty() || trimmed_scope == "auto") && trimmed_ref.is_some())
+    {
+        "commit"
+    } else if trimmed_scope == "working" {
+        "working"
+    } else if trimmed_scope == "last_commit" || trimmed_scope == "head" {
+        "last_commit"
+    } else {
+        "auto"
+    };
+
+    match effective_scope {
+        "working" => {
+            let diff = get_diff(project_path, None, "direct")?;
+            Ok((diff, "working".to_string(), None, None))
+        }
+        "last_commit" => {
+            let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !has_head {
+                let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
+                return Ok((
+                    DiffResult {
+                        files: vec![],
+                        raw_diff: String::new(),
+                        total_additions: 0,
+                        total_deletions: 0,
+                        branch,
+                        is_git_repo: true,
+                    },
+                    "last_commit".to_string(),
+                    None,
+                    None,
+                ));
+            }
+            let (diff, short_hash, subject) = get_commit_diff(project_path, "HEAD")?;
+            Ok((
+                diff,
+                "last_commit".to_string(),
+                Some(short_hash),
+                Some(subject),
+            ))
+        }
+        "commit" => {
+            let target_ref = trimmed_ref
+                .ok_or_else(|| anyhow!("scope 为 commit 时必须提供 commit_ref"))?;
+            let (diff, short_hash, subject) = get_commit_diff(project_path, target_ref)?;
+            Ok((
+                diff,
+                "commit".to_string(),
+                Some(short_hash),
+                Some(subject),
+            ))
+        }
+        _ => {
+            // auto: prefer working tree changes; if clean, fall back to latest commit HEAD
+            let working = get_diff(project_path, None, "direct")?;
+            if !working.files.is_empty() || !working.raw_diff.trim().is_empty() {
+                return Ok((working, "working".to_string(), None, None));
+            }
+            let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD^{commit}"])
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if has_head {
+                let (diff, short_hash, subject) = get_commit_diff(project_path, "HEAD")?;
+                return Ok((
+                    diff,
+                    "last_commit".to_string(),
+                    Some(short_hash),
+                    Some(subject),
+                ));
+            }
+            Ok((working, "working".to_string(), None, None))
+        }
+    }
+}
+
+pub fn get_git_log(
+    project_path: &str,
+    limit: usize,
+) -> Result<(String, bool, i64, Vec<GitCommitInfo>)> {
+    if !Path::new(project_path).exists() || !is_git_repo(project_path) {
+        return Ok((String::new(), false, 0, vec![]));
+    }
+
+    let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
+    let dirty_files_count = git_cmd(project_path, &["status", "--porcelain"])
+        .map(|o| {
+            if o.status.success() {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count() as i64
+            } else {
+                0
+            }
+        })
+        .unwrap_or(0);
+
+    let max_count = limit.clamp(1, 50).to_string();
+    let log_out = git_cmd(
+        project_path,
+        &[
+            "log",
+            "-n",
+            &max_count,
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%ct",
+        ],
+    )?;
+
+    if !log_out.status.success() {
+        return Ok((branch, true, dirty_files_count, vec![]));
+    }
+
+    let mut commits = Vec::new();
+    for line in String::from_utf8_lossy(&log_out.stdout).lines() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() >= 6 {
+            let ts_sec = parts[5].trim().parse::<i64>().unwrap_or(0);
+            commits.push(GitCommitInfo {
+                hash: parts[0].trim().to_string(),
+                short_hash: parts[1].trim().to_string(),
+                subject: parts[2].trim().to_string(),
+                author: parts[3].trim().to_string(),
+                relative_time: parts[4].trim().to_string(),
+                timestamp: ts_sec * 1000,
+            });
+        }
+    }
+
+    Ok((branch, true, dirty_files_count, commits))
+}
+
 pub fn merge_worktree(
     project_path: &str,
     workdir: &str,
@@ -570,6 +885,120 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.starts_with("item-"));
         assert!(b.starts_with("item-"));
+    }
+
+    #[test]
+    fn test_project_diff_auto_commit_and_security() {
+        let repo = init_temp_repo("agent-teams-project-diff-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // 1. Clean repo -> auto falls back to HEAD (first commit works with git show)
+        let (diff1, scope1, ref1, subj1) = get_project_diff(&repo_str, "auto", None).unwrap();
+        assert!(diff1.is_git_repo);
+        assert_eq!(scope1, "last_commit");
+        assert!(ref1.is_some());
+        assert_eq!(subj1.as_deref(), Some("init"));
+        assert_eq!(diff1.files.len(), 1);
+        assert_eq!(diff1.files[0].path, "hello.txt");
+        assert!(diff1.raw_diff.contains("line1"));
+
+        let first_hash = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["rev-parse", "HEAD"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+
+        // 2. Make a second commit
+        fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
+        fs::write(repo.join("second.txt"), "second\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: second commit"]).unwrap().status.success());
+
+        // 3. Explicit commit_ref (first commit)
+        let (diff_c1, scope_c1, ref_c1, subj_c1) =
+            get_project_diff(&repo_str, "commit", Some(&first_hash)).unwrap();
+        assert_eq!(scope_c1, "commit");
+        assert!(ref_c1.is_some());
+        assert_eq!(subj_c1.as_deref(), Some("init"));
+        assert_eq!(diff_c1.files.len(), 1);
+        assert_eq!(diff_c1.files[0].path, "hello.txt");
+
+        // 4. Merge commit compatibility (-m --first-parent)
+        assert!(git_cmd(&repo_str, &["checkout", "-b", "feat/merge-test"]).unwrap().status.success());
+        fs::write(repo.join("merged.txt"), "from branch\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: branch work"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["checkout", "main"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["merge", "--no-ff", "feat/merge-test", "-m", "merge feat"]).unwrap().status.success());
+
+        let (diff_merge, scope_merge, ref_merge, subj_merge) =
+            get_project_diff(&repo_str, "last_commit", None).unwrap();
+        assert_eq!(scope_merge, "last_commit");
+        assert!(ref_merge.is_some());
+        assert_eq!(subj_merge.as_deref(), Some("merge feat"));
+        assert!(diff_merge.files.iter().any(|f| f.path == "merged.txt"));
+        assert!(diff_merge.raw_diff.contains("from branch"));
+
+        // 5. Dirty working tree -> auto prefers working tree
+        fs::write(repo.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
+        let (diff_dirty, scope_dirty, ref_dirty, subj_dirty) =
+            get_project_diff(&repo_str, "auto", None).unwrap();
+        assert_eq!(scope_dirty, "working");
+        assert!(ref_dirty.is_none());
+        assert!(subj_dirty.is_none());
+        assert_eq!(diff_dirty.files.len(), 1);
+        assert!(diff_dirty.raw_diff.contains("line3"));
+
+        // 6. Malicious commit_ref values must be rejected
+        for bad_ref in [
+            "-p",
+            "--output=/tmp/pwn",
+            "HEAD; rm -rf /",
+            "HEAD | cat /etc/passwd",
+            "HEAD && echo hi",
+            "$(whoami)",
+            "HEAD\n--stat",
+            "HEAD foo",
+            "HEAD..main",
+            "",
+            "   ",
+        ] {
+            assert!(
+                get_project_diff(&repo_str, "commit", Some(bad_ref)).is_err(),
+                "expected bad_ref {:?} to be rejected",
+                bad_ref
+            );
+        }
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_get_git_log() {
+        let repo = init_temp_repo("agent-teams-git-log-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "second"]).unwrap().status.success());
+
+        // Clean state
+        let (branch, is_repo, dirty, commits) = get_git_log(&repo_str, 5).unwrap();
+        assert_eq!(branch, "main");
+        assert!(is_repo);
+        assert_eq!(dirty, 0);
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].subject, "second");
+        assert_eq!(commits[1].subject, "init");
+        assert!(!commits[0].short_hash.is_empty());
+        assert!(commits[0].hash.starts_with(&commits[0].short_hash));
+
+        // Dirty state
+        fs::write(repo.join("untracked.txt"), "dirty\n").unwrap();
+        let (_, _, dirty2, _) = get_git_log(&repo_str, 5).unwrap();
+        assert_eq!(dirty2, 1);
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
 
