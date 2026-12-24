@@ -163,6 +163,7 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
           createPortal(
             <div
               ref={menuRef}
+              data-dark-select-menu="true"
               style={{
                 position: "fixed",
                 top: pos.top,

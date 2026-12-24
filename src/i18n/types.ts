@@ -230,6 +230,14 @@ export interface TranslationDict {
     workerCliLabel: string;
     workerCliTooltip: string;
     workerCliNotInstalled: string;
+    masterPanelTitle: string;
+    workerPanelTitle: string;
+    masterPillPrefix: string;
+    workerPillPrefix: string;
+    panelCliLabel: string;
+    panelModelLabel: string;
+    panelEffortLabel: string;
+    panelModeLabel: string;
     mentionProject: string;
     mentionProjectTitle: string;
     slashMenu: string;

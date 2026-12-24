@@ -43,13 +43,7 @@ import type {
   ProviderBinaryStatus,
   Task,
 } from "../types";
-import {
-  KNOWN_PROVIDERS,
-  getProviderDescriptor,
-  normalizeProviderId,
-  useProviderModels,
-} from "../providers";
-import { ModelEffortPicker } from "./ModelEffortPicker";
+import { EngineConfigPopover } from "./EngineConfigPopover";
 import { api } from "../lib/api";
 import { useI18n, type Locale } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -85,11 +79,15 @@ interface MasterChatProps {
   masterModel: string;
   providers?: ProviderBinaryStatus[];
   defaultWorkerProvider?: string;
+  workerModel?: string;
+  defaultWorkerMode?: string;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
   onChangeMasterProvider?: (provider: string) => void;
   onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
+  onChangeWorkerModel?: (model: string) => void;
+  onChangeWorkerMode?: (mode: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -583,6 +581,8 @@ interface MasterComposerProps {
   masterModel: string;
   providers: ProviderBinaryStatus[];
   defaultWorkerProvider: string;
+  workerModel?: string;
+  defaultWorkerMode?: string;
   hasMessages: boolean;
   isWorking: boolean;
   nativeDropEnabled: boolean;
@@ -592,6 +592,8 @@ interface MasterComposerProps {
   onChangeMasterProvider?: (provider: string) => void;
   onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
+  onChangeWorkerModel?: (model: string) => void;
+  onChangeWorkerMode?: (mode: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -610,6 +612,8 @@ const MasterComposer = React.memo<MasterComposerProps>(
     masterModel,
     providers,
     defaultWorkerProvider,
+    workerModel = "",
+    defaultWorkerMode = "turbo",
     hasMessages,
     isWorking,
     nativeDropEnabled,
@@ -619,6 +623,8 @@ const MasterComposer = React.memo<MasterComposerProps>(
     onChangeMasterProvider,
     onChangeMasterModel,
     onChangeDefaultWorkerProvider,
+    onChangeWorkerModel,
+    onChangeWorkerMode,
     onSend,
     onCancelMaster,
     onReset,
@@ -1023,38 +1029,6 @@ const MasterComposer = React.memo<MasterComposerProps>(
       focusComposer();
     };
 
-    const activeMasterProvider = normalizeProviderId(masterProvider);
-    const activeWorkerProvider = normalizeProviderId(defaultWorkerProvider);
-    const { models: activeMasterModels } = useProviderModels(
-      activeMasterProvider,
-      models
-    );
-
-    const masterProviderOptions = useMemo(() => {
-      const ids =
-        providers.length > 0
-          ? providers.map((p) => p.providerId)
-          : [...KNOWN_PROVIDERS];
-      return ids.map((pid) => {
-        const st = providers.find((p) => p.providerId === pid);
-        const suffix =
-          pid === "agy" ? " · ACP" : st && !st.installed ? " (!)" : "";
-        return { value: pid, label: `${pid}${suffix}` };
-      });
-    }, [providers]);
-
-    const workerProviderOptions = useMemo(() => {
-      const ids =
-        providers.length > 0
-          ? providers.map((p) => p.providerId)
-          : [...KNOWN_PROVIDERS];
-      return ids.map((pid) => {
-        const st = providers.find((p) => p.providerId === pid);
-        const suffix = st && !st.installed ? " (!)" : "";
-        return { value: pid, label: `${pid}${suffix}` };
-      });
-    }, [providers]);
-
     const canSend = Boolean(input.trim() || attachments.length > 0);
 
     return (
@@ -1266,55 +1240,29 @@ const MasterComposer = React.memo<MasterComposerProps>(
 
             <div className="px-2.5 pb-2 pt-1 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                {onChangeMasterProvider && (
-                  <div title={t("composer.masterCliTooltip")}>
-                    <DarkSelect
-                      value={activeMasterProvider}
-                      onChange={onChangeMasterProvider}
-                      disabled={isWorking}
-                      options={masterProviderOptions}
-                      dropdownWidth={160}
-                      placement="top"
-                      prefix={
-                        <span
-                          className={`w-2 h-2 rounded-full ${
-                            getProviderDescriptor(activeMasterProvider)
-                              .dotClassName
-                          }`}
-                        />
-                      }
-                      className="min-w-[78px] max-w-[100px] font-mono"
-                      variant="filled"
-                    />
-                  </div>
-                )}
-
-                <ModelEffortPicker
-                  providerId={activeMasterProvider}
-                  models={activeMasterModels}
-                  value={masterModel}
-                  onChange={onChangeMasterModel}
-                  defaultModelLabel={t("composer.defaultModelLabel")}
+                <EngineConfigPopover
+                  role="master"
+                  providerId={masterProvider}
+                  modelValue={masterModel}
+                  providers={providers}
+                  agyModels={models}
                   disabled={isWorking}
-                  placement="top"
-                  compact
+                  onChangeProvider={onChangeMasterProvider ?? (() => {})}
+                  onChangeModel={onChangeMasterModel}
                 />
 
                 {onChangeDefaultWorkerProvider && (
-                  <div title={t("composer.workerCliTooltip")}>
-                    <DarkSelect
-                      value={activeWorkerProvider}
-                      onChange={onChangeDefaultWorkerProvider}
-                      options={workerProviderOptions}
-                      dropdownWidth={150}
-                      placement="top"
-                      prefix={
-                        <Terminal className="w-3 h-3 text-emerald-400/90" />
-                      }
-                      className="min-w-[82px] max-w-[104px] font-mono"
-                      variant="filled"
-                    />
-                  </div>
+                  <EngineConfigPopover
+                    role="worker"
+                    providerId={defaultWorkerProvider}
+                    modelValue={workerModel}
+                    modeValue={defaultWorkerMode}
+                    providers={providers}
+                    agyModels={models}
+                    onChangeProvider={onChangeDefaultWorkerProvider}
+                    onChangeModel={onChangeWorkerModel ?? (() => {})}
+                    onChangeMode={onChangeWorkerMode}
+                  />
                 )}
 
                 <button
@@ -1426,11 +1374,15 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     masterModel,
     providers = [],
     defaultWorkerProvider = "agy",
+    workerModel = "",
+    defaultWorkerMode = "turbo",
     widgetContext,
     nativeDropEnabled = true,
     onChangeMasterProvider,
     onChangeMasterModel,
     onChangeDefaultWorkerProvider,
+    onChangeWorkerModel,
+    onChangeWorkerMode,
     onSend,
     onCancelMaster,
     onReset,
@@ -1760,6 +1712,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           masterModel={masterModel}
           providers={providers}
           defaultWorkerProvider={defaultWorkerProvider}
+          workerModel={workerModel}
+          defaultWorkerMode={defaultWorkerMode}
           hasMessages={messages.length > 0}
           isWorking={isWorking}
           nativeDropEnabled={nativeDropEnabled}
@@ -1769,6 +1723,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onChangeMasterProvider={onChangeMasterProvider}
           onChangeMasterModel={onChangeMasterModel}
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
+          onChangeWorkerModel={onChangeWorkerModel}
+          onChangeWorkerMode={onChangeWorkerMode}
           onSend={onSend}
           onCancelMaster={onCancelMaster}
           onReset={onReset}

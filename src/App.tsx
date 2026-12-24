@@ -472,6 +472,33 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleChangeWorkerModel = useCallback(
+    async (model: string) => {
+      try {
+        const saved = await api.saveSettings({
+          ...settingsRef.current,
+          workerModel: model,
+        });
+        appStoreActions.setSettings(saved);
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleChangeWorkerMode = useCallback(
+    async (mode: string) => {
+      try {
+        const saved = await api.setDefaultWorkerMode(mode, true);
+        appStoreActions.setSettings(saved);
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleChangeTaskProvider = useCallback(
     async (taskId: string, provider: string) => {
       try {
@@ -952,11 +979,15 @@ function AppWorkspace({
           masterModel={settings.masterModel}
           providers={providers}
           defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
+          workerModel={settings.workerModel}
+          defaultWorkerMode={settings.defaultWorkerMode}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
           onChangeMasterProvider={handleChangeMasterProvider}
           onChangeMasterModel={handleChangeMasterModel}
           onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
+          onChangeWorkerModel={handleChangeWorkerModel}
+          onChangeWorkerMode={handleChangeWorkerMode}
           onSend={handleSendMaster}
           onCancelMaster={handleCancelMaster}
           onReset={handleResetMaster}
