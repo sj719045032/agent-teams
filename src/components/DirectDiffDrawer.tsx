@@ -369,7 +369,11 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
         )}
 
         {/* Dual-Column DiffViewer */}
-        <DiffViewer diff={data?.diff ?? null} loading={loading} />
+        <DiffViewer
+          key={`${data?.projectId ?? target.projectId}:${data?.scope ?? scope}:${data?.commitRef ?? commitRef}`}
+          diff={data?.diff ?? null}
+          loading={loading}
+        />
 
         {/* Slim Footer */}
         <div className="px-4 h-12 border-t border-white/[0.07] bg-[#0a0d14] flex items-center justify-between gap-3 shrink-0">
