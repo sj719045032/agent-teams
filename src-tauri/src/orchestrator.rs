@@ -1,0 +1,1142 @@
+use crate::db::Database;
+use crate::git;
+use crate::master::{self, MasterBusyEvent, PersistentMasterAcp, TaskStreamEvent};
+use crate::models::{
+    normalize_mode, AppSettings, DiffResult, DispatchTaskInput, MasterMessage, MergeResult,
+    ModelInfo, Project, Task, TaskEvent,
+};
+use crate::worker::agy::{run_agy_worker, AgyRunOptions};
+use crate::worker::{WorkerEvent, WorkerPool};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+use tauri_plugin_notification::NotificationExt;
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use uuid::Uuid;
+
+pub struct Orchestrator {
+    pub db: Arc<Database>,
+    pub workers: Arc<WorkerPool>,
+    pub app: AppHandle,
+    pub worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    pub system_callback_tx: mpsc::UnboundedSender<SystemCallbackEvent>,
+    pub master_lock: Arc<AsyncMutex<()>>,
+    pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
+    pub mcp_url: Mutex<String>,
+    pub stalled_notified: Mutex<HashSet<String>>,
+    pub cached_models: Mutex<Option<Vec<ModelInfo>>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SystemCallbackEvent {
+    pub task_id: String,
+    pub project_name: String,
+    pub task_title: String,
+    pub kind: String, // done | error | waiting_input | stalled
+    pub detail: String,
+}
+
+impl Orchestrator {
+    pub fn new(db: Arc<Database>, app: AppHandle) -> Arc<Self> {
+        let (worker_event_tx, worker_event_rx) = mpsc::unbounded_channel();
+        let (system_callback_tx, system_callback_rx) = mpsc::unbounded_channel();
+
+        let orch = Arc::new(Self {
+            db,
+            workers: Arc::new(WorkerPool::new()),
+            app,
+            worker_event_tx,
+            system_callback_tx,
+            master_lock: Arc::new(AsyncMutex::new(())),
+            master_acp: Arc::new(AsyncMutex::new(None)),
+            mcp_url: Mutex::new(String::new()),
+            stalled_notified: Mutex::new(HashSet::new()),
+            cached_models: Mutex::new(None),
+        });
+
+        {
+            let orch_clone = Arc::clone(&orch);
+            tauri::async_runtime::spawn(async move {
+                orch_clone.run_worker_event_loop(worker_event_rx).await;
+            });
+        }
+
+        {
+            let orch_clone = Arc::clone(&orch);
+            tauri::async_runtime::spawn(async move {
+                orch_clone
+                    .run_system_callback_loop(system_callback_rx)
+                    .await;
+            });
+        }
+
+        {
+            let orch_clone = Arc::clone(&orch);
+            tauri::async_runtime::spawn(async move {
+                orch_clone.run_stall_watchdog().await;
+            });
+        }
+
+        orch
+    }
+
+    pub fn set_mcp_url(&self, url: String) {
+        let mut guard = self.mcp_url.lock().unwrap();
+        *guard = url;
+    }
+
+    pub fn get_mcp_url(&self) -> String {
+        self.mcp_url.lock().unwrap().clone()
+    }
+
+    pub fn emit_tasks_changed(&self) {
+        if let Ok(tasks) = self.db.list_tasks(true) {
+            let _ = self.app.emit("tasks-updated", tasks);
+        }
+    }
+
+    pub fn emit_projects_changed(&self) {
+        if let Ok(projects) = self.db.list_projects() {
+            let _ = self.app.emit("projects-updated", projects);
+        }
+    }
+
+    pub fn emit_master_messages_changed(&self) {
+        if let Ok(msgs) = self.db.list_master_messages(200) {
+            let _ = self.app.emit("master-messages-updated", msgs);
+        }
+    }
+
+    pub fn emit_master_busy(&self, busy: bool, status_text: &str) {
+        let _ = self.app.emit(
+            "master-busy",
+            MasterBusyEvent {
+                busy,
+                status_text: status_text.to_string(),
+            },
+        );
+    }
+
+    fn send_native_notification(&self, title: &str, body: &str) {
+        let enabled = self
+            .db
+            .load_settings()
+            .map(|s| s.notifications_enabled)
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        let _ = self
+            .app
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .show();
+    }
+
+    // ---------- Core Operations ----------
+
+    pub fn shutdown_all(&self) {
+        self.workers.stop_all();
+        if let Ok(mut guard) = self.master_acp.try_lock() {
+            if let Some(ref mut client) = *guard {
+                client.kill();
+            }
+            *guard = None;
+        }
+    }
+
+    pub fn register_project(
+        &self,
+        id: Option<String>,
+        name: String,
+        path: String,
+        description: String,
+        default_mode: String,
+        init_script: Option<String>,
+        default_instructions: String,
+    ) -> Result<Project> {
+        let trimmed_path = path.trim().to_string();
+        if trimmed_path.is_empty() || !std::path::Path::new(&trimmed_path).exists() {
+            return Err(anyhow!("项目路径不存在: {}", trimmed_path));
+        }
+        let proj = Project {
+            id: id
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name: name.trim().to_string(),
+            path: trimmed_path,
+            description: description.trim().to_string(),
+            default_mode: normalize_mode(&default_mode).to_string(),
+            init_script: init_script.and_then(|s| {
+                let t = s.trim().to_string();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            }),
+            default_instructions: default_instructions.trim().to_string(),
+            created_at: Utc::now().timestamp_millis(),
+        };
+        self.db.upsert_project(&proj)?;
+        self.emit_projects_changed();
+        Ok(proj)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<()> {
+        self.db.delete_project(id)?;
+        self.emit_projects_changed();
+        self.emit_tasks_changed();
+        Ok(())
+    }
+
+    pub fn set_default_worker_mode(
+        &self,
+        mode: &str,
+        apply_to_existing_projects: bool,
+    ) -> Result<AppSettings> {
+        let normalized = normalize_mode(mode).to_string();
+        let mut settings = self.db.load_settings()?;
+        settings.default_worker_mode = normalized.clone();
+        self.db.save_settings(&settings)?;
+        if apply_to_existing_projects {
+            self.db.update_all_projects_default_mode(&normalized)?;
+            self.emit_projects_changed();
+        }
+        let _ = self.app.emit("settings-updated", settings.clone());
+        Ok(settings)
+    }
+
+    pub fn update_task_mode(&self, task_id: &str, mode: &str) -> Result<Task> {
+        let normalized = normalize_mode(mode);
+        self.db.update_task_mode(task_id, normalized)?;
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.emit_tasks_changed();
+        Ok(task)
+    }
+
+    pub fn update_task_model(&self, task_id: &str, model: &str) -> Result<Task> {
+        self.db.update_task_model(task_id, model.trim())?;
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.emit_tasks_changed();
+        Ok(task)
+    }
+
+    pub async fn set_master_model(self: &Arc<Self>, model: &str) -> Result<AppSettings> {
+        let mut settings = self.db.load_settings()?;
+        settings.master_model = model.trim().to_string();
+        self.db.save_settings(&settings)?;
+        master::sync_master_model(self, &settings.master_model).await;
+        let _ = self.app.emit("settings-updated", settings.clone());
+        Ok(settings)
+    }
+
+    pub fn list_available_models(&self, force_refresh: bool) -> Vec<ModelInfo> {
+        if !force_refresh {
+            if let Some(cached) = self.cached_models.lock().unwrap().clone() {
+                if !cached.is_empty() {
+                    return cached;
+                }
+            }
+        }
+        let settings = self.db.load_settings().unwrap_or_default();
+        let mut parsed: Vec<ModelInfo> = Vec::new();
+        if let Ok(out) = std::process::Command::new(&settings.agy_path)
+            .arg("models")
+            .env("PATH", crate::worker::enriched_path_env())
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                for line in raw.lines() {
+                    // Take content after last carriage return (strips spinner frames)
+                    let seg = line.rsplit('\r').next().unwrap_or(line).trim();
+                    if seg.is_empty()
+                        || seg.starts_with("Fetching")
+                        || seg.starts_with("Available")
+                        || seg.contains("Fetching available models")
+                    {
+                        continue;
+                    }
+                    // Format: "<model-id>   <Human Readable Label>"
+                    let mut parts = seg.splitn(2, char::is_whitespace);
+                    if let (Some(id), Some(rest)) = (parts.next(), parts.next()) {
+                        let id = id.trim();
+                        let label = rest.trim();
+                        if !id.is_empty()
+                            && !label.is_empty()
+                            && id
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+                        {
+                            parsed.push(ModelInfo {
+                                id: id.to_string(),
+                                label: label.to_string(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if parsed.is_empty() {
+            parsed = vec![
+                ModelInfo { id: "gemini-4-hydrogen-low".into(), label: "Gemini Hydrogen (Low)".into() },
+                ModelInfo { id: "gemini-4-hydrogen-medium".into(), label: "Gemini Hydrogen (Medium)".into() },
+                ModelInfo { id: "gemini-helium-low".into(), label: "Gemini Helium (Low)".into() },
+                ModelInfo { id: "gemini-4-carbon-low".into(), label: "Gemini Carbon (Low)".into() },
+                ModelInfo { id: "gemini-4-carbon-high".into(), label: "Gemini Carbon (High)".into() },
+                ModelInfo { id: "gemini-4-neon-high".into(), label: "Gemini Neon (High)".into() },
+                ModelInfo { id: "claude-sonnet-5-5-low".into(), label: "Claude Sonnet 5.5 (Low)".into() },
+                ModelInfo { id: "claude-sonnet-5-5-high".into(), label: "Claude Sonnet 5.5 (High)".into() },
+                ModelInfo { id: "claude-opus-5-5-high".into(), label: "Claude Opus 5.5 (High)".into() },
+            ];
+        }
+
+        *self.cached_models.lock().unwrap() = Some(parsed.clone());
+        parsed
+    }
+
+    pub fn dispatch_task(&self, input: DispatchTaskInput) -> Result<Task> {
+        let project = self
+            .db
+            .find_project_by_name_or_id(&input.project_id)?
+            .ok_or_else(|| anyhow!("找不到项目: {}", input.project_id))?;
+
+        let settings = self.db.load_settings().unwrap_or_default();
+        let running_count = self.db.count_running_tasks_for_project(&project.id)?;
+        let task_id = Uuid::new_v4().to_string();
+        let req_iso = input.isolation.as_deref().unwrap_or("auto");
+        let mode = input
+            .mode
+            .map(|m| normalize_mode(&m).to_string())
+            .unwrap_or_else(|| {
+                if !project.default_mode.is_empty() {
+                    normalize_mode(&project.default_mode).to_string()
+                } else {
+                    normalize_mode(&settings.default_worker_mode).to_string()
+                }
+            });
+
+        let prepared = git::prepare_workdir(
+            &project.path,
+            &project.name,
+            &task_id,
+            &input.title,
+            req_iso,
+            running_count,
+            project.init_script.as_deref(),
+        )?;
+
+        let model = input
+            .model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| settings.worker_model.clone());
+
+        let now = Utc::now().timestamp_millis();
+        let task = Task {
+            id: task_id.clone(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: input.title.trim().to_string(),
+            prompt: input.prompt.trim().to_string(),
+            status: "running".to_string(),
+            mode: mode.clone(),
+            model,
+            isolation_type: prepared.isolation_type,
+            workdir: prepared.workdir.clone(),
+            branch_name: prepared.branch_name,
+            base_branch: prepared.base_branch,
+            agy_conversation_id: None,
+            latest_step_text: "正在启动 agy 子 Agent...".to_string(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        self.db.insert_task(&task)?;
+        let _ = self.db.append_task_event(
+            &task.id,
+            "dispatch",
+            None,
+            Some("user_input"),
+            &format!(
+                "派发任务到 {} [{} | {}]\n指令：{}",
+                task.workdir, task.isolation_type, task.mode, task.prompt
+            ),
+        );
+        self.emit_tasks_changed();
+
+        let effective_prompt = if project.default_instructions.trim().is_empty() {
+            task.prompt.clone()
+        } else {
+            format!(
+                "{}\n\n[项目默认规范与约束]\n{}",
+                task.prompt,
+                project.default_instructions.trim()
+            )
+        };
+
+        self.spawn_worker_run(&task, effective_prompt, false)?;
+        Ok(task)
+    }
+
+    pub fn send_to_task(
+        &self,
+        task_id: &str,
+        message: String,
+        override_mode: Option<String>,
+        override_model: Option<String>,
+        force_skip_permissions: bool,
+    ) -> Result<Task> {
+        let _ = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+
+        self.stalled_notified.lock().unwrap().remove(task_id);
+
+        // Persist updated mode into SQLite BEFORE spawning!
+        if let Some(m) = override_mode {
+            let normalized = normalize_mode(&m);
+            self.db.update_task_mode(task_id, normalized)?;
+        } else if force_skip_permissions {
+            // Approving permissions upgrades the task to turbo cleanly so it won't stall again
+            self.db.update_task_mode(task_id, "turbo")?;
+        }
+
+        if let Some(mdl) = override_model {
+            self.db.update_task_model(task_id, mdl.trim())?;
+        }
+
+        self.db.update_task_status(
+            task_id,
+            "running",
+            Some("收到新指令，继续执行中..."),
+            None,
+            None,
+            None,
+        )?;
+        let _ = self.db.append_task_event(
+            task_id,
+            "followup",
+            None,
+            Some("user_input"),
+            &format!("追问/批复：{}", message),
+        );
+
+        let refreshed = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.emit_tasks_changed();
+        self.spawn_worker_run(&refreshed, message, force_skip_permissions)?;
+        Ok(refreshed)
+    }
+
+    fn spawn_worker_run(
+        &self,
+        task: &Task,
+        prompt: String,
+        force_skip_permissions: bool,
+    ) -> Result<()> {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        // Allocates a fresh run_id and cancels any older run cleanly without race clobbering
+        let run_id = self.workers.start_new_run(task.id.clone(), cancel_tx);
+
+        let effective_model = if !task.model.trim().is_empty() {
+            task.model.clone()
+        } else {
+            settings.worker_model.clone()
+        };
+
+        let opts = AgyRunOptions {
+            agy_path: settings.agy_path,
+            task_id: task.id.clone(),
+            run_id,
+            workdir: task.workdir.clone(),
+            prompt,
+            mode: task.mode.clone(),
+            model: effective_model,
+            conversation_id: task.agy_conversation_id.clone(),
+            skip_permissions: force_skip_permissions || task.mode == "turbo",
+        };
+        let tx = self.worker_event_tx.clone();
+        tauri::async_runtime::spawn(async move {
+            run_agy_worker(opts, tx, cancel_rx).await;
+        });
+        Ok(())
+    }
+
+    pub fn stop_task(&self, task_id: &str) -> Result<()> {
+        let stopped = self.workers.stop(task_id);
+        self.stalled_notified.lock().unwrap().remove(task_id);
+        if !stopped {
+            self.db.update_task_status(
+                task_id,
+                "stopped",
+                Some("已手动停止"),
+                None,
+                None,
+                None,
+            )?;
+            let _ = self
+                .db
+                .append_task_event(task_id, "stopped", None, None, "任务已手动停止");
+            self.emit_tasks_changed();
+        }
+        Ok(())
+    }
+
+    pub fn archive_task(&self, task_id: &str) -> Result<()> {
+        self.workers.stop(task_id);
+        self.db
+            .update_task_status(task_id, "archived", None, None, None, None)?;
+        self.emit_tasks_changed();
+        Ok(())
+    }
+
+    pub fn unarchive_task(&self, task_id: &str) -> Result<()> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let target_status = if task.final_summary.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+            "done"
+        } else {
+            "stopped"
+        };
+        self.db
+            .update_task_status(task_id, target_status, None, None, None, None)?;
+        self.emit_tasks_changed();
+        Ok(())
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> Result<()> {
+        self.workers.stop(task_id);
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            if task.isolation_type == "worktree" {
+                if let Ok(Some(project)) = self.db.get_project(&task.project_id) {
+                    let _ = git::cleanup_worktree(
+                        &project.path,
+                        &task.workdir,
+                        task.branch_name.as_deref(),
+                        true,
+                    );
+                }
+            }
+        }
+        self.db.delete_task(task_id)?;
+        self.emit_tasks_changed();
+        Ok(())
+    }
+
+    pub fn get_task_diff(&self, task_id: &str) -> Result<DiffResult> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let diff = git::get_diff(
+            &task.workdir,
+            task.base_branch.as_deref(),
+            &task.isolation_type,
+        )?;
+        let _ = self.db.update_task_diff_stats(
+            task_id,
+            diff.files.len() as i64,
+            diff.total_additions,
+            diff.total_deletions,
+        );
+        self.emit_tasks_changed();
+        Ok(diff)
+    }
+
+    pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.isolation_type != "worktree" {
+            return Err(anyhow!("该任务直接在主目录运行，无需合并 worktree"));
+        }
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+        let branch = task
+            .branch_name
+            .as_deref()
+            .ok_or_else(|| anyhow!("任务没有记录分支名"))?;
+        let base = task.base_branch.as_deref().unwrap_or("main");
+
+        let res = git::merge_worktree(&project.path, &task.workdir, branch, base, &task.title)?;
+        let _ = self
+            .db
+            .append_task_event(task_id, "merge", None, None, &res.message);
+        self.emit_tasks_changed();
+        Ok(res)
+    }
+
+    pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.isolation_type != "worktree" {
+            return Err(anyhow!("该任务不是 worktree 隔离任务"));
+        }
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+
+        let msg = git::cleanup_worktree(
+            &project.path,
+            &task.workdir,
+            task.branch_name.as_deref(),
+            delete_branch,
+        )?;
+        let _ = self.db.update_task_workdir_and_isolation(
+            task_id,
+            "direct",
+            &project.path,
+            task.base_branch.as_deref(),
+        );
+        let _ = self.db.update_task_status(
+            task_id,
+            "archived",
+            Some("已清理 Worktree 并归档"),
+            None,
+            None,
+            None,
+        );
+        let _ = self
+            .db
+            .append_task_event(task_id, "cleanup", None, None, &msg);
+        self.emit_tasks_changed();
+        Ok(msg)
+    }
+
+    pub async fn send_master_user_message(
+        self: &Arc<Self>,
+        content: String,
+    ) -> Result<MasterMessage> {
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!("消息不能为空"));
+        }
+
+        let user_msg = MasterMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: trimmed.clone(),
+            related_task_ids: vec![],
+            created_at: Utc::now().timestamp_millis(),
+        };
+        self.db.append_master_message(&user_msg)?;
+        self.emit_master_messages_changed();
+
+        let _guard = self.master_lock.lock().await;
+        self.emit_master_busy(true, "总控大管家正在调度...");
+
+        let reply_res = master::run_master_turn(self, &trimmed, false).await;
+        self.emit_master_busy(false, "");
+
+        let reply_text = match reply_res {
+            Ok(text) => text,
+            Err(e) => format!("总控执行出错：{}", e),
+        };
+
+        let assistant_msg = MasterMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "assistant".to_string(),
+            content: reply_text,
+            related_task_ids: vec![],
+            created_at: Utc::now().timestamp_millis(),
+        };
+        self.db.append_master_message(&assistant_msg)?;
+        self.emit_master_messages_changed();
+        self.emit_tasks_changed();
+        self.emit_projects_changed();
+        Ok(assistant_msg)
+    }
+
+    pub async fn reset_master_context(self: &Arc<Self>) -> Result<()> {
+        let _guard = self.master_lock.lock().await;
+        let mut settings = self.db.load_settings()?;
+        settings.master_conversation_id = None;
+        self.db.save_settings(&settings)?;
+        let _ = master::reset_warm_master(self).await;
+        self.db.clear_master_messages()?;
+        self.emit_master_messages_changed();
+        Ok(())
+    }
+
+    pub fn update_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
+        if settings.master_conversation_id.is_none() {
+            if let Ok(cur) = self.db.load_settings() {
+                settings.master_conversation_id = cur.master_conversation_id;
+            }
+        }
+        settings.default_worker_mode = normalize_mode(&settings.default_worker_mode).to_string();
+        self.db.save_settings(&settings)?;
+        let _ = self.app.emit("settings-updated", settings.clone());
+        Ok(settings)
+    }
+
+    // ---------- Background Loops ----------
+
+    async fn run_worker_event_loop(
+        self: Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<WorkerEvent>,
+    ) {
+        while let Some(evt) = rx.recv().await {
+            match evt {
+                WorkerEvent::Init {
+                    task_id,
+                    run_id,
+                    conversation_id,
+                    model,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    let _ = self
+                        .db
+                        .update_task_conversation_id(&task_id, &conversation_id);
+                    if let Some(ref m) = model {
+                        if !m.trim().is_empty() {
+                            let _ = self.db.update_task_model(&task_id, m.trim());
+                        }
+                    }
+                    let model_note = model
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|m| format!(" · 模型: {}", m))
+                        .unwrap_or_default();
+                    let _ = self.db.append_task_event(
+                        &task_id,
+                        "init",
+                        None,
+                        None,
+                        &format!("会话已建立 ({}){}", conversation_id, model_note),
+                    );
+                    self.emit_tasks_changed();
+                }
+                WorkerEvent::Preview {
+                    task_id,
+                    run_id,
+                    summary_text,
+                    total_tokens,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    let _ = self
+                        .db
+                        .update_task_progress(&task_id, &summary_text, total_tokens);
+                    self.emit_tasks_changed();
+                }
+                WorkerEvent::Stream {
+                    task_id,
+                    run_id,
+                    active,
+                    text,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    let _ = self.app.emit(
+                        "task-stream",
+                        TaskStreamEvent {
+                            task_id,
+                            active,
+                            text,
+                        },
+                    );
+                }
+                WorkerEvent::Step {
+                    task_id,
+                    run_id,
+                    step_index,
+                    step_type,
+                    summary_text,
+                    raw_content,
+                    total_tokens,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    let _ = self
+                        .db
+                        .update_task_progress(&task_id, &summary_text, total_tokens);
+                    if let Ok(ev) = self.db.append_task_event(
+                        &task_id,
+                        "step",
+                        step_index,
+                        Some(&step_type),
+                        &raw_content,
+                    ) {
+                        let _ = self.app.emit("task-event", ev);
+                    }
+                    self.emit_tasks_changed();
+                }
+                WorkerEvent::Done {
+                    task_id,
+                    run_id,
+                    response,
+                    total_tokens,
+                    denied_actions,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    self.workers.finish_run(&task_id, run_id);
+                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    let _ = self.app.emit(
+                        "task-stream",
+                        TaskStreamEvent {
+                            task_id: task_id.clone(),
+                            active: false,
+                            text: String::new(),
+                        },
+                    );
+
+                    let task_opt = self.db.get_task(&task_id).ok().flatten();
+                    let mode = task_opt
+                        .as_ref()
+                        .map(|t| t.mode.as_str())
+                        .unwrap_or("turbo");
+
+                    if let Some(tok) = total_tokens {
+                        let _ = self.db.update_task_progress(&task_id, "处理完成", Some(tok));
+                    }
+
+                    if let Some(ref t) = task_opt {
+                        if let Ok(diff) = git::get_diff(
+                            &t.workdir,
+                            t.base_branch.as_deref(),
+                            &t.isolation_type,
+                        ) {
+                            let _ = self.db.update_task_diff_stats(
+                                &task_id,
+                                diff.files.len() as i64,
+                                diff.total_additions,
+                                diff.total_deletions,
+                            );
+                        }
+                    }
+
+                    let short_summary: String = response.trim().chars().take(1800).collect();
+
+                    let (new_status, step_text, waiting_reason, cb_kind) =
+                        if !denied_actions.is_empty() {
+                            let reason = format!(
+                                "触发权限拦截（可一键切 Turbo 继续）：{}",
+                                denied_actions.join("、")
+                            );
+                            ("waiting_input", "等待权限确认", Some(reason), "waiting_input")
+                        } else if mode == "plan" {
+                            (
+                                "waiting_input",
+                                "方案已生成，等你确认后执行",
+                                Some(
+                                    "当前为 Plan 模式，方案已输出，确认后可切 Turbo 模式实施。"
+                                        .to_string(),
+                                ),
+                                "waiting_input",
+                            )
+                        } else {
+                            ("done", "已完成，待验收", None, "done")
+                        };
+
+                    let _ = self.db.update_task_status(
+                        &task_id,
+                        new_status,
+                        Some(step_text),
+                        Some(&short_summary),
+                        None,
+                        waiting_reason.as_deref(),
+                    );
+                    if let Ok(ev) = self.db.append_task_event(
+                        &task_id,
+                        cb_kind,
+                        None,
+                        Some("agent_response"),
+                        if response.trim().is_empty() {
+                            waiting_reason.as_deref().unwrap_or("执行结束")
+                        } else {
+                            &response
+                        },
+                    ) {
+                        let _ = self.app.emit("task-event", ev);
+                    }
+                    self.emit_tasks_changed();
+
+                    if let Some(t) = self.db.get_task(&task_id).ok().flatten() {
+                        let notif_title = if cb_kind == "waiting_input" {
+                            format!("⚠ [{}] 需要你确认", t.project_name)
+                        } else {
+                            format!("✓ [{}] 任务已完成", t.project_name)
+                        };
+                        let notif_body = format!(
+                            "{}（改 {} 文件 +{} -{}）",
+                            t.title, t.diff_files_count, t.diff_additions, t.diff_deletions
+                        );
+                        self.send_native_notification(&notif_title, &notif_body);
+
+                        let _ = self.system_callback_tx.send(SystemCallbackEvent {
+                            task_id: t.id,
+                            project_name: t.project_name,
+                            task_title: t.title,
+                            kind: cb_kind.to_string(),
+                            detail: format!(
+                                "状态: {}\n权限模式: {}\n变更: {} 个文件 (+{} -{})\n等待原因: {}\n子 Agent 输出摘要:\n{}",
+                                cb_kind,
+                                t.mode,
+                                t.diff_files_count,
+                                t.diff_additions,
+                                t.diff_deletions,
+                                waiting_reason.unwrap_or_else(|| "无".to_string()),
+                                short_summary
+                            ),
+                        });
+                    }
+                }
+                WorkerEvent::Error {
+                    task_id,
+                    run_id,
+                    message,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    self.workers.finish_run(&task_id, run_id);
+                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    let _ = self.app.emit(
+                        "task-stream",
+                        TaskStreamEvent {
+                            task_id: task_id.clone(),
+                            active: false,
+                            text: String::new(),
+                        },
+                    );
+                    let _ = self.db.update_task_status(
+                        &task_id,
+                        "error",
+                        Some("执行出错，请查看详情"),
+                        None,
+                        Some(&message),
+                        None,
+                    );
+                    if let Ok(ev) =
+                        self.db
+                            .append_task_event(&task_id, "error", None, None, &message)
+                    {
+                        let _ = self.app.emit("task-event", ev);
+                    }
+                    self.emit_tasks_changed();
+
+                    if let Some(t) = self.db.get_task(&task_id).ok().flatten() {
+                        self.send_native_notification(
+                            &format!("✕ [{}] 任务出错", t.project_name),
+                            &format!(
+                                "{}：{}",
+                                t.title,
+                                message.chars().take(80).collect::<String>()
+                            ),
+                        );
+                        let _ = self.system_callback_tx.send(SystemCallbackEvent {
+                            task_id: t.id,
+                            project_name: t.project_name,
+                            task_title: t.title,
+                            kind: "error".to_string(),
+                            detail: message,
+                        });
+                    }
+                }
+                WorkerEvent::Stopped { task_id, run_id } => {
+                    // Crucial: ignore Stopped emitted by an old run superseded by send_to_task!
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    self.workers.finish_run(&task_id, run_id);
+                    self.stalled_notified.lock().unwrap().remove(&task_id);
+                    let _ = self.app.emit(
+                        "task-stream",
+                        TaskStreamEvent {
+                            task_id: task_id.clone(),
+                            active: false,
+                            text: String::new(),
+                        },
+                    );
+                    let _ = self.db.update_task_status(
+                        &task_id,
+                        "stopped",
+                        Some("已停止（可随时续跑）"),
+                        None,
+                        None,
+                        None,
+                    );
+                    let _ = self
+                        .db
+                        .append_task_event(&task_id, "stopped", None, None, "进程已中止");
+                    self.emit_tasks_changed();
+                }
+            }
+        }
+    }
+
+    async fn run_system_callback_loop(
+        self: Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<SystemCallbackEvent>,
+    ) {
+        while let Some(first) = rx.recv().await {
+            let mut batch = vec![first];
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            while let Ok(more) = rx.try_recv() {
+                batch.push(more);
+            }
+
+            let related_ids: Vec<String> = batch.iter().map(|e| e.task_id.clone()).collect();
+            let mut prompt = String::from(
+                "[系统事件自动回调 — 请直接向用户做精炼汇报（无需调用任何工具），每个事件用 2~3 句说清：哪个项目/任务、干了什么或卡在哪、建议下一步动作]\n\n",
+            );
+            for (idx, ev) in batch.iter().enumerate() {
+                prompt.push_str(&format!(
+                    "{}. [{}] 任务《{}》(task_id: {}) — 事件类型: {}\n{}\n\n",
+                    idx + 1,
+                    ev.project_name,
+                    ev.task_title,
+                    ev.task_id,
+                    ev.kind,
+                    ev.detail
+                ));
+            }
+
+            let _guard = self.master_lock.lock().await;
+            self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
+            let summary = match master::run_master_turn(&self, &prompt, true).await {
+                Ok(text) if !text.trim().is_empty() => text,
+                _ => batch
+                    .iter()
+                    .map(|e| {
+                        format!(
+                            "• [{}] 《{}》({})：{}",
+                            e.project_name,
+                            e.task_title,
+                            e.kind,
+                            e.detail.lines().next().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            self.emit_master_busy(false, "");
+
+            let msg = MasterMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "system_event".to_string(),
+                content: summary,
+                related_task_ids: related_ids,
+                created_at: Utc::now().timestamp_millis(),
+            };
+            let _ = self.db.append_master_message(&msg);
+            self.emit_master_messages_changed();
+        }
+    }
+
+    async fn run_stall_watchdog(self: Arc<Self>) {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let timeout_mins = self
+                .db
+                .load_settings()
+                .map(|s| s.stall_timeout_minutes)
+                .unwrap_or(8)
+                .max(1);
+            let threshold_ms = timeout_mins * 60 * 1000;
+            let now = Utc::now().timestamp_millis();
+
+            if let Ok(tasks) = self.db.list_tasks(false) {
+                let mut to_notify = Vec::new();
+                {
+                    let mut notified = self.stalled_notified.lock().unwrap();
+                    let active_ids: HashSet<String> = tasks
+                        .iter()
+                        .filter(|t| t.status == "running")
+                        .map(|t| t.id.clone())
+                        .collect();
+                    notified.retain(|id| active_ids.contains(id));
+
+                    for t in tasks {
+                        if t.status == "running"
+                            && now - t.last_activity_at >= threshold_ms
+                            && !notified.contains(&t.id)
+                        {
+                            notified.insert(t.id.clone());
+                            to_notify.push(t);
+                        }
+                    }
+                }
+
+                for t in to_notify {
+                    let mins = (now - t.last_activity_at) / 60_000;
+                    let detail = format!(
+                        "该任务已连续 {} 分钟没有新步骤输出（最后状态：{}），可能卡在长命令或外部依赖上。",
+                        mins, t.latest_step_text
+                    );
+                    self.send_native_notification(
+                        &format!("⏱ [{}] 任务疑似卡住", t.project_name),
+                        &format!("《{}》已 {} 分钟无新进展", t.title, mins),
+                    );
+                    let _ = self.system_callback_tx.send(SystemCallbackEvent {
+                        task_id: t.id,
+                        project_name: t.project_name,
+                        task_title: t.title,
+                        kind: "stalled".to_string(),
+                        detail,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn get_task_events(&self, task_id: &str) -> Result<Vec<TaskEvent>> {
+        self.db.list_task_events(task_id, 500)
+    }
+
+    pub fn project_summary_map(&self) -> HashMap<String, i64> {
+        let mut map = HashMap::new();
+        if let Ok(tasks) = self.db.list_tasks(false) {
+            for t in tasks {
+                if t.status == "running" || t.status == "waiting_input" {
+                    *map.entry(t.project_id).or_insert(0) += 1;
+                }
+            }
+        }
+        map
+    }
+}

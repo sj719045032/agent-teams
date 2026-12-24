@@ -1,0 +1,178 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub description: String,
+    pub default_mode: String, // turbo | auto | accept-edits | plan
+    pub init_script: Option<String>,
+    #[serde(default)]
+    pub default_instructions: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Task {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub prompt: String,
+    pub status: String, // queued | running | waiting_input | done | error | stopped | archived
+    pub mode: String,   // turbo | auto | accept-edits | plan
+    pub model: String,  // empty = follow global/agy default, or resolved model id
+    pub isolation_type: String, // direct | worktree
+    pub workdir: String,
+    pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
+    pub agy_conversation_id: Option<String>,
+    pub latest_step_text: String,
+    pub final_summary: Option<String>,
+    pub error_message: Option<String>,
+    pub waiting_reason: Option<String>,
+    pub total_tokens: i64,
+    pub diff_files_count: i64,
+    pub diff_additions: i64,
+    pub diff_deletions: i64,
+    pub last_activity_at: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEvent {
+    pub id: i64,
+    pub task_id: String,
+    pub event_type: String,
+    pub step_index: Option<i64>,
+    pub step_type: Option<String>,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterMessage {
+    pub id: String,
+    pub role: String, // user | assistant | system_event
+    pub content: String,
+    pub related_task_ids: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub master_conversation_id: Option<String>,
+    pub stall_timeout_minutes: i64,
+    pub notifications_enabled: bool,
+    pub ide_command: String,
+    pub agy_path: String,
+    #[serde(default = "default_worker_mode_val")]
+    pub default_worker_mode: String, // turbo | auto | accept-edits | plan
+    #[serde(default = "default_master_model_val")]
+    pub master_model: String,
+    #[serde(default)]
+    pub worker_model: String,
+}
+
+fn default_worker_mode_val() -> String {
+    "turbo".to_string()
+}
+
+fn default_master_model_val() -> String {
+    "gemini-4-hydrogen-low".to_string()
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            master_conversation_id: None,
+            stall_timeout_minutes: 8,
+            notifications_enabled: true,
+            ide_command: "code".to_string(),
+            agy_path: resolve_default_agy_path(),
+            default_worker_mode: default_worker_mode_val(),
+            master_model: default_master_model_val(),
+            worker_model: String::new(),
+        }
+    }
+}
+
+pub fn normalize_mode(mode: &str) -> &'static str {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "turbo" => "turbo",
+        "auto" => "auto",
+        "accept-edits" | "accept_edits" => "accept-edits",
+        "plan" => "plan",
+        _ => "turbo",
+    }
+}
+
+pub fn resolve_default_agy_path() -> String {
+    let candidates = [
+        dirs::home_dir()
+            .map(|h| h.join(".local/bin/agy").to_string_lossy().to_string())
+            .unwrap_or_default(),
+        "/opt/homebrew/bin/agy".to_string(),
+        "/usr/local/bin/agy".to_string(),
+    ];
+    for c in candidates {
+        if !c.is_empty() && std::path::Path::new(&c).exists() {
+            return c;
+        }
+    }
+    "agy".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffFile {
+    pub path: String,
+    pub status: String,
+    pub additions: i64,
+    pub deletions: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffResult {
+    pub files: Vec<DiffFile>,
+    pub raw_diff: String,
+    pub total_additions: i64,
+    pub total_deletions: i64,
+    pub branch: String,
+    pub is_git_repo: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeResult {
+    pub success: bool,
+    pub message: String,
+    pub has_conflicts: bool,
+    pub conflicted_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelInfo {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DispatchTaskInput {
+    pub project_id: String,
+    pub title: String,
+    pub prompt: String,
+    pub isolation: Option<String>, // auto | direct | worktree
+    pub mode: Option<String>,      // turbo | auto | accept-edits | plan
+    pub model: Option<String>,
+}

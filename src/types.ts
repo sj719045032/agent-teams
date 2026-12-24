@@ -1,0 +1,122 @@
+export type WorkerMode = "turbo" | "auto" | "accept-edits" | "plan" | string;
+
+export interface Project {
+  id: string;
+  name: string;
+  path: string;
+  description: string;
+  defaultMode: WorkerMode;
+  initScript: string | null;
+  defaultInstructions: string;
+  createdAt: number;
+}
+
+export type TaskStatus =
+  | "queued"
+  | "running"
+  | "waiting_input"
+  | "done"
+  | "error"
+  | "stopped"
+  | "archived";
+
+export interface Task {
+  id: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  prompt: string;
+  status: TaskStatus;
+  mode: WorkerMode;
+  model: string;
+  isolationType: "direct" | "worktree" | string;
+  workdir: string;
+  branchName: string | null;
+  baseBranch: string | null;
+  agyConversationId: string | null;
+  latestStepText: string;
+  finalSummary: string | null;
+  errorMessage: string | null;
+  waitingReason: string | null;
+  totalTokens: number;
+  diffFilesCount: number;
+  diffAdditions: number;
+  diffDeletions: number;
+  lastActivityAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TaskEvent {
+  id: number;
+  taskId: string;
+  eventType: string;
+  stepIndex: number | null;
+  stepType: string | null;
+  content: string;
+  createdAt: number;
+}
+
+export interface MasterMessage {
+  id: string;
+  role: "user" | "assistant" | "system_event";
+  content: string;
+  relatedTaskIds: string[];
+  createdAt: number;
+}
+
+export interface AppSettings {
+  masterConversationId: string | null;
+  stallTimeoutMinutes: number;
+  notificationsEnabled: boolean;
+  ideCommand: string;
+  agyPath: string;
+  defaultWorkerMode: WorkerMode;
+  masterModel: string;
+  workerModel: string;
+}
+
+export interface DiffFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface DiffResult {
+  files: DiffFile[];
+  rawDiff: string;
+  totalAdditions: number;
+  totalDeletions: number;
+  branch: string;
+  isGitRepo: boolean;
+}
+
+export interface MergeResult {
+  success: boolean;
+  message: string;
+  hasConflicts: boolean;
+  conflictedFiles: string[];
+}
+
+export interface MasterBusyEvent {
+  busy: boolean;
+  statusText: string;
+}
+
+export interface ModelInfo {
+  id: string;
+  label: string;
+}
+
+export interface MasterStreamEvent {
+  active: boolean;
+  role: "assistant" | "system_event" | string;
+  text: string;
+}
+
+export interface TaskStreamEvent {
+  taskId: string;
+  active: boolean;
+  text: string;
+}

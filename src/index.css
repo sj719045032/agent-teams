@@ -1,0 +1,116 @@
+@import "tailwindcss";
+@import "highlight.js/styles/github-dark-dimmed.css";
+@import "@git-diff-view/react/styles/diff-view-pure.css";
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background-color: #090b10;
+    color: #e6e9f2;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Helvetica Neue", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.18);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.34);
+}
+
+@keyframes pulse-ring {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.75;
+  }
+  70% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.75);
+    opacity: 0;
+  }
+}
+
+.status-pulse {
+  position: relative;
+}
+
+.status-pulse::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: pulse-ring 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+.card-surface {
+  background: linear-gradient(180deg, rgba(24, 29, 43, 0.72) 0%, rgba(17, 20, 30, 0.78) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.065);
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+}
+
+.card-surface:hover {
+  border-color: rgba(129, 140, 248, 0.28);
+  background: linear-gradient(180deg, rgba(28, 34, 50, 0.85) 0%, rgba(19, 23, 35, 0.88) 100%);
+}
+
+/* Fine-tune Ant Design X Sender & Bubble integration on obsidian canvas */
+.ant-sender {
+  background: #131722 !important;
+  border-color: rgba(255, 255, 255, 0.09) !important;
+  box-shadow: none !important;
+}
+
+.ant-sender:focus-within {
+  border-color: rgba(99, 102, 241, 0.55) !important;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.14) !important;
+}
+
+.ant-thought-chain-item-title {
+  font-size: 13px !important;
+}
+
+/* Crisp dark styling for @git-diff-view/react */
+.diff-tailwindcss-wrapper {
+  background: #080a0f !important;
+  border-radius: 0 !important;
+}
+
+.diff-view-wrapper {
+  --diff-border--: rgba(255, 255, 255, 0.06);
+  --diff-plain-content--: #080a0f;
+  --diff-plain-lineNumber--: #0b0e15;
+  --diff-plain-lineNumber-color--: #475569;
+  --diff-hunk-content--: rgba(99, 102, 241, 0.12);
+  --diff-hunk-lineNumber--: rgba(99, 102, 241, 0.18);
+  --diff-hunk-content-color--: #a5b4fc;
+}

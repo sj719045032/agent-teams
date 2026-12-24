@@ -1,0 +1,661 @@
+use crate::models::{AppSettings, MasterMessage, Project, Task, TaskEvent};
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn open(db_path: PathBuf) -> Result<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                default_mode TEXT NOT NULL DEFAULT 'turbo',
+                init_script TEXT,
+                default_instructions TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                mode TEXT NOT NULL DEFAULT 'turbo',
+                model TEXT NOT NULL DEFAULT '',
+                isolation_type TEXT NOT NULL DEFAULT 'direct',
+                workdir TEXT NOT NULL,
+                branch_name TEXT,
+                base_branch TEXT,
+                agy_conversation_id TEXT,
+                latest_step_text TEXT NOT NULL DEFAULT '准备启动...',
+                final_summary TEXT,
+                error_message TEXT,
+                waiting_reason TEXT,
+                total_tokens INTEGER NOT NULL DEFAULT 0,
+                diff_files_count INTEGER NOT NULL DEFAULT 0,
+                diff_additions INTEGER NOT NULL DEFAULT 0,
+                diff_deletions INTEGER NOT NULL DEFAULT 0,
+                last_activity_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS task_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                step_index INTEGER,
+                step_type TEXT,
+                content TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            );
+
+            CREATE TABLE IF NOT EXISTS master_messages (
+                id TEXT PRIMARY KEY,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                related_task_ids TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
+            CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+            CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id);
+            ",
+        )?;
+
+        // Safe schema migrations for existing DBs
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE projects ADD COLUMN default_instructions TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
+        // Any tasks left as 'running' or 'queued' from a previous crash/quit become 'stopped'
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET status = 'stopped', latest_step_text = '应用重启后已停止（可续跑）', updated_at = ?1 WHERE status IN ('running', 'queued')",
+            params![now],
+        )?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    // ---------- Projects ----------
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                path: row.get(2)?,
+                description: row.get(3)?,
+                default_mode: row.get(4)?,
+                init_script: row.get(5)?,
+                default_instructions: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects WHERE id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![id], |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    description: row.get(3)?,
+                    default_mode: row.get(4)?,
+                    init_script: row.get(5)?,
+                    default_instructions: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub fn find_project_by_name_or_id(&self, query: &str) -> Result<Option<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at
+             FROM projects
+             WHERE id = ?1 OR lower(name) = lower(?1) OR path = ?1
+             LIMIT 1",
+        )?;
+        Ok(stmt
+            .query_row(params![query], |row| {
+                Ok(Project {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    path: row.get(2)?,
+                    description: row.get(3)?,
+                    default_mode: row.get(4)?,
+                    init_script: row.get(5)?,
+                    default_instructions: row.get(6)?,
+                    created_at: row.get(7)?,
+                })
+            })
+            .optional()?)
+    }
+
+    pub fn upsert_project(&self, p: &Project) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, path, description, default_mode, init_script, default_instructions, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               path = excluded.path,
+               description = excluded.description,
+               default_mode = excluded.default_mode,
+               init_script = excluded.init_script,
+               default_instructions = excluded.default_instructions",
+            params![
+                p.id,
+                p.name,
+                p.path,
+                p.description,
+                p.default_mode,
+                p.init_script,
+                p.default_instructions,
+                p.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- Tasks ----------
+
+    fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+        Ok(Task {
+            id: row.get(0)?,
+            project_id: row.get(1)?,
+            project_name: row.get(2)?,
+            title: row.get(3)?,
+            prompt: row.get(4)?,
+            status: row.get(5)?,
+            mode: row.get(6)?,
+            model: row.get(7)?,
+            isolation_type: row.get(8)?,
+            workdir: row.get(9)?,
+            branch_name: row.get(10)?,
+            base_branch: row.get(11)?,
+            agy_conversation_id: row.get(12)?,
+            latest_step_text: row.get(13)?,
+            final_summary: row.get(14)?,
+            error_message: row.get(15)?,
+            waiting_reason: row.get(16)?,
+            total_tokens: row.get(17)?,
+            diff_files_count: row.get(18)?,
+            diff_additions: row.get(19)?,
+            diff_deletions: row.get(20)?,
+            last_activity_at: row.get(21)?,
+            created_at: row.get(22)?,
+            updated_at: row.get(23)?,
+        })
+    }
+
+    pub fn insert_task(&self, t: &Task) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (
+                id, project_id, title, prompt, status, mode, model, isolation_type,
+                workdir, branch_name, base_branch, agy_conversation_id,
+                latest_step_text, final_summary, error_message, waiting_reason,
+                total_tokens, diff_files_count, diff_additions, diff_deletions,
+                last_activity_at, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
+                ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16,
+                ?17, ?18, ?19, ?20,
+                ?21, ?22, ?23
+            )",
+            params![
+                t.id,
+                t.project_id,
+                t.title,
+                t.prompt,
+                t.status,
+                t.mode,
+                t.model,
+                t.isolation_type,
+                t.workdir,
+                t.branch_name,
+                t.base_branch,
+                t.agy_conversation_id,
+                t.latest_step_text,
+                t.final_summary,
+                t.error_message,
+                t.waiting_reason,
+                t.total_tokens,
+                t.diff_files_count,
+                t.diff_additions,
+                t.diff_deletions,
+                t.last_activity_at,
+                t.created_at,
+                t.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self, include_archived: bool) -> Result<Vec<Task>> {
+        let conn = self.conn.lock().unwrap();
+        let sql = if include_archived {
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             ORDER BY t.updated_at DESC"
+        } else {
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.status != 'archived'
+             ORDER BY t.updated_at DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], Self::map_task_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.id = ?1",
+        )?;
+        Ok(stmt.query_row(params![id], Self::map_task_row).optional()?)
+    }
+
+    pub fn count_running_tasks_for_project(&self, project_id: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND status IN ('running', 'queued')",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        Ok(count)
+    }
+
+    pub fn update_task_mode(&self, id: &str, mode: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET mode = ?1, updated_at = ?2 WHERE id = ?3",
+            params![mode, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_model(&self, id: &str, model: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET model = ?1, updated_at = ?2 WHERE id = ?3",
+            params![model, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_all_projects_default_mode(&self, mode: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE projects SET default_mode = ?1", params![mode])?;
+        Ok(())
+    }
+
+    pub fn update_task_conversation_id(&self, id: &str, conv_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET agy_conversation_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![conv_id, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_progress(
+        &self,
+        id: &str,
+        latest_step_text: &str,
+        total_tokens: Option<i64>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        if let Some(tok) = total_tokens {
+            conn.execute(
+                "UPDATE tasks SET latest_step_text = ?1, total_tokens = ?2, last_activity_at = ?3, updated_at = ?3 WHERE id = ?4",
+                params![latest_step_text, tok, now, id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE tasks SET latest_step_text = ?1, last_activity_at = ?2, updated_at = ?2 WHERE id = ?3",
+                params![latest_step_text, now, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn update_task_status(
+        &self,
+        id: &str,
+        status: &str,
+        latest_step_text: Option<&str>,
+        final_summary: Option<&str>,
+        error_message: Option<&str>,
+        waiting_reason: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET
+                status = ?1,
+                latest_step_text = COALESCE(?2, latest_step_text),
+                final_summary = COALESCE(?3, final_summary),
+                error_message = ?4,
+                waiting_reason = ?5,
+                last_activity_at = ?6,
+                updated_at = ?6
+             WHERE id = ?7",
+            params![
+                status,
+                latest_step_text,
+                final_summary,
+                error_message,
+                waiting_reason,
+                now,
+                id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_diff_stats(
+        &self,
+        id: &str,
+        files_count: i64,
+        additions: i64,
+        deletions: i64,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET diff_files_count = ?1, diff_additions = ?2, diff_deletions = ?3, updated_at = ?4 WHERE id = ?5",
+            params![files_count, additions, deletions, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_workdir_and_isolation(
+        &self,
+        id: &str,
+        isolation_type: &str,
+        workdir: &str,
+        branch_name: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET isolation_type = ?1, workdir = ?2, branch_name = ?3, updated_at = ?4 WHERE id = ?5",
+            params![isolation_type, workdir, branch_name, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_task(&self, id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    // ---------- Task Events ----------
+
+    pub fn append_task_event(
+        &self,
+        task_id: &str,
+        event_type: &str,
+        step_index: Option<i64>,
+        step_type: Option<&str>,
+        content: &str,
+    ) -> Result<TaskEvent> {
+        let conn = self.conn.lock().unwrap();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO task_events (task_id, event_type, step_index, step_type, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![task_id, event_type, step_index, step_type, content, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(TaskEvent {
+            id,
+            task_id: task_id.to_string(),
+            event_type: event_type.to_string(),
+            step_index,
+            step_type: step_type.map(|s| s.to_string()),
+            content: content.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_task_events(&self, task_id: &str, limit: i64) -> Result<Vec<TaskEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, event_type, step_index, step_type, content, created_at
+             FROM (
+                SELECT id, task_id, event_type, step_index, step_type, content, created_at
+                FROM task_events
+                WHERE task_id = ?1
+                ORDER BY id DESC
+                LIMIT ?2
+             )
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id, limit], |row| {
+            Ok(TaskEvent {
+                id: row.get(0)?,
+                task_id: row.get(1)?,
+                event_type: row.get(2)?,
+                step_index: row.get(3)?,
+                step_type: row.get(4)?,
+                content: row.get(5)?,
+                created_at: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    // ---------- Master Messages ----------
+
+    pub fn append_master_message(&self, msg: &MasterMessage) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let related_json = serde_json::to_string(&msg.related_task_ids)?;
+        conn.execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![msg.id, msg.role, msg.content, related_json, msg.created_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_master_messages(&self, limit: i64) -> Result<Vec<MasterMessage>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, role, content, related_task_ids, created_at
+             FROM (
+               SELECT id, role, content, related_task_ids, created_at
+               FROM master_messages
+               ORDER BY created_at DESC
+               LIMIT ?1
+             )
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            let related_raw: String = row.get(3)?;
+            let related: Vec<String> = serde_json::from_str(&related_raw).unwrap_or_default();
+            Ok(MasterMessage {
+                id: row.get(0)?,
+                role: row.get(1)?,
+                content: row.get(2)?,
+                related_task_ids: related,
+                created_at: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn clear_master_messages(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM master_messages", [])?;
+        Ok(())
+    }
+
+    // ---------- Settings ----------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    pub fn load_settings(&self) -> Result<AppSettings> {
+        let mut s = AppSettings::default();
+        if let Some(v) = self.get_setting("master_conversation_id")? {
+            if !v.is_empty() {
+                s.master_conversation_id = Some(v);
+            }
+        }
+        if let Some(v) = self.get_setting("stall_timeout_minutes")? {
+            if let Ok(n) = v.parse::<i64>() {
+                s.stall_timeout_minutes = n.max(1);
+            }
+        }
+        if let Some(v) = self.get_setting("notifications_enabled")? {
+            s.notifications_enabled = v != "false";
+        }
+        if let Some(v) = self.get_setting("ide_command")? {
+            if !v.is_empty() {
+                s.ide_command = v;
+            }
+        }
+        if let Some(v) = self.get_setting("agy_path")? {
+            if !v.is_empty() {
+                s.agy_path = v;
+            }
+        }
+        if let Some(v) = self.get_setting("default_worker_mode")? {
+            if !v.is_empty() {
+                s.default_worker_mode = crate::models::normalize_mode(&v).to_string();
+            }
+        }
+        if let Some(v) = self.get_setting("master_model")? {
+            if !v.is_empty() {
+                s.master_model = v;
+            }
+        }
+        if let Some(v) = self.get_setting("worker_model")? {
+            s.worker_model = v;
+        }
+        Ok(s)
+    }
+
+    pub fn save_settings(&self, s: &AppSettings) -> Result<()> {
+        match &s.master_conversation_id {
+            Some(cid) if !cid.is_empty() => self.set_setting("master_conversation_id", cid)?,
+            _ => self.delete_setting("master_conversation_id")?,
+        }
+        self.set_setting("stall_timeout_minutes", &s.stall_timeout_minutes.to_string())?;
+        self.set_setting(
+            "notifications_enabled",
+            if s.notifications_enabled { "true" } else { "false" },
+        )?;
+        self.set_setting("ide_command", &s.ide_command)?;
+        self.set_setting("agy_path", &s.agy_path)?;
+        self.set_setting(
+            "default_worker_mode",
+            crate::models::normalize_mode(&s.default_worker_mode),
+        )?;
+        self.set_setting("master_model", &s.master_model)?;
+        self.set_setting("worker_model", &s.worker_model)?;
+        Ok(())
+    }
+}
