@@ -10,32 +10,44 @@ import {
   Zap,
   Cpu,
   RefreshCw,
+  Globe,
+  CheckCircle2,
+  XCircle,
 } from "lucide-react";
-import type { AppSettings, ModelInfo } from "../types";
+import type { AppSettings, ModelInfo, ProviderBinaryStatus } from "../types";
 import { api } from "../lib/api";
+import { useI18n } from "../i18n";
 
 interface SettingsModalProps {
   settings: AppSettings;
   models: ModelInfo[];
+  providers?: ProviderBinaryStatus[];
   logFile?: string;
   onRefreshModels: () => Promise<void>;
+  onRefreshProviders?: () => Promise<void>;
   onClose: () => void;
   onSaved: (s: AppSettings) => void;
   onResetMaster: () => Promise<void>;
 }
 
+const PROVIDER_FALLBACK_IDS = ["agy", "codex", "claude"] as const;
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   models,
+  providers = [],
   logFile,
   onRefreshModels,
+  onRefreshProviders,
   onClose,
   onSaved,
   onResetMaster,
 }) => {
+  const { t, locale, setLocale, locales } = useI18n();
   const [form, setForm] = useState<AppSettings>({ ...settings });
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
+  const [refreshingProviders, setRefreshingProviders] = useState(false);
 
   useEffect(() => {
     setForm({ ...settings });
@@ -73,7 +85,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Settings className="w-4 h-4 text-indigo-400" />
-            <h3 className="text-[14.5px] font-semibold text-white">全局设置</h3>
+            <h3 className="text-[14.5px] font-semibold text-white">
+              {t("settings.title")}
+            </h3>
           </div>
           <button
             onClick={onClose}
@@ -85,14 +99,192 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         <form onSubmit={handleSave} className="p-5 space-y-4 overflow-y-auto">
           <div className="px-3 py-2 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 text-[11.5px] text-indigo-200/90 leading-relaxed">
-            所有偏好项一目了然：你可以直接在这里修改，也可以随时在总控台对话修改（例如「把 IDE 改成 cursor」「超时改 15 分钟」），两边实时同步。
+            {t("settings.syncBanner")}
+          </div>
+
+          {/* Language Switcher (Instant Live UI Switch) */}
+          <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Globe className="w-4 h-4 text-sky-400 shrink-0" />
+              <div>
+                <p className="text-[12.5px] font-medium text-slate-200">
+                  {t("settings.language.label")}
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  {t("settings.language.desc")}
+                </p>
+              </div>
+            </div>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0">
+              {locales.map((opt) => {
+                const active = locale === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => {
+                      setLocale(opt.value);
+                      setForm((prev) => ({ ...prev, language: opt.value }));
+                    }}
+                    className={`px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "bg-indigo-500/25 text-indigo-100 border border-indigo-400/35"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    {opt.nativeLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Multi-CLI Providers Detection & Default Worker CLI */}
+          <div className="p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200">
+                <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{t("settings.provider.sectionTitle")}</span>
+              </div>
+              {onRefreshProviders && (
+                <button
+                  type="button"
+                  disabled={refreshingProviders}
+                  onClick={async () => {
+                    setRefreshingProviders(true);
+                    try {
+                      await onRefreshProviders();
+                    } finally {
+                      setRefreshingProviders(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:bg-indigo-500/15 cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${refreshingProviders ? "animate-spin" : ""}`}
+                  />
+                  {t("common.actions.refresh")}
+                </button>
+              )}
+            </div>
+
+            {/* Detected CLIs List */}
+            {providers.length > 0 && (
+              <div className="space-y-1.5">
+                {providers.map((p) => (
+                  <div
+                    key={p.providerId}
+                    className="px-2.5 py-2 rounded-lg bg-[#0a0d14] border border-white/[0.07] flex items-center justify-between gap-2 flex-wrap"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {p.installed ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : (
+                        <XCircle className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      )}
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="text-[12px] font-medium text-slate-100">
+                            {p.displayName}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.2 rounded font-medium ${
+                              p.installed
+                                ? "bg-emerald-500/15 text-emerald-300"
+                                : "bg-white/[0.06] text-slate-400"
+                            }`}
+                          >
+                            {p.installed
+                              ? p.version || t("settings.provider.statusReady")
+                              : t("settings.provider.statusMissing")}
+                          </span>
+                        </div>
+                        {p.resolvedPath && (
+                          <p
+                            className="text-[10.5px] font-mono text-slate-500 truncate max-w-[260px]"
+                            title={p.resolvedPath}
+                          >
+                            {p.resolvedPath}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 flex-wrap shrink-0">
+                      {p.capabilities.supportsAcp && (
+                        <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-indigo-500/15 text-indigo-300 font-mono">
+                          ACP
+                        </span>
+                      )}
+                      {p.capabilities.supportsMcp && (
+                        <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-mono">
+                          MCP
+                        </span>
+                      )}
+                      {p.capabilities.supportsSessionResume && (
+                        <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 font-mono">
+                          Resume
+                        </span>
+                      )}
+                      {p.capabilities.supportsImages && (
+                        <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 font-mono">
+                          Images
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Default Worker CLI Switcher */}
+            <div className="flex items-center justify-between gap-3 flex-wrap pt-0.5">
+              <span className="text-[12px] text-slate-300">
+                {t("settings.provider.workerProvider")}
+              </span>
+              <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+                {(providers.length > 0
+                  ? providers.map((p) => p.providerId)
+                  : [...PROVIDER_FALLBACK_IDS]
+                ).map((pid) => {
+                  const active = (form.defaultWorkerProvider || "agy") === pid;
+                  const status = providers.find((x) => x.providerId === pid);
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          defaultWorkerProvider: pid,
+                        }))
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-emerald-500/20 text-emerald-100 border border-emerald-400/35"
+                          : "text-slate-400 hover:text-slate-200 border border-transparent"
+                      }`}
+                    >
+                      {status && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            status.installed ? "bg-emerald-400" : "bg-slate-600"
+                          }`}
+                        />
+                      )}
+                      <span>{pid}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
           </div>
 
           {/* Default Worker Permission Mode */}
           <div className="p-3.5 rounded-xl bg-amber-500/[0.05] border border-amber-400/20 space-y-2.5">
             <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-amber-200">
               <Zap className="w-3.5 h-3.5 text-amber-400" />
-              工作 Agent 默认权限模式
+              {t("settings.workerMode.label")}
             </label>
             <select
               value={form.defaultWorkerMode}
@@ -101,17 +293,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }
               className="w-full bg-[#0a0d14] text-slate-100 text-[12.5px] px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-amber-400/50"
             >
-              <option value="turbo">⚡ Turbo（默认：全自动放行，不卡权限弹窗）</option>
-              <option value="auto">Auto（标准自动，受安全策略约束）</option>
-              <option value="accept-edits">Accept-Edits（自动改文件，高危命令询问）</option>
-              <option value="plan">Plan（仅规划方案，不动代码）</option>
+              <option value="turbo">{t("settings.workerMode.turbo")}</option>
+              <option value="auto">{t("settings.workerMode.auto")}</option>
+              <option value="accept-edits">
+                {t("settings.workerMode.acceptEdits")}
+              </option>
+              <option value="plan">{t("settings.workerMode.plan")}</option>
             </select>
           </div>
 
           {/* Model Selection for Speed */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[11.5px] text-slate-400">模型配置</span>
+              <span className="text-[11.5px] text-slate-400">
+                {t("settings.models.sectionTitle")}
+              </span>
               <button
                 type="button"
                 disabled={refreshingModels}
@@ -128,21 +324,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <RefreshCw
                   className={`w-3 h-3 ${refreshingModels ? "animate-spin" : ""}`}
                 />
-                刷新可用模型
+                {t("settings.models.refresh")}
               </button>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Cpu className="w-3.5 h-3.5 text-indigo-400" />
-                总控大管家模型（影响响应速度）
+                {t("settings.models.masterLabel")}
               </label>
               <select
                 value={form.masterModel}
                 onChange={(e) => setForm({ ...form, masterModel: e.target.value })}
                 className="w-full bg-[#0a0d14] text-slate-100 text-[12px] px-2.5 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               >
-                <option value="">使用 agy 默认模型</option>
+                <option value="">{t("settings.models.masterDefault")}</option>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
@@ -154,14 +350,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-                工作 Agent 默认模型
+                {t("settings.models.workerLabel")}
               </label>
               <select
                 value={form.workerModel}
                 onChange={(e) => setForm({ ...form, workerModel: e.target.value })}
                 className="w-full bg-[#0a0d14] text-slate-100 text-[12px] px-2.5 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               >
-                <option value="">跟随 agy 全局默认模型</option>
+                <option value="">{t("settings.models.workerDefault")}</option>
                 {models.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
@@ -178,10 +374,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <Bell className="w-4 h-4 text-indigo-400" />
               <div>
                 <p className="text-[13px] font-medium text-slate-200">
-                  macOS 原生通知
+                  {t("settings.notifications.label")}
                 </p>
                 <p className="text-[11px] text-slate-500">
-                  任务完成、报错、待拍板或超时卡住时弹出系统提醒
+                  {t("settings.notifications.desc")}
                 </p>
               </div>
             </div>
@@ -200,7 +396,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Clock className="w-3.5 h-3.5 text-amber-400" />
-                静默超时提醒（分钟）
+                {t("settings.stallTimeout.label")}
               </label>
               <input
                 type="number"
@@ -220,13 +416,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Code2 className="w-3.5 h-3.5 text-sky-400" />
-                外部 IDE 打开命令
+                {t("settings.ide.label")}
               </label>
               <input
                 type="text"
                 value={form.ideCommand}
                 onChange={(e) => setForm({ ...form, ideCommand: e.target.value })}
-                placeholder="code 或 cursor"
+                placeholder={t("settings.ide.placeholder")}
                 className="w-full bg-[#0a0d14] text-slate-100 text-[12.5px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               />
             </div>
@@ -236,17 +432,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div>
             <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
               <Terminal className="w-3.5 h-3.5 text-violet-400" />
-              agy CLI 路径
+              {t("settings.provider.agy.pathLabel")}
             </label>
             <input
               type="text"
               value={form.agyPath}
               onChange={(e) => setForm({ ...form, agyPath: e.target.value })}
+              placeholder={t("settings.provider.agy.pathPlaceholder")}
               className="w-full bg-[#0a0d14] text-slate-100 text-[12px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
             />
             {logFile && (
               <p className="text-[11px] text-slate-500 font-mono mt-1.5 truncate" title={logFile}>
-                诊断日志：{logFile}
+                {t("settings.diagnostics.logFile", { path: logFile })}
               </p>
             )}
           </div>
@@ -262,7 +459,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] text-amber-300 bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/20 cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              清空总控上下文
+              {t("settings.resetMaster")}
             </button>
 
             <div className="flex gap-2">
@@ -271,14 +468,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={onClose}
                 className="px-3.5 py-2 rounded-xl text-[12.5px] text-slate-300 hover:bg-white/[0.06] cursor-pointer"
               >
-                取消
+                {t("common.actions.cancel")}
               </button>
               <button
                 type="submit"
                 disabled={saving}
                 className="px-4 py-2 rounded-xl text-[12.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 cursor-pointer"
               >
-                {saving ? "保存中..." : "保存"}
+                {saving ? t("common.actions.saving") : t("common.actions.save")}
               </button>
             </div>
           </div>

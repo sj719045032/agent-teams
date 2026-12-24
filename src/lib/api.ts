@@ -16,6 +16,7 @@ import type {
   Project,
   ProjectDiffResponse,
   ProjectGitLog,
+  ProviderBinaryStatus,
   Task,
   TaskEvent,
   TaskStreamEvent,
@@ -55,6 +56,7 @@ export const api = {
     isolation?: string;
     mode?: string;
     model?: string;
+    provider?: string;
     attachmentIds?: string[];
   }) =>
     invoke<Task>("dispatch_task", {
@@ -85,8 +87,12 @@ export const api = {
     invoke<Task>("update_task_model", { taskId, model }),
   setMasterModel: (model: string) =>
     invoke<AppSettings>("set_master_model", { model }),
-  listAvailableModels: (forceRefresh = false) =>
-    invoke<ModelInfo[]>("list_available_models", { forceRefresh }),
+  listAvailableModels: (forceRefresh = false, provider?: string) =>
+    invoke<ModelInfo[]>("list_available_models", {
+      forceRefresh,
+      provider: provider ?? null,
+    }),
+  detectProviders: () => invoke<ProviderBinaryStatus[]>("detect_providers"),
   setDefaultWorkerMode: (mode: string, applyToExistingProjects = true) =>
     invoke<AppSettings>("set_default_worker_mode", {
       mode,

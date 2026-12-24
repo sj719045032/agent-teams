@@ -1,17 +1,21 @@
 use crate::attachments;
 use crate::db::Database;
 use crate::git;
+use crate::i18n;
 use crate::logging;
 use crate::master::{
     self, MasterBusyEvent, MasterStreamEvent, MasterTraceEvent, PersistentMasterAcp,
     TaskStreamEvent,
 };
 use crate::models::{
-    data_dir, normalize_mode, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
-    MasterMessage, MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task,
-    TaskEvent, UiActionEvent,
+    data_dir, normalize_mode, normalize_provider_id, AppSettings, Attachment, DiffResult,
+    DispatchTaskInput, HealthStatus, MasterMessage, MergeResult, ModelInfo, Project,
+    ProjectDiffResponse, ProjectGitLog, Task, TaskEvent, UiActionEvent,
 };
 use crate::worker::agy::{run_agy_worker, AgyRunOptions};
+use crate::worker::provider::{AgentCliKind, ProviderBinaryStatus, ProviderRunRequest};
+use crate::worker::registry::ProviderRegistry;
+use crate::worker::runner::run_provider_worker;
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -27,6 +31,7 @@ use uuid::Uuid;
 pub struct Orchestrator {
     pub db: Arc<Database>,
     pub workers: Arc<WorkerPool>,
+    pub provider_registry: Arc<ProviderRegistry>,
     pub app: AppHandle,
     pub worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
     pub system_callback_tx: mpsc::UnboundedSender<SystemCallbackEvent>,
@@ -35,7 +40,7 @@ pub struct Orchestrator {
     pub master_acp_pid: Arc<AtomicU32>,
     pub mcp_url: Mutex<String>,
     pub stalled_notified: Mutex<HashSet<String>>,
-    pub cached_models: Mutex<Option<Vec<ModelInfo>>>,
+    pub cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
     project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     turn_touched_task_ids: Mutex<Vec<String>>,
     turn_ui_cards: Mutex<Vec<serde_json::Value>>,
@@ -58,6 +63,7 @@ impl Orchestrator {
         let orch = Arc::new(Self {
             db,
             workers: Arc::new(WorkerPool::new()),
+            provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
             app,
             worker_event_tx,
             system_callback_tx,
@@ -66,7 +72,7 @@ impl Orchestrator {
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             mcp_url: Mutex::new(String::new()),
             stalled_notified: Mutex::new(HashSet::new()),
-            cached_models: Mutex::new(None),
+            cached_models: Mutex::new(HashMap::new()),
             project_git_locks: Mutex::new(HashMap::new()),
             turn_touched_task_ids: Mutex::new(Vec::new()),
             turn_ui_cards: Mutex::new(Vec::new()),
@@ -668,70 +674,65 @@ impl Orchestrator {
         Ok(settings)
     }
 
-    pub fn list_available_models(&self, force_refresh: bool) -> Vec<ModelInfo> {
+    fn effective_provider_paths(&self, settings: &AppSettings) -> HashMap<String, String> {
+        let mut custom_paths = settings.provider_paths.clone();
+        if !settings.agy_path.trim().is_empty() && !custom_paths.contains_key("agy") {
+            custom_paths.insert("agy".to_string(), settings.agy_path.clone());
+        }
+        custom_paths
+    }
+
+    pub fn detect_providers(&self) -> Vec<ProviderBinaryStatus> {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let custom_paths = self.effective_provider_paths(&settings);
+        self.provider_registry.detect_all_providers(&custom_paths)
+    }
+
+    pub fn list_models_for_provider(
+        &self,
+        provider_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Vec<ModelInfo> {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let custom_paths = self.effective_provider_paths(&settings);
+        let canonical_id = provider_id
+            .map(normalize_provider_id)
+            .unwrap_or_else(|| "agy".to_string());
+
         if !force_refresh {
-            if let Some(cached) = self.cached_models.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            if let Some(cached) = self
+                .cached_models
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&canonical_id)
+                .cloned()
+            {
                 if !cached.is_empty() {
                     return cached;
                 }
             }
         }
-        let settings = self.db.load_settings().unwrap_or_default();
-        let mut parsed: Vec<ModelInfo> = Vec::new();
-        if let Ok(out) = std::process::Command::new(&settings.agy_path)
-            .arg("models")
-            .env("PATH", crate::worker::enriched_path_env())
-            .output()
-        {
-            if out.status.success() {
-                let raw = String::from_utf8_lossy(&out.stdout);
-                for line in raw.lines() {
-                    // Take content after last carriage return (strips spinner frames)
-                    let seg = line.rsplit('\r').next().unwrap_or(line).trim();
-                    if seg.is_empty()
-                        || seg.starts_with("Fetching")
-                        || seg.starts_with("Available")
-                        || seg.contains("Fetching available models")
-                    {
-                        continue;
-                    }
-                    // Format: "<model-id>   <Human Readable Label>"
-                    let mut parts = seg.splitn(2, char::is_whitespace);
-                    if let (Some(id), Some(rest)) = (parts.next(), parts.next()) {
-                        let id = id.trim();
-                        let label = rest.trim();
-                        if !id.is_empty()
-                            && !label.is_empty()
-                            && id
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
-                        {
-                            parsed.push(ModelInfo {
-                                id: id.to_string(),
-                                label: label.to_string(),
-                            });
-                        }
-                    }
-                }
+
+        let provider = self
+            .provider_registry
+            .resolve_provider(Some(&canonical_id), &custom_paths);
+
+        let models = match provider {
+            Some(p) => {
+                let bin_override = custom_paths
+                    .get(p.id())
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                p.list_models(bin_override)
             }
-        }
+            None => vec![],
+        };
 
-        if parsed.is_empty() {
-            parsed = vec![
-                ModelInfo { id: "gemini-4-hydrogen-low".into(), label: "Gemini Hydrogen (Low)".into() },
-                ModelInfo { id: "gemini-4-hydrogen-medium".into(), label: "Gemini Hydrogen (Medium)".into() },
-                ModelInfo { id: "gemini-helium-low".into(), label: "Gemini Helium (Low)".into() },
-                ModelInfo { id: "gemini-4-carbon-low".into(), label: "Gemini Carbon (Low)".into() },
-                ModelInfo { id: "gemini-4-carbon-high".into(), label: "Gemini Carbon (High)".into() },
-                ModelInfo { id: "gemini-4-neon-high".into(), label: "Gemini Neon (High)".into() },
-                ModelInfo { id: "claude-sonnet-5-5-low".into(), label: "Claude Sonnet 5.5 (Low)".into() },
-                ModelInfo { id: "claude-sonnet-5-5-high".into(), label: "Claude Sonnet 5.5 (High)".into() },
-                ModelInfo { id: "claude-opus-5-5-high".into(), label: "Claude Opus 5.5 (High)".into() },
-            ];
-        }
-
-        *self.cached_models.lock().unwrap_or_else(|e| e.into_inner()) = Some(parsed.clone());
-        parsed
+        self.cached_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(canonical_id, models.clone());
+        models
     }
 
     pub fn dispatch_task(&self, input: DispatchTaskInput) -> Result<Task> {
@@ -762,6 +763,13 @@ impl Orchestrator {
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| settings.worker_model.clone());
 
+        let provider = input
+            .provider
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_provider_id)
+            .unwrap_or_else(|| normalize_provider_id(&settings.default_worker_provider));
+
         // Hold per-project git lock across running_count check + worktree creation + task insert
         // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode.
         let (task, init_warning) = {
@@ -789,12 +797,13 @@ impl Orchestrator {
                 status: "running".to_string(),
                 mode: mode.clone(),
                 model,
+                provider: provider.clone(),
                 isolation_type: prepared.isolation_type,
                 workdir: prepared.workdir.clone(),
                 branch_name: prepared.branch_name,
                 base_branch: prepared.base_branch,
                 agy_conversation_id: None,
-                latest_step_text: "正在启动 agy 子 Agent...".to_string(),
+                latest_step_text: format!("正在启动 {} 子 Agent...", provider),
                 final_summary: None,
                 error_message: None,
                 waiting_reason: None,
@@ -956,23 +965,61 @@ impl Orchestrator {
             settings.worker_model.clone()
         };
 
-        let opts = AgyRunOptions {
-            agy_path: settings.agy_path,
-            task_id: task.id.clone(),
-            run_id,
-            workdir: task.workdir.clone(),
-            prompt,
-            mode: task.mode.clone(),
-            model: effective_model,
-            conversation_id: task.agy_conversation_id.clone(),
-            skip_permissions: force_skip_permissions || task.mode == "turbo",
-            attachment_paths,
-        };
+        let provider_id = normalize_provider_id(&task.provider);
+        let provider_kind = AgentCliKind::from_id(&provider_id);
+        let custom_paths = self.effective_provider_paths(&settings);
         let tx = self.worker_event_tx.clone();
         let workers = Arc::clone(&self.workers);
-        tauri::async_runtime::spawn(async move {
-            run_agy_worker(opts, workers, tx, cancel_rx).await;
-        });
+
+        if provider_kind == AgentCliKind::Agy {
+            let agy_bin = custom_paths
+                .get("agy")
+                .cloned()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(settings.agy_path);
+            let opts = AgyRunOptions {
+                agy_path: agy_bin,
+                task_id: task.id.clone(),
+                run_id,
+                workdir: task.workdir.clone(),
+                prompt,
+                mode: task.mode.clone(),
+                model: effective_model,
+                conversation_id: task.agy_conversation_id.clone(),
+                skip_permissions: force_skip_permissions || task.mode == "turbo",
+                attachment_paths,
+            };
+            tauri::async_runtime::spawn(async move {
+                run_agy_worker(opts, workers, tx, cancel_rx).await;
+            });
+        } else {
+            let provider = self
+                .provider_registry
+                .resolve_provider(Some(&provider_id), &custom_paths)
+                .ok_or_else(|| anyhow!("找不到已注册的 CLI Provider: {}", provider_id))?;
+            let binary_override = custom_paths
+                .get(provider.id())
+                .cloned()
+                .filter(|s| !s.trim().is_empty());
+            let req = ProviderRunRequest {
+                task_id: task.id.clone(),
+                run_id,
+                workdir: task.workdir.clone(),
+                prompt,
+                mode: task.mode.clone(),
+                model: effective_model,
+                session_id: task.agy_conversation_id.clone(),
+                skip_permissions: force_skip_permissions || task.mode == "turbo",
+                attachment_paths,
+                mcp_url: None,
+                extra_dirs: vec![],
+                binary_override,
+            };
+            let tid = task.id.clone();
+            tauri::async_runtime::spawn(async move {
+                run_provider_worker(provider, req, tid, run_id, workers, tx, cancel_rx).await;
+            });
+        }
         Ok(())
     }
 
@@ -1282,6 +1329,9 @@ impl Orchestrator {
             }
         }
         settings.default_worker_mode = normalize_mode(&settings.default_worker_mode).to_string();
+        settings.language = i18n::normalize_locale(&settings.language).as_code().to_string();
+        settings.default_worker_provider = normalize_provider_id(&settings.default_worker_provider);
+        settings.master_provider = normalize_provider_id(&settings.master_provider);
         self.db.save_settings(&settings)?;
         let _ = self.app.emit("settings-updated", settings.clone());
         Ok(settings)
@@ -1493,16 +1543,27 @@ impl Orchestrator {
                     self.emit_tasks_changed();
 
                     if let Some(t) = self.db.get_task(&task_id).ok().flatten() {
-                        let notif_title = if cb_kind == "waiting_input" {
-                            format!("⚠ [{}] 需要你确认", t.project_name)
-                        } else {
-                            format!("✓ [{}] 任务已完成", t.project_name)
-                        };
-                        let notif_body = format!(
-                            "{}（改 {} 文件 +{} -{}）",
-                            t.title, t.diff_files_count, t.diff_additions, t.diff_deletions
+                        let loc = i18n::normalize_locale(
+                            &self.db.load_settings().map(|s| s.language).unwrap_or_default(),
                         );
-                        self.send_native_notification(&notif_title, &notif_body);
+                        let diff_detail = match loc {
+                            i18n::Locale::ZhCn => format!(
+                                "改 {} 文件 +{} -{}",
+                                t.diff_files_count, t.diff_additions, t.diff_deletions
+                            ),
+                            i18n::Locale::EnUs => format!(
+                                "{} files +{} -{}",
+                                t.diff_files_count, t.diff_additions, t.diff_deletions
+                            ),
+                        };
+                        let notif = i18n::notification_text_with_detail(
+                            cb_kind,
+                            &t.project_name,
+                            &t.title,
+                            Some(&diff_detail),
+                            loc,
+                        );
+                        self.send_native_notification(&notif.title, &notif.body);
 
                         let _ = self.system_callback_tx.send(SystemCallbackEvent {
                             task_id: t.id,
@@ -1557,14 +1618,18 @@ impl Orchestrator {
                     self.emit_tasks_changed();
 
                     if let Some(t) = self.db.get_task(&task_id).ok().flatten() {
-                        self.send_native_notification(
-                            &format!("✕ [{}] 任务出错", t.project_name),
-                            &format!(
-                                "{}：{}",
-                                t.title,
-                                message.chars().take(80).collect::<String>()
-                            ),
+                        let loc = i18n::normalize_locale(
+                            &self.db.load_settings().map(|s| s.language).unwrap_or_default(),
                         );
+                        let short_err: String = message.chars().take(80).collect();
+                        let notif = i18n::notification_text_with_detail(
+                            "error",
+                            &t.project_name,
+                            &t.title,
+                            Some(&short_err),
+                            loc,
+                        );
+                        self.send_native_notification(&notif.title, &notif.body);
                         let _ = self.system_callback_tx.send(SystemCallbackEvent {
                             task_id: t.id,
                             project_name: t.project_name,
@@ -1722,10 +1787,21 @@ impl Orchestrator {
                         "该任务已连续 {} 分钟没有新步骤输出（最后状态：{}），可能卡在长命令或外部依赖上。",
                         mins, t.latest_step_text
                     );
-                    self.send_native_notification(
-                        &format!("⏱ [{}] 任务疑似卡住", t.project_name),
-                        &format!("《{}》已 {} 分钟无新进展", t.title, mins),
+                    let loc = i18n::normalize_locale(
+                        &self.db.load_settings().map(|s| s.language).unwrap_or_default(),
                     );
+                    let stall_detail = match loc {
+                        i18n::Locale::ZhCn => format!("已 {} 分钟无新进展", mins),
+                        i18n::Locale::EnUs => format!("No output for {}m", mins),
+                    };
+                    let notif = i18n::notification_text_with_detail(
+                        "stalled",
+                        &t.project_name,
+                        &t.title,
+                        Some(&stall_detail),
+                        loc,
+                    );
+                    self.send_native_notification(&notif.title, &notif.body);
                     let _ = self.system_callback_tx.send(SystemCallbackEvent {
                         task_id: t.id,
                         project_name: t.project_name,

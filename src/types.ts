@@ -1,5 +1,27 @@
 export type WorkerMode = "turbo" | "auto" | "accept-edits" | "plan" | string;
 
+export type AgentCliProviderId = "agy" | "codex" | "claude" | string;
+
+export interface AgentProviderCapabilities {
+  supportsMcp: boolean;
+  supportsSessionResume: boolean;
+  supportsImages: boolean;
+  supportsModelList: boolean;
+  supportsPermissionModes: boolean;
+  supportsAcp: boolean;
+}
+
+export interface ProviderBinaryStatus {
+  providerId: string;
+  kind: string | Record<string, string>;
+  displayName: string;
+  installed: boolean;
+  resolvedPath: string | null;
+  version: string | null;
+  capabilities: AgentProviderCapabilities;
+  warning: string | null;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -29,6 +51,7 @@ export interface Task {
   status: TaskStatus;
   mode: WorkerMode;
   model: string;
+  provider?: AgentCliProviderId;
   isolationType: "direct" | "worktree" | string;
   workdir: string;
   branchName: string | null;
@@ -94,6 +117,10 @@ export interface AppSettings {
   defaultWorkerMode: WorkerMode;
   masterModel: string;
   workerModel: string;
+  language?: string;
+  defaultWorkerProvider?: AgentCliProviderId;
+  masterProvider?: AgentCliProviderId;
+  providerPaths?: Record<string, string>;
 }
 
 export interface DiffFile {

@@ -12,6 +12,7 @@ import {
   FolderPlus,
   GitBranch,
   GitCommitHorizontal,
+  Globe,
   History,
   ListChecks,
   Loader2,
@@ -26,9 +27,11 @@ import type {
   GitCommitInfo,
   ModelInfo,
   Project,
+  ProviderBinaryStatus,
   Task,
 } from "../../types";
 import { api } from "../../lib/api";
+import { useI18n } from "../../i18n";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { InlineTaskCard } from "../InlineTaskCard";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
@@ -155,6 +158,7 @@ export interface WidgetContext {
   projects: Project[];
   settings: AppSettings;
   models: ModelInfo[];
+  providers?: ProviderBinaryStatus[];
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -183,6 +187,7 @@ export type WidgetRenderer = React.FC<{
  * 1. Live Tasks Card (`tasks`)
  * ============================================================================ */
 const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
+  const { t, locale } = useI18n();
   const initialFilter =
     typeof card.filter === "string" && card.filter.trim()
       ? card.filter.trim().toLowerCase()
@@ -243,10 +248,10 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   );
 
   const filterPills = [
-    { key: "active", label: "活跃" },
-    { key: "running", label: "运行中" },
-    { key: "done", label: "已完成" },
-    { key: "all", label: "全部" },
+    { key: "active", label: t("common.status.active") },
+    { key: "running", label: t("common.status.running") },
+    { key: "done", label: t("common.status.done") },
+    { key: "all", label: locale === "en-US" ? "All" : "全部" },
   ];
 
   return (
@@ -255,7 +260,7 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
         <div className="flex items-center gap-2 min-w-0">
           <ListChecks className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
           <span className="text-[12px] font-medium text-slate-200">
-            实时任务看板
+            {t("widgets.tasks.title")}
             {projectFilter ? ` · ${String(card.project)}` : ""}
           </span>
           <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
@@ -290,7 +295,7 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-300 hover:text-white bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] cursor-pointer"
             >
               <Archive className="w-3 h-3" />
-              归档已完成 ({doneInView.length})
+              {t("widgets.tasks.archiveAllDone")} ({doneInView.length})
             </button>
           )}
         </div>
@@ -299,7 +304,7 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
       <div className="p-2 space-y-1.5">
         {filteredTasks.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
-            当前筛选条件下暂无任务。
+            {t("widgets.tasks.empty")}
           </div>
         ) : (
           filteredTasks.map((t) => (
@@ -325,6 +330,7 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
  * 2. Live Projects Card (`projects`)
  * ============================================================================ */
 const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
+  const { t } = useI18n();
   const activeCountMap = useMemo(() => {
     const m = new Map<string, number>();
     for (const t of ctx.tasks) {
@@ -341,7 +347,7 @@ const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         <div className="flex items-center gap-2">
           <FolderGit2 className="w-3.5 h-3.5 text-indigo-400" />
           <span className="text-[12px] font-medium text-slate-200">
-            已接入项目
+            {t("widgets.projects.title")}
           </span>
           <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
             {ctx.projects.length}
@@ -350,22 +356,19 @@ const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         <button
           type="button"
           onClick={() =>
-            ctx.onPromptMaster(
-              "请帮我扫描本地目录 ~/work 和 ~/learn 下的 git 仓库，列出可接入的新项目。",
-              true
-            )
+            ctx.onPromptMaster(t("composer.slash.add.template"), true)
           }
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:text-indigo-100 bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 cursor-pointer"
         >
           <FolderPlus className="w-3 h-3" />
-          扫描新仓库
+          {t("topBar.projects.scanRepos")}
         </button>
       </div>
 
       <div className="p-2 space-y-1.5">
         {ctx.projects.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
-            还没有接入项目，直接拖入文件夹或点击右上角扫描本地仓库即可。
+            {t("widgets.projects.empty")}
           </div>
         ) : (
           ctx.projects.map((p) => {
@@ -382,7 +385,7 @@ const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                     </span>
                     {active > 0 && (
                       <span className="text-[10px] px-1.5 py-0.2 rounded bg-sky-500/18 text-sky-300 shrink-0">
-                        {active} 活跃
+                        {t("topBar.projects.activeCount", { count: active })}
                       </span>
                     )}
                     {p.description && (
@@ -406,45 +409,52 @@ const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/18 hover:bg-indigo-500/30 border border-indigo-400/25 cursor-pointer"
                   >
                     <FileDiff className="w-3 h-3" />
-                    看 Diff
+                    {t("widgets.projects.viewDiff")}
                   </button>
                   <button
                     type="button"
                     onClick={() => void api.openInIde(p.path)}
-                    title="在 IDE 中打开"
+                    title={t("topBar.projects.openIde")}
                     className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                   >
                     <Code2 className="w-3 h-3" />
-                    <span className="hidden sm:inline">IDE</span>
+                    <span className="hidden sm:inline">
+                      {t("widgets.projects.openIde")}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => void api.openInTerminal(p.path)}
-                    title="在终端中打开"
+                    title={t("topBar.projects.openTerminal")}
                     className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                   >
                     <Terminal className="w-3 h-3" />
-                    <span className="hidden sm:inline">终端</span>
+                    <span className="hidden sm:inline">
+                      {t("widgets.projects.openTerminal")}
+                    </span>
                   </button>
                   <button
                     type="button"
                     onClick={() => ctx.onPromptMaster(`@${p.name} `, false)}
-                    title="提及该项目派发任务"
+                    title={t("widgets.projects.dispatch")}
                     className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-md text-[11px] text-emerald-300 hover:text-emerald-100 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/20 cursor-pointer"
                   >
                     <AtSign className="w-3 h-3" />
-                    派活
+                    {t("widgets.projects.dispatch")}
                   </button>
                   <ConfirmPopover
-                    title={`移除项目「${p.name}」？`}
-                    description="仅从 Agent Teams 移除，不会删除本地代码文件。"
-                    okText="移除"
+                    title={t("common.confirm.removeProjectTitle", {
+                      name: p.name,
+                    })}
+                    description={t("common.confirm.removeProjectDesc")}
+                    okText={t("common.actions.remove")}
+                    cancelText={t("common.actions.cancel")}
                     danger
                     onConfirm={() => ctx.onDeleteProject(p.id)}
                   >
                     <button
                       type="button"
-                      title="移除项目"
+                      title={t("topBar.projects.removeProject")}
                       className="p-1 rounded-md text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -471,6 +481,7 @@ const MODE_OPTIONS = [
 ];
 
 const SettingsWidget: WidgetRenderer = ({ ctx }) => {
+  const { t, locale, setLocale, locales } = useI18n();
   const [ideDraft, setIdeDraft] = useState(ctx.settings.ideCommand);
   const [timeoutDraft, setTimeoutDraft] = useState(
     String(ctx.settings.stallTimeoutMinutes)
@@ -497,29 +508,143 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
     }
   };
 
+  const providers = ctx.providers ?? [];
+  const providerIds =
+    providers.length > 0
+      ? providers.map((p) => p.providerId)
+      : ["agy", "codex", "claude"];
+
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
       <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
           <span className="text-[12px] font-medium text-slate-200">
-            全局偏好配置（实时生效）
+            {t("widgets.settings.title")} ({t("widgets.common.liveSync")})
           </span>
         </div>
         {savingField && (
           <span className="inline-flex items-center gap-1 text-[11px] text-indigo-300">
             <Loader2 className="w-3 h-3 animate-spin" />
-            保存中
+            {t("common.actions.saving")}
           </span>
         )}
       </div>
 
       <div className="p-3 space-y-3 text-[12px]">
+        {/* Language instant switcher */}
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-1.5 text-slate-300">
+            <Globe className="w-3.5 h-3.5 text-sky-400" />
+            <span>{t("widgets.settings.language")}</span>
+          </div>
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+            {locales.map((opt) => {
+              const active = locale === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setLocale(opt.value)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-indigo-500/25 text-indigo-100 border border-indigo-400/35"
+                      : "text-slate-400 hover:text-slate-200 border border-transparent"
+                  }`}
+                >
+                  {opt.nativeLabel}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Default Worker CLI Provider + Detected status pills */}
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-1.5 text-slate-300">
+              <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+              <span>{t("settings.provider.workerProvider")}</span>
+            </div>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+              {providerIds.map((pid) => {
+                const active =
+                  (ctx.settings.defaultWorkerProvider || "agy") === pid;
+                const status = providers.find((p) => p.providerId === pid);
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    disabled={savingField !== null}
+                    onClick={() =>
+                      void patchSettings("provider", {
+                        defaultWorkerProvider: pid,
+                      })
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                      active
+                        ? "bg-emerald-500/20 text-emerald-100 border border-emerald-400/35"
+                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                    }`}
+                  >
+                    {status && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          status.installed ? "bg-emerald-400" : "bg-slate-600"
+                        }`}
+                      />
+                    )}
+                    <span>{pid}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {providers.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {providers.map((p) => (
+                <span
+                  key={p.providerId}
+                  title={p.resolvedPath || p.warning || p.displayName}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] border ${
+                    p.installed
+                      ? "bg-emerald-500/[0.08] text-emerald-200 border-emerald-400/25"
+                      : "bg-white/[0.02] text-slate-500 border-white/[0.06]"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      p.installed ? "bg-emerald-400" : "bg-slate-600"
+                    }`}
+                  />
+                  <span className="font-mono">{p.providerId}</span>
+                  {p.version && (
+                    <span className="text-[9.5px] text-slate-400 max-w-[110px] truncate">
+                      {p.version}
+                    </span>
+                  )}
+                  {p.capabilities.supportsAcp && (
+                    <span className="text-[9px] px-1 rounded bg-indigo-500/20 text-indigo-300 font-mono">
+                      ACP
+                    </span>
+                  )}
+                  {p.capabilities.supportsMcp && (
+                    <span className="text-[9px] px-1 rounded bg-sky-500/20 text-sky-300 font-mono">
+                      MCP
+                    </span>
+                  )}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
         {/* Permission mode segmented buttons */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-1.5 text-slate-300">
             <Zap className="w-3.5 h-3.5 text-amber-400" />
-            <span>默认权限模式</span>
+            <span>{t("widgets.settings.workerMode")}</span>
           </div>
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
             {MODE_OPTIONS.map((opt) => {
@@ -550,7 +675,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           <div className="space-y-1">
             <label className="flex items-center gap-1.5 text-[11.5px] text-slate-400">
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              子 Agent 默认模型
+              {t("widgets.settings.workerModel")}
             </label>
             <select
               value={ctx.settings.workerModel}
@@ -562,7 +687,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
               }
               className="w-full bg-[#090c14] text-slate-100 text-[12px] px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
             >
-              <option value="">跟随 agy 全局默认模型</option>
+              <option value="">{t("settings.models.workerDefault")}</option>
               {ctx.models.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
@@ -574,7 +699,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           <div className="space-y-1">
             <label className="flex items-center gap-1.5 text-[11.5px] text-slate-400">
               <Code2 className="w-3.5 h-3.5 text-sky-400" />
-              外部 IDE 命令
+              {t("widgets.settings.ideCommand")}
             </label>
             <div className="flex items-center gap-1.5">
               <input
@@ -594,7 +719,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                     void patchSettings("ide", { ideCommand: ideDraft.trim() });
                   }
                 }}
-                placeholder="code 或 cursor"
+                placeholder={t("settings.ide.placeholder")}
                 className="flex-1 min-w-0 bg-[#090c14] text-slate-100 text-[12px] font-mono px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               />
             </div>
@@ -615,7 +740,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           >
             <span className="flex items-center gap-1.5 text-[11.5px] text-slate-300">
               <Bell className="w-3.5 h-3.5 text-indigo-400" />
-              桌面通知
+              {t("widgets.settings.notifications")}
             </span>
             <span
               className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
@@ -624,14 +749,16 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                   : "bg-white/[0.06] text-slate-400"
               }`}
             >
-              {ctx.settings.notificationsEnabled ? "已开启" : "已关闭"}
+              {ctx.settings.notificationsEnabled
+                ? t("widgets.settings.enabled")
+                : t("widgets.settings.disabled")}
             </span>
           </button>
 
           <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.07]">
             <span className="flex items-center gap-1.5 text-[11.5px] text-slate-300 shrink-0">
               <Clock className="w-3.5 h-3.5 text-amber-400" />
-              静默超时
+              {t("widgets.settings.stallTimeout")}
             </span>
             <div className="flex items-center gap-1">
               <input
@@ -659,7 +786,9 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                 }}
                 className="w-14 bg-[#090c14] text-slate-100 text-[12px] font-mono text-center px-1.5 py-0.5 rounded border border-white/[0.1] focus:outline-none focus:border-indigo-500/60"
               />
-              <span className="text-[11px] text-slate-500">分钟</span>
+              <span className="text-[11px] text-slate-500">
+                {locale === "en-US" ? "min" : "分钟"}
+              </span>
             </div>
           </div>
         </div>
@@ -672,10 +801,13 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
  * 4. Diff Summary Card (`diff`)
  * ============================================================================ */
 const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
+  const { t } = useI18n();
   const projectId =
     typeof card.projectId === "string" ? card.projectId : undefined;
   const projectName =
-    typeof card.projectName === "string" ? card.projectName : "代码变更";
+    typeof card.projectName === "string"
+      ? card.projectName
+      : t("widgets.diff.title");
   const taskId = typeof card.taskId === "string" ? card.taskId : undefined;
   const taskTitle =
     typeof card.taskTitle === "string" ? card.taskTitle : undefined;
@@ -701,12 +833,12 @@ const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
 
   const scopeLabel =
     scope === "working"
-      ? "工作区改动"
+      ? t("diffDrawer.workspaceChanges")
       : scope === "last_commit"
-      ? `最新提交${commitRef ? ` ${commitRef}` : " HEAD"}`
+      ? `${t("diffDrawer.latestCommitHead")}${commitRef ? ` ${commitRef}` : ""}`
       : commitRef
-      ? `Commit ${commitRef}`
-      : "最新 Diff";
+      ? t("diffDrawer.commitLabel", { hash: commitRef })
+      : t("diffDrawer.title");
 
   const handleOpenDualDiff = () => {
     if (taskId && scope === "working" && !commitRef) {
@@ -744,9 +876,11 @@ const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
 
         <div className="flex items-center gap-2 shrink-0">
           <span className="text-[11px] font-mono tabular-nums text-slate-400">
-            {filesCount} 文件{" "}
-            <span className="text-emerald-400">+{additions}</span>{" "}
-            <span className="text-rose-400">-{deletions}</span>
+            {t("widgets.diff.subtitle", {
+              files: filesCount,
+              additions,
+              deletions,
+            })}
           </span>
           {(resolvedProjectId || taskId) && (
             <button
@@ -755,7 +889,7 @@ const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition-colors cursor-pointer"
             >
               <FileDiff className="w-3 h-3" />
-              打开双栏 Diff
+              {t("widgets.diff.openFullDiff")}
             </button>
           )}
         </div>
@@ -764,13 +898,13 @@ const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
       <div className="p-2.5 space-y-1.5">
         {commitSubject && (
           <p className="text-[11.5px] text-slate-300 px-1 truncate" title={commitSubject}>
-            提交说明：{commitSubject}
+            {commitSubject}
           </p>
         )}
 
         {files.length === 0 ? (
           <p className="text-[11.5px] text-slate-500 px-1 py-1">
-            暂无文件变更。
+            {t("widgets.diff.noChanges")}
           </p>
         ) : (
           <div className="space-y-1">
@@ -802,7 +936,7 @@ const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
             ))}
             {filesCount > 6 && (
               <p className="text-[11px] text-slate-500 px-2 pt-0.5">
-                还有 {filesCount - 6} 个变更文件，点击右上角「打开双栏 Diff」查看完整内容…
+                {t("widgets.diff.moreFiles", { count: filesCount - 6 })}
               </p>
             )}
           </div>
@@ -824,6 +958,7 @@ interface ScannedRepoItem {
 }
 
 const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
+  const { t } = useI18n();
   const [addingPath, setAddingPath] = useState<string | null>(null);
   const root = typeof card.root === "string" ? card.root : "~";
   const repos = Array.isArray(card.repos)
@@ -858,19 +993,19 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
         <div className="flex items-center gap-2">
           <FolderPlus className="w-3.5 h-3.5 text-emerald-400" />
           <span className="text-[12px] font-medium text-slate-200">
-            本地发现的 Git 仓库
+            {t("widgets.repos.title")}
           </span>
           <span className="text-[10.5px] font-mono text-slate-500">{root}</span>
         </div>
         <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-          {repos.length} 个仓库
+          {t("widgets.common.itemsCount", { count: repos.length })}
         </span>
       </div>
 
       <div className="p-2 space-y-1 max-h-[300px] overflow-y-auto">
         {repos.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
-            该目录下未扫描到 Git 仓库。
+            {t("widgets.repos.empty")}
           </div>
         ) : (
           repos.map((r) => {
@@ -908,7 +1043,7 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
                     <>
                       <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/25">
                         <Check className="w-3 h-3" />
-                        已接入
+                        {t("widgets.repos.connected")}
                       </span>
                       {existingProj && (
                         <button
@@ -917,7 +1052,7 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
                             ctx.onOpenProjectDiff(existingProj.id, "auto")
                           }
                           className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
-                          title="查看最新 Diff"
+                          title={t("topBar.projects.viewDiff")}
                         >
                           <FileDiff className="w-3.5 h-3.5" />
                         </button>
@@ -935,7 +1070,7 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
                       ) : (
                         <FolderPlus className="w-3 h-3" />
                       )}
-                      + 接入项目
+                      {t("widgets.repos.connectBtn")}
                     </button>
                   )}
                 </div>
@@ -952,10 +1087,13 @@ const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
  * 6. Git Log Card (`git_log`)
  * ============================================================================ */
 const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
+  const { t, locale } = useI18n();
   const projectId =
     typeof card.projectId === "string" ? card.projectId : "";
   const projectName =
-    typeof card.projectName === "string" ? card.projectName : "Git 提交记录";
+    typeof card.projectName === "string"
+      ? card.projectName
+      : t("widgets.gitLog.title");
   const branch = typeof card.branch === "string" ? card.branch : "";
   const dirtyFilesCount =
     typeof card.dirtyFilesCount === "number" ? card.dirtyFilesCount : 0;
@@ -976,7 +1114,10 @@ const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
         <div className="flex items-center gap-2 min-w-0">
           <History className="w-3.5 h-3.5 text-violet-400 shrink-0" />
           <span className="text-[12px] font-medium text-slate-200 truncate">
-            {projectName} · 提交历史
+            {t("widgets.gitLog.subtitle", {
+              project: projectName,
+              count: commits.length,
+            })}
           </span>
           {branch && (
             <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-violet-500/18 text-violet-300 text-[10.5px] font-mono">
@@ -998,10 +1139,14 @@ const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-200 bg-amber-500/18 hover:bg-amber-500/28 border border-amber-400/30 cursor-pointer"
             >
               <FileDiff className="w-3 h-3" />
-              {dirtyFilesCount} 处未提交改动
+              {locale === "en-US"
+                ? `${dirtyFilesCount} uncommitted`
+                : `${dirtyFilesCount} 处未提交改动`}
             </button>
           ) : (
-            <span className="text-[11px] text-emerald-400/80">工作区干净</span>
+            <span className="text-[11px] text-emerald-400/80">
+              {locale === "en-US" ? "Clean workspace" : "工作区干净"}
+            </span>
           )}
         </div>
       </div>
@@ -1009,7 +1154,7 @@ const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
       <div className="p-2 space-y-1">
         {commits.length === 0 ? (
           <p className="py-4 text-center text-[12px] text-slate-500">
-            暂无提交记录。
+            {t("widgets.gitLog.empty")}
           </p>
         ) : (
           commits.map((c) => (
@@ -1038,7 +1183,7 @@ const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
                 </span>
                 <span className="tabular-nums">{c.relativeTime}</span>
                 <span className="text-indigo-300 opacity-0 group-hover:opacity-100 transition-opacity font-medium">
-                  看 Diff →
+                  {t("widgets.gitLog.viewCommitDiff")} →
                 </span>
               </div>
             </button>

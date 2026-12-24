@@ -27,7 +27,8 @@ import {
 } from "lucide-react";
 import type { DiffResult, Task, TaskEvent } from "../types";
 import { api } from "../lib/api";
-import { formatDuration, formatRelativeTime } from "../lib/format";
+import { formatDuration } from "../lib/format";
+import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
@@ -69,6 +70,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   onDeleteTask,
   onQuoteToMaster,
 }) => {
+  const { t, formatRelativeTime } = useI18n();
   const isRunning = task.status === "running" || task.status === "queued";
   const isWaiting = task.status === "waiting_input";
   const isError = task.status === "error";
@@ -235,7 +237,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/25 border border-rose-500/25 cursor-pointer"
               >
                 <Square className="w-3 h-3 fill-current" />
-                停止
+                {t("common.actions.stop")}
               </button>
             )}
 
@@ -245,7 +247,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-amber-100 bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/35 cursor-pointer"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                一键放行
+                {t("common.actions.quickApprove")}
               </button>
             )}
 
@@ -255,7 +257,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
               >
                 <Play className="w-3 h-3 fill-current" />
-                {isError ? "重试" : "续跑"}
+                {isError
+                  ? t("common.actions.retry")
+                  : t("common.actions.resume")}
               </button>
             )}
 
@@ -270,27 +274,31 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 ) : (
                   <GitMerge className="w-3.5 h-3.5" />
                 )}
-                合回主分支
+                {t("common.actions.mergeToMain")}
               </button>
             )}
 
             <button
               onClick={() => api.openInIde(task.workdir)}
-              title="在外部 IDE 中打开目录"
+              title={t("artifactDrawer.openIdeTitle")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
               <Code2 className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => api.openInTerminal(task.workdir)}
-              title="在终端中打开目录"
+              title={t("artifactDrawer.openTerminalTitle")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
               <Terminal className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => setExpanded((v) => !v)}
-              title={expanded ? "恢复侧栏宽度" : "宽屏展开"}
+              title={
+                expanded
+                  ? t("artifactDrawer.restoreWidth")
+                  : t("artifactDrawer.expandWidth")
+              }
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
               {expanded ? (
@@ -301,7 +309,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             </button>
             <button
               onClick={onClose}
-              title="关闭 (Esc)"
+              title={t("common.actions.closeEsc")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -321,7 +329,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
-              产出结论
+              {t("artifactDrawer.tabSummary")}
             </button>
 
             <button
@@ -333,7 +341,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               }`}
             >
               <ScrollText className="w-3.5 h-3.5" />
-              执行轨迹
+              {t("artifactDrawer.tabTimeline")}
               {events.length > 0 && (
                 <span className="text-[10.5px] font-mono text-slate-500">
                   ({events.length})
@@ -350,7 +358,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               }`}
             >
               <FileDiff className="w-3.5 h-3.5" />
-              代码 Diff
+              {t("artifactDrawer.tabDiff")}
               {hasDiff && (
                 <span className="text-[10.5px] font-mono">
                   <span className="text-emerald-400">+{task.diffAdditions}</span>{" "}
@@ -370,10 +378,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 <RefreshCw
                   className={`w-3 h-3 ${diffLoading ? "animate-spin" : ""}`}
                 />
-                刷新 Diff
+                {t("artifactDrawer.refreshDiff")}
               </button>
             ) : latestOutputText ? (
-              <CopyButton text={latestOutputText} label="复制全文" />
+              <CopyButton
+                text={latestOutputText}
+                label={t("artifactDrawer.copyFullText")}
+              />
             ) : null}
           </div>
         </div>
@@ -391,10 +402,18 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </p>
             )}
             {isError && task.errorMessage && (
-              <p className="text-rose-300">报错：{task.errorMessage}</p>
+              <p className="text-rose-300">
+                {t("artifactDrawer.errorPrefix", {
+                  message: task.errorMessage,
+                })}
+              </p>
             )}
             {isWaiting && task.waitingReason && (
-              <p className="text-amber-200">等待确认：{task.waitingReason}</p>
+              <p className="text-amber-200">
+                {t("artifactDrawer.waitingPrefix", {
+                  reason: task.waitingReason,
+                })}
+              </p>
             )}
           </div>
         )}
@@ -420,9 +439,15 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 <div className="flex items-center justify-between mb-3 text-[11px] text-slate-500">
                   <span className="inline-flex items-center gap-1.5">
                     <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                    {isRunning ? "实时输出预览" : "子 Agent 最终产出"}
+                    {isRunning
+                      ? t("artifactDrawer.livePreview")
+                      : t("artifactDrawer.finalOutput")}
                   </span>
-                  <span>更新于 {formatRelativeTime(task.lastActivityAt)}</span>
+                  <span>
+                    {t("artifactDrawer.updatedAt", {
+                      time: formatRelativeTime(task.lastActivityAt),
+                    })}
+                  </span>
                 </div>
                 <div className="rounded-2xl border border-white/[0.07] bg-[#121624] p-5">
                   <MarkdownBlock
@@ -437,17 +462,18 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   <>
                     <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
                     <p className="text-[13px] text-slate-300">
-                      {task.latestStepText || "正在执行中，尚无文字结论..."}
+                      {task.latestStepText ||
+                        t("artifactDrawer.runningNoSummary")}
                     </p>
                     <button
                       onClick={() => handleSwitchTab("timeline")}
                       className="text-[12px] text-indigo-300 hover:underline cursor-pointer"
                     >
-                      切换到执行轨迹查看实时工具调用 →
+                      {t("artifactDrawer.switchToTimeline")}
                     </button>
                   </>
                 ) : (
-                  <p className="text-[13px]">该任务暂无文字输出摘要。</p>
+                  <p className="text-[13px]">{t("artifactDrawer.noSummary")}</p>
                 )}
               </div>
             )}
@@ -463,15 +489,19 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             >
               {task.workdir}
             </span>
-            <CopyButton text={task.workdir} title="复制工作目录" />
+            <CopyButton
+              text={task.workdir}
+              title={t("artifactDrawer.copyWorkdir")}
+            />
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
             {task.isolationType === "worktree" && !isRunning && (
               <ConfirmPopover
-                title="清理 Worktree 并归档？"
-                description="将删除隔离目录与临时分支，请确认代码已合并或无需保留。"
-                okText="确认清理"
+                title={t("common.confirm.cleanupWorktreeTitle")}
+                description={t("common.confirm.cleanupWorktreeDesc")}
+                okText={t("common.confirm.cleanupWorktreeOk")}
+                cancelText={t("common.actions.cancel")}
                 danger
                 onConfirm={handleCleanupWorktree}
               >
@@ -479,7 +509,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   disabled={cleaning}
                   className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-amber-200 hover:bg-white/[0.06] cursor-pointer"
                 >
-                  清理 Worktree
+                  {t("common.actions.cleanupWorktree")}
                 </button>
               </ConfirmPopover>
             )}
@@ -490,7 +520,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-300 hover:bg-white/[0.07] cursor-pointer"
               >
                 <ArchiveRestore className="w-3.5 h-3.5" />
-                取消归档
+                {t("common.actions.unarchive")}
               </button>
             ) : !isRunning ? (
               <button
@@ -501,14 +531,15 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer"
               >
                 <Archive className="w-3.5 h-3.5" />
-                归档
+                {t("common.actions.archive")}
               </button>
             ) : null}
 
             <ConfirmPopover
-              title="永久删除该任务？"
-              description="删除后任务记录与日志不可恢复。"
-              okText="删除"
+              title={t("common.confirm.deleteTaskTitle")}
+              description={t("common.confirm.deleteTaskDesc")}
+              okText={t("common.actions.delete")}
+              cancelText={t("common.actions.cancel")}
               danger
               onConfirm={() => {
                 onDeleteTask(task.id);
@@ -516,7 +547,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               }}
             >
               <button
-                title="删除任务"
+                title={t("artifactDrawer.deleteTaskTitle")}
                 className="p-1.5 rounded-lg text-slate-500 hover:text-rose-300 hover:bg-rose-500/10 cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -528,7 +559,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 onQuoteToMaster(
                   task,
                   tab === "diff"
-                    ? "请基于最新代码 Diff："
+                    ? t("artifactDrawer.quoteDiffHint")
                     : undefined
                 );
                 onClose();
@@ -536,7 +567,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition-colors cursor-pointer"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
-              引用给总控继续指挥
+              {t("artifactDrawer.quoteToMaster")}
             </button>
           </div>
         </div>

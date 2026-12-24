@@ -11,6 +11,7 @@ import {
   FolderGit2,
   FolderPlus,
   GitMerge,
+  HelpCircle,
   Maximize2,
   Minimize2,
   PauseCircle,
@@ -27,7 +28,9 @@ import {
 } from "lucide-react";
 import type { Project, Task } from "../types";
 import { api } from "../lib/api";
-import { formatDuration, formatRelativeTime } from "../lib/format";
+import { formatDuration } from "../lib/format";
+import { useI18n } from "../i18n";
+import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 
@@ -39,6 +42,7 @@ interface TopBarProps {
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
+  onOpenOnboarding?: () => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -67,6 +71,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     compact,
     onToggleCompact,
     onOpenSettings,
+    onOpenOnboarding,
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -81,6 +86,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onDeleteProject,
     onPromptMaster,
   }) => {
+    const { t, locale, formatRelativeTime } = useI18n();
     const [openMenu, setOpenMenu] = useState<"tasks" | "projects" | null>(null);
     const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
     const [taskSearch, setTaskSearch] = useState("");
@@ -168,7 +174,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       const dir = await api.pickDirectory();
       if (!dir) return;
       setOpenMenu(null);
-      onPromptMaster(`请把本地目录 \`${dir}\` 接入项目列表。`, true);
+      const prompt =
+        locale === "en-US"
+          ? `Please connect local directory \`${dir}\` to the project list.`
+          : `请把本地目录 \`${dir}\` 接入项目列表。`;
+      onPromptMaster(prompt, true);
     };
 
     return (
@@ -187,12 +197,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <Sparkles className="w-3 h-3 text-white" />
             </div>
             <span className="text-[13px] font-semibold tracking-tight text-white">
-              Agent Teams
+              {t("topBar.brand")}
             </span>
           </div>
 
           {/* Capsule 1: Background Task Radar Popover (always available, compact-friendly) */}
-          <div className="relative">
+          <div
+            className="relative"
+            data-onboarding-target={ONBOARDING_TARGETS.TOPBAR_TASKS}
+          >
                 <button
                   type="button"
                   onClick={() =>
@@ -219,19 +232,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="tabular-nums">
                     {compact
                       ? attentionCount > 0
-                        ? `${attentionCount} 待处理`
+                        ? t("topBar.tasks.attention", { count: attentionCount })
                         : runningCount > 0
-                        ? `${runningCount} 运行`
+                        ? t("topBar.tasks.runningCompact", { count: runningCount })
                         : `${activeTasks.length}`
                       : attentionCount > 0 && runningCount > 0
-                      ? `${runningCount} 运行中 · ${attentionCount} 待处理`
+                      ? t("topBar.tasks.runningAndAttention", {
+                          running: runningCount,
+                          attention: attentionCount,
+                        })
                       : attentionCount > 0
-                      ? `${attentionCount} 待处理`
+                      ? t("topBar.tasks.attention", { count: attentionCount })
                       : runningCount > 0
-                      ? `${runningCount} 运行中`
+                      ? t("topBar.tasks.running", { count: runningCount })
                       : activeTasks.length > 0
-                      ? `任务 (${activeTasks.length})`
-                      : "后台空闲"}
+                      ? t("topBar.tasks.count", { count: activeTasks.length })
+                      : t("topBar.tasks.idle")}
                   </span>
                   <ChevronDown
                     className={`w-3 h-3 opacity-70 transition-transform ${
@@ -254,7 +270,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                               : "text-slate-400 hover:text-slate-200"
                           }`}
                         >
-                          活跃 ({activeTasks.length})
+                          {t("topBar.tasks.tabActive", {
+                            count: activeTasks.length,
+                          })}
                         </button>
                         <button
                           type="button"
@@ -265,7 +283,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                               : "text-slate-400 hover:text-slate-200"
                           }`}
                         >
-                          已归档 ({archivedTasks.length})
+                          {t("topBar.tasks.tabArchived", {
+                            count: archivedTasks.length,
+                          })}
                         </button>
                       </div>
 
@@ -277,7 +297,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer"
                           >
                             <Archive className="w-3 h-3" />
-                            归档已完成
+                            {t("topBar.tasks.archiveAllDone")}
                           </button>
                         )}
                       </div>
@@ -291,7 +311,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           <input
                             value={taskSearch}
                             onChange={(e) => setTaskSearch(e.target.value)}
-                            placeholder="筛选任务标题或项目..."
+                            placeholder={t("topBar.tasks.searchPlaceholder")}
                             className="w-full bg-transparent text-[12px] text-slate-200 placeholder:text-slate-500 focus:outline-none"
                           />
                         </div>
@@ -303,29 +323,30 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       {visibleTasks.length === 0 ? (
                         <div className="py-10 text-center text-[12px] text-slate-500">
                           {taskFilter === "active"
-                            ? "当前没有活跃的后台任务，直接在总控台一句话派发即可。"
-                            : "暂无已归档任务。"}
+                            ? t("topBar.tasks.emptyActive")
+                            : t("topBar.tasks.emptyArchived")}
                         </div>
                       ) : (
-                        visibleTasks.map((t) => {
+                        visibleTasks.map((task) => {
                           const isRun =
-                            t.status === "running" || t.status === "queued";
-                          const isWait = t.status === "waiting_input";
-                          const isErr = t.status === "error";
-                          const isDone = t.status === "done";
-                          const isStop = t.status === "stopped";
-                          const isArch = t.status === "archived";
+                            task.status === "running" ||
+                            task.status === "queued";
+                          const isWait = task.status === "waiting_input";
+                          const isErr = task.status === "error";
+                          const isDone = task.status === "done";
+                          const isStop = task.status === "stopped";
+                          const isArch = task.status === "archived";
                           const hasDiff =
-                            t.diffFilesCount > 0 ||
-                            t.diffAdditions > 0 ||
-                            t.diffDeletions > 0;
+                            task.diffFilesCount > 0 ||
+                            task.diffAdditions > 0 ||
+                            task.diffDeletions > 0;
 
                           return (
                             <div
-                              key={t.id}
+                              key={task.id}
                               onClick={() => {
                                 setOpenMenu(null);
-                                onInspectTask(t.id);
+                                onInspectTask(task.id);
                               }}
                               className={`group rounded-xl px-3 py-2 border transition-colors cursor-pointer ${
                                 isWait
@@ -358,29 +379,29 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     <Archive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                                   )}
                                   <span className="text-[12.5px] font-medium text-slate-100 truncate">
-                                    {t.title}
+                                    {task.title}
                                   </span>
                                 </div>
 
                                 <span className="text-[10.5px] text-slate-500 tabular-nums shrink-0">
                                   {isRun
-                                    ? formatDuration(t.createdAt, nowTs)
-                                    : formatRelativeTime(t.lastActivityAt)}
+                                    ? formatDuration(task.createdAt, nowTs)
+                                    : formatRelativeTime(task.lastActivityAt)}
                                 </span>
                               </div>
 
                               <div className="mt-1 flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
                                   <span className="text-indigo-300/90 font-medium shrink-0">
-                                    {t.projectName}
+                                    {task.projectName}
                                   </span>
                                   {hasDiff && (
                                     <span className="font-mono text-[10.5px] shrink-0">
                                       <span className="text-emerald-400">
-                                        +{t.diffAdditions}
+                                        +{task.diffAdditions}
                                       </span>{" "}
                                       <span className="text-rose-400">
-                                        -{t.diffDeletions}
+                                        -{task.diffDeletions}
                                       </span>
                                     </span>
                                   )}
@@ -388,10 +409,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     <span className="text-slate-400 truncate">
                                       ·{" "}
                                       {isErr
-                                        ? t.errorMessage || t.latestStepText
+                                        ? task.errorMessage ||
+                                          task.latestStepText
                                         : isWait
-                                        ? t.waitingReason || t.latestStepText
-                                        : t.latestStepText}
+                                        ? task.waitingReason ||
+                                          task.latestStepText
+                                        : task.latestStepText}
                                     </span>
                                   )}
                                 </div>
@@ -403,17 +426,17 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                 >
                                   {isWait && (
                                     <button
-                                      onClick={() => onQuickApprove(t.id)}
+                                      onClick={() => onQuickApprove(task.id)}
                                       className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-100 hover:bg-amber-500/35 text-[10.5px] font-medium cursor-pointer"
                                     >
                                       <ShieldCheck className="w-3 h-3" />
-                                      放行
+                                      {t("topBar.tasks.approveShort")}
                                     </button>
                                   )}
                                   {isRun && (
                                     <button
-                                      onClick={() => onStopTask(t.id)}
-                                      title="停止任务"
+                                      onClick={() => onStopTask(task.id)}
+                                      title={t("topBar.tasks.stopTitle")}
                                       className="p-1 rounded text-rose-300 hover:bg-rose-500/20 cursor-pointer"
                                     >
                                       <Square className="w-3 h-3 fill-current" />
@@ -421,8 +444,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   )}
                                   {(isStop || isErr) && (
                                     <button
-                                      onClick={() => onResumeTask(t)}
-                                      title={isErr ? "重试" : "续跑"}
+                                      onClick={() => onResumeTask(task)}
+                                      title={
+                                        isErr
+                                          ? t("common.actions.retry")
+                                          : t("common.actions.resume")
+                                      }
                                       className="p-1 rounded text-sky-300 hover:bg-sky-500/20 cursor-pointer"
                                     >
                                       <Play className="w-3 h-3 fill-current" />
@@ -432,45 +459,46 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     <button
                                       onClick={() => {
                                         setOpenMenu(null);
-                                        onInspectTask(t.id, "diff");
+                                        onInspectTask(task.id, "diff");
                                       }}
-                                      title="查看代码 Diff"
+                                      title={t("topBar.tasks.viewDiffTitle")}
                                       className="p-1 rounded text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
                                     >
                                       <FileDiff className="w-3.5 h-3.5" />
                                     </button>
                                   )}
-                                  {isDone && t.isolationType === "worktree" && (
-                                    <button
-                                      onClick={() => onQuickMerge(t.id)}
-                                      title="合回主分支"
-                                      className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
-                                    >
-                                      <GitMerge className="w-3.5 h-3.5" />
-                                    </button>
-                                  )}
+                                  {isDone &&
+                                    task.isolationType === "worktree" && (
+                                      <button
+                                        onClick={() => onQuickMerge(task.id)}
+                                        title={t("topBar.tasks.mergeTitle")}
+                                        className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                                      >
+                                        <GitMerge className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
                                   <button
                                     onClick={() => {
                                       setOpenMenu(null);
-                                      onQuoteTaskToMaster(t);
+                                      onQuoteTaskToMaster(task);
                                     }}
-                                    title="引用给总控继续指挥"
+                                    title={t("topBar.tasks.quoteTitle")}
                                     className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
                                   >
                                     <CornerDownLeft className="w-3.5 h-3.5" />
                                   </button>
                                   {isArch ? (
                                     <button
-                                      onClick={() => onUnarchiveTask(t.id)}
-                                      title="取消归档"
+                                      onClick={() => onUnarchiveTask(task.id)}
+                                      title={t("topBar.tasks.unarchiveTitle")}
                                       className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                                     >
                                       <ArchiveRestore className="w-3.5 h-3.5" />
                                     </button>
                                   ) : !isRun ? (
                                     <button
-                                      onClick={() => onArchiveTask(t.id)}
-                                      title="归档"
+                                      onClick={() => onArchiveTask(task.id)}
+                                      title={t("topBar.tasks.archiveTitle")}
                                       className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-white/[0.08] cursor-pointer"
                                     >
                                       <Archive className="w-3.5 h-3.5" />
@@ -478,13 +506,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   ) : null}
                                   {isArch && (
                                     <ConfirmPopover
-                                      title="永久删除？"
-                                      okText="删除"
+                                      title={t(
+                                        "common.confirm.deleteTaskPermanent"
+                                      )}
+                                      okText={t("common.actions.delete")}
+                                      cancelText={t("common.actions.cancel")}
                                       danger
-                                      onConfirm={() => onDeleteTask(t.id)}
+                                      onConfirm={() => onDeleteTask(task.id)}
                                     >
                                       <button
-                                        title="永久删除"
+                                        title={t(
+                                          "topBar.tasks.deletePermanentTitle"
+                                        )}
                                         className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
                                       >
                                         <Trash2 className="w-3.5 h-3.5" />
@@ -504,7 +537,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
               {/* Capsule 2: Transparent Projects Popover */}
               {!compact && (
-              <div className="relative">
+              <div
+                className="relative"
+                data-onboarding-target={ONBOARDING_TARGETS.TOPBAR_PROJECTS}
+              >
                 <button
                   type="button"
                   onClick={() =>
@@ -521,8 +557,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <FolderGit2 className="w-3 h-3 text-indigo-400 shrink-0" />
                   <span className="tabular-nums">
                     {projects.length > 0
-                      ? `${projects.length} 项目`
-                      : "接入项目"}
+                      ? t("topBar.projects.count", { count: projects.length })
+                      : t("topBar.projects.connect")}
                   </span>
                   <ChevronDown
                     className={`w-3 h-3 opacity-70 transition-transform ${
@@ -535,19 +571,19 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <div className="absolute left-0 top-full mt-2 w-[390px] max-w-[90vw] rounded-2xl bg-[#111522] border border-white/[0.11] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
                     <div className="px-3.5 py-2.5 border-b border-white/[0.07] bg-[#141928] flex items-center justify-between">
                       <span className="text-[12px] font-medium text-slate-200">
-                        已接入项目 ({projects.length})
+                        {t("topBar.projects.header", { count: projects.length })}
                       </span>
                       <span className="text-[10.5px] text-slate-500">
-                        支持拖入文件夹或对话管理
+                        {t("topBar.projects.dropHint")}
                       </span>
                     </div>
 
                     <div className="max-h-[340px] overflow-y-auto p-2 space-y-1">
                       {projects.length === 0 ? (
                         <div className="py-8 px-4 text-center text-[12px] text-slate-400 space-y-2">
-                          <p>还没有接入本地项目。</p>
+                          <p>{t("topBar.projects.emptyTitle")}</p>
                           <p className="text-[11px] text-slate-500">
-                            直接把文件夹拖进总控台，或让总控帮你扫描本地 git 仓库。
+                            {t("topBar.projects.emptyDesc")}
                           </p>
                         </div>
                       ) : (
@@ -569,7 +605,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   </span>
                                   {activeCnt > 0 && (
                                     <span className="text-[10px] px-1.5 py-0.2 rounded bg-sky-500/18 text-sky-300 shrink-0">
-                                      {activeCnt} 活跃
+                                      {t("topBar.projects.activeCount", {
+                                        count: activeCnt,
+                                      })}
                                     </span>
                                   )}
                                 </div>
@@ -583,35 +621,41 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                       setOpenMenu(null);
                                       onOpenProjectDiff(p.id, "auto");
                                     }}
-                                    title="查看最新代码 Diff"
+                                    title={t("topBar.projects.viewDiff")}
                                     className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-indigo-300 hover:text-indigo-100 hover:bg-indigo-500/20 cursor-pointer"
                                   >
                                     <FileDiff className="w-3.5 h-3.5" />
-                                    <span>看 Diff</span>
+                                    <span>{t("common.actions.viewDiff")}</span>
                                   </button>
                                   <button
                                     onClick={() => api.openInIde(p.path)}
-                                    title="在 IDE 中打开"
+                                    title={t("topBar.projects.openIde")}
                                     className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                                   >
                                     <Code2 className="w-3.5 h-3.5" />
                                   </button>
                                   <button
                                     onClick={() => api.openInTerminal(p.path)}
-                                    title="在终端中打开"
+                                    title={t("topBar.projects.openTerminal")}
                                     className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                                   >
                                     <Terminal className="w-3.5 h-3.5" />
                                   </button>
                                   <ConfirmPopover
-                                    title={`移除项目「${p.name}」？`}
-                                    description="仅从 Agent Teams 移除，不会删除本地代码文件。"
-                                    okText="移除"
+                                    title={t(
+                                      "common.confirm.removeProjectTitle",
+                                      { name: p.name }
+                                    )}
+                                    description={t(
+                                      "common.confirm.removeProjectDesc"
+                                    )}
+                                    okText={t("common.actions.remove")}
+                                    cancelText={t("common.actions.cancel")}
                                     danger
                                     onConfirm={() => onDeleteProject(p.id)}
                                   >
                                     <button
-                                      title="移除项目"
+                                      title={t("topBar.projects.removeProject")}
                                       className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
                                     >
                                       <Trash2 className="w-3.5 h-3.5" />
@@ -643,15 +687,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         type="button"
                         onClick={() => {
                           setOpenMenu(null);
-                          onPromptMaster(
-                            "请帮我扫描本地常用目录（如 ~/work 和 ~/learn）下的 git 仓库，列出哪些还没接入项目。",
-                            true
-                          );
+                          onPromptMaster(t("composer.slash.add.template"), true);
                         }}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-indigo-200 bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 cursor-pointer"
                       >
                         <Sparkles className="w-3 h-3" />
-                        AI 扫描本地仓库
+                        {t("topBar.projects.scanRepos")}
                       </button>
 
                       <button
@@ -660,7 +701,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 hover:text-white bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] cursor-pointer"
                       >
                         <FolderPlus className="w-3.5 h-3.5 text-slate-400" />
-                        选文件夹接入
+                        {t("topBar.projects.pickFolder")}
                       </button>
                     </div>
                   </div>
@@ -671,9 +712,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
         {/* Right: Minimal Utility Icons Only */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenOnboarding && (
+            <button
+              type="button"
+              onClick={onOpenOnboarding}
+              title={
+                locale === "en-US"
+                  ? "Quickstart Guide & Tour (/guide)"
+                  : "新手指引与功能导览 (/guide)"
+              }
+              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] border border-transparent hover:border-white/[0.07] transition-colors cursor-pointer"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+          )}
+
           <button
             onClick={onToggleCompact}
-            title={compact ? "展开完整视图 (⌘M)" : "切换迷你置顶浮窗 (⌘M)"}
+            title={
+              compact
+                ? t("topBar.compact.expandTitle")
+                : t("topBar.compact.collapseTitle")
+            }
             className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
               compact
                 ? "bg-indigo-500/20 text-indigo-200 border-indigo-400/35 hover:bg-indigo-500/30"
@@ -683,7 +743,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             {compact ? (
               <>
                 <Maximize2 className="w-3.5 h-3.5" />
-                展开
+                {t("topBar.compact.expand")}
               </>
             ) : (
               <Minimize2 className="w-3.5 h-3.5" />
@@ -692,7 +752,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
           <button
             onClick={onOpenSettings}
-            title="全局配置总览（也可直接跟总控对话修改）"
+            title={t("topBar.settings.title")}
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] border border-transparent hover:border-white/[0.07] transition-colors cursor-pointer"
           >
             <Settings className="w-4 h-4" />
