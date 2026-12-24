@@ -80,6 +80,10 @@ export const zhCN = {
       sendFailed: "发送失败：{error}",
       masterCancelled: "已中止当前总控推理轮次。",
       masterModelSwitched: "总控大管家已切换为 {model}",
+      workerProviderSwitched:
+        "默认工作 CLI 已切换为 {provider}（对话中也可随时指定其他 CLI）",
+      taskProviderSwitched:
+        "已将任务工作 CLI 切换为 {provider}，续跑或追问时将自动交接上下文",
       masterReset: "总控对话已重置，项目与任务进度均保留。",
       taskStopRequested: "已请求停止该任务。",
       taskResumed: "已恢复任务「{title}」继续执行",
@@ -205,6 +209,10 @@ export const zhCN = {
       "一切从这里开始：派发任务、管理项目、调整配置 · 输入 / 看全部能力 · 拖入文件夹接入项目",
     searchModelPlaceholder: "搜索模型...",
     defaultModelLabel: "默认模型",
+    workerCliLabel: "工作 CLI",
+    workerCliTooltip:
+      "默认工作子 Agent CLI 引擎（点击切换；也可直接在对话里说「用 codex / claude ...」按任务自由指派）",
+    workerCliNotInstalled: "未检测到 {provider} CLI，点击仍可切换（请先安装并配置 PATH）",
     mentionProject: "项目",
     mentionProjectTitle: "提及项目或任务 (@)",
     slashMenu: "能力",
@@ -301,6 +309,8 @@ export const zhCN = {
     deleteTaskTitle: "删除任务",
     quoteToMaster: "引用给总控继续指挥",
     quoteDiffHint: "请基于最新代码 Diff：",
+    switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",
+    handoffContinue: "用 {provider} 接力",
     timeline: {
       userInstruction: "任务指令",
       workerOutput: "子 Agent 输出",

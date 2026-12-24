@@ -83,6 +83,10 @@ export const enUS = {
       sendFailed: "Failed to send: {error}",
       masterCancelled: "Cancelled current Master turn.",
       masterModelSwitched: "Master model switched to {model}",
+      workerProviderSwitched:
+        "Default Worker CLI switched to {provider} (you can still assign any CLI per task in chat)",
+      taskProviderSwitched:
+        "Task Worker CLI switched to {provider}; context will hand off automatically on resume",
       masterReset: "Master chat reset. Projects and tasks are preserved.",
       taskStopRequested: "Stop requested for this task.",
       taskResumed: "Resumed task \"{title}\"",
@@ -213,6 +217,10 @@ export const enUS = {
       "Start here: dispatch tasks, manage projects, tune settings · Type / for commands · Drop a folder to connect",
     searchModelPlaceholder: "Search models...",
     defaultModelLabel: "Default Model",
+    workerCliLabel: "Worker CLI",
+    workerCliTooltip:
+      "Default Worker CLI engine (click to switch; you can also say 'use codex / claude ...' in chat to assign per task)",
+    workerCliNotInstalled: "{provider} CLI not detected (install it in PATH to run tasks)",
     mentionProject: "Project",
     mentionProjectTitle: "Mention a project or task (@)",
     slashMenu: "Commands",
@@ -310,6 +318,8 @@ export const enUS = {
     deleteTaskTitle: "Delete task",
     quoteToMaster: "Quote to Master",
     quoteDiffHint: "Based on the latest code diff: ",
+    switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",
+    handoffContinue: "Continue with {provider}",
     timeline: {
       userInstruction: "Task Prompt",
       workerOutput: "Worker Output",

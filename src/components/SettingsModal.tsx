@@ -78,6 +78,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
+  const [workerModels, setWorkerModels] = useState<ModelInfo[]>(models);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
@@ -88,6 +89,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
     });
   }, [settings]);
+
+  const activeWorkerProvider = form.defaultWorkerProvider || "agy";
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeWorkerProvider === "agy") {
+      setWorkerModels(models);
+      return;
+    }
+    api
+      .listAvailableModels(false, activeWorkerProvider)
+      .then((list) => {
+        if (!cancelled) setWorkerModels(list);
+      })
+      .catch(() => {
+        if (!cancelled) setWorkerModels([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkerProvider, models]);
 
   useEffect(() => {
     let active = true;
@@ -327,6 +349,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         setForm((prev) => ({
                           ...prev,
                           defaultWorkerProvider: pid,
+                          workerModel:
+                            (prev.defaultWorkerProvider || "agy") === pid
+                              ? prev.workerModel
+                              : "",
                         }))
                       }
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
@@ -385,6 +411,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   setRefreshingModels(true);
                   try {
                     await onRefreshModels();
+                    if (activeWorkerProvider !== "agy") {
+                      const refreshedWorker = await api.listAvailableModels(
+                        true,
+                        activeWorkerProvider
+                      );
+                      setWorkerModels(refreshedWorker);
+                    }
                   } finally {
                     setRefreshingModels(false);
                   }
@@ -420,7 +453,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-                {t("settings.models.workerLabel")}
+                {t("settings.models.workerLabel")} ({activeWorkerProvider})
               </label>
               <select
                 value={form.workerModel}
@@ -428,7 +461,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="w-full bg-[#0a0d14] text-slate-100 text-[12px] px-2.5 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               >
                 <option value="">{t("settings.models.workerDefault")}</option>
-                {models.map((m) => (
+                {workerModels.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.label}
                   </option>

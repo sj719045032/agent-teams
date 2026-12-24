@@ -92,9 +92,10 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      - `get_settings`: `{}`（查看全部全局设置与健康状态）
      - `update_settings`: `{ "language"?: "zh-CN|en-US", "default_worker_provider"?: "agy|codex|claude", "master_provider"?: "agy|codex|claude", "default_worker_mode"?, "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "ide_command"? }`
      - `list_available_models`: `{ "force_refresh"?: false, "provider"?: "agy|codex|claude" }`
-   - **子 Agent 任务编排**：
+   - **子 Agent 任务编排与多 CLI 自由指派**：
+     - `<LIVE_WORKSPACE_STATE>.installed_providers` 列出了本机已安装可用的工作 CLI 引擎（如 `agy`、`codex`、`claude`）。你可以**按任务自由指派任意已安装的 CLI**（例如同一轮并行用 `codex` 写单测、用 `claude` 做评审），只需在 `dispatch_task` 传入 `provider`；未指定时省略 `provider` 即可自动跟随用户当前选中的全局默认工作 CLI（`default_worker_provider`）。也可在 `send_to_task` 传入 `provider` 将已有任务无缝交接切换到另一个 CLI 继续执行。
      - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "provider"?: "agy|codex|claude", "attachment_ids": ["<可选图片ID>"] }`
-     - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "mode"?, "model"?, "approve_permissions"?: true|false, "attachment_ids"?: [...] }`
+     - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "mode"?, "model"?, "provider"?: "agy|codex|claude", "approve_permissions"?: true|false, "attachment_ids"?: [...] }`
      - `get_task_detail`: `{ "task_id": "<任务ID>" }`
      - `get_task_diff`: `{ "task_id": "<任务ID>" }`
      - `stop_task`: `{ "task_id": "<任务ID>" }`
@@ -212,9 +213,12 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
         i18n::Locale::EnUs => "[Card Brevity Rule] When attaching <ui_cards> (tasks/projects/settings/repos/git_log/diff), NEVER enumerate items with `- ` / `* ` / `1. ` lists in prose; write ONLY 1 ultra-brief summary sentence (<=20 words) and let the card render all details.",
     };
 
+    let installed_providers = orch.get_installed_provider_ids();
+
     format!(
         "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
         json!({
+            "installed_providers": installed_providers,
             "settings": {
                 "language": loc.as_code(),
                 "default_worker_provider": settings.default_worker_provider,
@@ -253,6 +257,7 @@ pub struct PromptOutcome {
 pub struct PromptError {
     pub err: anyhow::Error,
     pub saw_tool_call: bool,
+    pub cancelled: bool,
 }
 
 impl PersistentMasterAcp {
@@ -508,6 +513,7 @@ impl PersistentMasterAcp {
             .map_err(|err| PromptError {
                 err,
                 saw_tool_call: false,
+                cancelled: orch.master_cancel_requested.load(Ordering::SeqCst),
             })?;
 
         let mut response_text = String::new();
@@ -538,9 +544,11 @@ impl PersistentMasterAcp {
                 Ok(Ok(l)) => l,
                 Ok(Err(e)) => {
                     clear_live_events();
+                    let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
                     return Err(PromptError {
                         err: anyhow!("读取总控输出流失败: {}", e),
                         saw_tool_call,
+                        cancelled,
                     });
                 }
                 Err(_) => {
@@ -551,6 +559,7 @@ impl PersistentMasterAcp {
                             ACP_PROMPT_IDLE_TIMEOUT.as_secs()
                         ),
                         saw_tool_call,
+                        cancelled: false,
                     });
                 }
             };
@@ -582,9 +591,26 @@ impl PersistentMasterAcp {
                 }
                 if let Some(err) = val.get("error") {
                     clear_live_events();
+                    let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
                     return Err(PromptError {
                         err: anyhow!("总控推理失败: {}", err),
                         saw_tool_call,
+                        cancelled,
+                    });
+                }
+                let stop_reason = val
+                    .get("result")
+                    .and_then(|r| r.get("stopReason"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                if stop_reason.eq_ignore_ascii_case("cancelled")
+                    || orch.master_cancel_requested.load(Ordering::SeqCst)
+                {
+                    clear_live_events();
+                    return Err(PromptError {
+                        err: anyhow!("已手动取消本轮请求"),
+                        saw_tool_call,
+                        cancelled: true,
                     });
                 }
                 let clean = response_text.trim().to_string();
@@ -726,13 +752,20 @@ impl PersistentMasterAcp {
         }
 
         clear_live_events();
+        let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
         let detail = self.recent_stderr();
-        let err = if detail.is_empty() {
+        let err = if cancelled {
+            anyhow!("已手动取消本轮请求")
+        } else if detail.is_empty() {
             anyhow!("常驻总控连接已断开")
         } else {
             anyhow!("常驻总控连接已断开 ({})", detail)
         };
-        Err(PromptError { err, saw_tool_call })
+        Err(PromptError {
+            err,
+            saw_tool_call,
+            cancelled,
+        })
     }
 
     pub fn kill(&mut self) {
@@ -851,6 +884,13 @@ pub async fn run_master_turn(
 
     // Attempt 1 on warm persistent ACP process; only auto-retry once if NO tool_call occurred (idempotency!)
     for attempt in 0..2 {
+        if orch.master_cancel_requested.load(Ordering::SeqCst) {
+            let loc = i18n::normalize_locale(&settings.language);
+            return Ok(match loc {
+                i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+            });
+        }
         let mut guard = orch.master_acp.lock().await;
         if guard.is_none() {
             orch.emit_master_busy(true, "正在连接常驻总控引擎...");
@@ -879,6 +919,21 @@ pub async fn run_master_turn(
                     client.kill();
                     orch.master_acp_pid.store(0, Ordering::SeqCst);
                     *guard = None;
+                    if pe.cancelled || orch.master_cancel_requested.load(Ordering::SeqCst) {
+                        let loc = i18n::normalize_locale(&settings.language);
+                        let msg = if pe.saw_tool_call {
+                            match loc {
+                                i18n::Locale::EnUs => "Cancelled this Master turn (some tool calls may have started before cancellation — check the task board).".to_string(),
+                                i18n::Locale::ZhCn => "已手动取消本轮请求（取消前可能已触发部分工具调用，请留意任务看板）。".to_string(),
+                            }
+                        } else {
+                            match loc {
+                                i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                                i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                            }
+                        };
+                        return Ok(msg);
+                    }
                     if pe.saw_tool_call {
                         return Err(anyhow!(
                             "{}（注意：中断前已触发工具调用，为避免重复派发未自动重试，请查看右侧任务看板确认状态）",

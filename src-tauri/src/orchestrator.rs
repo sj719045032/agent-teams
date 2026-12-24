@@ -14,7 +14,7 @@ use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_notification::NotificationExt;
@@ -41,9 +41,11 @@ pub struct Orchestrator {
     pub master_lock: Arc<AsyncMutex<()>>,
     pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
     pub master_acp_pid: Arc<AtomicU32>,
+    pub master_cancel_requested: Arc<AtomicBool>,
     pub mcp_url: Mutex<String>,
     pub stalled_notified: Mutex<HashSet<String>>,
     pub cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
+    pub cached_providers: Mutex<Option<Vec<crate::worker::provider::ProviderBinaryStatus>>>,
     project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     turn_touched_task_ids: Mutex<Vec<String>>,
     turn_ui_cards: Mutex<Vec<serde_json::Value>>,
@@ -96,9 +98,11 @@ impl Orchestrator {
             master_lock: Arc::new(AsyncMutex::new(())),
             master_acp: Arc::new(AsyncMutex::new(None)),
             master_acp_pid: Arc::new(AtomicU32::new(0)),
+            master_cancel_requested: Arc::new(AtomicBool::new(false)),
             mcp_url: Mutex::new(String::new()),
             stalled_notified: Mutex::new(HashSet::new()),
             cached_models: Mutex::new(HashMap::new()),
+            cached_providers: Mutex::new(None),
             project_git_locks: Mutex::new(HashMap::new()),
             turn_touched_task_ids: Mutex::new(Vec::new()),
             turn_ui_cards: Mutex::new(Vec::new()),
@@ -322,10 +326,19 @@ impl Orchestrator {
     }
 
     pub fn cancel_master_turn(&self) -> bool {
+        self.master_cancel_requested.store(true, Ordering::SeqCst);
         let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
             kill_process_group(pid);
+            let _ = self.app.emit(
+                "master-stream",
+                MasterStreamEvent {
+                    active: false,
+                    role: "assistant".to_string(),
+                    text: String::new(),
+                },
+            );
             let _ = self.app.emit(
                 "master-trace",
                 MasterTraceEvent {
@@ -375,15 +388,31 @@ impl Orchestrator {
         self.emit_master_messages_changed();
 
         let _guard = self.master_lock.lock().await;
+        self.master_cancel_requested.store(false, Ordering::SeqCst);
         self.clear_turn_touched_tasks();
         self.clear_turn_ui_cards();
         self.emit_master_busy(true, "总控大管家正在调度...");
 
         let reply_res =
             master::run_master_turn(self, &display_text, &resolved_attachments, false).await;
+        let was_cancelled = self.master_cancel_requested.swap(false, Ordering::SeqCst);
 
         let reply_text = match reply_res {
             Ok(text) => text,
+            Err(e) if was_cancelled => {
+                let loc = i18n::normalize_locale(
+                    &self
+                        .db
+                        .load_settings()
+                        .map(|s| s.language)
+                        .unwrap_or_default(),
+                );
+                let _ = e;
+                match loc {
+                    i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                    i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                }
+            }
             Err(e) => format!("总控执行出错：{}", e),
         };
 
@@ -823,6 +852,7 @@ impl Orchestrator {
             }
 
             let _guard = self.master_lock.lock().await;
+            self.master_cancel_requested.store(false, Ordering::SeqCst);
             self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
             let summary = match master::run_master_turn(&self, &prompt, &[], true).await {
                 Ok(text) if !text.trim().is_empty() => text,

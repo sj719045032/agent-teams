@@ -25,7 +25,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import type { DiffResult, Task, TaskEvent } from "../types";
+import type { DiffResult, ProviderBinaryStatus, Task, TaskEvent } from "../types";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
@@ -34,6 +34,12 @@ import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
 import { DiffViewer } from "./DiffViewer";
 import { ConfirmPopover } from "./ConfirmPopover";
+import {
+  KNOWN_PROVIDERS,
+  ProviderBadge,
+  getProviderActiveButtonStyle,
+  normalizeProviderId,
+} from "./ProviderBadge";
 
 export type ArtifactTab = "summary" | "timeline" | "diff";
 
@@ -42,10 +48,12 @@ interface TaskArtifactDrawerProps {
   events: TaskEvent[];
   liveStreamText: string;
   initialTab?: ArtifactTab;
+  providers?: ProviderBinaryStatus[];
   onClose: () => void;
   onRefreshEvents: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
+  onChangeTaskProvider?: (taskId: string, provider: string) => Promise<void> | void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string) => void;
@@ -59,10 +67,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   events,
   liveStreamText,
   initialTab,
+  providers = [],
   onClose,
   onRefreshEvents,
   onStopTask,
   onResumeTask,
+  onChangeTaskProvider,
   onQuickApprove,
   onQuickMerge,
   onArchiveTask,
@@ -90,6 +100,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [diffLoading, setDiffLoading] = useState(false);
   const [merging, setMerging] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const [switchingProvider, setSwitchingProvider] = useState(false);
+  const [justSwitchedProvider, setJustSwitchedProvider] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
     text: string;
@@ -214,6 +226,64 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               {task.projectName}
             </span>
 
+            {!isRunning && !isArchived && onChangeTaskProvider ? (
+              <div
+                title={t("artifactDrawer.switchCliTitle")}
+                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
+              >
+                {(providers.length > 0
+                  ? providers.map((p) => p.providerId)
+                  : [...KNOWN_PROVIDERS]
+                ).map((pid) => {
+                  const cur = normalizeProviderId(task.provider);
+                  const active = cur === pid;
+                  const status = providers.find((x) => x.providerId === pid);
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      disabled={switchingProvider}
+                      title={
+                        status && !status.installed
+                          ? t("composer.workerCliNotInstalled", {
+                              provider: pid,
+                            })
+                          : `${pid} CLI`
+                      }
+                      onClick={async () => {
+                        if (active) return;
+                        setSwitchingProvider(true);
+                        try {
+                          await onChangeTaskProvider(task.id, pid);
+                          setJustSwitchedProvider(true);
+                        } finally {
+                          setSwitchingProvider(false);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? getProviderActiveButtonStyle(pid)
+                          : "text-slate-400 hover:text-slate-200 border-transparent"
+                      }`}
+                    >
+                      {status && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            status.installed
+                              ? "bg-emerald-400"
+                              : "bg-slate-600"
+                          }`}
+                        />
+                      )}
+                      <span>{pid}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <ProviderBadge provider={task.provider} />
+            )}
+
             <h3 className="text-[13.5px] font-semibold text-white truncate">
               {task.title}
             </h3>
@@ -251,13 +321,20 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </button>
             )}
 
-            {(isStopped || isError) && (
+            {(isStopped || isError || (isDone && justSwitchedProvider)) && (
               <button
-                onClick={() => onResumeTask(task)}
+                onClick={() => {
+                  setJustSwitchedProvider(false);
+                  onResumeTask(task);
+                }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
               >
                 <Play className="w-3 h-3 fill-current" />
-                {isError
+                {isDone && justSwitchedProvider
+                  ? t("artifactDrawer.handoffContinue", {
+                      provider: normalizeProviderId(task.provider),
+                    })
+                  : isError
                   ? t("common.actions.retry")
                   : t("common.actions.resume")}
               </button>

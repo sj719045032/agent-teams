@@ -41,6 +41,34 @@ impl Orchestrator {
         Ok(task)
     }
 
+    pub fn update_task_provider(&self, task_id: &str, provider: &str) -> Result<Task> {
+        let prev = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if matches!(prev.status.as_str(), "running" | "queued") {
+            return Err(anyhow!("任务正在运行中，请先停止后再切换工作 CLI 引擎"));
+        }
+        let next_prov = normalize_provider_id(provider);
+        let prev_prov = normalize_provider_id(&prev.provider);
+        if next_prov != prev_prov {
+            self.db.update_task_provider(task_id, &next_prov, true, true)?;
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                "provider_switch",
+                None,
+                Some(&next_prov),
+                &format!("已切换工作 CLI 引擎：{} -> {}（下次续跑将自动交接上下文）", prev_prov, next_prov),
+            ) {
+                let _ = self.app.emit("task-event", ev);
+            }
+            self.emit_tasks_changed();
+        }
+        self.db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))
+    }
+
     pub fn get_task_events(&self, task_id: &str) -> Result<Vec<TaskEvent>> {
         self.db.list_task_events(task_id, 500)
     }
@@ -95,18 +123,19 @@ impl Orchestrator {
                 .collect::<Vec<_>>(),
         )?;
 
-        let model = input
-            .model
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty())
-            .unwrap_or_else(|| settings.worker_model.clone());
-
         let provider = input
             .provider
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(normalize_provider_id)
             .unwrap_or_else(|| normalize_provider_id(&settings.default_worker_provider));
+
+        let model = resolve_effective_worker_model(
+            input.model.as_deref(),
+            &provider,
+            &settings.default_worker_provider,
+            &settings.worker_model,
+        );
 
         // 1. Validate project init_script via Guardrails + write audit log
         let mut effective_init_script: Option<&str> = project.init_script.as_deref();
@@ -643,10 +672,11 @@ impl Orchestrator {
         message: String,
         override_mode: Option<String>,
         override_model: Option<String>,
+        override_provider: Option<String>,
         force_skip_permissions: bool,
         attachment_ids: Vec<String>,
     ) -> Result<Task> {
-        let _ = self
+        let prev_task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
@@ -667,6 +697,36 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
 
+        // Handle provider switching (handoff across CLIs: agy <-> codex <-> claude)
+        let mut provider_switched = false;
+        let prev_prov = normalize_provider_id(&prev_task.provider);
+        if let Some(raw_prov) = override_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let next_prov = normalize_provider_id(raw_prov);
+            if next_prov != prev_prov {
+                provider_switched = true;
+                let clear_model = override_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none();
+                self.db
+                    .update_task_provider(task_id, &next_prov, true, clear_model)?;
+                if let Ok(ev) = self.db.append_task_event(
+                    task_id,
+                    "provider_switch",
+                    None,
+                    Some(&next_prov),
+                    &format!("切换工作 CLI 引擎：{} -> {}", prev_prov, next_prov),
+                ) {
+                    let _ = self.app.emit("task-event", ev);
+                }
+            }
+        }
+
         // Persist updated mode into SQLite BEFORE spawning!
         if let Some(m) = override_mode {
             let normalized = normalize_mode(&m);
@@ -680,10 +740,35 @@ impl Orchestrator {
             self.db.update_task_model(task_id, mdl.trim())?;
         }
 
-        let effective_msg = if message.trim().is_empty() && !resolved_attachments.is_empty() {
+        let base_msg = if message.trim().is_empty() && !resolved_attachments.is_empty() {
             "请查看我新附带的图片并结合上下文继续处理。".to_string()
         } else {
             message
+        };
+
+        // When handing off to a different CLI (or resuming after an idle provider switch with no session ID),
+        // prepend compact prior task context so the new CLI seamlessly picks up the work.
+        let needs_handoff_context = provider_switched
+            || (prev_task.agy_conversation_id.is_none()
+                && prev_task
+                    .final_summary
+                    .as_deref()
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false));
+        let worker_prompt = if needs_handoff_context {
+            let prior = prev_task
+                .final_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(&prev_task.latest_step_text);
+            let prior_short: String = prior.chars().take(1200).collect();
+            let orig_prompt_short: String = prev_task.prompt.chars().take(600).collect();
+            format!(
+                "<CLI_HANDOFF_CONTEXT>\n任务标题：{}\n原始目标：{}\n上一阶段进度/结论：{}\n</CLI_HANDOFF_CONTEXT>\n\n{}",
+                prev_task.title, orig_prompt_short, prior_short, base_msg
+            )
+        } else {
+            base_msg.clone()
         };
 
         self.db.update_task_status(
@@ -699,7 +784,7 @@ impl Orchestrator {
             "followup",
             None,
             Some("user_input"),
-            &format!("追问/批复：{}", effective_msg),
+            &format!("追问/批复：{}", base_msg),
             &resolved_attachments,
         ) {
             let _ = self.app.emit("task-event", ev);
@@ -716,7 +801,7 @@ impl Orchestrator {
             .iter()
             .map(|a| a.storage_path.clone())
             .collect();
-        self.spawn_worker_run(&refreshed, effective_msg, force_skip_permissions, att_paths)?;
+        self.spawn_worker_run(&refreshed, worker_prompt, force_skip_permissions, att_paths)?;
         Ok(refreshed)
     }
 
@@ -736,13 +821,13 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .insert(task.id.clone(), Utc::now().timestamp_millis());
 
-        let effective_model = if !task.model.trim().is_empty() {
-            task.model.clone()
-        } else {
-            settings.worker_model.clone()
-        };
-
         let provider_id = normalize_provider_id(&task.provider);
+        let effective_model = resolve_effective_worker_model(
+            Some(&task.model),
+            &provider_id,
+            &settings.default_worker_provider,
+            &settings.worker_model,
+        );
         let provider_kind = AgentCliKind::from_id(&provider_id);
         let custom_paths = self.effective_provider_paths(&settings);
         let tx = self.worker_event_tx.clone();
@@ -902,5 +987,133 @@ impl Orchestrator {
         );
         self.emit_tasks_changed();
         Ok(())
+    }
+}
+
+/// Only inherit `default_worker_model` when the task's CLI provider matches `default_worker_provider`.
+/// This prevents passing an `agy` model ID (e.g. `gemini-4-hydrogen-low`) to `codex` or `claude`.
+pub(crate) fn resolve_effective_worker_model(
+    explicit_model: Option<&str>,
+    task_provider: &str,
+    default_worker_provider: &str,
+    default_worker_model: &str,
+) -> String {
+    if let Some(m) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        return m.to_string();
+    }
+    if normalize_provider_id(task_provider) == normalize_provider_id(default_worker_provider) {
+        default_worker_model.trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_effective_worker_model;
+    use crate::db::Database;
+    use crate::models::{Project, Task};
+
+    #[test]
+    fn test_resolve_effective_worker_model_guards_cross_cli_mismatch() {
+        // Explicit model always wins
+        assert_eq!(
+            resolve_effective_worker_model(
+                Some("o4-mini"),
+                "codex",
+                "agy",
+                "gemini-4-hydrogen-low"
+            ),
+            "o4-mini"
+        );
+        // Same provider inherits settings.worker_model
+        assert_eq!(
+            resolve_effective_worker_model(
+                None,
+                "agy",
+                "agy",
+                "gemini-4-hydrogen-low"
+            ),
+            "gemini-4-hydrogen-low"
+        );
+        // Different provider MUST NOT inherit incompatible default worker_model
+        assert_eq!(
+            resolve_effective_worker_model(
+                Some(""),
+                "codex",
+                "agy",
+                "gemini-4-hydrogen-low"
+            ),
+            ""
+        );
+        assert_eq!(
+            resolve_effective_worker_model(
+                None,
+                "claude",
+                "agy",
+                "gemini-4-hydrogen-low"
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn test_update_task_provider_clears_session_and_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-prov-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("test.db")).unwrap();
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let proj = Project {
+            id: "proj-prov-1".to_string(),
+            name: "demo".to_string(),
+            path: "/tmp/demo".to_string(),
+            description: String::new(),
+            default_mode: "turbo".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        };
+        db.upsert_project(&proj).unwrap();
+        let task = Task {
+            id: "t-prov-1".to_string(),
+            project_id: proj.id,
+            project_name: proj.name,
+            title: "Test CLI switch".to_string(),
+            prompt: "check code".to_string(),
+            status: "done".to_string(),
+            mode: "turbo".to_string(),
+            model: "gemini-4-hydrogen-low".to_string(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: "/tmp/demo".to_string(),
+            branch_name: None,
+            base_branch: None,
+            agy_conversation_id: Some("agy-sess-123".to_string()),
+            latest_step_text: "done".to_string(),
+            final_summary: Some("ok".to_string()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&task).unwrap();
+
+        db.update_task_provider("t-prov-1", "codex", true, true)
+            .unwrap();
+        let updated = db.get_task("t-prov-1").unwrap().unwrap();
+        assert_eq!(updated.provider, "codex");
+        assert_eq!(updated.agy_conversation_id, None);
+        assert_eq!(updated.model, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

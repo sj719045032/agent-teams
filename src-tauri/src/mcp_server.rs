@@ -304,6 +304,7 @@ fn tool_definitions() -> Value {
                     "message": { "type": "string" },
                     "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "可选切换并持久化该任务的权限模式" },
                     "model": { "type": "string", "description": "可选切换并持久化该任务使用的模型 ID" },
+                    "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选：将该任务无缝交接切换到另一个 CLI 引擎（agy/codex/claude）继续执行" },
                     "approve_permissions": { "type": "boolean", "description": "授权并跳过权限拦截继续执行" },
                     "attachment_ids": {
                         "type": "array",
@@ -942,12 +943,24 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("model")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let provider = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(normalize_provider_id);
             let approve = args
                 .get("approve_permissions")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let attachment_ids = parse_attachment_ids(args);
-            let task = orch.send_to_task(&task_id, message, mode, model, approve, attachment_ids)?;
+            let task = orch.send_to_task(
+                &task_id,
+                message,
+                mode,
+                model,
+                provider,
+                approve,
+                attachment_ids,
+            )?;
             orch.record_turn_touched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
@@ -955,6 +968,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "title": task.title,
                 "status": task.status,
                 "mode": task.mode,
+                "provider": task.provider,
                 "message": "已向子 Agent 发送指令并恢复执行"
             }))?)
         }

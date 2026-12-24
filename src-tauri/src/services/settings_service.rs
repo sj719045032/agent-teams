@@ -79,7 +79,26 @@ impl Orchestrator {
     pub fn detect_providers(&self) -> Vec<ProviderBinaryStatus> {
         let settings = self.db.load_settings().unwrap_or_default();
         let custom_paths = self.effective_provider_paths(&settings);
-        self.provider_registry.detect_all_providers(&custom_paths)
+        let statuses = self.provider_registry.detect_all_providers(&custom_paths);
+        *self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(statuses.clone());
+        statuses
+    }
+
+    pub fn get_installed_provider_ids(&self) -> Vec<String> {
+        let cached = self
+            .cached_providers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let statuses = cached.unwrap_or_else(|| self.detect_providers());
+        statuses
+            .into_iter()
+            .filter(|p| p.installed)
+            .map(|p| p.provider_id)
+            .collect()
     }
 
     pub fn list_models_for_provider(
@@ -130,9 +149,10 @@ impl Orchestrator {
     }
 
     pub fn update_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
+        let prev = self.db.load_settings().ok();
         if settings.master_conversation_id.is_none() {
-            if let Ok(cur) = self.db.load_settings() {
-                settings.master_conversation_id = cur.master_conversation_id;
+            if let Some(ref cur) = prev {
+                settings.master_conversation_id = cur.master_conversation_id.clone();
             }
         }
         settings.default_worker_mode = normalize_mode(&settings.default_worker_mode).to_string();
@@ -144,6 +164,23 @@ impl Orchestrator {
         settings.max_concurrent_workers = settings
             .max_concurrent_workers
             .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+
+        // Guard against stale cross-CLI worker_model when switching default_worker_provider
+        if let Some(ref cur) = prev {
+            let prev_prov = normalize_provider_id(&cur.default_worker_provider);
+            if prev_prov != settings.default_worker_provider
+                && !settings.worker_model.trim().is_empty()
+                && settings.worker_model == cur.worker_model
+            {
+                settings.worker_model.clear();
+            }
+            if cur.agy_path != settings.agy_path || cur.provider_paths != settings.provider_paths {
+                *self
+                    .cached_providers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
 
         self.db.save_settings(&settings)?;
 

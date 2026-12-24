@@ -78,13 +78,15 @@ export const api = {
     overrideMode?: string,
     forceSkipPermissions?: boolean,
     overrideModel?: string,
-    attachmentIds?: string[]
+    attachmentIds?: string[],
+    overrideProvider?: string
   ) =>
     invoke<Task>("send_to_task", {
       taskId,
       message,
       overrideMode: overrideMode ?? null,
       overrideModel: overrideModel ?? null,
+      overrideProvider: overrideProvider ?? null,
       forceSkipPermissions: forceSkipPermissions ?? false,
       attachmentIds: attachmentIds ?? [],
     }),
@@ -92,6 +94,8 @@ export const api = {
     invoke<Task>("update_task_mode", { taskId, mode }),
   updateTaskModel: (taskId: string, model: string) =>
     invoke<Task>("update_task_model", { taskId, model }),
+  updateTaskProvider: (taskId: string, provider: string) =>
+    invoke<Task>("update_task_provider", { taskId, provider }),
   setMasterModel: (model: string) =>
     invoke<AppSettings>("set_master_model", { model }),
   listAvailableModels: (forceRefresh = false, provider?: string) =>

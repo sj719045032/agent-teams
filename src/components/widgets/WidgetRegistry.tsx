@@ -489,6 +489,28 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
     String(ctx.settings.stallTimeoutMinutes)
   );
   const [savingField, setSavingField] = useState<string | null>(null);
+  const [workerModels, setWorkerModels] = useState<ModelInfo[]>(ctx.models);
+
+  const activeWorkerProvider = ctx.settings.defaultWorkerProvider || "agy";
+
+  useEffect(() => {
+    let cancelled = false;
+    if (activeWorkerProvider === "agy") {
+      setWorkerModels(ctx.models);
+      return;
+    }
+    api
+      .listAvailableModels(false, activeWorkerProvider)
+      .then((list) => {
+        if (!cancelled) setWorkerModels(list);
+      })
+      .catch(() => {
+        if (!cancelled) setWorkerModels([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkerProvider, ctx.models]);
 
   useEffect(() => {
     setIdeDraft(ctx.settings.ideCommand);
@@ -581,6 +603,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                     onClick={() =>
                       void patchSettings("provider", {
                         defaultWorkerProvider: pid,
+                        workerModel: active ? ctx.settings.workerModel : "",
                       })
                     }
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
@@ -677,7 +700,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           <div className="space-y-1">
             <label className="flex items-center gap-1.5 text-[11.5px] text-slate-400">
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              {t("widgets.settings.workerModel")}
+              {t("widgets.settings.workerModel")} ({activeWorkerProvider})
             </label>
             <select
               value={ctx.settings.workerModel}
@@ -690,7 +713,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
               className="w-full bg-[#090c14] text-slate-100 text-[12px] px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
             >
               <option value="">{t("settings.models.workerDefault")}</option>
-              {ctx.models.map((m) => (
+              {workerModels.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.label}
                 </option>

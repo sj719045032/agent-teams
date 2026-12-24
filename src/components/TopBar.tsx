@@ -33,6 +33,7 @@ import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
+import { ProviderBadge } from "./ProviderBadge";
 
 interface TopBarProps {
   tasks: Task[];
@@ -395,6 +396,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   <span className="text-indigo-300/90 font-medium shrink-0">
                                     {task.projectName}
                                   </span>
+                                  <ProviderBadge provider={task.provider} />
                                   {hasDiff && (
                                     <span className="font-mono text-[10.5px] shrink-0">
                                       <span className="text-emerald-400">

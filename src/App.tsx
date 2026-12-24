@@ -418,6 +418,49 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleChangeDefaultWorkerProvider = useCallback(
+    async (provider: string) => {
+      try {
+        const next: AppSettings = {
+          ...settingsRef.current,
+          defaultWorkerProvider: provider,
+          workerModel:
+            (settingsRef.current.defaultWorkerProvider || "agy") === provider
+              ? settingsRef.current.workerModel
+              : "",
+        };
+        const saved = await api.saveSettings(next);
+        appStoreActions.setSettings(saved);
+        showToast(
+          "success",
+          tRef.current("common.toast.workerProviderSwitched", {
+            provider: saved.defaultWorkerProvider || provider,
+          })
+        );
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleChangeTaskProvider = useCallback(
+    async (taskId: string, provider: string) => {
+      try {
+        const updated = await api.updateTaskProvider(taskId, provider);
+        showToast(
+          "success",
+          tRef.current("common.toast.taskProviderSwitched", {
+            provider: updated.provider || provider,
+          })
+        );
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleResetMaster = useCallback(async () => {
     try {
       await api.resetMasterContext();
@@ -875,9 +918,12 @@ function AppWorkspace({
           trace={masterTrace}
           models={models}
           masterModel={settings.masterModel}
+          providers={providers}
+          defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
           onChangeMasterModel={handleChangeMasterModel}
+          onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
           onSend={handleSendMaster}
           onCancelMaster={handleCancelMaster}
           onReset={handleResetMaster}
@@ -919,10 +965,12 @@ function AppWorkspace({
             events={inspectedTaskEvents}
             liveStreamText={taskStreams[activeArtifactTask.id] || ""}
             initialTab={inspectedTask?.tab}
+            providers={providers}
             onClose={() => setInspectedTask(null)}
             onRefreshEvents={loadTaskEvents}
             onStopTask={handleStopTask}
             onResumeTask={handleResumeTask}
+            onChangeTaskProvider={handleChangeTaskProvider}
             onQuickApprove={handleQuickApprove}
             onQuickMerge={handleQuickMerge}
             onArchiveTask={handleArchiveTask}

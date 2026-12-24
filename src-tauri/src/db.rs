@@ -307,6 +307,44 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_task_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        clear_session: bool,
+        clear_model: bool,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        match (clear_session, clear_model) {
+            (true, true) => {
+                conn.execute(
+                    "UPDATE tasks SET provider = ?1, agy_conversation_id = NULL, model = '', updated_at = ?2 WHERE id = ?3",
+                    params![provider, now, id],
+                )?;
+            }
+            (true, false) => {
+                conn.execute(
+                    "UPDATE tasks SET provider = ?1, agy_conversation_id = NULL, updated_at = ?2 WHERE id = ?3",
+                    params![provider, now, id],
+                )?;
+            }
+            (false, true) => {
+                conn.execute(
+                    "UPDATE tasks SET provider = ?1, model = '', updated_at = ?2 WHERE id = ?3",
+                    params![provider, now, id],
+                )?;
+            }
+            (false, false) => {
+                conn.execute(
+                    "UPDATE tasks SET provider = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![provider, now, id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn update_all_projects_default_mode(&self, mode: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute("UPDATE projects SET default_mode = ?1", params![mode])?;

@@ -104,6 +104,8 @@ export interface TranslationDict {
       sendFailed: string;
       masterCancelled: string;
       masterModelSwitched: string;
+      workerProviderSwitched: string;
+      taskProviderSwitched: string;
       masterReset: string;
       taskStopRequested: string;
       taskResumed: string;
@@ -223,6 +225,9 @@ export interface TranslationDict {
     placeholder: string;
     searchModelPlaceholder: string;
     defaultModelLabel: string;
+    workerCliLabel: string;
+    workerCliTooltip: string;
+    workerCliNotInstalled: string;
     mentionProject: string;
     mentionProjectTitle: string;
     slashMenu: string;
@@ -280,6 +285,8 @@ export interface TranslationDict {
     deleteTaskTitle: string;
     quoteToMaster: string;
     quoteDiffHint: string;
+    switchCliTitle: string;
+    handoffContinue: string;
     timeline: {
       userInstruction: string;
       workerOutput: string;

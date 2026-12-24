@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import type { Task } from "../types";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
+import { ProviderBadge } from "./ProviderBadge";
 
 interface InlineTaskCardProps {
   task: Task;
@@ -88,6 +89,8 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             <span className="text-[11px] font-medium px-1.5 py-0.2 rounded bg-indigo-500/18 text-indigo-300 shrink-0">
               {task.projectName}
             </span>
+
+            <ProviderBadge provider={task.provider} />
 
             <span className="text-[12.5px] font-medium text-slate-100 truncate">
               {task.title}

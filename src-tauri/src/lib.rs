@@ -102,6 +102,7 @@ fn send_to_task(
     message: String,
     override_mode: Option<String>,
     override_model: Option<String>,
+    override_provider: Option<String>,
     force_skip_permissions: Option<bool>,
     attachment_ids: Option<Vec<String>>,
 ) -> Result<Task, String> {
@@ -112,6 +113,7 @@ fn send_to_task(
             message,
             override_mode,
             override_model,
+            override_provider,
             force_skip_permissions.unwrap_or(false),
             attachment_ids.unwrap_or_default(),
         )
@@ -139,6 +141,18 @@ fn update_task_model(
     state
         .orch
         .update_task_model(&task_id, &model)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_task_provider(
+    state: State<'_, AppState>,
+    task_id: String,
+    provider: String,
+) -> Result<Task, String> {
+    state
+        .orch
+        .update_task_provider(&task_id, &provider)
         .map_err(|e| e.to_string())
 }
 
@@ -510,6 +524,10 @@ pub fn run() {
                         logging::info("mcp", "内置 MCP Server 已启动");
                         let _ = master::prepare_master_workspace(&url);
                         orch_for_mcp.emit_health_changed();
+                        let orch_for_prov = Arc::clone(&orch_for_mcp);
+                        tauri::async_runtime::spawn(async move {
+                            let _ = tokio::task::spawn_blocking(move || orch_for_prov.detect_providers()).await;
+                        });
                         // Pre-warm persistent ACP Master Agent so even the 1st message has 0 cold-start!
                         if let Err(e) = master::prewarm_master(&orch_for_mcp).await {
                             logging::warn("master-acp", &format!("预热常驻总控警告: {}", e));
@@ -535,6 +553,7 @@ pub fn run() {
             send_to_task,
             update_task_mode,
             update_task_model,
+            update_task_provider,
             set_master_model,
             list_available_models,
             detect_providers,

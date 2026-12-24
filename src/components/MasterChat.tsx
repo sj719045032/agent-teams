@@ -31,6 +31,7 @@ import {
   HelpCircle,
   ChevronDown,
   ChevronUp,
+  Terminal,
 } from "lucide-react";
 import type {
   MasterBusyEvent,
@@ -39,8 +40,14 @@ import type {
   MasterTraceEvent,
   ModelInfo,
   Project,
+  ProviderBinaryStatus,
   Task,
 } from "../types";
+import {
+  KNOWN_PROVIDERS,
+  getProviderActiveButtonStyle,
+  normalizeProviderId,
+} from "./ProviderBadge";
 import { api } from "../lib/api";
 import { useI18n, type Locale } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -73,9 +80,12 @@ interface MasterChatProps {
   trace: MasterTraceEvent;
   models: ModelInfo[];
   masterModel: string;
+  providers?: ProviderBinaryStatus[];
+  defaultWorkerProvider?: string;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
   onChangeMasterModel: (model: string) => void;
+  onChangeDefaultWorkerProvider?: (provider: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -566,6 +576,8 @@ interface MasterComposerProps {
   activeTasks: Task[];
   models: ModelInfo[];
   masterModel: string;
+  providers: ProviderBinaryStatus[];
+  defaultWorkerProvider: string;
   hasMessages: boolean;
   isWorking: boolean;
   nativeDropEnabled: boolean;
@@ -573,6 +585,7 @@ interface MasterComposerProps {
   prefillInput?: string;
   onClearPrefill?: () => void;
   onChangeMasterModel: (model: string) => void;
+  onChangeDefaultWorkerProvider?: (provider: string) => void;
   onSend: (text: string, attachmentIds: string[]) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -588,6 +601,8 @@ const MasterComposer = React.memo<MasterComposerProps>(
     activeTasks,
     models,
     masterModel,
+    providers,
+    defaultWorkerProvider,
     hasMessages,
     isWorking,
     nativeDropEnabled,
@@ -595,6 +610,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
     prefillInput,
     onClearPrefill,
     onChangeMasterModel,
+    onChangeDefaultWorkerProvider,
     onSend,
     onCancelMaster,
     onReset,
@@ -1228,9 +1244,60 @@ const MasterComposer = React.memo<MasterComposerProps>(
                   dropdownWidth={250}
                   placement="top"
                   prefix={<Cpu className="w-3 h-3 text-indigo-400" />}
-                  className="min-w-[155px] max-w-[210px]"
+                  className="min-w-[148px] max-w-[200px]"
                   variant="filled"
                 />
+
+                {onChangeDefaultWorkerProvider && (
+                  <div
+                    title={t("composer.workerCliTooltip")}
+                    className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-white/[0.04] border border-white/[0.08]"
+                  >
+                    <Terminal className="w-3 h-3 text-emerald-400/90 ml-1 mr-0.5 shrink-0" />
+                    {(providers.length > 0
+                      ? providers.map((p) => p.providerId)
+                      : [...KNOWN_PROVIDERS]
+                    ).map((pid) => {
+                      const active =
+                        normalizeProviderId(defaultWorkerProvider) === pid;
+                      const status = providers.find(
+                        (x) => x.providerId === pid
+                      );
+                      return (
+                        <button
+                          key={pid}
+                          type="button"
+                          onClick={() => {
+                            if (!active) onChangeDefaultWorkerProvider(pid);
+                          }}
+                          title={
+                            status && !status.installed
+                              ? t("composer.workerCliNotInstalled", {
+                                  provider: pid,
+                                })
+                              : t("composer.workerCliTooltip")
+                          }
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer ${
+                            active
+                              ? getProviderActiveButtonStyle(pid)
+                              : "text-slate-400 hover:text-slate-200 border-transparent"
+                          }`}
+                        >
+                          {status && (
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full ${
+                                status.installed
+                                  ? "bg-emerald-400"
+                                  : "bg-slate-600"
+                              }`}
+                            />
+                          )}
+                          <span>{pid}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 <button
                   type="button"
@@ -1338,9 +1405,12 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     trace,
     models,
     masterModel,
+    providers = [],
+    defaultWorkerProvider = "agy",
     widgetContext,
     nativeDropEnabled = true,
     onChangeMasterModel,
+    onChangeDefaultWorkerProvider,
     onSend,
     onCancelMaster,
     onReset,
@@ -1667,6 +1737,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           activeTasks={activeTasks}
           models={models}
           masterModel={masterModel}
+          providers={providers}
+          defaultWorkerProvider={defaultWorkerProvider}
           hasMessages={messages.length > 0}
           isWorking={isWorking}
           nativeDropEnabled={nativeDropEnabled}
@@ -1674,6 +1746,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           prefillInput={effectivePrefill}
           onClearPrefill={clearEffectivePrefill}
           onChangeMasterModel={onChangeMasterModel}
+          onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onSend={onSend}
           onCancelMaster={onCancelMaster}
           onReset={onReset}
