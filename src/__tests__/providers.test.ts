@@ -80,14 +80,33 @@ describe("Frontend Provider Registry Abstraction", () => {
       parseSelectedModelEffort("agy", "gemini-4-hydrogen-high", families)
     ).toEqual({ baseId: "gemini-4-hydrogen", effort: "high" });
     expect(
+      parseSelectedModelEffort("agy", "@high", families)
+    ).toEqual({ baseId: "", effort: "high" });
+    expect(
+      composeModelEffort("agy", "", "high", families)
+    ).toBe("@high");
+    expect(
       composeModelEffort("agy", "gemini-4-hydrogen", "xhigh", families)
     ).toBe("gemini-4-hydrogen-xhigh");
     expect(
-      composeModelEffort("agy", "gemini-pro-orchestrator", "high", families)
-    ).toBe("gemini-pro-orchestrator");
+      composeModelEffort("agy", "gemini-4-hydrogen", "max", families)
+    ).toBe("gemini-4-hydrogen-xhigh");
     expect(
-      buildEffortOptions("agy", "gemini-pro-orchestrator", families, "默认")
-    ).toEqual([]);
+      composeModelEffort("agy", "gemini-pro-orchestrator", "high", families)
+    ).toBe("gemini-pro-orchestrator@high");
+    expect(
+      buildEffortOptions("agy", "", families, "默认").map((o) => o.value)
+    ).toEqual(["", "low", "medium", "high", "xhigh", "max"]);
+    expect(
+      buildEffortOptions("agy", "gemini-4-hydrogen", families, "默认").map(
+        (o) => o.value
+      )
+    ).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(
+      buildEffortOptions("agy", "gemini-pro-orchestrator", families, "默认").map(
+        (o) => o.value
+      )
+    ).toEqual(["", "low", "medium", "high", "xhigh", "max"]);
   });
 
   it("encodes and decodes model@effort for codex and claude", () => {

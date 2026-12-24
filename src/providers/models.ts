@@ -133,6 +133,14 @@ export function parseSelectedModelEffort(
     return { baseId: "", effort: "" };
   }
 
+  const atIdx = trimmed.lastIndexOf("@");
+  if (atIdx >= 0) {
+    const suffix = trimmed.slice(atIdx + 1).toLowerCase();
+    if (VALID_EFFORT_SET.has(suffix)) {
+      return { baseId: trimmed.slice(0, atIdx).trim(), effort: suffix };
+    }
+  }
+
   if (pid === "agy") {
     for (const fam of families) {
       for (const [eff, fullId] of Object.entries(fam.variants)) {
@@ -151,13 +159,6 @@ export function parseSelectedModelEffort(
     return { baseId: trimmed, effort: "" };
   }
 
-  const atIdx = trimmed.lastIndexOf("@");
-  if (atIdx >= 0) {
-    const suffix = trimmed.slice(atIdx + 1).toLowerCase();
-    if (VALID_EFFORT_SET.has(suffix)) {
-      return { baseId: trimmed.slice(0, atIdx).trim(), effort: suffix };
-    }
-  }
   return { baseId: trimmed, effort: "" };
 }
 
@@ -170,20 +171,24 @@ export function composeModelEffort(
   const pid = normalizeProviderId(providerId);
   const cleanBase = baseId.trim();
   const cleanEffort = effort.trim().toLowerCase();
+  const validEffort = VALID_EFFORT_SET.has(cleanEffort) ? cleanEffort : "";
 
   if (pid === "agy") {
-    if (!cleanBase) return "";
+    if (!cleanBase) {
+      return validEffort ? `@${validEffort}` : "";
+    }
     const fam = families.find((f) => f.baseId === cleanBase);
-    if (!fam) {
-      return cleanEffort && VALID_EFFORT_SET.has(cleanEffort)
-        ? `${cleanBase}-${cleanEffort}`
-        : cleanBase;
-    }
-    if (cleanEffort && fam.variants[cleanEffort]) {
-      return fam.variants[cleanEffort];
-    }
-    if (fam.efforts.length > 0) {
-      // Pick sensible default effort when switching to a family that lacks the previous effort
+    if (fam && fam.efforts.length > 0) {
+      if (validEffort && fam.variants[validEffort]) {
+        return fam.variants[validEffort];
+      }
+      // Step down gracefully when switching from a higher tier (e.g. max/xhigh -> high)
+      if (validEffort === "max") {
+        if (fam.variants.xhigh) return fam.variants.xhigh;
+        if (fam.variants.high) return fam.variants.high;
+      } else if (validEffort === "xhigh" && fam.variants.high) {
+        return fam.variants.high;
+      }
       const preferred: ReasoningEffort[] = [
         "medium",
         "low",
@@ -196,13 +201,14 @@ export function composeModelEffort(
       }
       return fam.variants[fam.efforts[0]];
     }
-    return fam.standaloneId || fam.baseId;
+    const standalone = fam?.standaloneId || cleanBase;
+    return validEffort ? `${standalone}@${validEffort}` : standalone;
   }
 
-  if (!cleanEffort || !VALID_EFFORT_SET.has(cleanEffort)) {
+  if (!validEffort) {
     return cleanBase;
   }
-  return cleanBase ? `${cleanBase}@${cleanEffort}` : `@${cleanEffort}`;
+  return cleanBase ? `${cleanBase}@${validEffort}` : `@${validEffort}`;
 }
 
 export function buildGroupedModelOptions(
@@ -228,14 +234,14 @@ export function buildEffortOptions(
 ): DarkSelectOption[] {
   const pid = normalizeProviderId(providerId);
 
-  if (pid === "agy") {
-    if (!baseId) return [];
+  if (pid === "agy" && baseId) {
     const fam = families.find((f) => f.baseId === baseId);
-    if (!fam || fam.efforts.length === 0) return [];
-    return fam.efforts.map((eff) => ({
-      value: eff,
-      label: REASONING_EFFORT_LABELS[eff],
-    }));
+    if (fam && fam.efforts.length > 0) {
+      return fam.efforts.map((eff) => ({
+        value: eff,
+        label: REASONING_EFFORT_LABELS[eff],
+      }));
+    }
   }
 
   return [

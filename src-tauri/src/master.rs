@@ -263,6 +263,22 @@ pub struct PromptError {
     pub cancelled: bool,
 }
 
+/// Resolves an `agy` model/effort specification for ACP `session/set_model`.
+/// - `gemini-4-hydrogen-high` -> `gemini-4-hydrogen-high`
+/// - `@high` (default model + explicit effort) -> `gemini-4-hydrogen-high` (`max` clamps to `xhigh`)
+/// - `gemini-pro-orchestrator@high` -> `gemini-pro-orchestrator`
+fn resolve_agy_acp_model(raw: &str) -> String {
+    let (base, effort) = crate::worker::provider::split_model_and_effort(raw);
+    match (base, effort) {
+        ("", None) => String::new(),
+        ("", Some(eff)) => {
+            let mapped = if eff == "max" { "xhigh" } else { eff };
+            format!("gemini-4-hydrogen-{}", mapped)
+        }
+        (m, _) => m.to_string(),
+    }
+}
+
 impl PersistentMasterAcp {
     pub async fn spawn(
         agy_path: &str,
@@ -461,7 +477,8 @@ impl PersistentMasterAcp {
     }
 
     pub async fn ensure_model(&mut self, target_model: &str) -> Result<()> {
-        let trimmed = target_model.trim();
+        let resolved = resolve_agy_acp_model(target_model);
+        let trimmed = resolved.trim();
         if trimmed.is_empty() || self.current_model == trimmed {
             return Ok(());
         }

@@ -10,9 +10,9 @@ use crate::models::ModelInfo;
 use crate::worker::enriched_path_env;
 use crate::worker::provider::{
     append_image_attachment_instructions, default_provider_env, localize_tool_label,
-    normalize_worker_mode, select_program_binary, truncate_hint, AgentCliKind, AgentCliProvider,
-    AgentProviderCapabilities, NormalizedStreamEvent, PermissionModeMapping, ProviderCommandSpec,
-    ProviderRunRequest,
+    normalize_worker_mode, select_program_binary, split_model_and_effort, truncate_hint,
+    AgentCliKind, AgentCliProvider, AgentProviderCapabilities, NormalizedStreamEvent,
+    PermissionModeMapping, ProviderCommandSpec, ProviderRunRequest,
 };
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -264,9 +264,14 @@ impl AgentCliProvider for AgyProvider {
             }
         }
 
-        if !req.model.trim().is_empty() {
+        let (base_model, effort) = split_model_and_effort(&req.model);
+        if !base_model.is_empty() {
             args.push("--model".to_string());
-            args.push(req.model.trim().to_string());
+            args.push(base_model.to_string());
+        }
+        if let Some(eff) = effort {
+            args.push("--effort".to_string());
+            args.push(eff.to_string());
         }
 
         if let Some(ref cid) = req.session_id {
@@ -535,6 +540,29 @@ mod tests {
             .any(|w| w == ["--conversation", "conv-abc-123"]));
         assert!(spec.args.contains(&"--add-dir".to_string()));
         assert!(spec.env.contains_key("PATH"));
+
+        // Default model with explicit effort (`@high`) passes `--effort high` without `--model`
+        let mut effort_only = sample_req();
+        effort_only.model = "@high".into();
+        let effort_spec = provider.build_worker_command(&effort_only).unwrap();
+        assert!(!effort_spec.args.contains(&"--model".to_string()));
+        assert!(effort_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--effort", "high"]));
+
+        // Standalone model with explicit effort passes both `--model` and `--effort`
+        let mut standalone = sample_req();
+        standalone.model = "gemini-pro-orchestrator@xhigh".into();
+        let standalone_spec = provider.build_worker_command(&standalone).unwrap();
+        assert!(standalone_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--model", "gemini-pro-orchestrator"]));
+        assert!(standalone_spec
+            .args
+            .windows(2)
+            .any(|w| w == ["--effort", "xhigh"]));
     }
 
     #[test]
