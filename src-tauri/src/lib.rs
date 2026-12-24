@@ -1,6 +1,7 @@
 mod attachments;
 mod db;
 mod git;
+pub mod i18n;
 mod logging;
 mod master;
 mod mcp_server;
@@ -17,6 +18,7 @@ use orchestrator::Orchestrator;
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, State};
+use worker::provider::ProviderBinaryStatus;
 
 struct AppState {
     orch: Arc<Orchestrator>,
@@ -145,10 +147,23 @@ async fn set_master_model(
 async fn list_available_models(
     state: State<'_, AppState>,
     force_refresh: Option<bool>,
+    provider: Option<String>,
 ) -> Result<Vec<ModelInfo>, String> {
     let orch = Arc::clone(&state.orch);
     let refresh = force_refresh.unwrap_or(false);
-    tokio::task::spawn_blocking(move || orch.list_available_models(refresh))
+    tokio::task::spawn_blocking(move || {
+        orch.list_models_for_provider(provider.as_deref(), refresh)
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn detect_providers(
+    state: State<'_, AppState>,
+) -> Result<Vec<ProviderBinaryStatus>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.detect_providers())
         .await
         .map_err(|e| e.to_string())
 }
@@ -434,6 +449,7 @@ pub fn run() {
             update_task_model,
             set_master_model,
             list_available_models,
+            detect_providers,
             set_default_worker_mode,
             stop_task,
             archive_task,

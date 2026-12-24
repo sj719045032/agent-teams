@@ -1,4 +1,5 @@
-use crate::models::{normalize_mode, DispatchTaskInput};
+use crate::i18n;
+use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput};
 use crate::orchestrator::Orchestrator;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -185,13 +186,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "修改全局偏好设置（默认权限模式、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 打开命令）。",
+            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、默认权限模式、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 打开命令）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "language": { "type": "string", "enum": ["zh-CN", "en-US"], "description": "界面与总控回复语言" },
+                    "default_worker_provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "子 Agent 默认 CLI 引擎" },
+                    "master_provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "总控 CLI 引擎" },
                     "default_worker_mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"] },
-                    "master_model": { "type": "string", "description": "总控模型 ID，传空字符串使用 agy 默认" },
-                    "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随 agy 默认" },
+                    "master_model": { "type": "string", "description": "总控模型 ID，传空字符串使用默认模型" },
+                    "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随默认模型" },
                     "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
                     "notifications_enabled": { "type": "boolean", "description": "macOS 桌面通知开关" },
                     "ide_command": { "type": "string", "description": "外部 IDE 命令，如 code、cursor 或 open -a Cursor" }
@@ -200,10 +204,11 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_available_models",
-            "description": "列出当前 agy CLI 支持的所有可用模型 ID 与可读名称。",
+            "description": "列出指定 CLI 引擎（默认 agy）支持的所有可用模型 ID 与可读名称。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选：指定 CLI 引擎，默认 agy" },
                     "force_refresh": { "type": "boolean", "description": "是否强制重新拉取，默认 false" }
                 }
             }
@@ -232,6 +237,7 @@ fn tool_definitions() -> Value {
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
                     "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "权限模式，省略则用项目/全局默认值（默认 turbo）" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
+                    "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
                     "attachment_ids": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -622,6 +628,19 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             let mut mode_changed = false;
             let mut master_model_changed: Option<String> = None;
 
+            if let Some(lang) = args.get("language").and_then(|v| v.as_str()) {
+                settings.language = i18n::normalize_locale(lang).as_code().to_string();
+            }
+            if let Some(p) = args
+                .get("default_worker_provider")
+                .or_else(|| args.get("provider"))
+                .and_then(|v| v.as_str())
+            {
+                settings.default_worker_provider = normalize_provider_id(p);
+            }
+            if let Some(p) = args.get("master_provider").and_then(|v| v.as_str()) {
+                settings.master_provider = normalize_provider_id(p);
+            }
             if let Some(m) = args.get("default_worker_mode").and_then(|v| v.as_str()) {
                 settings.default_worker_mode = normalize_mode(m).to_string();
                 mode_changed = true;
@@ -675,7 +694,8 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("force_refresh")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let models = orch.list_available_models(force);
+            let provider = args.get("provider").and_then(|v| v.as_str());
+            let models = orch.list_models_for_provider(provider, force);
             Ok(serde_json::to_string_pretty(&models)?)
         }
         "set_default_worker_mode" => {
@@ -723,6 +743,10 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("model")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let provider = args
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .map(normalize_provider_id);
             let attachment_ids = parse_attachment_ids(args);
 
             let task = orch.dispatch_task(DispatchTaskInput {
@@ -732,6 +756,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 isolation,
                 mode,
                 model,
+                provider,
                 attachment_ids,
             })?;
             orch.record_turn_touched_task(&task.id);
@@ -740,6 +765,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "project": task.project_name,
                 "title": task.title,
                 "status": task.status,
+                "provider": task.provider,
                 "isolation_type": task.isolation_type,
                 "branch_name": task.branch_name,
                 "workdir": task.workdir,
@@ -777,6 +803,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                         "title": t.title,
                         "status": t.status,
                         "mode": t.mode,
+                        "provider": t.provider,
                         "isolation_type": t.isolation_type,
                         "branch_name": t.branch_name,
                         "latest_step": t.latest_step_text,
@@ -824,6 +851,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "title": task.title,
                 "status": task.status,
                 "mode": task.mode,
+                "provider": task.provider,
                 "isolation_type": task.isolation_type,
                 "branch_name": task.branch_name,
                 "workdir": task.workdir,

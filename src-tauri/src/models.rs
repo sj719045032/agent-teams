@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub fn data_dir() -> PathBuf {
@@ -49,6 +50,8 @@ pub struct Task {
     pub status: String, // queued | running | waiting_input | done | error | stopped | archived
     pub mode: String,   // turbo | auto | accept-edits | plan
     pub model: String,  // empty = follow global/agy default, or resolved model id
+    #[serde(default = "default_provider_val")]
+    pub provider: String, // agy | codex | claude
     pub isolation_type: String, // direct | worktree
     pub workdir: String,
     pub branch_name: Option<String>,
@@ -107,6 +110,14 @@ pub struct AppSettings {
     pub master_model: String,
     #[serde(default)]
     pub worker_model: String,
+    #[serde(default = "default_language_val")]
+    pub language: String,
+    #[serde(default = "default_provider_val")]
+    pub default_worker_provider: String,
+    #[serde(default = "default_provider_val")]
+    pub master_provider: String,
+    #[serde(default)]
+    pub provider_paths: HashMap<String, String>,
 }
 
 fn default_worker_mode_val() -> String {
@@ -115,6 +126,24 @@ fn default_worker_mode_val() -> String {
 
 fn default_master_model_val() -> String {
     "gemini-4-hydrogen-low".to_string()
+}
+
+pub fn default_language_val() -> String {
+    "zh-CN".to_string()
+}
+
+pub fn default_provider_val() -> String {
+    "agy".to_string()
+}
+
+pub fn normalize_provider_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default_provider_val();
+    }
+    crate::worker::provider::AgentCliKind::from_id(trimmed)
+        .id()
+        .to_string()
 }
 
 impl Default for AppSettings {
@@ -128,6 +157,10 @@ impl Default for AppSettings {
             default_worker_mode: default_worker_mode_val(),
             master_model: default_master_model_val(),
             worker_model: String::new(),
+            language: default_language_val(),
+            default_worker_provider: default_provider_val(),
+            master_provider: default_provider_val(),
+            provider_paths: HashMap::new(),
         }
     }
 }
@@ -245,6 +278,8 @@ pub struct DispatchTaskInput {
     pub isolation: Option<String>, // auto | direct | worktree
     pub mode: Option<String>,      // turbo | auto | accept-edits | plan
     pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,  // agy | codex | claude
     #[serde(default)]
     pub attachment_ids: Vec<String>,
 }

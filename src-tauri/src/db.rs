@@ -44,6 +44,7 @@ impl Database {
                 status TEXT NOT NULL DEFAULT 'queued',
                 mode TEXT NOT NULL DEFAULT 'turbo',
                 model TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'agy',
                 isolation_type TEXT NOT NULL DEFAULT 'direct',
                 workdir TEXT NOT NULL,
                 branch_name TEXT,
@@ -107,6 +108,10 @@ impl Database {
         // Safe schema migrations for existing DBs
         let _ = conn.execute(
             "ALTER TABLE tasks ADD COLUMN model TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN provider TEXT NOT NULL DEFAULT 'agy'",
             [],
         );
         let _ = conn.execute(
@@ -245,22 +250,23 @@ impl Database {
             status: row.get(5)?,
             mode: row.get(6)?,
             model: row.get(7)?,
-            isolation_type: row.get(8)?,
-            workdir: row.get(9)?,
-            branch_name: row.get(10)?,
-            base_branch: row.get(11)?,
-            agy_conversation_id: row.get(12)?,
-            latest_step_text: row.get(13)?,
-            final_summary: row.get(14)?,
-            error_message: row.get(15)?,
-            waiting_reason: row.get(16)?,
-            total_tokens: row.get(17)?,
-            diff_files_count: row.get(18)?,
-            diff_additions: row.get(19)?,
-            diff_deletions: row.get(20)?,
-            last_activity_at: row.get(21)?,
-            created_at: row.get(22)?,
-            updated_at: row.get(23)?,
+            provider: row.get(8)?,
+            isolation_type: row.get(9)?,
+            workdir: row.get(10)?,
+            branch_name: row.get(11)?,
+            base_branch: row.get(12)?,
+            agy_conversation_id: row.get(13)?,
+            latest_step_text: row.get(14)?,
+            final_summary: row.get(15)?,
+            error_message: row.get(16)?,
+            waiting_reason: row.get(17)?,
+            total_tokens: row.get(18)?,
+            diff_files_count: row.get(19)?,
+            diff_additions: row.get(20)?,
+            diff_deletions: row.get(21)?,
+            last_activity_at: row.get(22)?,
+            created_at: row.get(23)?,
+            updated_at: row.get(24)?,
         })
     }
 
@@ -268,17 +274,17 @@ impl Database {
         let conn = self.lock_conn();
         conn.execute(
             "INSERT INTO tasks (
-                id, project_id, title, prompt, status, mode, model, isolation_type,
+                id, project_id, title, prompt, status, mode, model, provider, isolation_type,
                 workdir, branch_name, base_branch, agy_conversation_id,
                 latest_step_text, final_summary, error_message, waiting_reason,
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
                 last_activity_at, created_at, updated_at
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
-                ?9, ?10, ?11, ?12,
-                ?13, ?14, ?15, ?16,
-                ?17, ?18, ?19, ?20,
-                ?21, ?22, ?23
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24
             )",
             params![
                 t.id,
@@ -288,6 +294,7 @@ impl Database {
                 t.status,
                 t.mode,
                 t.model,
+                t.provider,
                 t.isolation_type,
                 t.workdir,
                 t.branch_name,
@@ -312,7 +319,7 @@ impl Database {
     pub fn list_tasks(&self, include_archived: bool) -> Result<Vec<Task>> {
         let conn = self.lock_conn();
         let sql = if include_archived {
-            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
@@ -321,7 +328,7 @@ impl Database {
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
         } else {
-            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
@@ -339,7 +346,7 @@ impl Database {
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
@@ -354,7 +361,7 @@ impl Database {
     pub fn list_tasks_for_project(&self, project_id: &str) -> Result<Vec<Task>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.isolation_type,
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
@@ -763,6 +770,26 @@ impl Database {
         if let Some(v) = self.get_setting("worker_model")? {
             s.worker_model = v;
         }
+        if let Some(v) = self.get_setting("language")? {
+            if !v.trim().is_empty() {
+                s.language = crate::i18n::normalize_locale(&v).as_code().to_string();
+            }
+        }
+        if let Some(v) = self.get_setting("default_worker_provider")? {
+            if !v.trim().is_empty() {
+                s.default_worker_provider = crate::models::normalize_provider_id(&v);
+            }
+        }
+        if let Some(v) = self.get_setting("master_provider")? {
+            if !v.trim().is_empty() {
+                s.master_provider = crate::models::normalize_provider_id(&v);
+            }
+        }
+        if let Some(v) = self.get_setting("provider_paths")? {
+            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&v) {
+                s.provider_paths = map;
+            }
+        }
         Ok(s)
     }
 
@@ -784,6 +811,20 @@ impl Database {
         )?;
         self.set_setting("master_model", &s.master_model)?;
         self.set_setting("worker_model", &s.worker_model)?;
+        self.set_setting(
+            "language",
+            crate::i18n::normalize_locale(&s.language).as_code(),
+        )?;
+        self.set_setting(
+            "default_worker_provider",
+            &crate::models::normalize_provider_id(&s.default_worker_provider),
+        )?;
+        self.set_setting(
+            "master_provider",
+            &crate::models::normalize_provider_id(&s.master_provider),
+        )?;
+        let paths_json = serde_json::to_string(&s.provider_paths)?;
+        self.set_setting("provider_paths", &paths_json)?;
         Ok(())
     }
 }
@@ -823,6 +864,78 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].attachments.len(), 1);
         assert_eq!(msgs[0].attachments[0].id, "att_test123");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_db_settings_language_and_provider_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("agent-teams-db-w1-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let mut s = db.load_settings().unwrap();
+        assert_eq!(s.language, "zh-CN");
+        assert_eq!(s.default_worker_provider, "agy");
+        assert_eq!(s.master_provider, "agy");
+
+        s.language = "en-US".to_string();
+        s.default_worker_provider = "codex".to_string();
+        s.master_provider = "claude-code".to_string();
+        s.provider_paths
+            .insert("codex".to_string(), "/opt/homebrew/bin/codex".to_string());
+        db.save_settings(&s).unwrap();
+
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.language, "en-US");
+        assert_eq!(loaded.default_worker_provider, "codex");
+        assert_eq!(loaded.master_provider, "claude");
+        assert_eq!(
+            loaded.provider_paths.get("codex").map(String::as_str),
+            Some("/opt/homebrew/bin/codex")
+        );
+
+        let proj = Project {
+            id: "proj-1".to_string(),
+            name: "demo".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let task = Task {
+            id: "task-1".to_string(),
+            project_id: "proj-1".to_string(),
+            project_name: "demo".to_string(),
+            title: "Test provider".to_string(),
+            prompt: "Do work".to_string(),
+            status: "running".to_string(),
+            mode: "turbo".to_string(),
+            model: "gpt-5.4".to_string(),
+            provider: "codex".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&task).unwrap();
+        let fetched = db.get_task("task-1").unwrap().unwrap();
+        assert_eq!(fetched.provider, "codex");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

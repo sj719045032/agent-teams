@@ -155,6 +155,10 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("读取任务执行详情", "Read task details"))
     } else if lower.contains("get_task_diff") {
         Some(("检查代码 Diff", "Inspect code diff"))
+    } else if lower.contains("open_diff_view") {
+        Some(("打开代码 Diff 视图", "Open code diff view"))
+    } else if lower.contains("get_project_git_log") {
+        Some(("读取项目 Git 提交记录", "Read project git log"))
     } else if lower.contains("send_to_task") {
         Some(("向子 Agent 发送指令", "Send instruction to worker"))
     } else if lower.contains("merge_task_worktree") {

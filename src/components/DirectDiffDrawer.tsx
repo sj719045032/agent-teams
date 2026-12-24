@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { GitCommitInfo, ProjectDiffResponse } from "../types";
 import { api } from "../lib/api";
+import { useI18n } from "../i18n";
 import { DiffViewer } from "./DiffViewer";
 import { CopyButton } from "./CopyButton";
 
@@ -37,6 +38,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
   onClose,
   onQuoteToMaster,
 }) => {
+  const { t, locale } = useI18n();
   const [data, setData] = useState<ProjectDiffResponse | null>(
     target.preloaded ?? null
   );
@@ -126,7 +128,8 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, commitPickerOpen]);
 
-  const projectName = data?.projectName || target.projectName || "项目 Diff";
+  const projectName =
+    data?.projectName || target.projectName || t("diffDrawer.title");
   const projectPath = data?.projectPath || target.projectPath || "";
   const branch = data?.diff.branch || "";
 
@@ -137,13 +140,23 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
   };
 
   const handleQuote = () => {
-    const scopeDesc =
-      scope === "working"
-        ? "当前工作区未提交改动"
-        : scope === "last_commit"
-        ? `最新提交 ${commitRef || "HEAD"}${data?.commitSubject ? `（${data.commitSubject}）` : ""}`
-        : `提交 ${commitRef}${data?.commitSubject ? `（${data.commitSubject}）` : ""}`;
-    onQuoteToMaster(`针对 @${projectName} 的${scopeDesc}：`);
+    if (locale === "en-US") {
+      const scopeDesc =
+        scope === "working"
+          ? "uncommitted workspace changes"
+          : scope === "last_commit"
+          ? `latest commit ${commitRef || "HEAD"}${data?.commitSubject ? ` (${data.commitSubject})` : ""}`
+          : `commit ${commitRef}${data?.commitSubject ? ` (${data.commitSubject})` : ""}`;
+      onQuoteToMaster(`Regarding @${projectName} ${scopeDesc}: `);
+    } else {
+      const scopeDesc =
+        scope === "working"
+          ? "当前工作区未提交改动"
+          : scope === "last_commit"
+          ? `最新提交 ${commitRef || "HEAD"}${data?.commitSubject ? `（${data.commitSubject}）` : ""}`
+          : `提交 ${commitRef}${data?.commitSubject ? `（${data.commitSubject}）` : ""}`;
+      onQuoteToMaster(`针对 @${projectName} 的${scopeDesc}：`);
+    }
     onClose();
   };
 
@@ -162,7 +175,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
           <div className="flex items-center gap-2 min-w-0 flex-1">
             <FileDiff className="w-4 h-4 text-indigo-400 shrink-0" />
             <span className="px-1.5 py-0.5 rounded bg-indigo-500/18 text-indigo-300 text-[11px] font-medium shrink-0">
-              直出 Diff
+              {t("diffDrawer.title")}
             </span>
             <h3 className="text-[13.5px] font-semibold text-white truncate">
               {projectName}
@@ -175,13 +188,11 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
             )}
             {data && (
               <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
-                {data.diff.files.length} 文件{" "}
-                <span className="text-emerald-400">
-                  +{data.diff.totalAdditions}
-                </span>{" "}
-                <span className="text-rose-400">
-                  -{data.diff.totalDeletions}
-                </span>
+                {t("widgets.diff.subtitle", {
+                  files: data.diff.files.length,
+                  additions: data.diff.totalAdditions,
+                  deletions: data.diff.totalDeletions,
+                })}
               </span>
             )}
           </div>
@@ -196,20 +207,20 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                   scope === "commit" ? commitRef || customRefInput : null
                 )
               }
-              title="刷新 Diff"
+              title={t("artifactDrawer.refreshDiff")}
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer disabled:opacity-40"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`}
               />
-              刷新
+              {t("common.actions.refresh")}
             </button>
             {projectPath && (
               <>
                 <button
                   type="button"
                   onClick={() => void api.openInIde(projectPath)}
-                  title="在 IDE 中打开"
+                  title={t("common.actions.openInIde")}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                 >
                   <Code2 className="w-3.5 h-3.5" />
@@ -217,7 +228,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => void api.openInTerminal(projectPath)}
-                  title="在终端中打开"
+                  title={t("common.actions.openInTerminal")}
                   className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                 >
                   <Terminal className="w-3.5 h-3.5" />
@@ -227,7 +238,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
             <button
               type="button"
               onClick={onClose}
-              title="关闭 (Esc)"
+              title={t("common.actions.closeEsc")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
               <X className="w-4 h-4" />
@@ -247,7 +258,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                   : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05] border border-transparent"
               }`}
             >
-              工作区改动
+              {t("diffDrawer.workspaceChanges")}
             </button>
 
             <button
@@ -259,7 +270,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                   : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05] border border-transparent"
               }`}
             >
-              最新提交 HEAD
+              {t("diffDrawer.latestCommitHead")}
             </button>
 
             {/* Specific Commit Picker */}
@@ -276,7 +287,9 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                 <History className="w-3.5 h-3.5" />
                 <span>
                   {scope === "commit" && commitRef
-                    ? `Commit ${commitRef}`
+                    ? t("diffDrawer.commitLabel", { hash: commitRef })
+                    : locale === "en-US"
+                    ? "Select Commit"
                     : "指定 Commit"}
                 </span>
                 <ChevronDown className="w-3 h-3 opacity-70" />
@@ -294,7 +307,11 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                           handleSelectCommit(customRefInput.trim());
                         }
                       }}
-                      placeholder="输入 commit hash 或 ref（如 HEAD~1）按回车..."
+                      placeholder={
+                        locale === "en-US"
+                          ? "Enter commit hash or ref (e.g. HEAD~1) and press Enter..."
+                          : "输入 commit hash 或 ref（如 HEAD~1）按回车..."
+                      }
                       className="flex-1 bg-[#090c14] text-slate-100 text-[12px] font-mono px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
                     />
                     <button
@@ -303,7 +320,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                       onClick={() => handleSelectCommit(customRefInput.trim())}
                       className="px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 cursor-pointer shrink-0"
                     >
-                      查看
+                      {locale === "en-US" ? "View" : "查看"}
                     </button>
                   </div>
 
@@ -314,7 +331,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                       </div>
                     ) : commits.length === 0 ? (
                       <p className="py-5 text-center text-[11.5px] text-slate-500">
-                        暂无提交记录
+                        {t("widgets.gitLog.empty")}
                       </p>
                     ) : (
                       commits.map((c) => (
@@ -364,7 +381,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
         {/* Error Banner */}
         {error && (
           <div className="px-4 py-2 bg-rose-500/12 border-b border-rose-400/25 text-[12px] text-rose-200 shrink-0">
-            加载 Diff 失败：{error}
+            {t("artifactDrawer.errorPrefix", { message: error })}
           </div>
         )}
 
@@ -386,7 +403,10 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                 >
                   {projectPath}
                 </span>
-                <CopyButton text={projectPath} title="复制项目路径" />
+                <CopyButton
+                  text={projectPath}
+                  title={t("diffDrawer.copyPathTitle")}
+                />
               </>
             )}
           </div>
@@ -397,7 +417,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition-colors cursor-pointer shrink-0"
           >
             <CornerDownLeft className="w-3.5 h-3.5" />
-            引用给总控
+            {t("diffDrawer.quoteProjectDiff")}
           </button>
         </div>
       </aside>

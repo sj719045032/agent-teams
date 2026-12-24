@@ -10,12 +10,19 @@ import type {
   ModelInfo,
   Project,
   ProjectDiffResponse,
+  ProviderBinaryStatus,
   Task,
   TaskEvent,
 } from "./types";
+import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
 import { SettingsModal } from "./components/SettingsModal";
+import {
+  OnboardingQuickstart,
+  OnboardingTour,
+  useOnboarding,
+} from "./components/onboarding";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
 import type { DirectDiffTarget } from "./components/DirectDiffDrawer";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
@@ -33,11 +40,21 @@ const LazyDirectDiffDrawer = lazy(() =>
   }))
 );
 
-export function App() {
+interface AppWorkspaceProps {
+  onSyncBackendLocale: (language: string | null) => void;
+  persistLocaleRef: React.MutableRefObject<((locale: Locale) => void) | null>;
+}
+
+function AppWorkspace({
+  onSyncBackendLocale,
+  persistLocaleRef,
+}: AppWorkspaceProps) {
+  const { t, locale } = useI18n();
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<MasterMessage[]>([]);
   const [models, setModels] = useState<ModelInfo[]>([]);
+  const [providers, setProviders] = useState<ProviderBinaryStatus[]>([]);
   const [settings, setSettings] = useState<AppSettings>({
     masterConversationId: null,
     stallTimeoutMinutes: 8,
@@ -47,6 +64,10 @@ export function App() {
     defaultWorkerMode: "turbo",
     masterModel: "gemini-4-hydrogen-low",
     workerModel: "",
+    language: "zh-CN",
+    defaultWorkerProvider: "agy",
+    masterProvider: "agy",
+    providerPaths: {},
   });
   const [masterBusy, setMasterBusy] = useState<MasterBusyEvent>({
     busy: false,
@@ -94,6 +115,18 @@ export function App() {
   settingsRef.current = settings;
   const compactRef = useRef(compact);
   compactRef.current = compact;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  const onboarding = useOnboarding({
+    projects,
+    tasks,
+    health,
+    messages,
+    settings,
+  });
+  const markOpenedDiffRef = useRef(onboarding.markOpenedDiff);
+  markOpenedDiffRef.current = onboarding.markOpenedDiff;
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
@@ -105,24 +138,48 @@ export function App() {
     []
   );
 
+  // Persist instant UI language switches to backend SQLite settings.
+  useEffect(() => {
+    persistLocaleRef.current = (nextLocale: Locale) => {
+      const current = settingsRef.current;
+      if (current.language === nextLocale) return;
+      const nextSettings: AppSettings = { ...current, language: nextLocale };
+      setSettings(nextSettings);
+      api
+        .saveSettings(nextSettings)
+        .then((saved) => setSettings(saved))
+        .catch((e) => showToast("error", String(e)));
+    };
+    return () => {
+      persistLocaleRef.current = null;
+    };
+  }, [persistLocaleRef, showToast]);
+
   const loadAll = useCallback(async () => {
     try {
-      const [p, t, m, s] = await Promise.all([
+      const [p, tList, m, s] = await Promise.all([
         api.listProjects(),
         api.listTasks(true),
         api.listMasterMessages(),
         api.getSettings(),
       ]);
       setProjects(p);
-      setTasks(t);
+      setTasks(tList);
       setMessages(m);
       setSettings(s);
+      if (s.language) {
+        onSyncBackendLocale(s.language);
+      }
       api.listAvailableModels(false).then(setModels).catch(() => {});
+      api.detectProviders().then(setProviders).catch(() => {});
       api.checkHealth().then(setHealth).catch(() => {});
     } catch (e) {
-      showToast("error", `初始化数据失败: ${String(e)}`);
+      showToast(
+        "error",
+        tRef.current("common.toast.initFailed", { error: String(e) })
+      );
     }
-  }, [showToast]);
+  }, [showToast, onSyncBackendLocale]);
 
   const loadTaskEvents = useCallback(async (taskId: string) => {
     setInspectedTaskEvents((prev) =>
@@ -181,7 +238,14 @@ export function App() {
     register(api.onMasterStream(setMasterStream));
     register(api.onMasterTrace(setMasterTrace));
     register(api.onHealthUpdated(setHealth));
-    register(api.onSettingsUpdated(setSettings));
+    register(
+      api.onSettingsUpdated((s) => {
+        setSettings(s);
+        if (s.language) {
+          onSyncBackendLocale(s.language);
+        }
+      })
+    );
     register(
       api.onTaskStream((ev) => {
         setTaskStreams((prev) => {
@@ -220,6 +284,7 @@ export function App() {
                 void api.setCompactMode(false);
               }
               setInspectedTask(null);
+              markOpenedDiffRef.current();
               setDirectDiffTarget({
                 projectId,
                 projectName: preloaded.projectName,
@@ -234,6 +299,7 @@ export function App() {
                 void api.setCompactMode(false);
               }
               setInspectedTask(null);
+              markOpenedDiffRef.current();
               const proj = projectsRef.current.find((x) => x.id === projectId);
               setDirectDiffTarget({
                 projectId,
@@ -292,7 +358,7 @@ export function App() {
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [loadAll, showToast]);
+  }, [loadAll, showToast, onSyncBackendLocale]);
 
   // Global shortcut: Cmd+M toggles mini always-on-top mode
   useEffect(() => {
@@ -328,7 +394,10 @@ export function App() {
       try {
         await api.sendMasterMessage(text, attachmentIds);
       } catch (e) {
-        showToast("error", `发送失败: ${String(e)}`);
+        showToast(
+          "error",
+          tRef.current("common.toast.sendFailed", { error: String(e) })
+        );
       }
     },
     [showToast]
@@ -349,7 +418,7 @@ export function App() {
     try {
       const cancelled = await api.cancelMasterTurn();
       if (cancelled) {
-        showToast("info", "已中止当前总控推理轮次。");
+        showToast("info", tRef.current("common.toast.masterCancelled"));
       }
     } catch (e) {
       showToast("error", String(e));
@@ -364,8 +433,11 @@ export function App() {
         const label =
           modelsRef.current.find((m) => m.id === model)?.label ||
           model ||
-          "默认模型";
-        showToast("success", `总控大管家已切换为 ${label}`);
+          tRef.current("common.toast.defaultModel");
+        showToast(
+          "success",
+          tRef.current("common.toast.masterModelSwitched", { model: label })
+        );
       } catch (e) {
         showToast("error", String(e));
       }
@@ -376,7 +448,7 @@ export function App() {
   const handleResetMaster = useCallback(async () => {
     try {
       await api.resetMasterContext();
-      showToast("info", "总控对话已重置，项目与任务进度均保留。");
+      showToast("info", tRef.current("common.toast.masterReset"));
     } catch (e) {
       showToast("error", String(e));
     }
@@ -403,6 +475,7 @@ export function App() {
         void api.setCompactMode(false);
       }
       setInspectedTask(null);
+      markOpenedDiffRef.current();
       const proj = projectsRef.current.find((p) => p.id === projectId);
       setDirectDiffTarget({
         projectId,
@@ -420,7 +493,7 @@ export function App() {
     async (taskId: string) => {
       try {
         await api.stopTask(taskId);
-        showToast("info", "已请求停止该任务。");
+        showToast("info", tRef.current("common.toast.taskStopRequested"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -441,7 +514,10 @@ export function App() {
           task.mode === "turbo",
           task.model || undefined
         );
-        showToast("success", `已恢复任务「${task.title}」继续执行`);
+        showToast(
+          "success",
+          tRef.current("common.toast.taskResumed", { title: task.title })
+        );
       } catch (e) {
         showToast("error", String(e));
       }
@@ -463,8 +539,11 @@ export function App() {
       showToast(
         ok === done.length ? "info" : "error",
         ok === done.length
-          ? `已批量归档 ${ok} 个已完成任务`
-          : `已归档 ${ok}/${done.length} 个任务`
+          ? tRef.current("common.toast.tasksArchivedAll", { count: ok })
+          : tRef.current("common.toast.tasksArchivedPartial", {
+              done: ok,
+              total: done.length,
+            })
       );
     },
     [showToast]
@@ -474,7 +553,7 @@ export function App() {
     async (taskId: string) => {
       try {
         await api.archiveTask(taskId);
-        showToast("info", "任务已归档，可在顶栏任务胶囊的「已归档」中随时查看。");
+        showToast("info", tRef.current("common.toast.taskArchived"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -486,7 +565,7 @@ export function App() {
     async (taskId: string) => {
       try {
         await api.unarchiveTask(taskId);
-        showToast("success", "已取消归档，任务已还原。");
+        showToast("success", tRef.current("common.toast.taskUnarchived"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -498,7 +577,7 @@ export function App() {
     async (taskId: string) => {
       try {
         await api.deleteTask(taskId);
-        showToast("info", "已删除任务记录。");
+        showToast("info", tRef.current("common.toast.taskDeleted"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -527,7 +606,7 @@ export function App() {
           "turbo",
           true
         );
-        showToast("success", "已切换为 Turbo 权限并恢复执行。");
+        showToast("success", tRef.current("common.toast.taskApproved"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -535,8 +614,8 @@ export function App() {
     [showToast]
   );
 
-  const handleQuoteTaskToMaster = useCallback((t: Task, hint?: string) => {
-    const prefix = `针对 [${t.projectName}] 任务「${t.title}」(${t.id.slice(0, 8)}) `;
+  const handleQuoteTaskToMaster = useCallback((task: Task, hint?: string) => {
+    const prefix = `针对 [${task.projectName}] 任务「${task.title}」(${task.id.slice(0, 8)}) `;
     setChatPrefill(hint ? `${prefix}${hint}` : `${prefix}：`);
   }, []);
 
@@ -544,7 +623,7 @@ export function App() {
     async (projectId: string) => {
       try {
         await api.deleteProject(projectId);
-        showToast("info", "已移除项目。");
+        showToast("info", tRef.current("common.toast.projectRemoved"));
       } catch (e) {
         showToast("error", String(e));
       }
@@ -562,13 +641,48 @@ export function App() {
           await api.setDefaultWorkerMode(saved.defaultWorkerMode, true);
         }
         setSettings(saved);
-        showToast("success", "全局配置已更新。");
+        if (saved.language) {
+          onSyncBackendLocale(saved.language);
+        }
+        showToast("success", tRef.current("common.toast.settingsSaved"));
       } catch (e) {
-        showToast("error", `保存配置失败: ${String(e)}`);
+        showToast("error", String(e));
       }
     },
-    [showToast]
+    [showToast, onSyncBackendLocale]
   );
+
+  const handleUpdatePartialSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      await handleSaveInlineSettings({ ...settingsRef.current, ...patch });
+    },
+    [handleSaveInlineSettings]
+  );
+
+  const handleRefreshProviders = useCallback(async () => {
+    try {
+      const detected = await api.detectProviders();
+      setProviders(detected);
+      const readyCount = detected.filter((p) => p.installed).length;
+      showToast(
+        "success",
+        tRef.current("onboarding.step1.detected", { count: readyCount })
+      );
+    } catch (e) {
+      showToast("error", String(e));
+    }
+  }, [showToast]);
+
+  const handlePickFolderForOnboarding = useCallback(async () => {
+    const dir = await api.pickDirectory();
+    if (!dir) return;
+    await handleSendMaster(
+      locale === "en-US"
+        ? `Connect local directory \`${dir}\` to my project list.`
+        : `请把本地目录 \`${dir}\` 接入项目列表。`,
+      []
+    );
+  }, [handleSendMaster, locale]);
 
   const handleRegisterRepo = useCallback(
     async (repo: { name: string; path: string }) => {
@@ -601,6 +715,7 @@ export function App() {
       projects,
       settings,
       models,
+      providers,
       onInspectTask: handleInspectTask,
       onStopTask: handleStopTask,
       onResumeTask: handleResumeTask,
@@ -620,6 +735,7 @@ export function App() {
       projects,
       settings,
       models,
+      providers,
       handleInspectTask,
       handleStopTask,
       handleResumeTask,
@@ -653,6 +769,28 @@ export function App() {
   const nativeDropEnabled =
     !activeArtifactTask && !directDiffTarget && !settingsOpen;
 
+  const onboardingSlot = onboarding.shouldShowQuickstart ? (
+    <OnboardingQuickstart
+      projects={projects}
+      tasks={tasks}
+      health={health}
+      messages={messages}
+      settings={settings}
+      progress={onboarding.progress}
+      collapsed={onboarding.collapsed}
+      busy={masterBusy.busy}
+      onToggleCollapse={onboarding.toggleCollapsed}
+      onDismiss={onboarding.dismiss}
+      onStartTour={onboarding.startTour}
+      onSendPrompt={(prompt) => handleSendMaster(prompt, [])}
+      onFillPrompt={(prompt) => setChatPrefill(prompt)}
+      onPickFolder={handlePickFolderForOnboarding}
+      onUpdateSettings={handleUpdatePartialSettings}
+      onOpenSettings={handleOpenSettings}
+      onMarkFirstCommandSent={onboarding.markFirstCommandSent}
+    />
+  ) : null;
+
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
       <TopBar
@@ -663,6 +801,7 @@ export function App() {
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
+        onOpenOnboarding={onboarding.reopenQuickstart}
         onInspectTask={handleInspectTask}
         onStopTask={handleStopTask}
         onResumeTask={handleResumeTask}
@@ -690,12 +829,12 @@ export function App() {
               onClick={handleOpenSettings}
               className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-medium cursor-pointer"
             >
-              前往设置
+              {t("common.health.goToSettings")}
             </button>
             <button
               onClick={() => setHealthDismissed(true)}
               className="p-0.5 rounded hover:bg-white/[0.1] cursor-pointer"
-              title="忽略"
+              title={t("common.health.dismiss")}
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -729,6 +868,8 @@ export function App() {
           onQuoteTaskToMaster={handleQuoteTaskToMaster}
           prefillInput={chatPrefill}
           onClearPrefill={handleClearPrefill}
+          onboardingSlot={onboardingSlot}
+          onOpenOnboarding={onboarding.reopenQuickstart}
         />
       </main>
 
@@ -772,21 +913,41 @@ export function App() {
         <SettingsModal
           settings={settings}
           models={models}
+          providers={providers}
           logFile={health?.logFile}
           onRefreshModels={async () => {
             const refreshed = await api.listAvailableModels(true);
             setModels(refreshed);
-            showToast("success", `已刷新 ${refreshed.length} 个可用模型`);
+            showToast(
+              "success",
+              tRef.current("common.toast.modelsRefreshed", {
+                count: refreshed.length,
+              })
+            );
           }}
+          onRefreshProviders={handleRefreshProviders}
           onClose={() => setSettingsOpen(false)}
           onSaved={(s) => {
             setSettings(s);
+            if (s.language) {
+              onSyncBackendLocale(s.language);
+            }
             api.checkHealth().then(setHealth).catch(() => {});
-            showToast("success", "设置已保存。");
+            api.detectProviders().then(setProviders).catch(() => {});
+            showToast("success", tRef.current("common.toast.settingsSaved"));
           }}
           onResetMaster={handleResetMaster}
         />
       )}
+
+      {/* Interactive Onboarding Spotlight Tour */}
+      <OnboardingTour
+        open={onboarding.tourOpen}
+        stepIndex={onboarding.tourStep}
+        onStepChange={onboarding.setTourStep}
+        onClose={onboarding.closeTour}
+        onComplete={onboarding.completeTour}
+      />
 
       {/* Subtle Floating Toast */}
       {toast && (
@@ -803,6 +964,25 @@ export function App() {
         </div>
       )}
     </div>
+  );
+}
+
+export function App() {
+  const [backendLocale, setBackendLocale] = useState<string | null>(null);
+  const persistLocaleRef = useRef<((locale: Locale) => void) | null>(null);
+
+  const handleLocaleChange = useCallback((next: Locale) => {
+    setBackendLocale(next);
+    persistLocaleRef.current?.(next);
+  }, []);
+
+  return (
+    <I18nProvider locale={backendLocale} onLocaleChange={handleLocaleChange}>
+      <AppWorkspace
+        onSyncBackendLocale={setBackendLocale}
+        persistLocaleRef={persistLocaleRef}
+      />
+    </I18nProvider>
   );
 }
 

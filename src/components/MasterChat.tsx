@@ -28,6 +28,9 @@ import {
   SlidersHorizontal,
   Trash2,
   FileDiff,
+  HelpCircle,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import type {
   MasterBusyEvent,
@@ -39,7 +42,8 @@ import type {
   Task,
 } from "../types";
 import { api } from "../lib/api";
-import { formatRelativeTime } from "../lib/format";
+import { useI18n, type Locale } from "../i18n";
+import { ONBOARDING_TARGETS } from "./onboarding";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
@@ -84,6 +88,8 @@ interface MasterChatProps {
   onQuoteTaskToMaster: (task: Task) => void;
   prefillInput?: string;
   onClearPrefill?: () => void;
+  onboardingSlot?: React.ReactNode;
+  onOpenOnboarding?: () => void;
 }
 
 interface SlashCommandDef {
@@ -93,91 +99,53 @@ interface SlashCommandDef {
   icon: React.ReactNode;
   template: string;
   autoSend?: boolean;
+  action?: "open_onboarding";
 }
 
 const INITIAL_VISIBLE_MESSAGES = 24;
 const LOAD_MORE_STEP = 30;
 
-const SLASH_COMMANDS: SlashCommandDef[] = [
-  {
-    cmd: "/add",
-    label: "扫描或接入本地项目",
-    desc: "自动扫描本地 git 仓库或按路径接入项目",
-    icon: <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />,
-    template: "请扫描本地目录 ~/work 和 ~/learn 下的 git 仓库，列出可接入的项目。",
-    autoSend: true,
-  },
-  {
-    cmd: "/config",
-    label: "查看与调整全局配置",
-    desc: "列出默认权限、模型、IDE、通知与超时设置",
-    icon: <SlidersHorizontal className="w-3.5 h-3.5 text-sky-300" />,
-    template:
-      "请列出当前全局偏好配置（默认权限模式、总控与工作模型、IDE 命令、桌面通知、超时提醒），方便我直接对话调整。",
-    autoSend: true,
-  },
-  {
-    cmd: "/status",
-    label: "全局进度巡检",
-    desc: "汇总所有项目与活跃任务状态",
-    icon: <ListChecks className="w-3.5 h-3.5 text-emerald-400" />,
-    template:
-      "汇总当前所有已接入项目与活跃任务的最新进度，指出需要我决策或验收的事项。",
-    autoSend: true,
-  },
-  {
-    cmd: "/diff",
-    label: "直出项目最新 Diff",
-    desc: "毫秒级打开工作区改动或最新提交双栏 Diff",
-    icon: <FileDiff className="w-3.5 h-3.5 text-indigo-300" />,
-    template: "直接打开以下项目的最新代码 Diff：",
-  },
-  {
-    cmd: "/fix",
-    label: "Turbo 修复并验证",
-    desc: "自动修改代码并运行测试验证",
-    icon: <Wrench className="w-3.5 h-3.5 text-amber-400" />,
-    template: "使用 turbo 模式派发任务修复以下问题，完成后自动跑通构建与测试：",
-  },
-  {
-    cmd: "/plan",
-    label: "只读分析方案",
-    desc: "只读调研并输出方案，严禁修改代码",
-    icon: <Compass className="w-3.5 h-3.5 text-sky-400" />,
-    template: "做只读代码分析并输出优化方案（严禁修改任何代码）：",
-  },
-  {
-    cmd: "/review",
-    label: "深度 Code Review",
-    desc: "按 P0/P1/P2 输出只读评审清单",
-    icon: <SearchCode className="w-3.5 h-3.5 text-violet-400" />,
-    template:
-      "对以下分支或 PR 做深度只读 Code Review（不改代码），按 P0/P1/P2 输出问题清单：",
-  },
-  {
-    cmd: "/merge",
-    label: "合并 Worktree",
-    desc: "检查已完成的 Worktree 分支并合回主分支",
-    icon: <GitMerge className="w-3.5 h-3.5 text-emerald-300" />,
-    template: "检查当前所有已完成的 Worktree 任务，列出 Diff 概况并帮我合回主分支。",
-  },
-  {
-    cmd: "/clean",
-    label: "归档与清理工作区",
-    desc: "一键归档已完成任务，检查可清理的 Worktree",
-    icon: <Trash2 className="w-3.5 h-3.5 text-slate-400" />,
-    template:
-      "帮我把所有已完成的任务归档，并检查有哪些可清理的旧 Worktree 分支。",
-    autoSend: true,
-  },
-];
+/**
+ * Fallback guard when a message includes structured `<ui_cards>`:
+ * If the model still outputs a verbose bulleted/multi-line text block alongside a card,
+ * keep only the short 1-line lead summary visible and collapse the rest behind a subtle toggle
+ * so the interactive card remains the visual hero.
+ */
+function splitCardLeadAndVerbose(
+  text: string
+): { lead: string; hasLead: boolean } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const nonEmptyLines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const listLineCount = nonEmptyLines.filter((l) =>
+    /^([-*•]|\d+[.)])\s+/.test(l)
+  ).length;
+  const hasMarkdownTable = nonEmptyLines.some((l) => /^\|.*\|$/.test(l));
+
+  if (listLineCount < 2 && nonEmptyLines.length <= 3 && !hasMarkdownTable) {
+    return null;
+  }
+
+  const firstLine = nonEmptyLines[0] ?? "";
+  const firstIsListOrTable =
+    /^([-*•]|\d+[.)])\s+/.test(firstLine) || /^\|.*\|$/.test(firstLine);
+  if (!firstIsListOrTable && firstLine.length <= 140) {
+    return { lead: firstLine, hasLead: true };
+  }
+  return { lead: "", hasLead: false };
+}
 
 /** Zero-latency fallback suggestions for older messages or when Master omits <next_actions>. */
 function inferFallbackActions(
   msg: MasterMessage,
-  taskMap: Map<string, Task>
+  taskMap: Map<string, Task>,
+  locale: Locale
 ): NextActionChip[] {
   if (msg.role === "user") return [];
+  const isEn = locale === "en-US";
   const chips: NextActionChip[] = [];
   const related = msg.relatedTaskIds
     .map((id) => taskMap.get(id))
@@ -200,65 +168,82 @@ function inferFallbackActions(
 
   if (waiting) {
     chips.push({
-      label: "放行并继续执行",
-      prompt: `批准 [${waiting.projectName}] 任务「${waiting.title}」(${waiting.id.slice(0, 8)}) 的权限请求并切 Turbo 继续完成。`,
+      label: isEn ? "Approve & Continue" : "放行并继续执行",
+      prompt: isEn
+        ? `Approve permissions for [${waiting.projectName}] task "${waiting.title}" (${waiting.id.slice(0, 8)}) and continue in Turbo mode.`
+        : `批准 [${waiting.projectName}] 任务「${waiting.title}」(${waiting.id.slice(0, 8)}) 的权限请求并切 Turbo 继续完成。`,
       send: true,
     });
   }
   if (errored) {
     chips.push({
-      label: "重试该任务",
-      prompt: `请重试 [${errored.projectName}] 任务「${errored.title}」(${errored.id.slice(0, 8)})。`,
+      label: isEn ? "Retry Task" : "重试该任务",
+      prompt: isEn
+        ? `Please retry [${errored.projectName}] task "${errored.title}" (${errored.id.slice(0, 8)}).`
+        : `请重试 [${errored.projectName}] 任务「${errored.title}」(${errored.id.slice(0, 8)})。`,
       send: true,
     });
   }
   if (doneWorktree) {
     chips.push({
-      label: "检查 Diff 并合回主分支",
-      prompt: `检查 [${doneWorktree.projectName}] 任务「${doneWorktree.title}」(${doneWorktree.id.slice(0, 8)}) 的 Diff，没问题就直接合回主分支。`,
+      label: isEn ? "Review Diff & Merge" : "检查 Diff 并合回主分支",
+      prompt: isEn
+        ? `Review the diff of [${doneWorktree.projectName}] task "${doneWorktree.title}" (${doneWorktree.id.slice(0, 8)}) and merge into main if clean.`
+        : `检查 [${doneWorktree.projectName}] 任务「${doneWorktree.title}」(${doneWorktree.id.slice(0, 8)}) 的 Diff，没问题就直接合回主分支。`,
       send: true,
     });
   }
-  if (doneReadOnly && /P0|P1|优化|修复|清单|问题/.test(text)) {
+  if (doneReadOnly && /P0|P1|优化|修复|清单|问题|fix|optimi|issue/i.test(text)) {
     chips.push({
-      label: "按清单派发优化任务",
-      prompt: `基于 [${doneReadOnly.projectName}] 任务「${doneReadOnly.title}」(${doneReadOnly.id.slice(0, 8)}) 的结论，按优先级派发代码修复与优化任务并验证测试。`,
+      label: isEn ? "Dispatch Fixes from Checklist" : "按清单派发优化任务",
+      prompt: isEn
+        ? `Based on the findings of [${doneReadOnly.projectName}] task "${doneReadOnly.title}" (${doneReadOnly.id.slice(0, 8)}), dispatch prioritized fix tasks and verify with tests.`
+        : `基于 [${doneReadOnly.projectName}] 任务「${doneReadOnly.title}」(${doneReadOnly.id.slice(0, 8)}) 的结论，按优先级派发代码修复与优化任务并验证测试。`,
       send: true,
     });
   }
   if (doneAny) {
     chips.push({
-      label: "归档已完成任务",
-      prompt:
-        related.filter((t) => t.status === "done").length > 1
-          ? "帮我把这几个已完成的任务归档。"
-          : `帮我归档任务「${doneAny.title}」(${doneAny.id.slice(0, 8)})。`,
+      label: isEn ? "Archive Completed" : "归档已完成任务",
+      prompt: isEn
+        ? related.filter((t) => t.status === "done").length > 1
+          ? "Archive these completed tasks."
+          : `Archive task "${doneAny.title}" (${doneAny.id.slice(0, 8)}).`
+        : related.filter((t) => t.status === "done").length > 1
+        ? "帮我把这几个已完成的任务归档。"
+        : `帮我归档任务「${doneAny.title}」(${doneAny.id.slice(0, 8)})。`,
       send: true,
     });
   }
 
   if (chips.length === 0) {
-    if (/扫描|git 仓库|可接入/.test(text)) {
+    if (/扫描|git 仓库|可接入|repositories|git repo/i.test(text)) {
       chips.push({
-        label: "接入上述新仓库",
-        prompt: "帮我把上面未接入的仓库添加到项目列表：",
+        label: isEn ? "Connect Discovered Repos" : "接入上述新仓库",
+        prompt: isEn
+          ? "Connect the newly discovered repositories above to my project list: "
+          : "帮我把上面未接入的仓库添加到项目列表：",
         send: false,
       });
-    } else if (/全局配置|偏好|权限模式|IDE/.test(text)) {
+    } else if (/全局配置|偏好|权限模式|IDE|settings|preferences/i.test(text)) {
       chips.push({
-        label: "修改 IDE 为 Cursor",
-        prompt: "把外部 IDE 命令改成 cursor",
+        label: isEn ? "Switch IDE to Cursor" : "修改 IDE 为 Cursor",
+        prompt: isEn
+          ? "Change external IDE command to cursor"
+          : "把外部 IDE 命令改成 cursor",
         send: true,
       });
       chips.push({
-        label: "调整模型或偏好",
-        prompt: "帮我调整配置：",
+        label: isEn ? "Adjust Model or Preferences" : "调整模型或偏好",
+        prompt: isEn ? "Update my settings: " : "帮我调整配置：",
         send: false,
       });
-    } else if (/建议下一步/.test(text)) {
+    } else if (/建议下一步|next step/i.test(text)) {
       chips.push({
-        label: "按建议执行下一步",
-        prompt: "按你刚才建议的下一步继续执行。",
+        label: isEn ? "Run Suggested Next Step" : "按建议执行下一步",
+        prompt: isEn
+          ? "Proceed with the next step you just recommended."
+          : "按你刚才建议的下一步继续执行。",
         send: true,
       });
     }
@@ -301,12 +286,33 @@ const MasterMessageRow = React.memo<MessageRowProps>(
     onArchiveTask,
     onQuoteTaskToMaster,
   }) => {
+    const { t, locale, formatRelativeTime } = useI18n();
+    const [proseExpanded, setProseExpanded] = useState(false);
+
     const relatedTasks = useMemo(() => {
       if (!msg.relatedTaskIds.length) return [];
       return msg.relatedTaskIds
         .map((tid) => taskMap.get(tid))
         .filter((t): t is Task => Boolean(t));
     }, [msg.relatedTaskIds, taskMap]);
+
+    const { cleanText, cards } = useMemo(
+      () =>
+        msg.role === "user"
+          ? { cleanText: msg.content, cards: [] }
+          : parseMessageDirectives(msg.content),
+      [msg.role, msg.content]
+    );
+
+    const hasTasksCard = useMemo(
+      () => cards.some((c) => c.type === "tasks"),
+      [cards]
+    );
+
+    const collapsedCardProse = useMemo(
+      () => (cards.length > 0 ? splitCardLeadAndVerbose(cleanText) : null),
+      [cards.length, cleanText]
+    );
 
     if (msg.role === "user") {
       return (
@@ -329,16 +335,6 @@ const MasterMessageRow = React.memo<MessageRowProps>(
         </div>
       );
     }
-
-    const { cleanText, cards } = useMemo(
-      () => parseMessageDirectives(msg.content),
-      [msg.content]
-    );
-
-    const hasTasksCard = useMemo(
-      () => cards.some((c) => c.type === "tasks"),
-      [cards]
-    );
 
     const isSystem = msg.role === "system_event";
 
@@ -365,7 +361,9 @@ const MasterMessageRow = React.memo<MessageRowProps>(
                 isSystem ? "text-emerald-300" : "text-indigo-300"
               }`}
             >
-              {isSystem ? "后台任务自动汇报" : "总控大管家"}
+              {isSystem
+                ? t("masterChat.roleSystem")
+                : t("masterChat.roleMaster")}
             </span>
             <span className="text-[10.5px] text-slate-500">
               {formatRelativeTime(msg.createdAt)}
@@ -379,7 +377,45 @@ const MasterMessageRow = React.memo<MessageRowProps>(
                 : "rounded-tl-sm border-white/[0.07] bg-[#131724]"
             }`}
           >
-            {cleanText && <MarkdownBlock content={cleanText} />}
+            {cleanText &&
+              (collapsedCardProse ? (
+                <div className="space-y-1.5">
+                  {proseExpanded ? (
+                    <MarkdownBlock content={cleanText} />
+                  ) : (
+                    collapsedCardProse.hasLead && (
+                      <MarkdownBlock content={collapsedCardProse.lead} />
+                    )
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setProseExpanded((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-300 transition-colors cursor-pointer"
+                  >
+                    {proseExpanded ? (
+                      <>
+                        <ChevronUp className="w-3 h-3" />
+                        <span>
+                          {locale === "en-US"
+                            ? "Hide text details"
+                            : "收起文字说明"}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronDown className="w-3 h-3" />
+                        <span>
+                          {locale === "en-US"
+                            ? "Show text details"
+                            : "展开文字说明"}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              ) : (
+                <MarkdownBlock content={cleanText} />
+              ))}
 
             {cards.length > 0 && (
               <WidgetList cards={cards} ctx={widgetContext} />
@@ -435,6 +471,7 @@ const MasterLiveSection = React.memo<{
   stream: MasterStreamEvent;
   trace: MasterTraceEvent;
 }>(({ isWorking, busy, stream, trace }) => {
+  const { t } = useI18n();
   if (!isWorking && !stream.active && !trace.active) return null;
 
   return (
@@ -479,9 +516,13 @@ const MasterLiveSection = React.memo<{
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 mb-1 text-[11.5px]">
               <span className="font-medium text-indigo-300">
-                {stream.role === "system_event" ? "后台任务自动汇报" : "总控大管家"}
+                {stream.role === "system_event"
+                  ? t("masterChat.roleSystem")
+                  : t("masterChat.roleMaster")}
               </span>
-              <span className="text-[10.5px] text-slate-500">输出中…</span>
+              <span className="text-[10.5px] text-slate-500">
+                {t("masterChat.streaming")}
+              </span>
             </div>
             <div className="rounded-2xl rounded-tl-sm px-4 py-3 border border-indigo-400/25 bg-[#131724]">
               <MarkdownBlock
@@ -499,11 +540,13 @@ const MasterLiveSection = React.memo<{
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 mb-1 text-[11.5px] text-indigo-300">
-              <span>{busy.statusText || "总控正在思考并调度..."}</span>
+              <span>{busy.statusText || t("masterChat.thinkingDefault")}</span>
             </div>
             <div className="inline-flex items-center gap-1.5 rounded-2xl rounded-tl-sm px-4 py-3 border border-white/[0.07] bg-[#131724]">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-              <span className="text-[12.5px] text-slate-400">正在处理中…</span>
+              <span className="text-[12.5px] text-slate-400">
+                {t("masterChat.processing")}
+              </span>
             </div>
           </div>
         </div>
@@ -533,6 +576,7 @@ interface MasterComposerProps {
   onSendingChange: (sending: boolean) => void;
   onBeforeSendScroll: () => void;
   onDragOverChange: (over: boolean) => void;
+  onOpenOnboarding?: () => void;
 }
 
 const MasterComposer = React.memo<MasterComposerProps>(
@@ -554,7 +598,9 @@ const MasterComposer = React.memo<MasterComposerProps>(
     onSendingChange,
     onBeforeSendScroll,
     onDragOverChange,
+    onOpenOnboarding,
   }) => {
+    const { t, locale } = useI18n();
     const [input, setInput] = useState("");
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [uploadingImage, setUploadingImage] = useState(false);
@@ -566,6 +612,96 @@ const MasterComposer = React.memo<MasterComposerProps>(
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const inputRef = useRef(input);
     inputRef.current = input;
+
+    const slashCommands = useMemo<SlashCommandDef[]>(
+      () => [
+        {
+          cmd: "/add",
+          label: t("composer.slash.add.label"),
+          desc: t("composer.slash.add.desc"),
+          icon: <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />,
+          template: t("composer.slash.add.template"),
+          autoSend: true,
+        },
+        {
+          cmd: "/config",
+          label: t("composer.slash.config.label"),
+          desc: t("composer.slash.config.desc"),
+          icon: <SlidersHorizontal className="w-3.5 h-3.5 text-sky-300" />,
+          template: t("composer.slash.config.template"),
+          autoSend: true,
+        },
+        {
+          cmd: "/status",
+          label: t("composer.slash.status.label"),
+          desc: t("composer.slash.status.desc"),
+          icon: <ListChecks className="w-3.5 h-3.5 text-emerald-400" />,
+          template: t("composer.slash.status.template"),
+          autoSend: true,
+        },
+        {
+          cmd: "/diff",
+          label: locale === "en-US" ? "Open Latest Project Diff" : "直出项目最新 Diff",
+          desc:
+            locale === "en-US"
+              ? "Instantly open working tree or latest commit side-by-side diff"
+              : "毫秒级打开工作区改动或最新提交双栏 Diff",
+          icon: <FileDiff className="w-3.5 h-3.5 text-indigo-300" />,
+          template:
+            locale === "en-US"
+              ? "Open the latest code diff for project: "
+              : "直接打开以下项目的最新代码 Diff：",
+        },
+        {
+          cmd: "/guide",
+          label: locale === "en-US" ? "Open Quickstart Guide" : "打开新手指引",
+          desc:
+            locale === "en-US"
+              ? "Open the 60-second quickstart checklist & interactive tour"
+              : "打开 60 秒交互式快速上手指南与界面导览",
+          icon: <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />,
+          template: "",
+          action: "open_onboarding",
+        },
+        {
+          cmd: "/fix",
+          label: t("composer.slash.fix.label"),
+          desc: t("composer.slash.fix.desc"),
+          icon: <Wrench className="w-3.5 h-3.5 text-amber-400" />,
+          template: t("composer.slash.fix.template"),
+        },
+        {
+          cmd: "/plan",
+          label: t("composer.slash.plan.label"),
+          desc: t("composer.slash.plan.desc"),
+          icon: <Compass className="w-3.5 h-3.5 text-sky-400" />,
+          template: t("composer.slash.plan.template"),
+        },
+        {
+          cmd: "/review",
+          label: t("composer.slash.review.label"),
+          desc: t("composer.slash.review.desc"),
+          icon: <SearchCode className="w-3.5 h-3.5 text-violet-400" />,
+          template: t("composer.slash.review.template"),
+        },
+        {
+          cmd: "/merge",
+          label: t("composer.slash.merge.label"),
+          desc: t("composer.slash.merge.desc"),
+          icon: <GitMerge className="w-3.5 h-3.5 text-emerald-300" />,
+          template: t("composer.slash.merge.template"),
+        },
+        {
+          cmd: "/clean",
+          label: t("composer.slash.clean.label"),
+          desc: t("composer.slash.clean.desc"),
+          icon: <Trash2 className="w-3.5 h-3.5 text-slate-400" />,
+          template: t("composer.slash.clean.template"),
+          autoSend: true,
+        },
+      ],
+      [t, locale]
+    );
 
     const focusComposer = useCallback(() => {
       requestAnimationFrame(() => {
@@ -625,7 +761,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
       if (!triggerMatch) return [];
       const q = triggerMatch.query;
       if (triggerMatch.mode === "slash") {
-        return SLASH_COMMANDS.filter(
+        return slashCommands.filter(
           (c) =>
             !q ||
             c.cmd.slice(1).includes(q) ||
@@ -653,7 +789,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
         }
       }
       return items.slice(0, 10);
-    }, [triggerMatch, projects, activeTasks]);
+    }, [triggerMatch, slashCommands, projects, activeTasks]);
 
     useEffect(() => {
       setPaletteIdx(0);
@@ -662,6 +798,12 @@ const MasterComposer = React.memo<MasterComposerProps>(
     const handleSubmit = useCallback(
       async (val?: string) => {
         const text = (val ?? inputRef.current).trim();
+        if (text === "/guide" && onOpenOnboarding) {
+          setInput("");
+          setPaletteDismissedFor(null);
+          onOpenOnboarding();
+          return;
+        }
         const attIds = attachments.map((a) => a.meta.id);
         if ((!text && attIds.length === 0) || isWorking) return;
         setInput("");
@@ -676,7 +818,14 @@ const MasterComposer = React.memo<MasterComposerProps>(
           onSendingChange(false);
         }
       },
-      [attachments, isWorking, onBeforeSendScroll, onSendingChange, onSend]
+      [
+        attachments,
+        isWorking,
+        onBeforeSendScroll,
+        onSendingChange,
+        onSend,
+        onOpenOnboarding,
+      ]
     );
 
     const handlePickImages = async () => {
@@ -715,8 +864,11 @@ const MasterComposer = React.memo<MasterComposerProps>(
           if (classified.directories.length > 0) {
             const dirList = classified.directories
               .map((d) => `\`${d}\``)
-              .join("、");
-            const msg = `请把拖入的本地目录 ${dirList} 接入项目列表。`;
+              .join(locale === "en-US" ? ", " : "、");
+            const msg =
+              locale === "en-US"
+                ? `Connect the dropped local directories ${dirList} to my project list.`
+                : `请把拖入的本地目录 ${dirList} 接入项目列表。`;
             if (!inputRef.current.trim() && !isWorking) {
               void handleSubmit(msg);
             } else {
@@ -743,13 +895,13 @@ const MasterComposer = React.memo<MasterComposerProps>(
             classified.directories.length === 0 &&
             classified.images.length === 0
           ) {
-            setAttachError("仅支持拖入项目文件夹或 PNG / JPEG / WebP / GIF 图片");
+            setAttachError(t("masterChat.dropUnsupported"));
           }
         } catch (e) {
           setAttachError(String(e));
         }
       },
-      [attachments.length, focusComposer, handleSubmit, isWorking]
+      [attachments.length, focusComposer, handleSubmit, isWorking, locale, t]
     );
 
     useNativeImageDrop(nativeDropEnabled, handleDropPaths, onDragOverChange, true);
@@ -757,6 +909,12 @@ const MasterComposer = React.memo<MasterComposerProps>(
     const applyPaletteItem = (item: PaletteItem) => {
       if (!triggerMatch) return;
       if (item.kind === "slash") {
+        if (item.cmd.action === "open_onboarding") {
+          setInput("");
+          setPaletteDismissedFor(null);
+          onOpenOnboarding?.();
+          return;
+        }
         if (item.cmd.autoSend) {
           setInput("");
           void handleSubmit(item.cmd.template);
@@ -837,10 +995,10 @@ const MasterComposer = React.memo<MasterComposerProps>(
 
     const modelOptions = useMemo(
       () => [
-        { value: "", label: "agy 默认模型" },
+        { value: "", label: t("composer.defaultModelLabel") },
         ...models.map((m) => ({ value: m.id, label: m.label })),
       ],
-      [models]
+      [models, t]
     );
 
     const canSend = Boolean(input.trim() || attachments.length > 0);
@@ -854,11 +1012,11 @@ const MasterComposer = React.memo<MasterComposerProps>(
               <div className="px-3 py-1.5 border-b border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400">
                 <span>
                   {triggerMatch.mode === "slash"
-                    ? "总控能力菜单 (/)"
-                    : "提及项目或活跃任务 (@)"}
+                    ? t("composer.paletteSlashHeader")
+                    : t("composer.paletteMentionHeader")}
                 </span>
                 <span className="font-mono text-[10px] text-slate-500">
-                  ↑↓ 选择 · Enter 确认 · Esc 关闭
+                  {t("composer.paletteKeyHint")}
                 </span>
               </div>
               <div className="max-h-64 overflow-y-auto p-1">
@@ -923,7 +1081,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
                           )}
                         </div>
                         <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
-                          项目
+                          {t("composer.badgeProject")}
                         </span>
                       </button>
                     );
@@ -963,7 +1121,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
                         </span>
                       </div>
                       <span className="text-[10.5px] font-mono text-slate-500 shrink-0">
-                        任务
+                        {t("composer.badgeTask")}
                       </span>
                     </button>
                   );
@@ -981,7 +1139,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
             <div className="flex items-center gap-1.5 flex-wrap pb-1">
               <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 mr-0.5 select-none">
                 <Sparkles className="w-3 h-3 text-indigo-400/80" />
-                下一步
+                {t("masterChat.nextActionsLabel")}
               </span>
               {nextActions.map((chip, idx) => (
                 <button
@@ -989,8 +1147,12 @@ const MasterComposer = React.memo<MasterComposerProps>(
                   type="button"
                   title={
                     chip.send
-                      ? `${chip.prompt}\n（点击直接发送 · Shift+点击填入编辑）`
-                      : `${chip.prompt}\n（点击填入输入框继续补充）`
+                      ? t("masterChat.nextActionSendHint", {
+                          prompt: chip.prompt,
+                        })
+                      : t("masterChat.nextActionFillHint", {
+                          prompt: chip.prompt,
+                        })
                   }
                   onClick={(e) => {
                     if (chip.send && !e.shiftKey) {
@@ -1012,7 +1174,10 @@ const MasterComposer = React.memo<MasterComposerProps>(
           )}
 
           {/* Sleek Single-Entry Native Composer */}
-          <div className="rounded-2xl bg-[#131722] border border-white/[0.09] focus-within:border-indigo-500/55 focus-within:shadow-[0_0_0_3px_rgba(99,102,241,0.14)] transition-all overflow-hidden">
+          <div
+            data-onboarding-target={ONBOARDING_TARGETS.COMPOSER_INPUT}
+            className="rounded-2xl bg-[#131722] border border-white/[0.09] focus-within:border-indigo-500/55 focus-within:shadow-[0_0_0_3px_rgba(99,102,241,0.14)] transition-all overflow-hidden"
+          >
             {attachments.length > 0 && (
               <div className="px-3 pt-2.5">
                 <PendingAttachmentBar
@@ -1041,7 +1206,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
               }}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="一切从这里开始：派发任务、管理项目、调整配置 · 输入 / 看全部能力 · 拖入文件夹接入项目"
+              placeholder={t("composer.placeholder")}
               className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-[13.5px] leading-[1.6] text-slate-100 placeholder:text-slate-500 focus:outline-none"
             />
 
@@ -1049,7 +1214,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
               <div className="flex items-center gap-1 min-w-0 flex-wrap">
                 <DarkSelect
                   searchable
-                  searchPlaceholder="搜索模型..."
+                  searchPlaceholder={t("composer.searchModelPlaceholder")}
                   value={masterModel}
                   onChange={onChangeMasterModel}
                   disabled={isWorking}
@@ -1065,29 +1230,33 @@ const MasterComposer = React.memo<MasterComposerProps>(
                   type="button"
                   onClick={() => insertTrigger("@")}
                   disabled={isWorking || projects.length === 0}
-                  title="提及项目或任务 (@)"
+                  title={t("composer.mentionProjectTitle")}
                   className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
                   <AtSign className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">项目</span>
+                  <span className="hidden sm:inline">
+                    {t("composer.mentionProject")}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => insertTrigger("/")}
                   disabled={isWorking}
-                  title="查看总控全部能力菜单 (/)"
+                  title={t("composer.slashMenuTitle")}
                   className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
                   <Slash className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">能力</span>
+                  <span className="hidden sm:inline">
+                    {t("composer.slashMenu")}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={handlePickImages}
                   disabled={uploadingImage || isWorking}
-                  title="添加图片附件（或直接 Cmd+V 粘贴截图 / 拖入图片）"
+                  title={t("composer.attachImageTitle")}
                   className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
                   <ImagePlus className="w-3.5 h-3.5" />
@@ -1095,21 +1264,23 @@ const MasterComposer = React.memo<MasterComposerProps>(
 
                 {hasMessages && (
                   <ConfirmPopover
-                    title="重置总控对话上下文？"
-                    description="仅清空对话记录，所有项目与子 Agent 任务进度均完整保留。"
-                    okText="确认重置"
-                    cancelText="取消"
+                    title={t("common.confirm.resetMasterTitle")}
+                    description={t("common.confirm.resetMasterDesc")}
+                    okText={t("common.confirm.resetMasterOk")}
+                    cancelText={t("common.actions.cancel")}
                     onConfirm={onReset}
                     disabled={isWorking}
                   >
                     <button
                       type="button"
                       disabled={isWorking}
-                      title="重置总控上下文"
+                      title={t("composer.newSessionTitle")}
                       className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] text-slate-500 hover:text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                     >
                       <RotateCcw className="w-3 h-3" />
-                      <span className="hidden sm:inline">新会话</span>
+                      <span className="hidden sm:inline">
+                        {t("composer.newSession")}
+                      </span>
                     </button>
                   </ConfirmPopover>
                 )}
@@ -1117,13 +1288,13 @@ const MasterComposer = React.memo<MasterComposerProps>(
 
               <div className="flex items-center gap-2 shrink-0">
                 <span className="hidden md:inline text-[10.5px] text-slate-500 font-mono">
-                  ⌘K 聚焦 · 拖文件夹接入
+                  {t("composer.shortcutHint")}
                 </span>
                 {isWorking ? (
                   <button
                     type="button"
                     onClick={onCancelMaster}
-                    title="中止当前总控轮次"
+                    title={t("composer.stopTurnTitle")}
                     className="w-8 h-8 rounded-full flex items-center justify-center bg-rose-500/20 text-rose-300 border border-rose-400/35 hover:bg-rose-500/30 transition-colors cursor-pointer"
                   >
                     <Square className="w-3 h-3 fill-current" />
@@ -1133,7 +1304,7 @@ const MasterComposer = React.memo<MasterComposerProps>(
                     type="button"
                     onClick={() => void handleSubmit()}
                     disabled={!canSend}
-                    title="发送 (Enter)"
+                    title={t("composer.sendTitle")}
                     className="w-8 h-8 rounded-full flex items-center justify-center bg-indigo-500 hover:bg-indigo-400 text-white disabled:opacity-30 disabled:hover:bg-indigo-500 transition-colors cursor-pointer"
                   >
                     <ArrowUp className="w-4 h-4" />
@@ -1176,7 +1347,10 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onQuoteTaskToMaster,
     prefillInput,
     onClearPrefill,
+    onboardingSlot,
+    onOpenOnboarding,
   }) => {
+    const { t, locale } = useI18n();
     const [dragOver, setDragOver] = useState(false);
     const [sending, setSending] = useState(false);
     const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -1204,8 +1378,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       if (last.role === "user") return [];
       const { actions } = parseMessageDirectives(last.content);
       if (actions.length > 0) return actions;
-      return inferFallbackActions(last, taskMap);
-    }, [messages, taskMap]);
+      return inferFallbackActions(last, taskMap, locale);
+    }, [messages, taskMap, locale]);
 
     const hiddenCount = Math.max(0, messages.length - visibleCount);
     const visibleMessages = useMemo(
@@ -1262,7 +1436,11 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const handlePickFolderAndRegister = async () => {
       const dir = await api.pickDirectory();
       if (!dir) return;
-      void handleQuickSend(`请把本地目录 \`${dir}\` 接入项目列表。`);
+      void handleQuickSend(
+        locale === "en-US"
+          ? `Connect local directory \`${dir}\` to my project list.`
+          : `请把本地目录 \`${dir}\` 接入项目列表。`
+      );
     };
 
     const starterPrompts = useMemo(() => {
@@ -1273,28 +1451,36 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
         {
           key: "p1",
           icon: <Compass className="w-4 h-4 text-sky-400" />,
-          label: `只读体检 ${p0}`,
-          description: `帮我看下 @${p0} 当前有哪些待优化的地方（只读分析出方案，不改代码）`,
+          label: t("masterChat.starterReadonlyTitle", { project: p0 }),
+          description: t("masterChat.starterReadonlyPrompt", { project: p0 }),
           autoSend: false,
         },
         {
           key: "p2",
           icon: <Zap className="w-4 h-4 text-amber-400" />,
-          label: p1 ? `并发巡检 ${p0} & ${p1}` : `给 ${p0} 梳理核心架构`,
+          label: p1
+            ? t("masterChat.starterParallelTitle", {
+                projectA: p0,
+                projectB: p1,
+              })
+            : t("masterChat.starterArchTitle", { project: p0 }),
           description: p1
-            ? `同时在 @${p0} 和 @${p1} 各开一个任务检查最新测试状态`
-            : `在 @${p0} 里梳理一份核心架构与目录说明`,
+            ? t("masterChat.starterParallelPrompt", {
+                projectA: p0,
+                projectB: p1,
+              })
+            : t("masterChat.starterArchPrompt", { project: p0 }),
           autoSend: false,
         },
         {
           key: "p3",
           icon: <SlidersHorizontal className="w-4 h-4 text-emerald-400" />,
-          label: "查看全部配置与状态",
-          description: "请列出当前全部全局配置、已接入项目和活跃任务状态。",
+          label: t("masterChat.starterOverviewTitle"),
+          description: t("masterChat.starterOverviewPrompt"),
           autoSend: true,
         },
       ];
-    }, [projects]);
+    }, [projects, t]);
 
     const isWorking = sending || busy.busy;
     const effectivePrefill = localPrefill ?? prefillInput;
@@ -1326,10 +1512,10 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
               <FolderPlus className="w-6 h-6 text-indigo-300" />
             </div>
             <p className="text-[14.5px] font-medium text-indigo-100">
-              松手接入项目文件夹，或附带截图给总控
+              {t("masterChat.dropOverlayTitle")}
             </p>
             <p className="text-[12px] text-indigo-300/80">
-              拖入代码目录会自动交由总控识别并接入；拖入图片会自动作为附件发送
+              {t("masterChat.dropOverlayDesc")}
             </p>
           </div>
         )}
@@ -1338,21 +1524,28 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
         <div
           ref={scrollRef}
           onScroll={handleScroll}
+          data-onboarding-target={ONBOARDING_TARGETS.CHAT_CANVAS}
           className="flex-1 overflow-y-auto px-5 py-6 min-h-0 scroll-stable no-scroll-anchor"
         >
           <div className="max-w-[880px] mx-auto w-full space-y-5">
+            {onboardingSlot}
+
             {messages.length === 0 ? (
-              <div className="min-h-[64vh] flex flex-col justify-center max-w-xl mx-auto space-y-6 py-8">
+              <div
+                className={`${
+                  onboardingSlot ? "py-3" : "min-h-[64vh] justify-center py-8"
+                } flex flex-col max-w-xl mx-auto space-y-6`}
+              >
                 <div className="flex items-start gap-3.5">
                   <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 via-violet-500 to-sky-400 flex items-center justify-center shadow-[0_0_28px_rgba(99,102,241,0.35)] shrink-0">
                     <Sparkles className="w-5 h-5 text-white" />
                   </div>
                   <div>
                     <h2 className="text-[18px] font-semibold text-white">
-                      一切从总控台开始
+                      {t("masterChat.welcomeTitle")}
                     </h2>
                     <p className="text-[13px] text-slate-400 mt-1 leading-relaxed">
-                      不再切换十几个会话标签页。无论是接入本地项目、调整模型与偏好，还是并发派活、审 Diff、合并分支——一句话交给总控就行。
+                      {t("masterChat.welcomeDesc")}
                     </p>
                   </div>
                 </div>
@@ -1361,27 +1554,25 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       onClick={() =>
-                        void handleQuickSend(
-                          "请帮我扫描本地常用目录（如 ~/work 和 ~/learn）下的 git 仓库，列出可接入的项目。"
-                        )
+                        void handleQuickSend(t("composer.slash.add.template"))
                       }
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-white bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 shadow-[0_6px_24px_rgba(99,102,241,0.35)] transition-all cursor-pointer"
                     >
                       <Sparkles className="w-4 h-4" />
-                      让总控扫描本地仓库
+                      {t("masterChat.scanLocalReposBtn")}
                     </button>
                     <button
                       onClick={() => void handlePickFolderAndRegister()}
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] transition-colors cursor-pointer"
                     >
                       <FolderPlus className="w-4 h-4 text-indigo-400" />
-                      选文件夹接入
+                      {t("masterChat.pickFolderBtn")}
                     </button>
                   </div>
                 ) : (
                   <div className="space-y-2">
                     <p className="text-[11.5px] font-medium text-slate-500 px-1">
-                      快速开始（输入 / 查看全部总控能力）
+                      {t("masterChat.quickStartHint")}
                     </p>
                     {starterPrompts.map((p) => (
                       <button
@@ -1420,7 +1611,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                       className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] text-slate-400 hover:text-indigo-200 bg-white/[0.04] hover:bg-indigo-500/15 border border-white/[0.07] transition-colors cursor-pointer"
                     >
                       <History className="w-3 h-3" />
-                      加载更早的对话（还有 {hiddenCount} 条）
+                      {t("masterChat.loadEarlier", { count: hiddenCount })}
                     </button>
                   </div>
                 )}
@@ -1460,7 +1651,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
             className="absolute bottom-[132px] right-6 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
           >
             <ArrowDown className="w-3 h-3" />
-            最新消息
+            {t("masterChat.latestMessages")}
           </button>
         )}
 
@@ -1483,6 +1674,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onSendingChange={setSending}
           onBeforeSendScroll={handleBeforeSendScroll}
           onDragOverChange={setDragOver}
+          onOpenOnboarding={onOpenOnboarding}
         />
       </section>
     );

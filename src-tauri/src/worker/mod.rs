@@ -4,6 +4,7 @@ pub mod claude_provider;
 pub mod codex_provider;
 pub mod provider;
 pub mod registry;
+pub mod runner;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};

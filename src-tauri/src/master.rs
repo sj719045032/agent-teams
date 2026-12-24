@@ -1,4 +1,5 @@
 use crate::attachments;
+use crate::i18n;
 use crate::logging;
 use crate::models::{data_dir, Attachment};
 use crate::orchestrator::Orchestrator;
@@ -50,66 +51,8 @@ pub struct MasterTraceEvent {
     pub steps: Vec<MasterTraceStep>,
 }
 
-fn friendly_master_tool_title(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    if lower.contains("dispatch_task") {
-        "派发子 Agent 任务".to_string()
-    } else if lower.contains("get_task_detail") {
-        "读取任务执行详情".to_string()
-    } else if lower.contains("get_task_diff") {
-        "检查代码 Diff".to_string()
-    } else if lower.contains("open_diff_view") {
-        "打开代码 Diff 视图".to_string()
-    } else if lower.contains("get_project_git_log") {
-        "读取项目 Git 提交记录".to_string()
-    } else if lower.contains("send_to_task") {
-        "向子 Agent 发送指令".to_string()
-    } else if lower.contains("merge_task_worktree") {
-        "合并 Worktree 分支".to_string()
-    } else if lower.contains("cleanup_task_worktree") {
-        "清理 Worktree".to_string()
-    } else if lower.contains("stop_task") {
-        "停止子 Agent 任务".to_string()
-    } else if lower.contains("delete_task") {
-        "删除任务记录".to_string()
-    } else if lower.contains("archive_completed_tasks") {
-        "批量归档已完成任务".to_string()
-    } else if lower.contains("unarchive_task") {
-        "取消归档任务".to_string()
-    } else if lower.contains("archive_task") {
-        "归档任务".to_string()
-    } else if lower.contains("list_tasks") {
-        "读取任务列表".to_string()
-    } else if lower.contains("scan_local_repos") {
-        "扫描本地代码仓库".to_string()
-    } else if lower.contains("list_projects") {
-        "读取项目列表".to_string()
-    } else if lower.contains("register_project") {
-        "接入本地项目".to_string()
-    } else if lower.contains("update_project") {
-        "更新项目配置".to_string()
-    } else if lower.contains("delete_project") {
-        "移除项目".to_string()
-    } else if lower.contains("get_settings") {
-        "读取全局配置与健康状态".to_string()
-    } else if lower.contains("update_settings") {
-        "更新全局偏好配置".to_string()
-    } else if lower.contains("list_available_models") {
-        "获取可用模型列表".to_string()
-    } else if lower.contains("set_default_worker_mode") {
-        "更新默认权限模式".to_string()
-    } else if lower.contains("open_in_ide") {
-        "在 IDE 中打开目录".to_string()
-    } else if lower.contains("open_in_terminal") {
-        "在终端中打开目录".to_string()
-    } else {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            "执行调度工具".to_string()
-        } else {
-            trimmed.chars().take(48).collect()
-        }
-    }
+fn friendly_master_tool_title(raw: &str, locale: i18n::Locale) -> String {
+    i18n::master_tool_title(raw, locale)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,10 +90,10 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      - `delete_project`: `{ "project": "<ID或名称>" }`
    - **全局偏好与模型**（所有配置集中在全局，无项目级冗余配置）：
      - `get_settings`: `{}`（查看全部全局设置与健康状态）
-     - `update_settings`: `{ "default_worker_mode"?, "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "ide_command"? }`
-     - `list_available_models`: `{ "force_refresh"?: false }`
+     - `update_settings`: `{ "language"?: "zh-CN|en-US", "default_worker_provider"?: "agy|codex|claude", "master_provider"?: "agy|codex|claude", "default_worker_mode"?, "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "ide_command"? }`
+     - `list_available_models`: `{ "force_refresh"?: false, "provider"?: "agy|codex|claude" }`
    - **子 Agent 任务编排**：
-     - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "attachment_ids": ["<可选图片ID>"] }`
+     - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "mode": "turbo|auto|accept-edits|plan", "model": "<可选模型ID>", "provider"?: "agy|codex|claude", "attachment_ids": ["<可选图片ID>"] }`
      - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "mode"?, "model"?, "approve_permissions"?: true|false, "attachment_ids"?: [...] }`
      - `get_task_detail`: `{ "task_id": "<任务ID>" }`
      - `get_task_diff`: `{ "task_id": "<任务ID>" }`
@@ -167,10 +110,11 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
    - **本地工具联动**：
      - `open_in_ide`: `{ "target": "<task_id 或项目名称>" }`
      - `open_in_terminal`: `{ "target": "<task_id 或项目名称>" }`
-5. **简洁中文回复、结构化交互卡片（`<ui_cards>`）与下一步动作提示**：
+5. **极简回复、结构化交互卡片（`<ui_cards>`）与下一步动作提示**：
    - 2~5 行说清核心结论，绝不啰嗦。
-   - **优先用交互式实时卡片（`<ui_cards>[...]</ui_cards>`）代替冗长纯文本列表**：
-     - 当用户查看**任务状态/进度**、**已接入项目**或**全局偏好配置**时，只写 1~2 句精炼总结（不要展开冗长的纯文本列表或表格），并在回复末尾附带对应的实时交互卡片标签（不要放进代码块，前端会自动渲染为实时可交互组件）：
+   - **卡片防冗余铁律（必须严格执行）**：
+     - 凡是本回合会附带 `<ui_cards>`（`tasks`/`projects`/`settings`/`repos`/`git_log`/`diff`）的回复，**正文严禁再用 `- ` / `* ` / `1. ` 或 Markdown 表格逐条罗列明细**，只允许写 **1 句极简总览（≤30字）**，所有明细全部交由下方交互卡片展示！
+     - 当用户查看**任务状态/进度**、**已接入项目**或**全局偏好配置**时，只写 1 句极简总览并在回复末尾附带对应的实时交互卡片标签（不要放进代码块，前端会自动渲染为实时可交互组件）：
        - 任务列表卡片：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`filter` 支持 `active`/`running`/`waiting_input`/`done`/`error`/`archived`/`all`，可选 `"project":"<项目名>"` 或 `"taskIds":[...]`）
        - 项目列表卡片：`<ui_cards>[{"type":"projects"}]</ui_cards>`
        - 全局配置交互面板：`<ui_cards>[{"type":"settings"}]</ui_cards>`
@@ -223,6 +167,7 @@ pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
 
 fn build_live_state_prefix(orch: &Orchestrator) -> String {
     let settings = orch.db.load_settings().unwrap_or_default();
+    let loc = i18n::normalize_locale(&settings.language);
     let projects = orch.db.list_projects().unwrap_or_default();
     let tasks = orch.db.list_tasks(false).unwrap_or_default();
 
@@ -252,6 +197,7 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
                 "status": t.status,
                 "mode": t.mode,
                 "model": t.model,
+                "provider": t.provider,
                 "isolation": t.isolation_type,
                 "branch": t.branch_name,
                 "latest": t.latest_step_text,
@@ -261,10 +207,18 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
         })
         .collect();
 
+    let card_brevity_rule = match loc {
+        i18n::Locale::ZhCn => "【卡片防冗余规则】本回合若附带 <ui_cards>（tasks/projects/settings/repos/git_log/diff），正文严禁再用 `- ` / `* ` / `1. ` 逐条罗列明细，只允许写 1 句极简总览（≤30字），明细全部交由下方卡片展示。",
+        i18n::Locale::EnUs => "[Card Brevity Rule] When attaching <ui_cards> (tasks/projects/settings/repos/git_log/diff), NEVER enumerate items with `- ` / `* ` / `1. ` lists in prose; write ONLY 1 ultra-brief summary sentence (<=20 words) and let the card render all details.",
+    };
+
     format!(
-        "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n",
+        "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
         json!({
             "settings": {
+                "language": loc.as_code(),
+                "default_worker_provider": settings.default_worker_provider,
+                "master_provider": settings.master_provider,
                 "default_worker_mode": settings.default_worker_mode,
                 "master_model": settings.master_model,
                 "worker_model": settings.worker_model,
@@ -274,7 +228,9 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
             },
             "projects": proj_json,
             "active_tasks": task_json
-        })
+        }),
+        i18n::master_language_instruction(loc),
+        card_brevity_rule
     )
 }
 
@@ -690,17 +646,24 @@ impl PersistentMasterAcp {
                         }
                         "tool_call" => {
                             saw_tool_call = true;
+                            let locale = i18n::normalize_locale(
+                                &orch
+                                    .db
+                                    .load_settings()
+                                    .map(|s| s.language)
+                                    .unwrap_or_default(),
+                            );
                             let raw_title = update
                                 .get("title")
                                 .and_then(|v| v.as_str())
                                 .or_else(|| update.get("name").and_then(|v| v.as_str()))
-                                .unwrap_or("调度工具");
+                                .unwrap_or("");
                             let call_id = update
                                 .get("toolCallId")
                                 .and_then(|v| v.as_str())
                                 .map(|s| s.to_string())
                                 .unwrap_or_else(|| format!("step-{}", trace_steps.len() + 1));
-                            let friendly = friendly_master_tool_title(raw_title);
+                            let friendly = friendly_master_tool_title(raw_title, locale);
                             for step in &mut trace_steps {
                                 if step.status == "running" {
                                     step.status = "done".to_string();
@@ -723,7 +686,7 @@ impl PersistentMasterAcp {
                                     steps: trace_steps.clone(),
                                 },
                             );
-                            orch.emit_master_busy(true, &format!("总控正在{}...", friendly));
+                            orch.emit_master_busy(true, &i18n::master_busy_text(&friendly, locale));
                         }
                         "tool_call_update" => {
                             let call_id = update
