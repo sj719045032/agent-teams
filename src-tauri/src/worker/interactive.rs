@@ -265,6 +265,164 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, S
     (tool_name, kind, title, detail)
 }
 
+/// Parses native `agy acp` `ask_question` tool updates (`sessionUpdate == "tool_call_update"`,
+/// `name == "ask_question"`, `status == "pending"`).
+pub(crate) fn parse_acp_ask_question_tool_update(
+    update: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let name = update.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "ask_question" || status != "pending" {
+        return None;
+    }
+
+    let raw_questions = update
+        .get("args")
+        .or_else(|| update.get("rawInput"))
+        .and_then(|a| a.get("questions"))
+        .and_then(|q| q.as_array())?;
+
+    let mut questions = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let q_text = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if q_text.is_empty() {
+            continue;
+        }
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let multi_select = item
+            .get("is_multi_select")
+            .or_else(|| item.get("multiSelect"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        if let Some(s) = opt.as_str() {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return None;
+                            }
+                            return Some(QuestionOption {
+                                id: trimmed.to_string(),
+                                label: trimmed.to_string(),
+                                description: String::new(),
+                            });
+                        }
+                        let label = opt
+                            .get("label")
+                            .or_else(|| opt.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        questions.push(InteractionQuestion {
+            id: format!("q{}", idx),
+            header,
+            question: q_text,
+            options,
+            multi_select,
+            allow_other: true,
+            is_secret: false,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    let title = truncate_hint(&questions[0].question, 96);
+    let detail = questions
+        .iter()
+        .map(|q| q.question.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((title, detail, questions))
+}
+
+/// Formats the user's answer for a follow-up `agy acp` `session/prompt` reply to `ask_question`.
+pub(crate) fn format_acp_question_reply(
+    questions: &[InteractionQuestion],
+    decision: &ApprovalDecision,
+) -> String {
+    match decision {
+        ApprovalDecision::Answer { answers } => {
+            if questions.len() == 1 {
+                let joined = answers
+                    .get(&questions[0].id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if !joined.is_empty() {
+                    return joined;
+                }
+            }
+            let lines: Vec<String> = questions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, q)| {
+                    let vals = answers.get(&q.id)?;
+                    let joined = vals
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if joined.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}. {}: {}", idx + 1, q.question, joined))
+                    }
+                })
+                .collect();
+            if lines.is_empty() {
+                "请按推荐选项继续。".to_string()
+            } else {
+                lines.join("\n")
+            }
+        }
+        ApprovalDecision::Deny { reason } => reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("我取消了本次选择，请停止修改或直接给出简要建议。")
+            .to_string(),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => "继续。".to_string(),
+    }
+}
+
 /// Detects whether an ACP `session/request_permission` payload actually presents
 /// custom selectable user options (non-standard option kinds) rather than standard allow/deny.
 pub(crate) fn parse_acp_custom_question(
@@ -1161,7 +1319,8 @@ async fn run_agy_acp_worker(
     // 4. session/prompt
     let effective_prompt =
         append_image_attachment_instructions(&req.prompt, &req.attachment_paths, "read_file");
-    let prompt_rpc_id = next_id;
+    let mut prompt_rpc_id = next_id;
+    next_id += 1;
     if let Err(e) = write_json_line(
         &mut stdin,
         &json!({
@@ -1192,6 +1351,7 @@ async fn run_agy_acp_worker(
     let mut cancelled = false;
     let mut emitted_terminal = false;
     let mut reported_tools: HashSet<String> = HashSet::new();
+    let mut handled_question_calls: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -1365,6 +1525,64 @@ async fn run_agy_acp_worker(
                                 .get("title")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+
+                            // Native `agy acp` interactive `ask_question` flow:
+                            // `agy` pauses the active `session/prompt` when `ask_question` transitions
+                            // to `status == "pending"`, and resumes seamlessly when we send a
+                            // follow-up `session/prompt` containing the user's chosen option(s).
+                            if let Some((q_title, q_detail, questions)) =
+                                parse_acp_ask_question_tool_update(update)
+                            {
+                                let dedup_key = if call_id.is_empty() {
+                                    format!("ask_question:{}", q_title)
+                                } else {
+                                    call_id.clone()
+                                };
+                                if handled_question_calls.insert(dedup_key) {
+                                    let Some(decision) = await_live_question(
+                                        &req,
+                                        &approvals,
+                                        &event_tx,
+                                        &mut cancel_rx,
+                                        "ask_question".to_string(),
+                                        q_title,
+                                        q_detail,
+                                        questions.clone(),
+                                    )
+                                    .await
+                                    else {
+                                        cancelled = true;
+                                        break;
+                                    };
+
+                                    let reply_text =
+                                        format_acp_question_reply(&questions, &decision);
+                                    prompt_rpc_id = next_id;
+                                    next_id += 1;
+                                    accumulated_response.clear();
+                                    if let Err(e) = write_json_line(
+                                        &mut stdin,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": prompt_rpc_id,
+                                            "method": "session/prompt",
+                                            "params": {
+                                                "sessionId": session_id,
+                                                "prompt": [{ "type": "text", "text": reply_text }]
+                                            }
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        logging::warn(
+                                            "worker-acp",
+                                            &format!("回写 agy ask_question 选择失败: {}", e),
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
                             let is_terminal = matches!(
                                 status,
                                 "completed" | "done" | "success" | "failed" | "error"
@@ -2656,6 +2874,37 @@ mod tests {
         assert_eq!(
             pick_acp_option_id(&params, &ApprovalDecision::Answer { answers: ans }),
             "staging"
+        );
+    }
+
+    #[test]
+    fn test_acp_ask_question_tool_update_parse_and_reply() {
+        let update = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_123",
+            "name": "ask_question",
+            "status": "pending",
+            "args": {
+                "questions": [
+                    {
+                        "is_multi_select": false,
+                        "options": ["Apple", "Banana"],
+                        "question": "Pick between Apple and Banana:"
+                    }
+                ]
+            }
+        });
+        let (title, _detail, questions) = parse_acp_ask_question_tool_update(&update).unwrap();
+        assert!(title.contains("Apple"));
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].options.len(), 2);
+        assert_eq!(questions[0].options[1].label, "Banana");
+
+        let mut ans = std::collections::HashMap::new();
+        ans.insert("q0".to_string(), vec!["Banana".to_string()]);
+        assert_eq!(
+            format_acp_question_reply(&questions, &ApprovalDecision::Answer { answers: ans }),
+            "Banana"
         );
     }
 }
