@@ -121,6 +121,7 @@ export interface AppSettings {
   defaultWorkerProvider?: AgentCliProviderId;
   masterProvider?: AgentCliProviderId;
   providerPaths?: Record<string, string>;
+  maxConcurrentWorkers?: number;
 }
 
 export interface DiffFile {
@@ -211,4 +212,147 @@ export interface TaskStreamEvent {
   taskId: string;
   active: boolean;
   text: string;
+}
+
+export interface SchedulerConfig {
+  maxGlobalConcurrent: number;
+  maxPerProjectConcurrent: number;
+}
+
+export type TaskPriority = "low" | "normal" | "high" | "urgent" | string;
+
+export interface QueuedTask {
+  taskId: string;
+  projectId: string;
+  priority: TaskPriority;
+  enqueuedSeq: number;
+  enqueuedAt: number;
+}
+
+export interface RunningTask {
+  taskId: string;
+  projectId: string;
+  startedAt: number;
+}
+
+export interface ProjectConcurrencyStats {
+  projectId: string;
+  runningCount: number;
+  queuedCount: number;
+  shareOfGlobalLimit: number;
+  shareOfRunning: number;
+  perProjectUtilization: number;
+}
+
+export interface SchedulerSnapshot {
+  config: SchedulerConfig;
+  runningCount: number;
+  queuedCount: number;
+  runningTasks: RunningTask[];
+  perProjectRunning: Record<string, number>;
+  perProjectStats: ProjectConcurrencyStats[];
+  queue: QueuedTask[];
+}
+
+export interface TelemetryBreakdown {
+  key: string;
+  runCount: number;
+  successCount: number;
+  errorCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+}
+
+export interface TelemetrySummary {
+  totalRuns: number;
+  successRuns: number;
+  errorRuns: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  byProject: TelemetryBreakdown[];
+  byProvider: TelemetryBreakdown[];
+  byModel: TelemetryBreakdown[];
+}
+
+export interface SystemInfo {
+  os: string;
+  arch: string;
+  family: string;
+  appVersion: string;
+  generatedAt: string;
+}
+
+export interface DbTableStats {
+  tableName: string;
+  rowCount: number;
+}
+
+export interface DbDiagnosticStats {
+  schemaVersion: number;
+  tables: DbTableStats[];
+  taskStatusCounts: Record<string, number>;
+}
+
+export interface ProviderTelemetryStat {
+  provider: string;
+  runCount: number;
+  totalTokens: number;
+  totalDurationMs: number;
+}
+
+export interface TelemetryDiagnosticStats {
+  totalRuns: number;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalTokens: number;
+  totalDurationMs: number;
+  byProvider: ProviderTelemetryStat[];
+}
+
+export interface DiagnosticBundle {
+  system: SystemInfo;
+  database: DbDiagnosticStats;
+  telemetry: TelemetryDiagnosticStats;
+  providers: unknown;
+  recentLogs: string[];
+  logSource: string;
+  logTotalLinesRead: number;
+}
+
+export interface DiagnosticExportResult {
+  markdownPath: string;
+  jsonPath: string;
+  bundle: DiagnosticBundle;
+}
+
+export interface MasterSession {
+  id: string;
+  title: string;
+  summary: string;
+  conversationId: string | null;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorktreeGcReport {
+  worktreesRoot: string;
+  dryRun: boolean;
+  minAgeSecs: number;
+  scannedCount: number;
+  eligibleOrphans: string[];
+  removedPaths: string[];
+  skipped: Array<{
+    path: string;
+    reason: { kind: string; ageSecs?: number };
+  }>;
+  estimatedReclaimableBytes: number;
+  reclaimedBytes: number;
+  errors: string[];
 }

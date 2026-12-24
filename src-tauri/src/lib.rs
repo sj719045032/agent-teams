@@ -1,20 +1,31 @@
 mod attachments;
+pub mod dag;
 mod db;
+pub mod diagnostics;
 mod git;
+pub mod guardrails;
 pub mod i18n;
 mod logging;
 mod master;
 mod mcp_server;
+pub mod migrations;
 mod models;
 mod orchestrator;
+pub mod recovery;
+pub mod scheduler;
+pub mod services;
 mod worker;
 
 use db::Database;
+use diagnostics::DiagnosticExportResult;
+use migrations::{MasterSession, TelemetrySummary};
 use models::{
     data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
     MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task, TaskEvent,
 };
 use orchestrator::Orchestrator;
+use recovery::WorktreeGcReport;
+use scheduler::SchedulerSnapshot;
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, State};
@@ -400,6 +411,81 @@ fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
     state.orch.open_path_in_ide(&path).map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn export_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticExportResult, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.export_diagnostics())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_telemetry_summary(
+    state: State<'_, AppState>,
+    since_ms: Option<i64>,
+) -> Result<TelemetrySummary, String> {
+    state
+        .orch
+        .get_telemetry_summary(since_ms)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_scheduler_snapshot(state: State<'_, AppState>) -> SchedulerSnapshot {
+    state.orch.get_scheduler_snapshot()
+}
+
+#[tauri::command]
+fn list_master_sessions(
+    state: State<'_, AppState>,
+    include_archived: Option<bool>,
+) -> Result<Vec<MasterSession>, String> {
+    state
+        .orch
+        .list_master_sessions(include_archived.unwrap_or(false))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_master_session(
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> Result<MasterSession, String> {
+    state
+        .orch
+        .create_master_session(title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn switch_master_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<MasterSession, String> {
+    state
+        .orch
+        .switch_master_session(&session_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_worktree_gc(
+    state: State<'_, AppState>,
+    dry_run: Option<bool>,
+    min_age_secs: Option<u64>,
+) -> Result<WorktreeGcReport, String> {
+    let orch = Arc::clone(&state.orch);
+    let dry = dry_run.unwrap_or(false);
+    let age = min_age_secs.unwrap_or(3600);
+    tokio::task::spawn_blocking(move || orch.run_worktree_gc(dry, age))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let db = Arc::new(
@@ -473,6 +559,13 @@ pub fn run() {
             classify_dropped_paths,
             open_in_terminal,
             open_in_ide,
+            export_diagnostics,
+            get_telemetry_summary,
+            get_scheduler_snapshot,
+            list_master_sessions,
+            create_master_session,
+            switch_master_session,
+            run_worktree_gc,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

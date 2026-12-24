@@ -1,0 +1,131 @@
+use crate::diagnostics::DiagnosticExportResult;
+use crate::guardrails::{self, AuditEntry, GuardrailDecision, GuardrailMode, GuardrailPolicy};
+use crate::logging;
+use crate::migrations::{MasterSession, TelemetrySummary};
+use crate::models::data_dir;
+use crate::orchestrator::Orchestrator;
+use crate::scheduler::SchedulerSnapshot;
+use anyhow::{anyhow, Result};
+use std::path::Path;
+
+impl Orchestrator {
+    pub fn export_diagnostics(&self) -> Result<DiagnosticExportResult> {
+        let providers = self.detect_providers();
+        let health = self.check_health();
+        let providers_json = serde_json::json!({
+            "health": health,
+            "providers": providers,
+            "scheduler": self.scheduler.snapshot(),
+        });
+        let log_path = logging::log_file_path();
+        let output_dir = data_dir().join("diagnostics");
+        self.db
+            .export_diagnostics(Some(log_path.as_path()), &providers_json, &output_dir)
+    }
+
+    pub fn get_telemetry_summary(&self, since_ms: Option<i64>) -> Result<TelemetrySummary> {
+        self.db.summarize_telemetry(since_ms)
+    }
+
+    pub fn get_scheduler_snapshot(&self) -> SchedulerSnapshot {
+        self.scheduler.snapshot()
+    }
+
+    pub fn list_master_sessions(&self, include_archived: bool) -> Result<Vec<MasterSession>> {
+        self.db.list_master_sessions(include_archived)
+    }
+
+    pub fn create_master_session(&self, title: Option<String>) -> Result<MasterSession> {
+        // Preserve any legacy unscoped messages inside an initial default session before creating a new one
+        let existing = self.db.list_master_sessions(true)?;
+        if existing.is_empty() {
+            let cur_settings = self.db.load_settings().unwrap_or_default();
+            let default_session = self
+                .db
+                .create_master_session("默认会话", cur_settings.master_conversation_id.as_deref())?;
+            let _ = self
+                .db
+                .assign_unscoped_messages_to_session(&default_session.id);
+        }
+
+        let session_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("新会话");
+        let session = self.db.create_master_session(session_title, None)?;
+        self.db
+            .set_setting("active_master_session_id", &session.id)?;
+
+        let mut settings = self.db.load_settings()?;
+        settings.master_conversation_id = None;
+        self.db.save_settings(&settings)?;
+        self.emit_master_messages_changed();
+        Ok(session)
+    }
+
+    pub fn switch_master_session(&self, session_id: &str) -> Result<MasterSession> {
+        let trimmed = session_id.trim();
+        let session = self
+            .db
+            .get_master_session(trimmed)?
+            .ok_or_else(|| anyhow!("找不到会话: {}", trimmed))?;
+        self.db
+            .set_setting("active_master_session_id", &session.id)?;
+
+        let mut settings = self.db.load_settings()?;
+        settings.master_conversation_id = session.conversation_id.clone();
+        self.db.save_settings(&settings)?;
+        self.emit_master_messages_changed();
+        Ok(session)
+    }
+
+    pub fn evaluate_command_guardrail(
+        &self,
+        task_id: Option<&str>,
+        project_id: Option<&str>,
+        action: &str,
+        command: &str,
+        workdir: &Path,
+    ) -> GuardrailDecision {
+        let policy = GuardrailPolicy::balanced();
+        let decision = guardrails::evaluate_command(command, workdir, &policy);
+
+        let audit_entry = AuditEntry::new(
+            task_id.map(str::to_string),
+            project_id.map(str::to_string),
+            command,
+            workdir,
+            decision.clone(),
+            GuardrailMode::Balanced,
+        );
+        if let Err(e) = self.db.record_guardrail_audit(&audit_entry) {
+            logging::warn("guardrails", &format!("写入 guardrail 审计记录失败: {}", e));
+        }
+
+        let (decision_label, detail) = match &decision {
+            GuardrailDecision::Allow => ("allow", "command passed guardrail policy".to_string()),
+            GuardrailDecision::RequireApproval {
+                rule_id,
+                severity,
+                reason,
+            } => (
+                "require_approval",
+                format!("[{}:{}] {}", rule_id, severity.as_str(), reason),
+            ),
+            GuardrailDecision::Block {
+                rule_id,
+                severity,
+                reason,
+            } => (
+                "block",
+                format!("[{}:{}] {}", rule_id, severity.as_str(), reason),
+            ),
+        };
+        let _ = self
+            .db
+            .record_audit_log(task_id, action, command, decision_label, &detail);
+
+        decision
+    }
+}

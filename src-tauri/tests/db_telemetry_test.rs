@@ -1,16 +1,9 @@
-#[path = "../src/migrations.rs"]
-mod migrations;
-#[path = "../src/dag.rs"]
-mod dag;
-#[path = "../src/diagnostics.rs"]
-mod diagnostics;
-
-use dag::{build_handoff_context, TaskDag, UpstreamTaskResult};
-use diagnostics::{
+use agent_teams_lib::dag::{build_handoff_context, TaskDag, UpstreamTaskResult};
+use agent_teams_lib::diagnostics::{
     collect_diagnostic_bundle, export_diagnostic_bundle, render_diagnostic_markdown,
     sanitize_json_value, sanitize_sensitive_text, DiagnosticBundle, DEFAULT_RECENT_LOG_LINES,
 };
-use migrations::{
+use agent_teams_lib::migrations::{
     all_migrations, assign_unscoped_messages_to_session, build_compaction_prompt, column_exists,
     create_master_session, current_schema_version, delete_master_session, ensure_column,
     get_master_session, list_audit_logs, list_master_sessions, record_audit_log,

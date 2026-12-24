@@ -111,7 +111,7 @@ const LOAD_MORE_STEP = 30;
  * keep only the short 1-line lead summary visible and collapse the rest behind a subtle toggle
  * so the interactive card remains the visual hero.
  */
-function splitCardLeadAndVerbose(
+export function splitCardLeadAndVerbose(
   text: string
 ): { lead: string; hasLead: boolean } | null {
   const trimmed = text.trim();

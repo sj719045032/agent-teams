@@ -2,18 +2,16 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { api } from "./lib/api";
 import type {
   AppSettings,
-  HealthStatus,
   MasterBusyEvent,
-  MasterMessage,
   MasterStreamEvent,
   MasterTraceEvent,
   ModelInfo,
-  Project,
   ProjectDiffResponse,
   ProviderBinaryStatus,
   Task,
   TaskEvent,
 } from "./types";
+import { appStoreActions, useAppStore } from "./store/appStore";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
@@ -50,25 +48,14 @@ function AppWorkspace({
   persistLocaleRef,
 }: AppWorkspaceProps) {
   const { t, locale } = useI18n();
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [messages, setMessages] = useState<MasterMessage[]>([]);
+  const projects = useAppStore((s) => s.projects);
+  const tasks = useAppStore((s) => s.tasks);
+  const messages = useAppStore((s) => s.masterMessages);
+  const settings = useAppStore((s) => s.settings);
+  const health = useAppStore((s) => s.health);
+  const toasts = useAppStore((s) => s.toasts);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [providers, setProviders] = useState<ProviderBinaryStatus[]>([]);
-  const [settings, setSettings] = useState<AppSettings>({
-    masterConversationId: null,
-    stallTimeoutMinutes: 8,
-    notificationsEnabled: true,
-    ideCommand: "code",
-    agyPath: "agy",
-    defaultWorkerMode: "turbo",
-    masterModel: "gemini-4-hydrogen-low",
-    workerModel: "",
-    language: "zh-CN",
-    defaultWorkerProvider: "agy",
-    masterProvider: "agy",
-    providerPaths: {},
-  });
   const [masterBusy, setMasterBusy] = useState<MasterBusyEvent>({
     busy: false,
     statusText: "",
@@ -93,14 +80,10 @@ function AppWorkspace({
   const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
   const [directDiffTarget, setDirectDiffTarget] =
     useState<DirectDiffTarget | null>(null);
-  const [health, setHealth] = useState<HealthStatus | null>(null);
   const [healthDismissed, setHealthDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
-  const [toast, setToast] = useState<{
-    type: "info" | "success" | "error";
-    text: string;
-  } | null>(null);
+  const toast = toasts.length > 0 ? toasts[toasts.length - 1] : null;
 
   const inspectedTaskIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -130,9 +113,9 @@ function AppWorkspace({
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
-      setToast({ type, text });
+      const id = appStoreActions.pushToast({ type, text });
       setTimeout(() => {
-        setToast((cur) => (cur?.text === text ? null : cur));
+        appStoreActions.dismissToast(id);
       }, 4200);
     },
     []
@@ -144,10 +127,10 @@ function AppWorkspace({
       const current = settingsRef.current;
       if (current.language === nextLocale) return;
       const nextSettings: AppSettings = { ...current, language: nextLocale };
-      setSettings(nextSettings);
+      appStoreActions.setSettings(nextSettings);
       api
         .saveSettings(nextSettings)
-        .then((saved) => setSettings(saved))
+        .then((saved) => appStoreActions.setSettings(saved))
         .catch((e) => showToast("error", String(e)));
     };
     return () => {
@@ -163,16 +146,16 @@ function AppWorkspace({
         api.listMasterMessages(),
         api.getSettings(),
       ]);
-      setProjects(p);
-      setTasks(tList);
-      setMessages(m);
-      setSettings(s);
+      appStoreActions.setProjects(p);
+      appStoreActions.setTasks(tList);
+      appStoreActions.setMasterMessages(m);
+      appStoreActions.setSettings(s);
       if (s.language) {
         onSyncBackendLocale(s.language);
       }
       api.listAvailableModels(false).then(setModels).catch(() => {});
       api.detectProviders().then(setProviders).catch(() => {});
-      api.checkHealth().then(setHealth).catch(() => {});
+      api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
     } catch (e) {
       showToast(
         "error",
@@ -210,22 +193,12 @@ function AppWorkspace({
       });
     };
 
-    register(api.onTasksUpdated(setTasks));
-    register(
-      api.onTaskUpdated((updatedTask) => {
-        setTasks((prev) => {
-          const idx = prev.findIndex((t) => t.id === updatedTask.id);
-          if (idx === -1) return [updatedTask, ...prev];
-          const next = prev.slice();
-          next[idx] = updatedTask;
-          return next;
-        });
-      })
-    );
-    register(api.onProjectsUpdated(setProjects));
+    register(api.onTasksUpdated(appStoreActions.setTasks));
+    register(api.onTaskUpdated(appStoreActions.upsertTask));
+    register(api.onProjectsUpdated(appStoreActions.setProjects));
     register(
       api.onMasterMessagesUpdated((msgs) => {
-        setMessages(msgs);
+        appStoreActions.setMasterMessages(msgs);
         setMasterStream((cur) =>
           cur.active ? { active: false, role: "assistant", text: "" } : cur
         );
@@ -237,10 +210,10 @@ function AppWorkspace({
     register(api.onMasterBusy(setMasterBusy));
     register(api.onMasterStream(setMasterStream));
     register(api.onMasterTrace(setMasterTrace));
-    register(api.onHealthUpdated(setHealth));
+    register(api.onHealthUpdated(appStoreActions.setHealth));
     register(
       api.onSettingsUpdated((s) => {
-        setSettings(s);
+        appStoreActions.setSettings(s);
         if (s.language) {
           onSyncBackendLocale(s.language);
         }
@@ -429,7 +402,7 @@ function AppWorkspace({
     async (model: string) => {
       try {
         const updated = await api.setMasterModel(model);
-        setSettings(updated);
+        appStoreActions.setSettings(updated);
         const label =
           modelsRef.current.find((m) => m.id === model)?.label ||
           model ||
@@ -640,7 +613,7 @@ function AppWorkspace({
         if (modeChanged) {
           await api.setDefaultWorkerMode(saved.defaultWorkerMode, true);
         }
-        setSettings(saved);
+        appStoreActions.setSettings(saved);
         if (saved.language) {
           onSyncBackendLocale(saved.language);
         }
@@ -928,15 +901,16 @@ function AppWorkspace({
           onRefreshProviders={handleRefreshProviders}
           onClose={() => setSettingsOpen(false)}
           onSaved={(s) => {
-            setSettings(s);
+            appStoreActions.setSettings(s);
             if (s.language) {
               onSyncBackendLocale(s.language);
             }
-            api.checkHealth().then(setHealth).catch(() => {});
+            api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
             api.detectProviders().then(setProviders).catch(() => {});
             showToast("success", tRef.current("common.toast.settingsSaved"));
           }}
           onResetMaster={handleResetMaster}
+          onToast={showToast}
         />
       )}
 

@@ -436,12 +436,25 @@ export interface TranslationDict {
       label: string;
       unit: string;
     };
+    concurrency: {
+      label: string;
+      hint: string;
+    };
     ide: {
       label: string;
       placeholder: string;
     };
     diagnostics: {
       logFile: string;
+      sectionTitle: string;
+      totalRuns: string;
+      totalTokens: string;
+      avgDuration: string;
+      exportBtn: string;
+      exporting: string;
+      exportSuccess: string;
+      exportFailed: string;
+      noRuns: string;
     };
     resetMaster: string;
   };

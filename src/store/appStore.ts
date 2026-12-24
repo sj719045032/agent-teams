@@ -59,6 +59,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultWorkerMode: "turbo",
   masterModel: "gemini-4-hydrogen-low",
   workerModel: "",
+  language: "zh-CN",
+  defaultWorkerProvider: "agy",
+  masterProvider: "agy",
+  providerPaths: {},
+  maxConcurrentWorkers: 4,
 };
 
 export function createInitialAppState(): AppState {
@@ -66,7 +71,7 @@ export function createInitialAppState(): AppState {
     projects: [],
     tasks: [],
     masterMessages: [],
-    settings: { ...DEFAULT_SETTINGS },
+    settings: { ...DEFAULT_SETTINGS, providerPaths: {} },
     health: null,
     availableModels: [],
     masterBusy: false,

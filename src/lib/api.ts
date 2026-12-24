@@ -5,10 +5,12 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
   Attachment,
+  DiagnosticExportResult,
   DiffResult,
   HealthStatus,
   MasterBusyEvent,
   MasterMessage,
+  MasterSession,
   MasterStreamEvent,
   MasterTraceEvent,
   MergeResult,
@@ -17,10 +19,13 @@ import type {
   ProjectDiffResponse,
   ProjectGitLog,
   ProviderBinaryStatus,
+  SchedulerSnapshot,
   Task,
   TaskEvent,
   TaskStreamEvent,
+  TelemetrySummary,
   UiActionEvent,
+  WorktreeGcReport,
 } from "../types";
 
 export const api = {
@@ -58,11 +63,13 @@ export const api = {
     model?: string;
     provider?: string;
     attachmentIds?: string[];
+    dependsOn?: string[];
   }) =>
     invoke<Task>("dispatch_task", {
       input: {
         ...input,
         attachmentIds: input.attachmentIds ?? [],
+        dependsOn: input.dependsOn ?? [],
       },
     }),
   sendToTask: (
@@ -134,6 +141,23 @@ export const api = {
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
   checkHealth: () => invoke<HealthStatus>("check_health"),
+
+  exportDiagnostics: () =>
+    invoke<DiagnosticExportResult>("export_diagnostics"),
+  getTelemetrySummary: (sinceMs?: number | null) =>
+    invoke<TelemetrySummary>("get_telemetry_summary", {
+      sinceMs: sinceMs ?? null,
+    }),
+  getSchedulerSnapshot: () =>
+    invoke<SchedulerSnapshot>("get_scheduler_snapshot"),
+  listMasterSessions: (includeArchived = false) =>
+    invoke<MasterSession[]>("list_master_sessions", { includeArchived }),
+  createMasterSession: (title?: string | null) =>
+    invoke<MasterSession>("create_master_session", { title: title ?? null }),
+  switchMasterSession: (sessionId: string) =>
+    invoke<MasterSession>("switch_master_session", { sessionId }),
+  runWorktreeGc: (dryRun = false, minAgeSecs = 3600) =>
+    invoke<WorktreeGcReport>("run_worktree_gc", { dryRun, minAgeSecs }),
 
   saveAttachmentBytes: (bytes: number[], fileName?: string) =>
     invoke<Attachment>("save_attachment_bytes", {

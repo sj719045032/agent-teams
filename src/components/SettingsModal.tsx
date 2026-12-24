@@ -13,8 +13,16 @@ import {
   Globe,
   CheckCircle2,
   XCircle,
+  Layers,
+  Activity,
+  Download,
 } from "lucide-react";
-import type { AppSettings, ModelInfo, ProviderBinaryStatus } from "../types";
+import type {
+  AppSettings,
+  ModelInfo,
+  ProviderBinaryStatus,
+  TelemetrySummary,
+} from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 
@@ -28,9 +36,27 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: (s: AppSettings) => void;
   onResetMaster: () => Promise<void>;
+  onToast?: (type: "info" | "success" | "error", text: string) => void;
 }
 
 const PROVIDER_FALLBACK_IDS = ["agy", "codex", "claude"] as const;
+
+function formatDurationCompact(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "0s";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `${secs.toFixed(1)}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.round(secs % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatTokensCompact(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
+  return String(Math.round(tokens));
+}
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
@@ -42,16 +68,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onResetMaster,
+  onToast,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
-  const [form, setForm] = useState<AppSettings>({ ...settings });
+  const [form, setForm] = useState<AppSettings>({
+    ...settings,
+    maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
+  });
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
+  const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
 
   useEffect(() => {
-    setForm({ ...settings });
+    setForm({
+      ...settings,
+      maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
+    });
   }, [settings]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getTelemetrySummary()
+      .then((summary) => {
+        if (active) setTelemetry(summary);
+      })
+      .catch(() => {
+        // Ignore in browser preview or unavailable runtime
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiag(true);
+    try {
+      const res = await api.exportDiagnostics();
+      setLastExportPath(res.markdownPath);
+      onToast?.(
+        "success",
+        t("settings.diagnostics.exportSuccess", { path: res.markdownPath })
+      );
+    } catch (err) {
+      onToast?.(
+        "error",
+        t("settings.diagnostics.exportFailed", { error: String(err) })
+      );
+    } finally {
+      setExportingDiag(false);
+    }
+  };
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -391,7 +461,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </label>
 
-          {/* Stall timeout + IDE command */}
+          {/* Stall timeout + Max Concurrent Workers */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
@@ -415,6 +485,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             <div>
               <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
+                <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                {t("settings.concurrency.label")}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={16}
+                value={form.maxConcurrentWorkers ?? 4}
+                onChange={(e) => {
+                  const parsed = Math.round(Number(e.target.value) || 4);
+                  const clamped = Math.min(16, Math.max(1, parsed));
+                  setForm({
+                    ...form,
+                    maxConcurrentWorkers: clamped,
+                  });
+                }}
+                className="w-full bg-[#0a0d14] text-slate-100 text-[13px] px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-emerald-500/60"
+              />
+              <p className="text-[10.5px] text-slate-500 mt-1">
+                {t("settings.concurrency.hint")}
+              </p>
+            </div>
+          </div>
+
+          {/* IDE command + agy binary path */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
                 <Code2 className="w-3.5 h-3.5 text-sky-400" />
                 {t("settings.ide.label")}
               </label>
@@ -426,23 +524,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 className="w-full bg-[#0a0d14] text-slate-100 text-[12.5px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
               />
             </div>
+
+            <div>
+              <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
+                <Terminal className="w-3.5 h-3.5 text-violet-400" />
+                {t("settings.provider.agy.pathLabel")}
+              </label>
+              <input
+                type="text"
+                value={form.agyPath}
+                onChange={(e) => setForm({ ...form, agyPath: e.target.value })}
+                placeholder={t("settings.provider.agy.pathPlaceholder")}
+                className="w-full bg-[#0a0d14] text-slate-100 text-[12px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
+              />
+            </div>
           </div>
 
-          {/* agy binary path */}
-          <div>
-            <label className="flex items-center gap-1.5 text-[12px] font-medium text-slate-300 mb-1.5">
-              <Terminal className="w-3.5 h-3.5 text-violet-400" />
-              {t("settings.provider.agy.pathLabel")}
-            </label>
-            <input
-              type="text"
-              value={form.agyPath}
-              onChange={(e) => setForm({ ...form, agyPath: e.target.value })}
-              placeholder={t("settings.provider.agy.pathPlaceholder")}
-              className="w-full bg-[#0a0d14] text-slate-100 text-[12px] font-mono px-3 py-2 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
-            />
+          {/* System Diagnostics & Telemetry Usage */}
+          <div className="p-3.5 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200">
+                <Activity className="w-3.5 h-3.5 text-sky-400" />
+                <span>{t("settings.diagnostics.sectionTitle")}</span>
+              </div>
+              <button
+                type="button"
+                disabled={exportingDiag}
+                onClick={handleExportDiagnostics}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/25 cursor-pointer disabled:opacity-40 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {exportingDiag
+                  ? t("settings.diagnostics.exporting")
+                  : t("settings.diagnostics.exportBtn")}
+              </button>
+            </div>
+
+            {telemetry && telemetry.totalRuns > 0 ? (
+              <div className="grid grid-cols-3 gap-2">
+                <div className="px-2.5 py-2 rounded-lg bg-[#0a0d14] border border-white/[0.06]">
+                  <p className="text-[10.5px] text-slate-500">
+                    {t("settings.diagnostics.totalRuns")}
+                  </p>
+                  <p className="text-[14px] font-semibold text-slate-100 mt-0.5 tabular-nums">
+                    {telemetry.totalRuns}
+                    <span className="text-[10.5px] font-normal text-slate-500 ml-1">
+                      ({telemetry.successRuns}✓/{telemetry.errorRuns}✗)
+                    </span>
+                  </p>
+                </div>
+                <div className="px-2.5 py-2 rounded-lg bg-[#0a0d14] border border-white/[0.06]">
+                  <p className="text-[10.5px] text-slate-500">
+                    {t("settings.diagnostics.totalTokens")}
+                  </p>
+                  <p className="text-[14px] font-semibold text-indigo-200 mt-0.5 tabular-nums">
+                    {formatTokensCompact(telemetry.totalTokens)}
+                  </p>
+                </div>
+                <div className="px-2.5 py-2 rounded-lg bg-[#0a0d14] border border-white/[0.06]">
+                  <p className="text-[10.5px] text-slate-500">
+                    {t("settings.diagnostics.avgDuration")}
+                  </p>
+                  <p className="text-[14px] font-semibold text-emerald-200 mt-0.5 tabular-nums">
+                    {formatDurationCompact(telemetry.avgDurationMs)}
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <p className="text-[11.5px] text-slate-500">
+                {t("settings.diagnostics.noRuns")}
+              </p>
+            )}
+
+            {lastExportPath && (
+              <p
+                className="text-[11px] text-emerald-300/90 font-mono truncate"
+                title={lastExportPath}
+              >
+                {lastExportPath}
+              </p>
+            )}
             {logFile && (
-              <p className="text-[11px] text-slate-500 font-mono mt-1.5 truncate" title={logFile}>
+              <p
+                className="text-[11px] text-slate-500 font-mono truncate"
+                title={logFile}
+              >
                 {t("settings.diagnostics.logFile", { path: logFile })}
               </p>
             )}

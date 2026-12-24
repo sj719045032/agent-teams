@@ -118,6 +118,8 @@ pub struct AppSettings {
     pub master_provider: String,
     #[serde(default)]
     pub provider_paths: HashMap<String, String>,
+    #[serde(default = "default_max_concurrent_workers_val")]
+    pub max_concurrent_workers: usize,
 }
 
 fn default_worker_mode_val() -> String {
@@ -134,6 +136,10 @@ pub fn default_language_val() -> String {
 
 pub fn default_provider_val() -> String {
     "agy".to_string()
+}
+
+pub fn default_max_concurrent_workers_val() -> usize {
+    crate::scheduler::DEFAULT_MAX_GLOBAL_CONCURRENT
 }
 
 pub fn normalize_provider_id(raw: &str) -> String {
@@ -161,6 +167,7 @@ impl Default for AppSettings {
             default_worker_provider: default_provider_val(),
             master_provider: default_provider_val(),
             provider_paths: HashMap::new(),
+            max_concurrent_workers: default_max_concurrent_workers_val(),
         }
     }
 }
@@ -282,6 +289,8 @@ pub struct DispatchTaskInput {
     pub provider: Option<String>,  // agy | codex | claude
     #[serde(default)]
     pub attachment_ids: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

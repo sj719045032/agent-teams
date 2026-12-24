@@ -198,8 +198,27 @@ fn tool_definitions() -> Value {
                     "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随默认模型" },
                     "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
                     "notifications_enabled": { "type": "boolean", "description": "macOS 桌面通知开关" },
-                    "ide_command": { "type": "string", "description": "外部 IDE 命令，如 code、cursor 或 open -a Cursor" }
+                    "ide_command": { "type": "string", "description": "外部 IDE 命令，如 code、cursor 或 open -a Cursor" },
+                    "max_concurrent_workers": { "type": "integer", "description": "最大并发子 Agent 数（1~16，默认 4）" }
                 }
+            }
+        },
+        {
+            "name": "get_telemetry_summary",
+            "description": "获取任务运行次数、成功率、Token 用量与耗时汇总（按项目/CLI 引擎/模型分组）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_ms": { "type": "integer", "description": "可选：只统计该 Unix 毫秒时间戳之后的运行记录" }
+                }
+            }
+        },
+        {
+            "name": "export_diagnostics",
+            "description": "一键导出自动脱敏的系统诊断包（Markdown + JSON），包含系统信息、数据库状态、遥测统计、CLI 健康度与最近日志。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
             }
         },
         {
@@ -242,6 +261,11 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选：透传用户附带的图片附件 ID 列表"
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
                     }
                 },
                 "required": ["project", "title", "prompt"]
@@ -285,6 +309,11 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选：透传用户附带的图片附件 ID 列表"
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
                     }
                 },
                 "required": ["task_id", "message"]
@@ -666,6 +695,12 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                     .map_err(|e| anyhow::anyhow!(e))?;
                 settings.ide_command = ide.trim().to_string();
             }
+            if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
+                settings.max_concurrent_workers = (max_w as usize).clamp(
+                    crate::scheduler::MIN_CONCURRENCY,
+                    crate::scheduler::MAX_CONCURRENCY,
+                );
+            }
 
             let saved = orch.update_settings(settings)?;
             if mode_changed {
@@ -688,6 +723,22 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             }
             orch.record_turn_ui_card(json!({ "type": "settings" }));
             Ok(serde_json::to_string_pretty(&saved)?)
+        }
+        "get_telemetry_summary" => {
+            let since_ms = args.get("since_ms").and_then(|v| v.as_i64());
+            let summary = orch.get_telemetry_summary(since_ms)?;
+            Ok(serde_json::to_string_pretty(&summary)?)
+        }
+        "export_diagnostics" => {
+            let result = orch.export_diagnostics()?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "markdown_path": result.markdown_path,
+                "json_path": result.json_path,
+                "schema_version": result.bundle.database.schema_version,
+                "total_runs": result.bundle.telemetry.total_runs,
+                "total_tokens": result.bundle.telemetry.total_tokens,
+                "recent_logs_count": result.bundle.recent_logs.len()
+            }))?)
         }
         "list_available_models" => {
             let force = args
@@ -748,6 +799,20 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .and_then(|v| v.as_str())
                 .map(normalize_provider_id);
             let attachment_ids = parse_attachment_ids(args);
+            let raw_deps: Vec<String> = args
+                .get("depends_on")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut depends_on = Vec::with_capacity(raw_deps.len());
+            for raw_dep in raw_deps {
+                depends_on.push(resolve_task_id(orch, &raw_dep)?);
+            }
 
             let task = orch.dispatch_task(DispatchTaskInput {
                 project_id: project,
@@ -758,6 +823,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 model,
                 provider,
                 attachment_ids,
+                depends_on,
             })?;
             orch.record_turn_touched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({

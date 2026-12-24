@@ -1,26 +1,17 @@
-#[path = "../src/recovery.rs"]
-mod recovery;
-
-#[path = "../src/scheduler.rs"]
-mod scheduler;
-
-#[path = "../src/guardrails.rs"]
-mod guardrails;
-
-use guardrails::{
+use agent_teams_lib::guardrails::{
     ensure_audit_table, evaluate_command, list_audit_entries, record_audit_entry, AuditEntry,
     CustomGuardrailRule, GuardrailDecision, GuardrailMode, GuardrailPolicy, GuardrailSeverity,
     InMemoryAuditLog,
 };
-use recovery::{
+use agent_teams_lib::recovery::{
     reconcile_interrupted_tasks, scan_and_gc_orphan_worktrees, WorktreeSkipReason,
     INTERRUPTED_STEP_TEXT, RECOVERY_EVENT_TYPE,
 };
-use rusqlite::{params, Connection};
-use scheduler::{
+use agent_teams_lib::scheduler::{
     ScheduleDecision, SchedulerConfig, TaskPriority, TaskScheduler, DEFAULT_MAX_GLOBAL_CONCURRENT,
     DEFAULT_MAX_PER_PROJECT_CONCURRENT, MAX_CONCURRENCY, MIN_CONCURRENCY,
 };
+use rusqlite::{params, Connection};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
