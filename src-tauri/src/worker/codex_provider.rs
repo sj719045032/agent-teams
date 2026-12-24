@@ -15,6 +15,7 @@ use crate::worker::provider::{
 use anyhow::{anyhow, Result};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct CodexProvider;
@@ -24,7 +25,118 @@ impl CodexProvider {
         Self
     }
 
-    /// Curated Codex model list (Codex CLI does not expose a standalone `models` subcommand).
+    fn resolve_codex_home() -> Option<PathBuf> {
+        if let Ok(raw) = std::env::var("CODEX_HOME") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        dirs::home_dir().map(|h| h.join(".codex"))
+    }
+
+    /// Dynamically discovers real Codex models from `$CODEX_HOME/config.toml` and
+    /// `$CODEX_HOME/models_cache.json` (same sources used by Codex's own `/model` picker).
+    pub fn discover_models_from_dir(codex_home: &Path) -> Vec<ModelInfo> {
+        let mut results: Vec<ModelInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let mut push_unique = |id: &str, label: String| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                results.push(ModelInfo {
+                    id: trimmed.to_string(),
+                    label,
+                });
+            }
+        };
+
+        // 1. Parse configured default model & [profiles.*].model from config.toml
+        if let Ok(toml_raw) = std::fs::read_to_string(codex_home.join("config.toml")) {
+            let mut current_section = String::new();
+            for line in toml_raw.lines() {
+                let cleaned = line.split('#').next().unwrap_or("").trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if cleaned.starts_with('[') && cleaned.ends_with(']') {
+                    current_section = cleaned[1..cleaned.len() - 1].trim().to_string();
+                    continue;
+                }
+                if let Some((key, val)) = cleaned.split_once('=') {
+                    if key.trim() == "model" {
+                        let raw_val = val.trim().trim_matches('"').trim_matches('\'').trim();
+                        if !raw_val.is_empty() {
+                            if current_section.is_empty() {
+                                push_unique(raw_val, format!("{} (Codex 配置默认)", raw_val));
+                            } else if let Some(prof) = current_section.strip_prefix("profiles.") {
+                                push_unique(
+                                    raw_val,
+                                    format!("{} (profile: {})", raw_val, prof.trim_matches('"')),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Parse cached models from models_cache.json (sorted by priority)
+        if let Ok(cache_raw) = std::fs::read_to_string(codex_home.join("models_cache.json")) {
+            if let Ok(val) = serde_json::from_str::<Value>(&cache_raw) {
+                let arr_opt = val.get("models").and_then(|v| v.as_array()).or_else(|| val.as_array());
+                if let Some(arr) = arr_opt {
+                    let mut entries: Vec<(i64, String, String, bool)> = Vec::new();
+                    for item in arr {
+                        let slug = item
+                            .get("slug")
+                            .or_else(|| item.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .unwrap_or("");
+                        if slug.is_empty() {
+                            continue;
+                        }
+                        let display = item
+                            .get("display_name")
+                            .or_else(|| item.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(slug);
+                        let priority = item
+                            .get("priority")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(999);
+                        let visibility = item
+                            .get("visibility")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("list");
+                        let hidden = visibility.eq_ignore_ascii_case("hide");
+                        entries.push((priority, slug.to_string(), display.to_string(), hidden));
+                    }
+                    entries.sort_by_key(|(prio, _, _, _)| *prio);
+
+                    let has_visible = entries.iter().any(|(_, _, _, hidden)| !hidden);
+                    for (_, slug, display, hidden) in entries {
+                        if has_visible && hidden {
+                            continue;
+                        }
+                        let label = if display.eq_ignore_ascii_case(&slug) {
+                            display
+                        } else {
+                            format!("{} ({})", display, slug)
+                        };
+                        push_unique(&slug, label);
+                    }
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Fallback Codex model list used only when neither `config.toml` nor `models_cache.json` exists.
     pub fn default_models() -> Vec<ModelInfo> {
         vec![
             ModelInfo {
@@ -256,7 +368,7 @@ impl AgentCliProvider for CodexProvider {
             supports_mcp: true,
             supports_session_resume: true,
             supports_images: true,
-            supports_model_list: false,
+            supports_model_list: true,
             supports_permission_modes: true,
             supports_acp: false,
         }
@@ -274,6 +386,12 @@ impl AgentCliProvider for CodexProvider {
     }
 
     fn list_models(&self, _binary_path: Option<&str>) -> Vec<ModelInfo> {
+        if let Some(dir) = Self::resolve_codex_home() {
+            let discovered = Self::discover_models_from_dir(&dir);
+            if !discovered.is_empty() {
+                return discovered;
+            }
+        }
         Self::default_models()
     }
 
@@ -828,5 +946,34 @@ mod tests {
             cfg_warn.as_slice(),
             [NormalizedStreamEvent::Step { step_type, .. }] if step_type == "warning"
         ));
+    }
+
+    #[test]
+    fn test_codex_discover_models_from_config_and_cache() {
+        let dir = std::env::temp_dir().join(format!("codex-models-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "model = \"gpt-6.2-astra\"\n[profiles.fast]\nmodel = \"gpt-6-luna\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("models_cache.json"),
+            r#"{
+              "models": [
+                {"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":1},
+                {"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","priority":2},
+                {"slug":"gpt-5.6-luna","display_name":"GPT-5.6-Luna","visibility":"list","priority":4}
+              ]
+            }"#,
+        )
+        .unwrap();
+
+        let models = CodexProvider::discover_models_from_dir(&dir);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["gpt-6.2-astra", "gpt-6-luna", "gpt-5.6-luna"]);
+        assert!(models[0].label.contains("Codex 配置默认"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

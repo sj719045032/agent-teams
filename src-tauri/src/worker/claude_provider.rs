@@ -17,8 +17,8 @@ use crate::worker::provider::{
 };
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone)]
 pub struct ClaudeProvider;
@@ -28,7 +28,141 @@ impl ClaudeProvider {
         Self
     }
 
-    /// Curated Claude Code model aliases and canonical IDs.
+    fn resolve_claude_home() -> Option<PathBuf> {
+        if let Ok(raw) = std::env::var("CLAUDE_CONFIG_DIR") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        dirs::home_dir().map(|h| h.join(".claude"))
+    }
+
+    /// Dynamically discovers real Claude Code models configured in
+    /// `~/.claude/settings.json` and `~/.claude/settings.local.json`
+    /// (including custom gateway models & alias overrides).
+    pub fn discover_models_from_dir(claude_home: &Path) -> Vec<ModelInfo> {
+        let mut results: Vec<ModelInfo> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut env_map: HashMap<String, String> = HashMap::new();
+        let mut explicit_top_model: Option<String> = None;
+
+        for fname in ["settings.json", "settings.local.json"] {
+            let Ok(raw) = std::fs::read_to_string(claude_home.join(fname)) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if let Some(m) = val
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                explicit_top_model = Some(m.to_string());
+            }
+            if let Some(obj) = val.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        env_map.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+        }
+
+        let push_unique =
+            |results: &mut Vec<ModelInfo>, seen: &mut HashSet<String>, id: &str, label: String| {
+                let trimmed = id.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                    results.push(ModelInfo {
+                        id: trimmed.to_string(),
+                        label,
+                    });
+                }
+            };
+
+        // 1. User's active configured default model first
+        if let Some(ref m) = explicit_top_model {
+            push_unique(
+                &mut results,
+                &mut seen,
+                m,
+                format!("{} (Claude 配置默认)", m),
+            );
+        } else if let Some(m) = env_map.get("ANTHROPIC_MODEL") {
+            push_unique(
+                &mut results,
+                &mut seen,
+                m,
+                format!("{} (Claude 配置默认)", m),
+            );
+        }
+
+        // 2. Any other concrete models configured in settings.json env
+        let extra_env_keys = [
+            ("ANTHROPIC_REASONING_MODEL", "Reasoning"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "Opus 映射"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "Sonnet 映射"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "Haiku 映射"),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", "Subagent"),
+            ("ANTHROPIC_SMALL_FAST_MODEL", "Fast"),
+        ];
+        for (key, tag) in extra_env_keys {
+            if let Some(m) = env_map.get(key) {
+                push_unique(&mut results, &mut seen, m, format!("{} ({})", m, tag));
+            }
+        }
+
+        let has_custom_config = !results.is_empty();
+
+        // 3. Always expose Claude Code's 3 standard aliases (showing mapped target if overridden!)
+        let alias_defs = [
+            (
+                "sonnet",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "Claude Sonnet (Latest Alias)",
+            ),
+            (
+                "opus",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "Claude Opus (Latest Alias)",
+            ),
+            (
+                "haiku",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "Claude Haiku (Latest Alias)",
+            ),
+        ];
+        for (alias, env_key, default_label) in alias_defs {
+            let label = if let Some(mapped) = env_map.get(env_key) {
+                format!("{} → {}", alias, mapped)
+            } else {
+                default_label.to_string()
+            };
+            push_unique(&mut results, &mut seen, alias, label);
+        }
+
+        // 4. Only append canonical Anthropic fallback IDs if no custom models were configured
+        if !has_custom_config {
+            push_unique(
+                &mut results,
+                &mut seen,
+                "claude-sonnet-4-6",
+                "Claude Sonnet 4.6".to_string(),
+            );
+            push_unique(
+                &mut results,
+                &mut seen,
+                "claude-opus-4-6",
+                "Claude Opus 4.6".to_string(),
+            );
+        }
+
+        results
+    }
+
+    /// Fallback Claude Code model aliases and canonical IDs.
     pub fn default_models() -> Vec<ModelInfo> {
         vec![
             ModelInfo {
@@ -111,7 +245,7 @@ impl AgentCliProvider for ClaudeProvider {
             supports_mcp: true,
             supports_session_resume: true,
             supports_images: true,
-            supports_model_list: false,
+            supports_model_list: true,
             supports_permission_modes: true,
             supports_acp: false,
         }
@@ -134,6 +268,12 @@ impl AgentCliProvider for ClaudeProvider {
     }
 
     fn list_models(&self, _binary_path: Option<&str>) -> Vec<ModelInfo> {
+        if let Some(dir) = Self::resolve_claude_home() {
+            let discovered = Self::discover_models_from_dir(&dir);
+            if !discovered.is_empty() {
+                return discovered;
+            }
+        }
         Self::default_models()
     }
 
@@ -754,5 +894,40 @@ mod tests {
                 message: "overloaded_error".into(),
             }]
         );
+    }
+
+    #[test]
+    fn test_claude_discover_models_from_settings() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-claude-models-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("settings.json"),
+            r#"{
+              "env": {
+                "ANTHROPIC_MODEL": "deepseek-flash[1m]",
+                "ANTHROPIC_REASONING_MODEL": "claude-opus-4-6",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL": "deepseek-flash",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL": "deepseek-flash",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "deepseek-flash"
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let models = ClaudeProvider::discover_models_from_dir(&tmp);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids[0], "deepseek-flash[1m]");
+        assert!(ids.contains(&"claude-opus-4-6"));
+        assert!(ids.contains(&"deepseek-flash"));
+        assert!(ids.contains(&"sonnet"));
+        assert!(ids.contains(&"opus"));
+        assert!(ids.contains(&"haiku"));
+        let sonnet = models.iter().find(|m| m.id == "sonnet").unwrap();
+        assert_eq!(sonnet.label, "sonnet → deepseek-flash");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

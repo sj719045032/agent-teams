@@ -405,6 +405,11 @@ export interface TranslationDict {
   settings: {
     title: string;
     syncBanner: string;
+    tabs: {
+      engines: string;
+      preferences: string;
+      diagnostics: string;
+    };
     language: {
       label: string;
       desc: string;
@@ -413,6 +418,8 @@ export interface TranslationDict {
     };
     provider: {
       sectionTitle: string;
+      clickToSelect: string;
+      defaultBadge: string;
       masterProvider: string;
       workerProvider: string;
       binaryPath: string;
@@ -428,6 +435,14 @@ export interface TranslationDict {
       auto: string;
       acceptEdits: string;
       plan: string;
+      turboShort: string;
+      turboDesc: string;
+      autoShort: string;
+      autoDesc: string;
+      acceptEditsShort: string;
+      acceptEditsDesc: string;
+      planShort: string;
+      planDesc: string;
     };
     models: {
       sectionTitle: string;
@@ -436,6 +451,8 @@ export interface TranslationDict {
       masterDefault: string;
       workerLabel: string;
       workerDefault: string;
+      searchOrCustomPlaceholder: string;
+      useCustomModel: string;
     };
     notifications: {
       label: string;
@@ -466,6 +483,8 @@ export interface TranslationDict {
       noRuns: string;
     };
     resetMaster: string;
+    resetMasterDesc: string;
+    footerSummary: string;
   };
 
   onboarding: {

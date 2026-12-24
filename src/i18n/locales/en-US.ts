@@ -440,7 +440,12 @@ export const enUS = {
   settings: {
     title: "Global Settings",
     syncBanner:
-      "All preferences at a glance: edit them here or tell Master in chat (e.g. \"switch IDE to cursor\" or \"set timeout to 15 min\") — both stay in sync.",
+      "Synced live with Master chat — edit here or ask Master anytime.",
+    tabs: {
+      engines: "Engines & Models",
+      preferences: "Runtime & Preferences",
+      diagnostics: "Diagnostics",
+    },
     language: {
       label: "Interface & Master Language",
       desc: "Switch UI copy and instruct Master to reply in the selected language",
@@ -448,7 +453,9 @@ export const enUS = {
       enUS: "English",
     },
     provider: {
-      sectionTitle: "CLI Providers",
+      sectionTitle: "CLI Engines & Default Worker",
+      clickToSelect: "Click a card to set the default Worker CLI (tasks can still override per run)",
+      defaultBadge: "Default",
       masterProvider: "Master CLI Provider",
       workerProvider: "Default Worker Provider",
       binaryPath: "CLI Binary Path",
@@ -481,14 +488,24 @@ export const enUS = {
       acceptEdits:
         "Accept-Edits (Auto-apply file edits, ask before risky commands)",
       plan: "Plan (Plan & analyze only, never modify code)",
+      turboShort: "Turbo",
+      turboDesc: "Full auto, zero prompts",
+      autoShort: "Auto",
+      autoDesc: "Standard guarded auto",
+      acceptEditsShort: "Accept-Edits",
+      acceptEditsDesc: "Auto edits, ask risky cmds",
+      planShort: "Plan",
+      planDesc: "Read-only plan, no edits",
     },
     models: {
       sectionTitle: "Model Configuration",
       refresh: "Refresh Models",
-      masterLabel: "Master Model (affects response speed)",
+      masterLabel: "Master Model",
       masterDefault: "Use provider default",
       workerLabel: "Default Worker Model",
-      workerDefault: "Follow global default",
+      workerDefault: "Follow CLI default config",
+      searchOrCustomPlaceholder: "Search models or enter custom model ID...",
+      useCustomModel: "Use custom model: {model}",
     },
     notifications: {
       label: "Native Desktop Notifications",
@@ -519,6 +536,8 @@ export const enUS = {
       noRuns: "No telemetry runs recorded yet",
     },
     resetMaster: "Reset Master Context",
+    resetMasterDesc: "Clear Master conversation history and memory without affecting connected projects or background tasks.",
+    footerSummary: "Default: {provider} · {mode}",
   },
 
   onboarding: {

@@ -326,10 +326,10 @@ mod tests {
 
         // Verify capability matrix invariants
         assert!(statuses[0].capabilities.supports_acp);
-        assert!(statuses[0].capabilities.supports_model_list);
         assert!(!statuses[1].capabilities.supports_acp);
         assert!(!statuses[2].capabilities.supports_acp);
         for st in &statuses {
+            assert!(st.capabilities.supports_model_list);
             assert!(st.capabilities.supports_mcp);
             assert!(st.capabilities.supports_session_resume);
             assert!(st.capabilities.supports_images);

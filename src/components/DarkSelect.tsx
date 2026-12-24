@@ -13,6 +13,8 @@ interface DarkSelectProps {
   onChange: (value: string) => void;
   disabled?: boolean;
   searchable?: boolean;
+  allowCustom?: boolean;
+  customOptionLabel?: (query: string) => string;
   searchPlaceholder?: string;
   prefix?: React.ReactNode;
   variant?: "filled" | "borderless";
@@ -28,6 +30,8 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
     onChange,
     disabled = false,
     searchable = false,
+    allowCustom = false,
+    customOptionLabel,
     searchPlaceholder = "搜索...",
     prefix,
     variant = "filled",
@@ -113,15 +117,19 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
         setOpen(false);
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setOpen(false);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          setOpen(false);
+        }
       };
       const onResize = () => setOpen(false);
       window.addEventListener("mousedown", onDown, true);
-      window.addEventListener("keydown", onKey);
+      window.addEventListener("keydown", onKey, true);
       window.addEventListener("resize", onResize);
       return () => {
         window.removeEventListener("mousedown", onDown, true);
-        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("keydown", onKey, true);
         window.removeEventListener("resize", onResize);
       };
     }, [open, searchable]);
@@ -174,6 +182,16 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
                       type="text"
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && allowCustom) {
+                          const trimmed = query.trim();
+                          if (trimmed) {
+                            e.preventDefault();
+                            onChange(trimmed);
+                            setOpen(false);
+                          }
+                        }
+                      }}
                       placeholder={searchPlaceholder}
                       className="w-full bg-[#0d111b] text-[12px] text-slate-100 placeholder:text-slate-500 pl-6 pr-2 py-1 rounded-lg border border-white/[0.08] focus:outline-none focus:border-indigo-400/55"
                     />
@@ -182,34 +200,54 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
               )}
 
               <div className="max-h-60 overflow-y-auto p-1 space-y-0.5">
-                {filtered.length === 0 ? (
+                {filtered.length === 0 && !(allowCustom && query.trim()) ? (
                   <div className="px-2.5 py-3 text-center text-[11.5px] text-slate-500">
                     无匹配项
                   </div>
                 ) : (
-                  filtered.map((opt) => {
-                    const isSelected = opt.value === value;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          onChange(opt.value);
-                          setOpen(false);
-                        }}
-                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[12px] transition-colors cursor-pointer ${
-                          isSelected
-                            ? "bg-indigo-500/22 text-indigo-100 font-medium"
-                            : "text-slate-200 hover:bg-white/[0.07] hover:text-white"
-                        }`}
-                      >
-                        <span className="truncate">{opt.label}</span>
-                        {isSelected && (
-                          <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                        )}
-                      </button>
-                    );
-                  })
+                  <>
+                    {filtered.map((opt) => {
+                      const isSelected = opt.value === value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => {
+                            onChange(opt.value);
+                            setOpen(false);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[12px] transition-colors cursor-pointer ${
+                            isSelected
+                              ? "bg-indigo-500/22 text-indigo-100 font-medium"
+                              : "text-slate-200 hover:bg-white/[0.07] hover:text-white"
+                          }`}
+                        >
+                          <span className="truncate">{opt.label}</span>
+                          {isSelected && (
+                            <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                          )}
+                        </button>
+                      );
+                    })}
+                    {allowCustom &&
+                      query.trim() &&
+                      !options.some((o) => o.value === query.trim()) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onChange(query.trim());
+                            setOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[12px] text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/25 transition-colors cursor-pointer"
+                        >
+                          <span className="truncate font-mono">
+                            {customOptionLabel
+                              ? customOptionLabel(query.trim())
+                              : `使用自定义：${query.trim()}`}
+                          </span>
+                        </button>
+                      )}
+                  </>
                 )}
               </div>
             </div>,

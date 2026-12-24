@@ -35,8 +35,16 @@ import type {
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { DarkSelect } from "../DarkSelect";
 import { InlineTaskCard } from "../InlineTaskCard";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
+import {
+  KNOWN_PROVIDERS,
+  buildModelSelectOptions,
+  getProviderDescriptor,
+  normalizeProviderId,
+  useProviderModels,
+} from "../../providers";
 
 export interface NextActionChip {
   label: string;
@@ -489,28 +497,24 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
     String(ctx.settings.stallTimeoutMinutes)
   );
   const [savingField, setSavingField] = useState<string | null>(null);
-  const [workerModels, setWorkerModels] = useState<ModelInfo[]>(ctx.models);
 
-  const activeWorkerProvider = ctx.settings.defaultWorkerProvider || "agy";
+  const activeWorkerProvider = normalizeProviderId(
+    ctx.settings.defaultWorkerProvider
+  );
+  const { models: workerModels } = useProviderModels(
+    activeWorkerProvider,
+    ctx.models
+  );
 
-  useEffect(() => {
-    let cancelled = false;
-    if (activeWorkerProvider === "agy") {
-      setWorkerModels(ctx.models);
-      return;
-    }
-    api
-      .listAvailableModels(false, activeWorkerProvider)
-      .then((list) => {
-        if (!cancelled) setWorkerModels(list);
-      })
-      .catch(() => {
-        if (!cancelled) setWorkerModels([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeWorkerProvider, ctx.models]);
+  const workerModelOptions = useMemo(
+    () =>
+      buildModelSelectOptions(
+        workerModels,
+        ctx.settings.workerModel,
+        t("settings.models.workerDefault")
+      ),
+    [workerModels, ctx.settings.workerModel, t]
+  );
 
   useEffect(() => {
     setIdeDraft(ctx.settings.ideCommand);
@@ -536,7 +540,7 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
   const providerIds =
     providers.length > 0
       ? providers.map((p) => p.providerId)
-      : ["agy", "codex", "claude"];
+      : [...KNOWN_PROVIDERS];
 
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
@@ -646,7 +650,9 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                   <span className="font-mono">{p.providerId}</span>
                   {p.version && (
                     <span className="text-[9.5px] text-slate-400 max-w-[110px] truncate">
-                      {p.version}
+                      {getProviderDescriptor(p.providerId).formatVersion(
+                        p.version
+                      )}
                     </span>
                   )}
                   {p.capabilities.supportsAcp && (
@@ -702,23 +708,24 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
               <Cpu className="w-3.5 h-3.5 text-emerald-400" />
               {t("widgets.settings.workerModel")} ({activeWorkerProvider})
             </label>
-            <select
+            <DarkSelect
               value={ctx.settings.workerModel}
+              options={workerModelOptions}
               disabled={savingField !== null}
-              onChange={(e) =>
+              onChange={(val) =>
                 void patchSettings("workerModel", {
-                  workerModel: e.target.value,
+                  workerModel: val,
                 })
               }
-              className="w-full bg-[#090c14] text-slate-100 text-[12px] px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
-            >
-              <option value="">{t("settings.models.workerDefault")}</option>
-              {workerModels.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {m.label}
-                </option>
-              ))}
-            </select>
+              searchable
+              allowCustom
+              searchPlaceholder={t("settings.models.searchOrCustomPlaceholder")}
+              customOptionLabel={(q) =>
+                t("settings.models.useCustomModel", { model: q })
+              }
+              dropdownWidth={280}
+              className="w-full h-8 px-2.5 rounded-lg bg-[#090c14] text-[12px]"
+            />
           </div>
 
           <div className="space-y-1">

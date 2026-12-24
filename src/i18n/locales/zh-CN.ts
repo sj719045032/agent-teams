@@ -430,7 +430,12 @@ export const zhCN = {
   settings: {
     title: "全局设置",
     syncBanner:
-      "所有偏好项一目了然：你可以直接在这里修改，也可以随时在总控台对话修改（例如「把 IDE 改成 cursor」「超时改 15 分钟」），两边实时同步。",
+      "所有偏好项与总控对话实时同步，可直接在此修改或对话调整。",
+    tabs: {
+      engines: "引擎与模型",
+      preferences: "运行与偏好",
+      diagnostics: "诊断与维护",
+    },
     language: {
       label: "界面与总控语言",
       desc: "切换界面文案并让总控大管家使用对应语言回复",
@@ -438,7 +443,9 @@ export const zhCN = {
       enUS: "English",
     },
     provider: {
-      sectionTitle: "CLI 引擎配置",
+      sectionTitle: "CLI 引擎与默认工作引擎",
+      clickToSelect: "点击卡片设为默认工作引擎（任务仍可随时单独指派）",
+      defaultBadge: "默认",
       masterProvider: "总控 CLI 引擎",
       workerProvider: "工作 Agent 默认引擎",
       binaryPath: "CLI 可执行路径",
@@ -469,14 +476,24 @@ export const zhCN = {
       auto: "Auto（标准自动，受安全策略约束）",
       acceptEdits: "Accept-Edits（自动改文件，高危命令询问）",
       plan: "Plan（仅规划方案，不动代码）",
+      turboShort: "Turbo",
+      turboDesc: "全自动放行，不卡弹窗",
+      autoShort: "Auto",
+      autoDesc: "标准自动，受策略约束",
+      acceptEditsShort: "Accept-Edits",
+      acceptEditsDesc: "自动改文件，高危询问",
+      planShort: "Plan",
+      planDesc: "仅只读规划，不改代码",
     },
     models: {
       sectionTitle: "模型配置",
       refresh: "刷新可用模型",
-      masterLabel: "总控大管家模型（影响响应速度）",
+      masterLabel: "总控大管家模型",
       masterDefault: "使用默认模型",
       workerLabel: "工作 Agent 默认模型",
-      workerDefault: "跟随全局默认模型",
+      workerDefault: "跟随引擎默认配置",
+      searchOrCustomPlaceholder: "搜索模型，或输入自定义模型 ID 回车...",
+      useCustomModel: "使用自定义模型：{model}",
     },
     notifications: {
       label: "系统原生通知",
@@ -507,6 +524,8 @@ export const zhCN = {
       noRuns: "暂无运行遥测记录",
     },
     resetMaster: "清空总控上下文",
+    resetMasterDesc: "重置总控大管家当前对话历史与记忆，不影响已接入项目和后台任务。",
+    footerSummary: "当前默认：{provider} · {mode}",
   },
 
   onboarding: {
