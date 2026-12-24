@@ -1,5 +1,5 @@
 use crate::i18n;
-use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput};
+use crate::models::{normalize_provider_id, DispatchTaskInput};
 use crate::orchestrator::Orchestrator;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -186,14 +186,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、默认权限模式、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 打开命令）。",
+            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 命令、最大并发数）。注意：权限模式仅由用户在界面控制。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "language": { "type": "string", "enum": ["zh-CN", "en-US"], "description": "界面与总控回复语言" },
                     "default_worker_provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "子 Agent 默认 CLI 引擎" },
                     "master_provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "总控 CLI 引擎" },
-                    "default_worker_mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"] },
                     "master_model": { "type": "string", "description": "总控模型 ID，传空字符串使用默认模型" },
                     "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随默认模型" },
                     "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
@@ -233,20 +232,8 @@ fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "set_default_worker_mode",
-            "description": "修改全局默认 Worker 权限模式（默认 turbo），可选同步更新所有已注册项目的默认模式。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "新的默认权限模式" },
-                    "apply_to_existing_projects": { "type": "boolean", "description": "是否同时更新已有项目的默认权限模式，默认 true" }
-                },
-                "required": ["mode"]
-            }
-        },
-        {
             "name": "dispatch_task",
-            "description": "向指定项目派发一个子 Agent 任务。引擎会自动决定直接在主目录运行或新建隔离 git worktree。",
+            "description": "向指定项目派发一个子 Agent 任务。权限级别严格遵循用户在界面配置的默认权限策略；仅当任务只需只读调研/方案评审且不改文件时传 read_only: true。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -254,7 +241,7 @@ fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
-                    "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "可选权限模式。默认请省略以严格遵循用户全局默认权限；仅需降级为只读方案时可传 plan（后端会拦截超出用户默认上限的提权）" },
+                    "read_only": { "type": "boolean", "description": "可选：设为 true 时强制以只读规划模式运行（不修改任何文件）；省略或 false 时完全遵循用户配置的默认权限模式" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
                     "attachment_ids": {
@@ -269,19 +256,6 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["project", "title", "prompt"]
-            }
-        },
-        {
-            "name": "resolve_approval",
-            "description": "处理正在实时等待权限审批的子 Agent 请求（允许本次、本任务全部允许或拒绝）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "approval_id": { "type": "string", "description": "待审批请求 ID；若当前仅有 1 条待审批请求可省略" },
-                    "decision": { "type": "string", "enum": ["allow_once", "allow_task", "deny"], "description": "审批决定：allow_once（仅允许本次）、allow_task（本任务全部允许）、deny（拒绝）" },
-                    "reason": { "type": "string", "description": "可选拒绝原因" }
-                },
-                "required": ["decision"]
             }
         },
         {
@@ -309,16 +283,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "send_to_task",
-            "description": "向指定任务对应的子 Agent 发送追问、补充要求或拍板决定，底层自动续跑并持久化新的权限模式。",
+            "description": "向指定任务对应的子 Agent 发送追问或补充要求，底层保持该任务既有权限策略自动续跑。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
                     "message": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "可选切换并持久化该任务的权限模式" },
                     "model": { "type": "string", "description": "可选切换并持久化该任务使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选：将该任务无缝交接切换到另一个 CLI 引擎（agy/codex/claude）继续执行" },
-                    "approve_permissions": { "type": "boolean", "description": "授权并跳过权限拦截继续执行" },
                     "attachment_ids": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -664,7 +636,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
         "update_settings" => {
             let mut settings = orch.db.load_settings()?;
             let prev_master_provider = normalize_provider_id(&settings.master_provider);
-            let mut mode_changed = false;
             let mut master_model_changed: Option<String> = None;
 
             if let Some(lang) = args.get("language").and_then(|v| v.as_str()) {
@@ -679,10 +650,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             }
             if let Some(p) = args.get("master_provider").and_then(|v| v.as_str()) {
                 settings.master_provider = normalize_provider_id(p);
-            }
-            if let Some(m) = args.get("default_worker_mode").and_then(|v| v.as_str()) {
-                settings.default_worker_mode = normalize_mode(m).to_string();
-                mode_changed = true;
             }
             if let Some(m) = args.get("master_model").and_then(|v| v.as_str()) {
                 let trimmed = m.trim().to_string();
@@ -713,18 +680,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             }
 
             let saved = orch.update_settings(settings)?;
-            if mode_changed {
-                let apply_all = args
-                    .get("apply_mode_to_projects")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
-                if apply_all {
-                    let _ = orch
-                        .db
-                        .update_all_projects_default_mode(&saved.default_worker_mode);
-                    orch.emit_projects_changed();
-                }
-            }
             if prev_master_provider != normalize_provider_id(&saved.master_provider) {
                 let orch_clone = Arc::clone(orch);
                 tauri::async_runtime::spawn(async move {
@@ -764,23 +719,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             let models = orch.list_models_for_provider(provider, force);
             Ok(serde_json::to_string_pretty(&models)?)
         }
-        "set_default_worker_mode" => {
-            let mode = args
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(normalize_mode)
-                .ok_or_else(|| anyhow::anyhow!("缺少 mode"))?;
-            let apply_all = args
-                .get("apply_to_existing_projects")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true);
-            let settings = orch.set_default_worker_mode(mode, apply_all)?;
-            orch.record_turn_ui_card(json!({ "type": "settings" }));
-            Ok(serde_json::to_string_pretty(&json!({
-                "default_worker_mode": settings.default_worker_mode,
-                "applied_to_existing_projects": apply_all
-            }))?)
-        }
         "dispatch_task" => {
             let project = args
                 .get("project")
@@ -801,10 +739,19 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("isolation")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            let mode = args
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(|s| normalize_mode(s).to_string());
+            // Plan A: Control plane vs Orchestration plane separation.
+            // MCP callers cannot specify or escalate permission `mode`; they may only
+            // declare read-only intent (`read_only: true` -> `plan`), otherwise the
+            // user's configured default worker permission policy is strictly inherited.
+            let read_only = args
+                .get("read_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = if read_only {
+                Some("plan".to_string())
+            } else {
+                None
+            };
             let model = args
                 .get("model")
                 .and_then(|v| v.as_str())
@@ -853,46 +800,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "workdir": task.workdir,
                 "mode": task.mode
             }))?)
-        }
-        "resolve_approval" => {
-            let decision = args
-                .get("decision")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 decision"))?;
-            let reason = args
-                .get("reason")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let approval_id = if let Some(id) = args
-                .get("approval_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                id.to_string()
-            } else {
-                let pending = orch.list_pending_approvals();
-                if pending.len() == 1 {
-                    pending[0].approval_id.clone()
-                } else if pending.is_empty() {
-                    return Err(anyhow::anyhow!("当前没有等待审批的权限请求"));
-                } else {
-                    return Err(anyhow::anyhow!(
-                        "当前有 {} 条待审批请求，请明确指定 approval_id",
-                        pending.len()
-                    ));
-                }
-            };
-            let resolved = orch.resolve_approval(&approval_id, decision, reason)?;
-            let action_label = match decision {
-                "allow_task" => "已允许本次及本任务后续权限",
-                "allow_once" => "已允许本次操作",
-                _ => "已拒绝本次操作",
-            };
-            Ok(format!(
-                "{}：任务《{}》（{}）— {}",
-                action_label, resolved.task_title, resolved.project_name, resolved.title
-            ))
         }
         "list_tasks" => {
             let include_archived = args
@@ -995,10 +902,6 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 message"))?
                 .to_string();
-            let mode = args
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(|s| normalize_mode(s).to_string());
             let model = args
                 .get("model")
                 .and_then(|v| v.as_str())
@@ -1007,18 +910,14 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("provider")
                 .and_then(|v| v.as_str())
                 .map(normalize_provider_id);
-            let approve = args
-                .get("approve_permissions")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
             let attachment_ids = parse_attachment_ids(args);
             let task = orch.send_to_task(
                 &task_id,
                 message,
-                mode,
+                None,
                 model,
                 provider,
-                approve,
+                false,
                 attachment_ids,
             )?;
             orch.record_turn_touched_task(&task.id);

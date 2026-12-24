@@ -178,8 +178,9 @@ impl Orchestrator {
         approval_id: &str,
         action: &str,
         reason: Option<String>,
+        answers: Option<HashMap<String, Vec<String>>>,
     ) -> Result<PendingApproval> {
-        let decision = ApprovalDecision::from_action(action, reason)?;
+        let decision = ApprovalDecision::from_action(action, reason, answers)?;
         let allowed = decision.is_allowed();
         let allow_task = decision.is_allow_task();
         let info = self.approvals.resolve(approval_id, decision)?;
@@ -619,7 +620,12 @@ impl Orchestrator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&approval.task_id);
-                    let step_summary = format!("等待权限审批: {}", approval.title);
+                    let is_question = approval.interaction_type == "question";
+                    let step_summary = if is_question {
+                        format!("等待确认选项: {}", approval.title)
+                    } else {
+                        format!("等待权限审批: {}", approval.title)
+                    };
                     let _ = self.db.update_task_status(
                         &approval.task_id,
                         "waiting_input",
@@ -632,17 +638,29 @@ impl Orchestrator {
                         &approval.task_id,
                         "step",
                         None,
-                        Some("approval"),
-                        &format!("[approval:{}] {}", approval.tool_name, approval.detail),
+                        Some(if is_question { "question" } else { "approval" }),
+                        &format!(
+                            "[{}:{}] {}",
+                            if is_question { "question" } else { "approval" },
+                            approval.tool_name,
+                            approval.detail
+                        ),
                     ) {
                         let _ = self.app.emit("task-event", ev);
                     }
                     let _ = self.app.emit("approval-requested", &approval);
                     self.emit_task_updated(&approval.task_id);
-                    self.send_native_notification(
-                        &format!("需要权限审批 · {}", approval.project_name),
-                        &format!("《{}》请求执行: {}", approval.task_title, approval.title),
-                    );
+                    if is_question {
+                        self.send_native_notification(
+                            &format!("需要确认选项 · {}", approval.project_name),
+                            &format!("《{}》询问: {}", approval.task_title, approval.title),
+                        );
+                    } else {
+                        self.send_native_notification(
+                            &format!("需要权限审批 · {}", approval.project_name),
+                            &format!("《{}》请求执行: {}", approval.task_title, approval.title),
+                        );
+                    }
                 }
                 WorkerEvent::ApprovalResolved {
                     task_id,

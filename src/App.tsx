@@ -702,10 +702,11 @@ function AppWorkspace({
     async (
       approvalId: string,
       decision: ApprovalDecisionAction,
-      reason?: string
+      reason?: string,
+      answers?: Record<string, string[]>
     ) => {
       try {
-        await api.resolveTaskApproval(approvalId, decision, reason);
+        await api.resolveTaskApproval(approvalId, decision, reason, answers);
         setPendingApprovals((prev) =>
           prev.filter((a) => a.approvalId !== approvalId)
         );
@@ -713,6 +714,8 @@ function AppWorkspace({
           showToast("success", tRef.current("approval.toastAllowedTask"));
         } else if (decision === "allow_once") {
           showToast("success", tRef.current("approval.toastAllowedOnce"));
+        } else if (decision === "answer") {
+          showToast("success", tRef.current("approval.toastAnswered"));
         } else {
           showToast("info", tRef.current("approval.toastDenied"));
         }
@@ -731,6 +734,10 @@ function AppWorkspace({
         (a) => a.taskId === taskId
       );
       if (live) {
+        if (live.interactionType === "question") {
+          showToast("info", tRef.current("approval.questionBannerTitle"));
+          return;
+        }
         await handleResolveApproval(live.approvalId, "allow_once");
         return;
       }

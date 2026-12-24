@@ -853,12 +853,18 @@ impl Orchestrator {
         let workers = Arc::clone(&self.workers);
         let perm_mode = PermissionMode::parse(&task.mode);
 
-        // Non-Turbo modes (`accept-edits`, `auto`, `plan`) run via native interactive
+        let effective_perm_mode = if force_skip_permissions {
+            PermissionMode::Turbo
+        } else {
+            perm_mode
+        };
+
+        // Built-in providers (`agy`, `claude`, `codex`) always run via native
         // bidirectional protocols (`agy acp`, `claude stream-json`, `codex app-server`)
-        // so permission prompts pause in real time and surface directly to the user UI.
-        if perm_mode.uses_interactive_approval(force_skip_permissions)
-            && !matches!(provider_kind, AgentCliKind::Custom(_))
-        {
+        // so BOTH live permission approvals (non-Turbo modes) AND live structured
+        // option questions (all modes including Turbo) pause in real time and
+        // surface directly to the user UI.
+        if !matches!(provider_kind, AgentCliKind::Custom(_)) {
             let binary_path = if provider_kind == AgentCliKind::Agy {
                 custom_paths
                     .get("agy")
@@ -890,7 +896,7 @@ impl Orchestrator {
                 binary_path,
                 workdir: task.workdir.clone(),
                 prompt,
-                mode: perm_mode,
+                mode: effective_perm_mode,
                 model: effective_model,
                 session_id: task.agy_conversation_id.clone(),
                 attachment_paths,

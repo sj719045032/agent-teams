@@ -133,10 +133,11 @@ fn resolve_task_approval(
     approval_id: String,
     decision: String,
     reason: Option<String>,
+    answers: Option<std::collections::HashMap<String, Vec<String>>>,
 ) -> Result<worker::approval::PendingApproval, String> {
     state
         .orch
-        .resolve_approval(&approval_id, &decision, reason)
+        .resolve_approval(&approval_id, &decision, reason, answers)
         .map_err(|e| e.to_string())
 }
 

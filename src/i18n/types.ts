@@ -540,17 +540,24 @@ export interface TranslationDict {
 
   approval: {
     bannerTitle: string;
+    questionBannerTitle: string;
     queueCount: string;
     inspectTask: string;
     kindCommand: string;
     kindFileEdit: string;
     kindPermissions: string;
     kindTool: string;
+    kindQuestion: string;
+    multiSelectHint: string;
+    otherPlaceholder: string;
     allowOnce: string;
     allowTask: string;
+    submitAnswer: string;
+    cancelQuestion: string;
     deny: string;
     toastAllowedOnce: string;
     toastAllowedTask: string;
+    toastAnswered: string;
     toastDenied: string;
   };
 }

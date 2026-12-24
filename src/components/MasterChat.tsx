@@ -102,7 +102,8 @@ interface MasterChatProps {
   onResolveApproval?: (
     approvalId: string,
     decision: ApprovalDecisionAction,
-    reason?: string
+    reason?: string,
+    answers?: Record<string, string[]>
   ) => Promise<void>;
   onQuickMerge: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;

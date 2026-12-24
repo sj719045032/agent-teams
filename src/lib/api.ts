@@ -98,12 +98,14 @@ export const api = {
   resolveTaskApproval: (
     approvalId: string,
     decision: ApprovalDecisionAction,
-    reason?: string | null
+    reason?: string | null,
+    answers?: Record<string, string[]> | null
   ) =>
     invoke<PendingApproval>("resolve_task_approval", {
       approvalId,
       decision,
       reason: reason ?? null,
+      answers: answers ?? null,
     }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),

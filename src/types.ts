@@ -214,7 +214,27 @@ export interface TaskStreamEvent {
   text: string;
 }
 
-export type ApprovalDecisionAction = "allow_once" | "allow_task" | "deny";
+export type ApprovalDecisionAction =
+  | "allow_once"
+  | "allow_task"
+  | "answer"
+  | "deny";
+
+export interface QuestionOption {
+  id: string;
+  label: string;
+  description: string;
+}
+
+export interface InteractionQuestion {
+  id: string;
+  header: string;
+  question: string;
+  options: QuestionOption[];
+  multiSelect: boolean;
+  allowOther: boolean;
+  isSecret: boolean;
+}
 
 export interface PendingApproval {
   approvalId: string;
@@ -223,9 +243,11 @@ export interface PendingApproval {
   taskTitle: string;
   provider: AgentCliProviderId;
   toolName: string;
-  kind: "command" | "file_edit" | "permissions" | "tool" | string;
+  kind: "command" | "file_edit" | "permissions" | "tool" | "question" | string;
+  interactionType?: "approval" | "question" | string;
   title: string;
   detail: string;
+  questions?: InteractionQuestion[];
   createdAt: number;
 }
 

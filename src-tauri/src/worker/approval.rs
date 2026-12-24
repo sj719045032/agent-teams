@@ -1,8 +1,10 @@
-//! Real-time interactive approval broker for live Worker tool/command/edit requests.
+//! Real-time human-in-the-loop interaction broker for live Worker prompts.
 //!
 //! Bridges blocked bidirectional CLI sessions (`agy acp`, `claude stream-json`,
-//! `codex app-server`) with the Tauri frontend and Master MCP tools via one-shot
-//! response channels keyed by `approval_id`.
+//! `codex app-server`) with the Tauri frontend via one-shot response channels
+//! keyed by `approval_id`. Supports both:
+//! - Permission approvals (`interaction_type == "approval"`): AllowOnce / AllowTask / Deny
+//! - Structured user questions (`interaction_type == "question"`): single/multi-select options & custom text
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -12,7 +14,39 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-/// A live permission approval prompt currently awaiting user decision.
+fn default_interaction_type() -> String {
+    "approval".to_string()
+}
+
+/// One selectable option inside a structured user question.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// One structured question awaiting user selection or free-text reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionQuestion {
+    pub id: String,
+    #[serde(default)]
+    pub header: String,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default)]
+    pub multi_select: bool,
+    #[serde(default)]
+    pub allow_other: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+/// A live permission approval or structured option question currently awaiting user decision.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApproval {
@@ -21,14 +55,20 @@ pub struct PendingApproval {
     pub project_name: String,
     pub task_title: String,
     pub provider: String,
-    /// Raw CLI tool name (e.g. `run_command`, `Bash`, `command_execution`, `file_change`).
+    /// Raw CLI tool name (e.g. `run_command`, `Bash`, `AskUserQuestion`, `requestUserInput`).
     pub tool_name: String,
-    /// Action category: `command` | `file_edit` | `permissions` | `tool`.
+    /// Action category: `command` | `file_edit` | `permissions` | `tool` | `question`.
     pub kind: String,
-    /// Short human-readable headline (e.g. command or file target).
+    /// Interaction mode: `"approval"` or `"question"`.
+    #[serde(default = "default_interaction_type")]
+    pub interaction_type: String,
+    /// Short human-readable headline (e.g. command, file target, or question summary).
     pub title: String,
-    /// Detailed preview (command line, file path, or JSON summary).
+    /// Detailed preview (command line, file path, or question context).
     pub detail: String,
+    /// Structured questions when `interaction_type == "question"`.
+    #[serde(default)]
+    pub questions: Vec<InteractionQuestion>,
     pub created_at: i64,
 }
 
@@ -40,26 +80,37 @@ pub enum ApprovalDecision {
     AllowOnce,
     /// Approve this action and auto-approve subsequent approval prompts in the same task run.
     AllowTask,
-    /// Reject this action and let the agent adjust or stop.
+    /// Submit structured answers for a `"question"` interaction (`question_id -> selected values`).
+    Answer {
+        answers: HashMap<String, Vec<String>>,
+    },
+    /// Reject/cancel this prompt and let the agent adjust or stop.
     Deny { reason: Option<String> },
 }
 
 impl ApprovalDecision {
-    pub fn from_action(action: &str, reason: Option<String>) -> Result<Self> {
+    pub fn from_action(
+        action: &str,
+        reason: Option<String>,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) -> Result<Self> {
         match action.trim().to_ascii_lowercase().as_str() {
             "allow" | "allow_once" | "accept" | "once" => Ok(Self::AllowOnce),
             "allow_task" | "allow_session" | "allow_all" | "accept_for_session" => {
                 Ok(Self::AllowTask)
             }
+            "answer" | "submit" | "select" => Ok(Self::Answer {
+                answers: answers.unwrap_or_default(),
+            }),
             "deny" | "decline" | "reject" | "cancel" => Ok(Self::Deny {
                 reason: reason.filter(|s| !s.trim().is_empty()),
             }),
-            other => Err(anyhow!("未知的审批决策: {}", other)),
+            other => Err(anyhow!("未知的交互决策: {}", other)),
         }
     }
 
     pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::AllowOnce | Self::AllowTask)
+        matches!(self, Self::AllowOnce | Self::AllowTask | Self::Answer { .. })
     }
 
     pub fn is_allow_task(&self) -> bool {
@@ -72,7 +123,7 @@ struct ApprovalEntry {
     tx: oneshot::Sender<ApprovalDecision>,
 }
 
-/// Thread-safe registry of in-flight live approval requests across all running workers.
+/// Thread-safe registry of in-flight live approval & question prompts across all running workers.
 #[derive(Default)]
 pub struct ApprovalBroker {
     pending: Mutex<HashMap<String, ApprovalEntry>>,
@@ -83,7 +134,7 @@ impl ApprovalBroker {
         Self::default()
     }
 
-    /// Registers a new pending approval and returns `(PendingApproval, oneshot::Receiver)`.
+    /// Registers a new pending permission approval and returns `(PendingApproval, oneshot::Receiver)`.
     pub fn register(
         &self,
         task_id: String,
@@ -95,6 +146,60 @@ impl ApprovalBroker {
         title: String,
         detail: String,
     ) -> (PendingApproval, oneshot::Receiver<ApprovalDecision>) {
+        self.register_inner(
+            task_id,
+            project_name,
+            task_title,
+            provider,
+            tool_name,
+            kind,
+            "approval".to_string(),
+            title,
+            detail,
+            Vec::new(),
+        )
+    }
+
+    /// Registers a new pending structured user question and returns `(PendingApproval, oneshot::Receiver)`.
+    pub fn register_question(
+        &self,
+        task_id: String,
+        project_name: String,
+        task_title: String,
+        provider: String,
+        tool_name: String,
+        title: String,
+        detail: String,
+        questions: Vec<InteractionQuestion>,
+    ) -> (PendingApproval, oneshot::Receiver<ApprovalDecision>) {
+        self.register_inner(
+            task_id,
+            project_name,
+            task_title,
+            provider,
+            tool_name,
+            "question".to_string(),
+            "question".to_string(),
+            title,
+            detail,
+            questions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_inner(
+        &self,
+        task_id: String,
+        project_name: String,
+        task_title: String,
+        provider: String,
+        tool_name: String,
+        kind: String,
+        interaction_type: String,
+        title: String,
+        detail: String,
+        questions: Vec<InteractionQuestion>,
+    ) -> (PendingApproval, oneshot::Receiver<ApprovalDecision>) {
         let approval_id = Uuid::new_v4().to_string();
         let info = PendingApproval {
             approval_id: approval_id.clone(),
@@ -104,8 +209,10 @@ impl ApprovalBroker {
             provider,
             tool_name,
             kind,
+            interaction_type,
             title,
             detail,
+            questions,
             created_at: Utc::now().timestamp_millis(),
         };
         let (tx, rx) = oneshot::channel();
@@ -122,7 +229,7 @@ impl ApprovalBroker {
         (info, rx)
     }
 
-    /// Resolves a pending approval by ID and delivers the decision to the waiting worker.
+    /// Resolves a pending interaction by ID and delivers the decision to the waiting worker.
     pub fn resolve(
         &self,
         approval_id: &str,
@@ -133,13 +240,13 @@ impl ApprovalBroker {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(approval_id)
-            .ok_or_else(|| anyhow!("审批请求不存在或已处理: {}", approval_id))?;
+            .ok_or_else(|| anyhow!("交互请求不存在或已处理: {}", approval_id))?;
         let info = entry.info;
         let _ = entry.tx.send(decision);
         Ok(info)
     }
 
-    /// Removes and rejects any pending approvals belonging to `task_id` (e.g. on stop/crash/finish).
+    /// Removes and rejects any pending interactions belonging to `task_id` (e.g. on stop/crash/finish).
     pub fn cancel_for_task(&self, task_id: &str) -> Vec<PendingApproval> {
         let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = guard
@@ -159,7 +266,7 @@ impl ApprovalBroker {
         removed
     }
 
-    /// Lists all currently pending approvals ordered oldest-first.
+    /// Lists all currently pending interactions ordered oldest-first.
     pub fn list_pending(&self) -> Vec<PendingApproval> {
         let mut items: Vec<PendingApproval> = self
             .pending
@@ -202,6 +309,7 @@ mod tests {
         );
 
         assert_eq!(broker.list_pending().len(), 2);
+        assert_eq!(p1.interaction_type, "approval");
 
         let resolved = broker
             .resolve(&p1.approval_id, ApprovalDecision::AllowOnce)
@@ -217,22 +325,68 @@ mod tests {
         assert!(broker.list_pending().is_empty());
     }
 
+    #[tokio::test]
+    async fn test_approval_broker_structured_question_roundtrip() {
+        let broker = ApprovalBroker::new();
+        let (q, rx) = broker.register_question(
+            "task-q".into(),
+            "demo".into(),
+            "Choose DB".into(),
+            "claude".into(),
+            "AskUserQuestion".into(),
+            "Select database engine".into(),
+            "Which database should we configure?".into(),
+            vec![InteractionQuestion {
+                id: "q0".into(),
+                header: "Database".into(),
+                question: "Which database?".into(),
+                options: vec![
+                    QuestionOption {
+                        id: "SQLite".into(),
+                        label: "SQLite".into(),
+                        description: "Zero-config local DB".into(),
+                    },
+                    QuestionOption {
+                        id: "Postgres".into(),
+                        label: "Postgres".into(),
+                        description: "Production server DB".into(),
+                    },
+                ],
+                multi_select: false,
+                allow_other: true,
+                is_secret: false,
+            }],
+        );
+        assert_eq!(q.interaction_type, "question");
+        assert_eq!(q.kind, "question");
+        assert_eq!(q.questions.len(), 1);
+
+        let mut ans = HashMap::new();
+        ans.insert("q0".into(), vec!["SQLite".into()]);
+        let decision = ApprovalDecision::from_action("answer", None, Some(ans.clone())).unwrap();
+        assert!(decision.is_allowed());
+        assert!(!decision.is_allow_task());
+
+        broker.resolve(&q.approval_id, decision.clone()).unwrap();
+        assert_eq!(rx.await.unwrap(), ApprovalDecision::Answer { answers: ans });
+    }
+
     #[test]
     fn test_approval_decision_parsing() {
         assert_eq!(
-            ApprovalDecision::from_action("allow_once", None).unwrap(),
+            ApprovalDecision::from_action("allow_once", None, None).unwrap(),
             ApprovalDecision::AllowOnce
         );
         assert_eq!(
-            ApprovalDecision::from_action("allow_task", None).unwrap(),
+            ApprovalDecision::from_action("allow_task", None, None).unwrap(),
             ApprovalDecision::AllowTask
         );
         assert_eq!(
-            ApprovalDecision::from_action("deny", Some("不安全".into())).unwrap(),
+            ApprovalDecision::from_action("deny", Some("不安全".into()), None).unwrap(),
             ApprovalDecision::Deny {
                 reason: Some("不安全".into())
             }
         );
-        assert!(ApprovalDecision::from_action("bogus", None).is_err());
+        assert!(ApprovalDecision::from_action("bogus", None, None).is_err());
     }
 }

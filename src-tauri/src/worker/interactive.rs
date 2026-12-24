@@ -11,7 +11,9 @@
 
 use crate::attachments;
 use crate::logging;
-use crate::worker::approval::{ApprovalBroker, ApprovalDecision};
+use crate::worker::approval::{
+    ApprovalBroker, ApprovalDecision, InteractionQuestion, QuestionOption,
+};
 use crate::worker::claude_provider::ClaudeProvider;
 use crate::worker::permission::{PermissionMode, PermissionPolicy};
 use crate::worker::provider::{
@@ -146,6 +148,57 @@ async fn await_live_approval(
     }
 }
 
+/// Coordinates a live structured user question through `ApprovalBroker`.
+/// Unlike permission approvals, questions are NEVER auto-skipped by `AllowTask` or `Turbo` mode.
+async fn await_live_question(
+    req: &InteractiveWorkerRequest,
+    approvals: &Arc<ApprovalBroker>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    tool_name: String,
+    title: String,
+    detail: String,
+    questions: Vec<InteractionQuestion>,
+) -> Option<ApprovalDecision> {
+    let (pending, decision_rx) = approvals.register_question(
+        req.task_id.clone(),
+        req.project_name.clone(),
+        req.task_title.clone(),
+        req.provider_id.clone(),
+        tool_name,
+        title.clone(),
+        detail,
+        questions,
+    );
+    let approval_id = pending.approval_id.clone();
+
+    let _ = event_tx.send(WorkerEvent::ApprovalRequested {
+        run_id: req.run_id,
+        approval: pending,
+    });
+
+    tokio::select! {
+        _ = &mut *cancel_rx => {
+            approvals.cancel_for_task(&req.task_id);
+            None
+        }
+        res = decision_rx => {
+            let decision = res.unwrap_or(ApprovalDecision::Deny {
+                reason: Some("交互通道已关闭".to_string()),
+            });
+            let _ = event_tx.send(WorkerEvent::ApprovalResolved {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                approval_id,
+                allowed: decision.is_allowed(),
+                allow_task: false,
+                title,
+            });
+            Some(decision)
+        }
+    }
+}
+
 /// Extracts `(kind, title, detail)` from an ACP `session/request_permission` `toolCall` object.
 pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, String, String) {
     let tc = params.get("toolCall").unwrap_or(params);
@@ -212,6 +265,75 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, S
     (tool_name, kind, title, detail)
 }
 
+/// Detects whether an ACP `session/request_permission` payload actually presents
+/// custom selectable user options (non-standard option kinds) rather than standard allow/deny.
+pub(crate) fn parse_acp_custom_question(
+    params: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let options = params.get("options").and_then(|v| v.as_array())?;
+    let is_standard_kind = |k: &str| {
+        matches!(
+            k,
+            "allow_once" | "allow_always" | "reject_once" | "reject_always"
+        )
+    };
+    let has_custom = options.iter().any(|opt| {
+        let k = opt.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        !is_standard_kind(k)
+    });
+    if !has_custom || options.is_empty() {
+        return None;
+    }
+
+    let (_, _, title, detail) = parse_acp_permission_request(params);
+    let parsed_opts: Vec<QuestionOption> = options
+        .iter()
+        .filter_map(|opt| {
+            let id = opt.get("optionId").and_then(|v| v.as_str())?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let label = opt
+                .get("name")
+                .or_else(|| opt.get("label"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let description = opt
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(QuestionOption {
+                id: id.to_string(),
+                label,
+                description,
+            })
+        })
+        .collect();
+    if parsed_opts.is_empty() {
+        return None;
+    }
+
+    let q = InteractionQuestion {
+        id: "acp_option".to_string(),
+        header: "选项确认".to_string(),
+        question: if title.is_empty() {
+            "请选择一个选项".to_string()
+        } else {
+            title.clone()
+        },
+        options: parsed_opts,
+        multi_select: false,
+        allow_other: false,
+        is_secret: false,
+    };
+    Some((title, detail, vec![q]))
+}
+
 /// Selects the best ACP `optionId` from `params.options` matching `decision`.
 pub(crate) fn pick_acp_option_id(params: &Value, decision: &ApprovalDecision) -> String {
     let options = params
@@ -241,10 +363,303 @@ pub(crate) fn pick_acp_option_id(params: &Value, decision: &ApprovalDecision) ->
         ApprovalDecision::AllowTask => {
             find_by_kind(&["allow_always", "allow_once"]).unwrap_or_else(|| "allow".to_string())
         }
+        ApprovalDecision::Answer { answers } => answers
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| find_by_kind(&["allow_once", "allow_always"]))
+            .unwrap_or_else(|| "allow".to_string()),
         ApprovalDecision::Deny { .. } => {
             find_by_kind(&["reject_once", "reject_always"]).unwrap_or_else(|| "deny".to_string())
         }
     }
+}
+
+/// Parses Claude Code `AskUserQuestion` inside a `can_use_tool` `control_request`.
+pub(crate) fn parse_claude_ask_user_question(
+    req_obj: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let tool_name = req_obj.get("tool_name").and_then(|v| v.as_str())?;
+    if !tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+        return None;
+    }
+    let raw_questions = req_obj
+        .get("input")
+        .and_then(|i| i.get("questions"))
+        .and_then(|q| q.as_array())?;
+
+    let mut questions = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let q_text = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if q_text.is_empty() {
+            continue;
+        }
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let multi_select = item
+            .get("multiSelect")
+            .or_else(|| item.get("multi_select"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        let label = opt
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        questions.push(InteractionQuestion {
+            id: format!("q{}", idx),
+            header,
+            question: q_text,
+            options,
+            multi_select,
+            allow_other: true,
+            is_secret: false,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    let title = truncate_hint(&questions[0].question, 96);
+    let detail = questions
+        .iter()
+        .map(|q| {
+            if q.header.is_empty() {
+                q.question.clone()
+            } else {
+                format!("[{}] {}", q.header, q.question)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((title, detail, questions))
+}
+
+/// Builds a Claude Code `control_response` for `AskUserQuestion`.
+pub(crate) fn build_claude_question_response(
+    request_id: &str,
+    original_input: &Value,
+    questions: &[InteractionQuestion],
+    decision: &ApprovalDecision,
+) -> Value {
+    match decision {
+        ApprovalDecision::Answer { answers } => {
+            let mut updated = original_input.clone();
+            if !updated.is_object() {
+                updated = json!({});
+            }
+            let mut ans_map = serde_json::Map::new();
+            for q in questions {
+                if let Some(vals) = answers.get(&q.id) {
+                    let joined = vals
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if !joined.is_empty() {
+                        ans_map.insert(q.question.clone(), Value::String(joined));
+                    }
+                }
+            }
+            if let Some(obj) = updated.as_object_mut() {
+                obj.insert("answers".to_string(), Value::Object(ans_map));
+            }
+            json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": {
+                        "behavior": "allow",
+                        "updatedInput": updated
+                    }
+                }
+            })
+        }
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {
+                    "behavior": "allow",
+                    "updatedInput": original_input
+                }
+            }
+        }),
+        ApprovalDecision::Deny { reason } => json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": request_id,
+                "response": {
+                    "behavior": "deny",
+                    "message": reason.as_deref().unwrap_or("用户取消了选项确认")
+                }
+            }
+        }),
+    }
+}
+
+/// Parses Codex `app-server` `item/tool/requestUserInput` (`ToolRequestUserInputParams`).
+pub(crate) fn parse_codex_user_input_request(
+    params: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let raw_questions = params.get("questions").and_then(|v| v.as_array())?;
+    let mut questions = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let q_text = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if q_text.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("q{}", idx));
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_other = item
+            .get("isOther")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_secret = item
+            .get("isSecret")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        let label = opt
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        questions.push(InteractionQuestion {
+            id,
+            header,
+            question: q_text,
+            allow_other: is_other || options.is_empty(),
+            options,
+            multi_select: false,
+            is_secret,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    let title = truncate_hint(&questions[0].question, 96);
+    let detail = questions
+        .iter()
+        .map(|q| {
+            if q.header.is_empty() {
+                q.question.clone()
+            } else {
+                format!("[{}] {}", q.header, q.question)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((title, detail, questions))
+}
+
+/// Builds a Codex `app-server` JSON-RPC response for `item/tool/requestUserInput`.
+pub(crate) fn build_codex_user_input_response(
+    rpc_id: &Value,
+    questions: &[InteractionQuestion],
+    decision: &ApprovalDecision,
+) -> Value {
+    let mut answers_obj = serde_json::Map::new();
+    if let ApprovalDecision::Answer { answers } = decision {
+        for q in questions {
+            let vals: Vec<Value> = answers
+                .get(&q.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            answers_obj.insert(q.id.clone(), json!({ "answers": vals }));
+        }
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "answers": Value::Object(answers_obj)
+        }
+    })
 }
 
 /// Extracts `(tool_name, kind, title, detail)` from Claude Code `control_request` (`can_use_tool`).
@@ -316,7 +731,9 @@ pub(crate) fn build_claude_control_response(
     decision: &ApprovalDecision,
 ) -> Value {
     match decision {
-        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => json!({
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::AllowTask
+        | ApprovalDecision::Answer { .. } => json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
@@ -449,7 +866,7 @@ pub(crate) fn build_codex_approval_response(
 ) -> Value {
     if method == "item/permissions/requestApproval" {
         let result = match decision {
-            ApprovalDecision::AllowOnce => json!({
+            ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => json!({
                 "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
                 "scope": "turn"
             }),
@@ -469,7 +886,7 @@ pub(crate) fn build_codex_approval_response(
     }
 
     let decision_str = match decision {
-        ApprovalDecision::AllowOnce => "accept",
+        ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => "accept",
         ApprovalDecision::AllowTask => "acceptForSession",
         ApprovalDecision::Deny { .. } => "decline",
     };
@@ -514,6 +931,9 @@ async fn run_agy_acp_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if req.mode == PermissionMode::Turbo {
+        cmd.arg("--dangerously-skip-permissions");
+    }
 
     let mut added_dirs: HashSet<String> = HashSet::new();
     if !req.attachment_paths.is_empty() {
@@ -837,23 +1257,48 @@ async fn run_agy_acp_worker(
                 if method == "session/request_permission" {
                     let rpc_id = val.get("id").cloned().unwrap_or(Value::Null);
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
-                    let (tool_name, kind, title, detail) = parse_acp_permission_request(&params);
 
-                    let Some(decision) = await_live_approval(
-                        &req,
-                        &approvals,
-                        &event_tx,
-                        &mut allow_all_for_run,
-                        &mut cancel_rx,
-                        tool_name,
-                        kind,
-                        title,
-                        detail,
-                    )
-                    .await
-                    else {
-                        cancelled = true;
-                        break;
+                    let decision = if let Some((title, detail, questions)) =
+                        parse_acp_custom_question(&params)
+                    {
+                        let Some(d) = await_live_question(
+                            &req,
+                            &approvals,
+                            &event_tx,
+                            &mut cancel_rx,
+                            "ask_question".to_string(),
+                            title,
+                            detail,
+                            questions,
+                        )
+                        .await
+                        else {
+                            cancelled = true;
+                            break;
+                        };
+                        d
+                    } else if !req.mode.uses_interactive_approval(false) {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        let (tool_name, kind, title, detail) =
+                            parse_acp_permission_request(&params);
+                        let Some(d) = await_live_approval(
+                            &req,
+                            &approvals,
+                            &event_tx,
+                            &mut allow_all_for_run,
+                            &mut cancel_rx,
+                            tool_name,
+                            kind,
+                            title,
+                            detail,
+                        )
+                        .await
+                        else {
+                            cancelled = true;
+                            break;
+                        };
+                        d
                     };
 
                     let option_id = pick_acp_option_id(&params, &decision);
@@ -1202,31 +1647,61 @@ async fn run_claude_interactive_worker(
                                 .get("input")
                                 .cloned()
                                 .unwrap_or_else(|| json!({}));
-                            let (tool_name, kind, title, detail) =
-                                parse_claude_control_request(&req_obj);
 
-                            let Some(decision) = await_live_approval(
-                                &req,
-                                &approvals,
-                                &event_tx,
-                                &mut allow_all_for_run,
-                                &mut cancel_rx,
-                                tool_name,
-                                kind,
-                                title,
-                                detail,
-                            )
-                            .await
-                            else {
-                                cancelled = true;
-                                break;
+                            let resp = if let Some((title, detail, questions)) =
+                                parse_claude_ask_user_question(&req_obj)
+                            {
+                                let Some(decision) = await_live_question(
+                                    &req,
+                                    &approvals,
+                                    &event_tx,
+                                    &mut cancel_rx,
+                                    "AskUserQuestion".to_string(),
+                                    title,
+                                    detail,
+                                    questions.clone(),
+                                )
+                                .await
+                                else {
+                                    cancelled = true;
+                                    break;
+                                };
+                                build_claude_question_response(
+                                    &request_id,
+                                    &original_input,
+                                    &questions,
+                                    &decision,
+                                )
+                            } else {
+                                let decision = if !req.mode.uses_interactive_approval(false) {
+                                    ApprovalDecision::AllowOnce
+                                } else {
+                                    let (tool_name, kind, title, detail) =
+                                        parse_claude_control_request(&req_obj);
+                                    let Some(d) = await_live_approval(
+                                        &req,
+                                        &approvals,
+                                        &event_tx,
+                                        &mut allow_all_for_run,
+                                        &mut cancel_rx,
+                                        tool_name,
+                                        kind,
+                                        title,
+                                        detail,
+                                    )
+                                    .await
+                                    else {
+                                        cancelled = true;
+                                        break;
+                                    };
+                                    d
+                                };
+                                build_claude_control_response(
+                                    &request_id,
+                                    &original_input,
+                                    &decision,
+                                )
                             };
-
-                            let resp = build_claude_control_response(
-                                &request_id,
-                                &original_input,
-                                &decision,
-                            );
                             if let Err(e) = write_json_line(&mut stdin, &resp).await {
                                 logging::warn(
                                     "worker-claude",
@@ -1686,10 +2161,45 @@ async fn run_codex_app_server_worker(
                 let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
                 let has_id = val.get("id").is_some();
 
-                // Server-initiated RPC request (approvals!)
+                // Server-initiated RPC request (structured questions + approvals!)
                 if has_id && !method.is_empty() {
                     let rpc_id = val.get("id").cloned().unwrap_or(Value::Null);
                     let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    if method == "item/tool/requestUserInput" {
+                        if let Some((title, detail, questions)) =
+                            parse_codex_user_input_request(&params)
+                        {
+                            let Some(decision) = await_live_question(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut cancel_rx,
+                                "requestUserInput".to_string(),
+                                title,
+                                detail,
+                                questions.clone(),
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            let resp = build_codex_user_input_response(
+                                &rpc_id,
+                                &questions,
+                                &decision,
+                            );
+                            if let Err(e) = write_json_line(&mut stdin, &resp).await {
+                                logging::warn(
+                                    "worker-codex-appserver",
+                                    &format!("回写选项确认响应失败: {}", e),
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
                     let is_approval = matches!(
                         method,
                         "item/commandExecution/requestApproval"
@@ -1699,23 +2209,28 @@ async fn run_codex_app_server_worker(
                             | "execCommandApproval"
                     );
                     if is_approval {
-                        let (tool_name, kind, title, detail) =
-                            parse_codex_approval_request(method, &params);
-                        let Some(decision) = await_live_approval(
-                            &req,
-                            &approvals,
-                            &event_tx,
-                            &mut allow_all_for_run,
-                            &mut cancel_rx,
-                            tool_name,
-                            kind,
-                            title,
-                            detail,
-                        )
-                        .await
-                        else {
-                            cancelled = true;
-                            break;
+                        let decision = if !req.mode.uses_interactive_approval(false) {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            let (tool_name, kind, title, detail) =
+                                parse_codex_approval_request(method, &params);
+                            let Some(d) = await_live_approval(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut allow_all_for_run,
+                                &mut cancel_rx,
+                                tool_name,
+                                kind,
+                                title,
+                                detail,
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            d
                         };
                         let resp =
                             build_codex_approval_response(&rpc_id, method, &params, &decision);
@@ -2039,5 +2554,108 @@ mod tests {
             &ApprovalDecision::Deny { reason: None },
         );
         assert_eq!(r3["result"]["decision"], "decline");
+    }
+
+    #[test]
+    fn test_claude_ask_user_question_parse_and_response() {
+        let req_obj = json!({
+            "subtype": "can_use_tool",
+            "tool_name": "AskUserQuestion",
+            "input": {
+                "questions": [
+                    {
+                        "header": "Auth",
+                        "question": "Which auth provider should we use?",
+                        "multiSelect": false,
+                        "options": [
+                            { "label": "OAuth", "description": "Standard OAuth2 flow" },
+                            { "label": "API Key", "description": "Simple header token" }
+                        ]
+                    }
+                ]
+            }
+        });
+        let (title, _detail, questions) = parse_claude_ask_user_question(&req_obj).unwrap();
+        assert!(title.contains("auth provider"));
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "q0");
+        assert_eq!(questions[0].options.len(), 2);
+
+        let mut ans = std::collections::HashMap::new();
+        ans.insert("q0".to_string(), vec!["OAuth".to_string()]);
+        let resp = build_claude_question_response(
+            "req-q1",
+            &req_obj["input"],
+            &questions,
+            &ApprovalDecision::Answer { answers: ans },
+        );
+        assert_eq!(resp["response"]["response"]["behavior"], "allow");
+        assert_eq!(
+            resp["response"]["response"]["updatedInput"]["answers"]
+                ["Which auth provider should we use?"],
+            "OAuth"
+        );
+    }
+
+    #[test]
+    fn test_codex_request_user_input_parse_and_response() {
+        let params = json!({
+            "isBlocking": true,
+            "itemId": "item-1",
+            "threadId": "th-1",
+            "turnId": "tu-1",
+            "questions": [
+                {
+                    "id": "db_choice",
+                    "header": "Database",
+                    "question": "Choose database engine",
+                    "isOther": true,
+                    "isSecret": false,
+                    "options": [
+                        { "label": "SQLite", "description": "Embedded" },
+                        { "label": "Postgres", "description": "Client/server" }
+                    ]
+                }
+            ]
+        });
+        let (title, _detail, questions) = parse_codex_user_input_request(&params).unwrap();
+        assert_eq!(title, "Choose database engine");
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].id, "db_choice");
+        assert!(questions[0].allow_other);
+
+        let mut ans = std::collections::HashMap::new();
+        ans.insert("db_choice".to_string(), vec!["SQLite".to_string()]);
+        let resp = build_codex_user_input_response(
+            &json!(7),
+            &questions,
+            &ApprovalDecision::Answer { answers: ans },
+        );
+        assert_eq!(resp["id"], 7);
+        assert_eq!(resp["result"]["answers"]["db_choice"]["answers"][0], "SQLite");
+    }
+
+    #[test]
+    fn test_acp_custom_options_question_parse_and_pick() {
+        let params = json!({
+            "toolCall": {
+                "name": "ask_question",
+                "title": "Select deployment target"
+            },
+            "options": [
+                { "optionId": "staging", "name": "Staging", "kind": "custom", "description": "Pre-prod" },
+                { "optionId": "prod", "name": "Production", "kind": "custom", "description": "Live" }
+            ]
+        });
+        let (title, _detail, questions) = parse_acp_custom_question(&params).unwrap();
+        assert_eq!(title, "Select deployment target");
+        assert_eq!(questions[0].options.len(), 2);
+
+        let mut ans = std::collections::HashMap::new();
+        ans.insert("acp_option".to_string(), vec!["staging".to_string()]);
+        assert_eq!(
+            pick_acp_option_id(&params, &ApprovalDecision::Answer { answers: ans }),
+            "staging"
+        );
     }
 }
