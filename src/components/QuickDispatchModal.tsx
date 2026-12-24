@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from "react";
-import { X, Play } from "lucide-react";
+import { X, Play, ImagePlus } from "lucide-react";
 import type { ModelInfo, Project } from "../types";
 import { api } from "../lib/api";
+import {
+  PendingAttachmentBar,
+  pickAndUploadImages,
+  uploadImageFiles,
+  type PendingAttachment,
+} from "./AttachmentStrip";
 
 interface QuickDispatchModalProps {
   projects: Project[];
@@ -26,6 +32,8 @@ export const QuickDispatchModal: React.FC<QuickDispatchModalProps> = ({
   const [isolation, setIsolation] = useState<"auto" | "worktree" | "direct">("auto");
   const [mode, setMode] = useState(initialProj?.defaultMode ?? "turbo");
   const [model, setModel] = useState(defaultModel);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -37,9 +45,40 @@ export const QuickDispatchModal: React.FC<QuickDispatchModalProps> = ({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  const handlePickImages = async () => {
+    setUploadingImage(true);
+    setError(null);
+    try {
+      const { added, error: err } = await pickAndUploadImages(attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (err) setError(err);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = e.clipboardData?.files;
+    if (files && files.length > 0) {
+      const imgs = Array.from(files).filter((f) => f.type.startsWith("image/"));
+      if (imgs.length > 0) {
+        e.preventDefault();
+        setUploadingImage(true);
+        setError(null);
+        try {
+          const { added, error: err } = await uploadImageFiles(imgs, attachments.length);
+          if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+          if (err) setError(err);
+        } finally {
+          setUploadingImage(false);
+        }
+      }
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!projectId || !title.trim() || !prompt.trim()) {
+    if (!projectId || !title.trim() || (!prompt.trim() && attachments.length === 0)) {
       setError("请填写项目、任务标题和具体指令");
       return;
     }
@@ -49,10 +88,11 @@ export const QuickDispatchModal: React.FC<QuickDispatchModalProps> = ({
       await api.dispatchTask({
         projectId,
         title: title.trim(),
-        prompt: prompt.trim(),
+        prompt: prompt.trim() || "请查看附带的图片并完成任务。",
         isolation,
         mode,
         model: model || undefined,
+        attachmentIds: attachments.map((a) => a.meta.id),
       });
       onClose();
     } catch (err) {
@@ -180,16 +220,37 @@ export const QuickDispatchModal: React.FC<QuickDispatchModalProps> = ({
           </div>
 
           <div>
-            <label className="block text-[12px] font-medium text-slate-300 mb-1.5">
-              具体指令与验收标准
-            </label>
-            <textarea
-              rows={4}
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder="描述目标、约束以及完成后要跑的测试..."
-              className="w-full bg-[#0a0d14] text-slate-100 text-[13px] px-3 py-2.5 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60 resize-none"
-            />
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-[12px] font-medium text-slate-300">
+                具体指令与验收标准（支持粘贴/附带截图）
+              </label>
+              <button
+                type="button"
+                onClick={handlePickImages}
+                disabled={uploadingImage}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:bg-indigo-500/15 cursor-pointer"
+              >
+                <ImagePlus className="w-3.5 h-3.5" />
+                附带图片
+              </button>
+            </div>
+            <div className="rounded-xl border border-white/[0.09] overflow-hidden bg-[#0a0d14] focus-within:border-indigo-500/60">
+              <PendingAttachmentBar
+                items={attachments}
+                onRemove={(id) =>
+                  setAttachments((prev) => prev.filter((x) => x.meta.id !== id))
+                }
+                uploading={uploadingImage}
+              />
+              <textarea
+                rows={4}
+                value={prompt}
+                onChange={(e) => setPrompt(e.target.value)}
+                onPaste={handlePaste}
+                placeholder="描述目标、约束以及完成后要跑的测试，或直接 Cmd+V 粘贴截图..."
+                className="w-full bg-transparent text-slate-100 text-[13px] px-3 py-2.5 focus:outline-none resize-none"
+              />
+            </div>
           </div>
 
           <div className="flex justify-end gap-2 pt-1">

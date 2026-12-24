@@ -14,6 +14,8 @@ import {
   ListChecks,
   Cpu,
   ArrowDown,
+  ImagePlus,
+  Eye,
 } from "lucide-react";
 import type {
   MasterBusyEvent,
@@ -26,6 +28,15 @@ import type {
 import { formatRelativeTime } from "../lib/format";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
+import {
+  AttachmentGallery,
+  PendingAttachmentBar,
+  pickAndUploadImages,
+  uploadImageFiles,
+  uploadImagePaths,
+  useNativeImageDrop,
+  type PendingAttachment,
+} from "./AttachmentStrip";
 
 interface MasterChatProps {
   messages: MasterMessage[];
@@ -36,10 +47,13 @@ interface MasterChatProps {
   models: ModelInfo[];
   masterModel: string;
   compact: boolean;
+  nativeDropEnabled?: boolean;
   onChangeMasterModel: (model: string) => void;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, attachmentIds: string[]) => Promise<void>;
+  onCancelMaster: () => void;
   onReset: () => Promise<void>;
   onSelectTask: (taskId: string) => void;
+  onQuickPreviewTask: (taskId: string) => void;
   onAddProject: () => void;
   prefillInput?: string;
   onClearPrefill?: () => void;
@@ -54,15 +68,22 @@ export const MasterChat: React.FC<MasterChatProps> = ({
   models,
   masterModel,
   compact,
+  nativeDropEnabled = true,
   onChangeMasterModel,
   onSend,
+  onCancelMaster,
   onReset,
   onSelectTask,
+  onQuickPreviewTask,
   onAddProject,
   prefillInput,
   onClearPrefill,
 }) => {
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [attachError, setAttachError] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -104,12 +125,14 @@ export const MasterChat: React.FC<MasterChatProps> = ({
     setShowScrollBottom(!nearBottom && el.scrollHeight > el.clientHeight + 120);
   };
 
-  // Smart auto-scroll: only follow bottom if user hasn't scrolled up to read history
+  // Smooth rAF auto-scroll: avoids synchronous layout thrash & jitter during high-frequency streaming
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottomRef.current) {
+    if (!el || !stickToBottomRef.current) return;
+    const raf = requestAnimationFrame(() => {
       el.scrollTop = el.scrollHeight;
-    }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [messages.length, busy.busy, stream.text]);
 
   const scrollToBottom = () => {
@@ -120,14 +143,63 @@ export const MasterChat: React.FC<MasterChatProps> = ({
     setShowScrollBottom(false);
   };
 
+  const handlePickImages = async () => {
+    setUploadingImage(true);
+    setAttachError(null);
+    try {
+      const { added, error } = await pickAndUploadImages(attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setAttachError(error);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handlePasteFiles = async (files: FileList) => {
+    setUploadingImage(true);
+    setAttachError(null);
+    try {
+      const { added, error } = await uploadImageFiles(files, attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setAttachError(error);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  const handleDropPaths = async (paths: string[]) => {
+    setUploadingImage(true);
+    setAttachError(null);
+    try {
+      const { added, error } = await uploadImagePaths(paths, attachments.length);
+      if (added.length > 0) setAttachments((prev) => [...prev, ...added]);
+      if (error) setAttachError(error);
+    } finally {
+      setUploadingImage(false);
+    }
+  };
+
+  useNativeImageDrop(nativeDropEnabled, handleDropPaths, setDragOver);
+
+  const handleDrop = async (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragOver(false);
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      await handlePasteFiles(e.dataTransfer.files);
+    }
+  };
+
   const handleSubmit = async (val?: string) => {
     const text = (val ?? input).trim();
-    if (!text || sending || busy.busy) return;
+    const attIds = attachments.map((a) => a.meta.id);
+    if ((!text && attIds.length === 0) || sending || busy.busy) return;
     setInput("");
+    setAttachments([]);
+    setAttachError(null);
     stickToBottomRef.current = true;
     setSending(true);
     try {
-      await onSend(text);
+      await onSend(text, attIds);
     } finally {
       setSending(false);
     }
@@ -178,7 +250,27 @@ export const MasterChat: React.FC<MasterChatProps> = ({
   const isWorking = sending || busy.busy;
 
   return (
-    <section className="flex flex-col h-full min-h-0 bg-[#0c0f17] relative">
+    <section
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          setDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOver(false);
+      }}
+      onDrop={handleDrop}
+      className="flex flex-col h-full min-h-0 bg-[#0c0f17] relative"
+    >
+      {dragOver && (
+        <div className="absolute inset-0 z-30 bg-indigo-950/75 border-2 border-dashed border-indigo-400/70 backdrop-blur-sm flex flex-col items-center justify-center pointer-events-none">
+          <ImagePlus className="w-8 h-8 text-indigo-300 mb-2" />
+          <p className="text-[14px] font-medium text-indigo-100">
+            松手即可将图片附带给总控大管家
+          </p>
+        </div>
+      )}
       {/* Subheader */}
       <div className="h-11 px-3.5 flex items-center justify-between gap-2 border-b border-white/[0.06] shrink-0 bg-[#0d1019]">
         <div className="flex items-center gap-2 min-w-0">
@@ -267,7 +359,7 @@ export const MasterChat: React.FC<MasterChatProps> = ({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
-        className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-h-0"
+        className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-h-0 scroll-stable no-scroll-anchor"
       >
         {messages.length === 0 ? (
           <div className="h-full flex flex-col justify-center max-w-md mx-auto space-y-5 py-6">
@@ -339,6 +431,12 @@ export const MasterChat: React.FC<MasterChatProps> = ({
                     </div>
                   }
                   content={msg.content}
+                  contentRender={(c) => (
+                    <div>
+                      <div className="whitespace-pre-wrap break-words">{String(c)}</div>
+                      <AttachmentGallery attachments={msg.attachments} />
+                    </div>
+                  )}
                 />
               );
             }
@@ -382,20 +480,32 @@ export const MasterChat: React.FC<MasterChatProps> = ({
                         const t = taskMap.get(tid);
                         if (!t) return null;
                         return (
-                          <button
+                          <div
                             key={tid}
-                            onClick={() => onSelectTask(tid)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-white/[0.06] hover:bg-indigo-500/25 text-slate-200 border border-white/[0.08] transition-colors cursor-pointer"
+                            className="inline-flex items-center rounded-md text-[11px] bg-white/[0.06] text-slate-200 border border-white/[0.08] overflow-hidden"
                           >
-                            <span className="text-indigo-300">
-                              {t.projectName}
-                            </span>
-                            <span>·</span>
-                            <span className="max-w-[140px] truncate">
-                              {t.title}
-                            </span>
-                            <ArrowUpRight className="w-3 h-3 text-slate-400" />
-                          </button>
+                            <button
+                              onClick={() => onQuickPreviewTask(tid)}
+                              title="快捷预览该子 Agent 完整输出与实时日志"
+                              className="inline-flex items-center gap-1 px-2 py-0.5 hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3 text-indigo-300 shrink-0" />
+                              <span className="text-indigo-300">
+                                {t.projectName}
+                              </span>
+                              <span>·</span>
+                              <span className="max-w-[130px] truncate">
+                                {t.title}
+                              </span>
+                            </button>
+                            <button
+                              onClick={() => onSelectTask(tid)}
+                              title="打开完整验收视图（含 Diff）"
+                              className="px-1.5 py-0.5 border-l border-white/[0.08] text-slate-400 hover:text-white hover:bg-white/[0.1] transition-colors cursor-pointer"
+                            >
+                              <ArrowUpRight className="w-3 h-3" />
+                            </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -468,7 +578,7 @@ export const MasterChat: React.FC<MasterChatProps> = ({
               },
             }}
             content={stream.text}
-            contentRender={(c) => <MarkdownBlock content={String(c)} />}
+            contentRender={(c) => <MarkdownBlock content={String(c)} isStreaming />}
           />
         )}
 
@@ -507,15 +617,41 @@ export const MasterChat: React.FC<MasterChatProps> = ({
       {/* Composer */}
       <div
         ref={composerWrapRef}
-        className="p-3 border-t border-white/[0.06] bg-[#0b0e15] shrink-0"
+        className="p-3 border-t border-white/[0.06] bg-[#0b0e15] shrink-0 space-y-1.5"
       >
+        {attachError && (
+          <p className="text-[11.5px] text-rose-300 px-1">{attachError}</p>
+        )}
         <Sender
           value={input}
           onChange={setInput}
           onSubmit={(val) => handleSubmit(val)}
+          onCancel={onCancelMaster}
+          onPasteFile={handlePasteFiles}
           loading={isWorking}
-          placeholder="一句话派活、追问进度或回复待确认任务… (⌘K 聚焦 · Enter 发送)"
+          placeholder="一句话派活、追问进度或直接粘贴/拖入截图… (⌘K 聚焦 · Enter 发送)"
           autoSize={{ minRows: 2, maxRows: 5 }}
+          header={
+            <PendingAttachmentBar
+              items={attachments}
+              onRemove={(id) =>
+                setAttachments((prev) => prev.filter((x) => x.meta.id !== id))
+              }
+              onAddClick={handlePickImages}
+              uploading={uploadingImage}
+            />
+          }
+          prefix={
+            <button
+              type="button"
+              onClick={handlePickImages}
+              disabled={uploadingImage || isWorking}
+              title="添加图片附件（或直接 Cmd+V 粘贴截图 / 拖入图片）"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-300 hover:bg-white/[0.08] transition-colors cursor-pointer disabled:opacity-40"
+            >
+              <ImagePlus className="w-4 h-4" />
+            </button>
+          }
         />
       </div>
     </section>

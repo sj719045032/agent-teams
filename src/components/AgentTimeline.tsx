@@ -13,10 +13,11 @@ import {
   Wrench,
   Info,
 } from "lucide-react";
-import type { Task, TaskEvent } from "../types";
+import type { Attachment, Task, TaskEvent } from "../types";
 import { formatClock } from "../lib/format";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
+import { AttachmentGallery } from "./AttachmentStrip";
 
 interface AgentTimelineProps {
   task: Task;
@@ -29,6 +30,7 @@ type TimelineItem =
       kind: "user";
       id: string;
       text: string;
+      attachments?: Attachment[];
       createdAt: number;
     }
   | {
@@ -141,6 +143,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
           kind: "user",
           id: `u-${ev.id}`,
           text: cleaned || ev.content,
+          attachments: ev.attachments,
           createdAt: ev.createdAt,
         });
         continue;
@@ -286,6 +289,12 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
                 },
               }}
               content={item.text}
+              contentRender={(c) => (
+                <div>
+                  <div className="whitespace-pre-wrap break-words">{String(c)}</div>
+                  <AttachmentGallery attachments={item.attachments} />
+                </div>
+              )}
               footer={
                 <div className="pt-0.5">
                   <CopyButton text={item.text} />
@@ -472,7 +481,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
             },
           }}
           content={liveStreamText}
-          contentRender={(c) => <MarkdownBlock content={String(c)} />}
+          contentRender={(c) => <MarkdownBlock content={String(c)} isStreaming />}
         />
       )}
 

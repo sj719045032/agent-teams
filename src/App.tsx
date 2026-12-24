@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import type {
   AppSettings,
+  HealthStatus,
   MasterBusyEvent,
   MasterMessage,
   MasterStreamEvent,
@@ -14,9 +15,11 @@ import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
 import { TaskBoard } from "./components/TaskBoard";
 import { TaskFocusModal } from "./components/TaskFocusModal";
+import { QuickOutputDrawer } from "./components/QuickOutputDrawer";
 import { ProjectModal } from "./components/ProjectModal";
 import { SettingsModal } from "./components/SettingsModal";
 import { QuickDispatchModal } from "./components/QuickDispatchModal";
+import { AlertTriangle, X } from "lucide-react";
 
 export function App() {
   const [projects, setProjects] = useState<Project[]>([]);
@@ -51,7 +54,15 @@ export function App() {
     return saved >= 28 && saved <= 65 ? saved : 44;
   });
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [quickPreviewTaskId, setQuickPreviewTaskId] = useState<string | null>(null);
   const [selectedTaskEvents, setSelectedTaskEvents] = useState<TaskEvent[]>([]);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const [healthDismissed, setHealthDismissed] = useState(false);
+  const inspectedTaskIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    inspectedTaskIdRef.current = selectedTaskId ?? quickPreviewTaskId;
+  }, [selectedTaskId, quickPreviewTaskId]);
   const [projectModal, setProjectModal] = useState<{
     open: boolean;
     editing: Project | null;
@@ -93,16 +104,21 @@ export function App() {
       setMessages(m);
       setSettings(s);
       api.listAvailableModels(false).then(setModels).catch(() => {});
+      api.checkHealth().then(setHealth).catch(() => {});
     } catch (e) {
       showToast("error", `初始化数据失败: ${String(e)}`);
     }
   }, [showToast]);
 
   const loadTaskEvents = useCallback(async (taskId: string) => {
-    setSelectedTaskEvents([]);
+    setSelectedTaskEvents((prev) =>
+      prev.length > 0 && prev[0].taskId === taskId ? prev : []
+    );
     try {
       const evs = await api.getTaskEvents(taskId);
-      setSelectedTaskEvents(evs);
+      if (inspectedTaskIdRef.current === taskId) {
+        setSelectedTaskEvents(evs);
+      }
     } catch {
       // ignore
     }
@@ -111,15 +127,37 @@ export function App() {
   useEffect(() => {
     loadAll();
 
+    let cancelled = false;
     const unsubs: Array<() => void> = [];
-    api.onTasksUpdated(setTasks).then((u) => unsubs.push(u));
-    api.onProjectsUpdated(setProjects).then((u) => unsubs.push(u));
-    api.onMasterMessagesUpdated(setMessages).then((u) => unsubs.push(u));
-    api.onMasterBusy(setMasterBusy).then((u) => unsubs.push(u));
-    api.onMasterStream(setMasterStream).then((u) => unsubs.push(u));
-    api.onSettingsUpdated(setSettings).then((u) => unsubs.push(u));
-    api
-      .onTaskStream((ev) => {
+    const register = (p: Promise<() => void>) => {
+      p.then((u) => {
+        if (cancelled) {
+          u();
+        } else {
+          unsubs.push(u);
+        }
+      });
+    };
+
+    register(api.onTasksUpdated(setTasks));
+    register(
+      api.onTaskUpdated((updatedTask) => {
+        setTasks((prev) => {
+          const idx = prev.findIndex((t) => t.id === updatedTask.id);
+          if (idx === -1) return [updatedTask, ...prev];
+          const next = prev.slice();
+          next[idx] = updatedTask;
+          return next;
+        });
+      })
+    );
+    register(api.onProjectsUpdated(setProjects));
+    register(api.onMasterMessagesUpdated(setMessages));
+    register(api.onMasterBusy(setMasterBusy));
+    register(api.onMasterStream(setMasterStream));
+    register(api.onSettingsUpdated(setSettings));
+    register(
+      api.onTaskStream((ev) => {
         setTaskStreams((prev) => {
           if (!ev.active) {
             if (!(ev.taskId in prev)) return prev;
@@ -130,18 +168,21 @@ export function App() {
           return { ...prev, [ev.taskId]: ev.text };
         });
       })
-      .then((u) => unsubs.push(u));
-    api
-      .onTaskEvent((ev) => {
+    );
+    register(
+      api.onTaskEvent((ev) => {
+        // Strictly match currently inspected task (FocusModal or QuickOutputDrawer) to avoid cross-task pollution!
+        if (inspectedTaskIdRef.current !== ev.taskId) return;
         setSelectedTaskEvents((prev) => {
-          if (prev.length > 0 && prev[0].taskId !== ev.taskId) return prev;
+          if (prev.length > 0 && prev[0].taskId !== ev.taskId) return [ev];
           if (prev.some((x) => x.id === ev.id)) return prev;
           return [...prev, ev];
         });
       })
-      .then((u) => unsubs.push(u));
+    );
 
     return () => {
+      cancelled = true;
       unsubs.forEach((u) => u());
     };
   }, [loadAll]);
@@ -200,11 +241,22 @@ export function App() {
     await api.setCompactMode(next);
   };
 
-  const handleSendMaster = async (text: string) => {
+  const handleSendMaster = async (text: string, attachmentIds: string[]) => {
     try {
-      await api.sendMasterMessage(text);
+      await api.sendMasterMessage(text, attachmentIds);
     } catch (e) {
       showToast("error", `发送失败: ${String(e)}`);
+    }
+  };
+
+  const handleCancelMaster = async () => {
+    try {
+      const cancelled = await api.cancelMasterTurn();
+      if (cancelled) {
+        showToast("info", "已中止当前总控推理轮次。");
+      }
+    } catch (e) {
+      showToast("error", String(e));
     }
   };
 
@@ -278,14 +330,21 @@ export function App() {
   };
 
   const handleArchiveAllDone = async (done: Task[]) => {
+    let ok = 0;
     for (const t of done) {
       try {
         await api.archiveTask(t.id);
+        ok++;
       } catch {
         // continue
       }
     }
-    showToast("info", `已批量归档 ${done.length} 个已完成任务`);
+    showToast(
+      ok === done.length ? "info" : "error",
+      ok === done.length
+        ? `已批量归档 ${ok} 个已完成任务`
+        : `已归档 ${ok}/${done.length} 个任务，部分归档失败`
+    );
   };
 
   const handleArchiveTask = async (taskId: string) => {
@@ -358,6 +417,10 @@ export function App() {
   const selectedTask = selectedTaskId
     ? tasks.find((t) => t.id === selectedTaskId) ?? null
     : null;
+  const quickPreviewTask =
+    !selectedTask && quickPreviewTaskId
+      ? tasks.find((t) => t.id === quickPreviewTaskId) ?? null
+      : null;
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
@@ -369,6 +432,31 @@ export function App() {
         onAddProject={() => setProjectModal({ open: true, editing: null })}
         onOpenSettings={() => setSettingsOpen(true)}
       />
+
+      {/* Health Diagnostic Warning Strip */}
+      {health && health.warnings.length > 0 && !healthDismissed && (
+        <div className="px-4 py-2 bg-amber-500/12 border-b border-amber-400/25 flex items-center justify-between gap-3 text-[12px] text-amber-200 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span className="truncate">{health.warnings.join(" · ")}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={() => setSettingsOpen(true)}
+              className="px-2 py-0.5 rounded bg-amber-500/20 hover:bg-amber-500/30 text-[11px] font-medium cursor-pointer"
+            >
+              前往设置
+            </button>
+            <button
+              onClick={() => setHealthDismissed(true)}
+              className="p-0.5 rounded hover:bg-white/[0.1] cursor-pointer"
+              title="忽略"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main Split Body */}
       <main ref={containerRef} className="flex-1 flex min-h-0 overflow-hidden">
@@ -386,15 +474,32 @@ export function App() {
             models={models}
             masterModel={settings.masterModel}
             compact={compact}
+            nativeDropEnabled={
+              !selectedTask &&
+              !quickPreviewTask &&
+              !quickDispatch.open &&
+              !projectModal.open &&
+              !settingsOpen
+            }
             onChangeMasterModel={handleChangeMasterModel}
             onSend={handleSendMaster}
+            onCancelMaster={handleCancelMaster}
             onReset={handleResetMaster}
             onSelectTask={(tid) => {
               if (compact) {
                 setCompact(false);
                 api.setCompactMode(false);
               }
+              setQuickPreviewTaskId(null);
               setSelectedTaskId(tid);
+            }}
+            onQuickPreviewTask={(tid) => {
+              if (compact) {
+                setCompact(false);
+                api.setCompactMode(false);
+              }
+              setSelectedTaskId(null);
+              setQuickPreviewTaskId(tid);
             }}
             onAddProject={() => setProjectModal({ open: true, editing: null })}
             prefillInput={chatPrefill}
@@ -419,7 +524,15 @@ export function App() {
                 projects={projects}
                 tasks={tasks}
                 models={models}
-                onSelectTask={(tid) => setSelectedTaskId(tid)}
+                taskStreams={taskStreams}
+                onSelectTask={(tid) => {
+                  setQuickPreviewTaskId(null);
+                  setSelectedTaskId(tid);
+                }}
+                onQuickPreviewTask={(tid) => {
+                  setSelectedTaskId(null);
+                  setQuickPreviewTaskId(tid);
+                }}
                 onStopTask={handleStopTask}
                 onResumeTask={handleResumeTask}
                 onResumeAllStopped={handleResumeAllStopped}
@@ -447,6 +560,23 @@ export function App() {
           </>
         )}
       </main>
+
+      {/* Non-blocking Quick Output Drawer on Right Side */}
+      {quickPreviewTask && (
+        <QuickOutputDrawer
+          task={quickPreviewTask}
+          events={selectedTaskEvents}
+          liveStreamText={taskStreams[quickPreviewTask.id] || ""}
+          onClose={() => setQuickPreviewTaskId(null)}
+          onOpenFullModal={(tid) => {
+            setQuickPreviewTaskId(null);
+            setSelectedTaskId(tid);
+          }}
+          onRefreshEvents={loadTaskEvents}
+          onStopTask={handleStopTask}
+          onResumeTask={handleResumeTask}
+        />
+      )}
 
       {/* Focus Review Modal (90% width) */}
       {selectedTask && (
@@ -479,9 +609,16 @@ export function App() {
         <SettingsModal
           settings={settings}
           models={models}
+          logFile={health?.logFile}
+          onRefreshModels={async () => {
+            const refreshed = await api.listAvailableModels(true);
+            setModels(refreshed);
+            showToast("success", `已刷新 ${refreshed.length} 个可用模型`);
+          }}
           onClose={() => setSettingsOpen(false)}
           onSaved={(s) => {
             setSettings(s);
+            api.checkHealth().then(setHealth).catch(() => {});
             showToast("success", "设置已保存。");
           }}
           onResetMaster={handleResetMaster}

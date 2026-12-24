@@ -2,12 +2,15 @@ import React, { Suspense, lazy } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { CodeHighlighter } from "@ant-design/x";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { ErrorBoundary } from "./ErrorBoundary";
 
 const LazyMermaid = lazy(() => import("./LazyMermaid"));
 
 interface MarkdownBlockProps {
   content: string;
   className?: string;
+  isStreaming?: boolean;
 }
 
 function extractText(node: React.ReactNode): string {
@@ -20,9 +23,10 @@ function extractText(node: React.ReactNode): string {
   return "";
 }
 
-export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({
+export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(({
   content,
   className = "",
+  isStreaming = false,
 }) => {
   return (
     <div
@@ -78,16 +82,25 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({
             </blockquote>
           ),
           hr: () => <hr className="my-4 border-white/[0.08]" />,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-sky-400 hover:text-sky-300 underline underline-offset-2"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const safeHref =
+              href && /^https?:\/\//i.test(href) ? href : undefined;
+            return (
+              <a
+                href={safeHref}
+                onClick={(e) => {
+                  e.preventDefault();
+                  if (safeHref) {
+                    openUrl(safeHref).catch(() => {});
+                  }
+                }}
+                rel="noreferrer"
+                className="text-sky-400 hover:text-sky-300 underline underline-offset-2 cursor-pointer"
+              >
+                {children}
+              </a>
+            );
+          },
           table: ({ children }) => (
             <div className="my-3 overflow-x-auto rounded-xl border border-white/[0.08]">
               <table className="w-full text-left border-collapse text-[12.5px]">
@@ -118,16 +131,25 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({
             const isBlock = Boolean(match) || raw.includes("\n");
 
             if (isBlock && lang.toLowerCase() === "mermaid") {
+              if (isStreaming) {
+                return (
+                  <pre className="my-2.5 rounded-xl border border-white/[0.08] bg-[#0b0e15] p-3 text-[12px] font-mono text-slate-400 overflow-x-auto">
+                    {raw}
+                  </pre>
+                );
+              }
               return (
-                <Suspense
-                  fallback={
-                    <div className="my-3 rounded-xl border border-white/[0.08] bg-[#0b0e15] p-3 text-[12px] text-slate-400">
-                      正在渲染 Mermaid 图表...
-                    </div>
-                  }
-                >
-                  <LazyMermaid chart={raw} />
-                </Suspense>
+                <ErrorBoundary fallbackTitle="Mermaid 图表渲染失败">
+                  <Suspense
+                    fallback={
+                      <div className="my-3 rounded-xl border border-white/[0.08] bg-[#0b0e15] p-3 text-[12px] text-slate-400">
+                        正在渲染 Mermaid 图表...
+                      </div>
+                    }
+                  >
+                    <LazyMermaid chart={raw} />
+                  </Suspense>
+                </ErrorBoundary>
               );
             }
 
@@ -156,4 +178,4 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = ({
       </ReactMarkdown>
     </div>
   );
-};
+});

@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "highlight.js/styles/github-dark-dimmed.css";
 @import "@git-diff-view/react/styles/diff-view-pure.css";
 
 @layer base {
@@ -69,7 +68,22 @@
   inset: 0;
   border-radius: 9999px;
   background: currentColor;
+  pointer-events: none;
+  will-change: transform, opacity;
   animation: pulse-ring 1.8s cubic-bezier(0.215, 0.61, 0.355, 1) infinite;
+}
+
+/* Prevent horizontal scrollbar appear/disappear jitter & browser scroll-anchor jumps */
+.scroll-stable {
+  scrollbar-gutter: stable;
+}
+
+.no-scroll-anchor {
+  overflow-anchor: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .card-surface {

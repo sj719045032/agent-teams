@@ -1,5 +1,7 @@
+mod attachments;
 mod db;
 mod git;
+mod logging;
 mod master;
 mod mcp_server;
 mod models;
@@ -8,11 +10,10 @@ mod worker;
 
 use db::Database;
 use models::{
-    AppSettings, DiffResult, DispatchTaskInput, MasterMessage, MergeResult, ModelInfo, Project,
-    Task, TaskEvent,
+    data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
+    MergeResult, ModelInfo, Project, Task, TaskEvent,
 };
 use orchestrator::Orchestrator;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use tauri::{Manager, RunEvent, State};
@@ -89,6 +90,7 @@ fn send_to_task(
     override_mode: Option<String>,
     override_model: Option<String>,
     force_skip_permissions: Option<bool>,
+    attachment_ids: Option<Vec<String>>,
 ) -> Result<Task, String> {
     state
         .orch
@@ -98,6 +100,7 @@ fn send_to_task(
             override_mode,
             override_model,
             force_skip_permissions.unwrap_or(false),
+            attachment_ids.unwrap_or_default(),
         )
         .map_err(|e| e.to_string())
 }
@@ -229,11 +232,59 @@ fn list_master_messages(state: State<'_, AppState>) -> Result<Vec<MasterMessage>
 async fn send_master_message(
     state: State<'_, AppState>,
     content: String,
+    attachment_ids: Option<Vec<String>>,
 ) -> Result<MasterMessage, String> {
     state
         .orch
-        .send_master_user_message(content)
+        .send_master_user_message(content, attachment_ids.unwrap_or_default())
         .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_master_turn(state: State<'_, AppState>) -> bool {
+    state.orch.cancel_master_turn()
+}
+
+#[tauri::command]
+async fn check_health(state: State<'_, AppState>) -> Result<HealthStatus, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.check_health())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_attachment_bytes(
+    state: State<'_, AppState>,
+    bytes: Vec<u8>,
+    file_name: Option<String>,
+) -> Result<Attachment, String> {
+    state
+        .orch
+        .save_attachment_bytes(bytes, file_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_attachment_path(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<Attachment, String> {
+    state
+        .orch
+        .save_attachment_path(path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn read_attachment_data_url(
+    state: State<'_, AppState>,
+    attachment_id: String,
+) -> Result<String, String> {
+    state
+        .orch
+        .read_attachment_data_url(&attachment_id)
         .map_err(|e| e.to_string())
 }
 
@@ -262,12 +313,37 @@ fn save_settings(
         .map_err(|e| e.to_string())
 }
 
+fn parse_ide_command(raw: &str) -> Result<(String, Vec<String>), String> {
+    let parts: Vec<String> = raw
+        .split_whitespace()
+        .map(|s| s.to_string())
+        .collect();
+    let bin = parts
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "外部 IDE 命令不能为空".to_string())?;
+    // Disallow shell metacharacters in executable name
+    if bin
+        .chars()
+        .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'))
+    {
+        return Err("外部 IDE 命令包含非法字符".to_string());
+    }
+    let extra_args = parts.into_iter().skip(1).collect();
+    Ok((bin, extra_args))
+}
+
 #[tauri::command]
-fn open_in_terminal(path: String) -> Result<(), String> {
+fn open_in_terminal(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let safe_path = state
+        .orch
+        .validate_authorized_path(&path)
+        .map_err(|e| e.to_string())?;
     Command::new("open")
         .arg("-a")
         .arg("Terminal")
-        .arg(&path)
+        .arg(&safe_path)
         .spawn()
         .map_err(|e| format!("打开终端失败: {}", e))?;
     Ok(())
@@ -275,21 +351,25 @@ fn open_in_terminal(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let safe_path = state
+        .orch
+        .validate_authorized_path(&path)
+        .map_err(|e| e.to_string())?;
     let ide_cmd = state
         .orch
         .db
         .load_settings()
         .map(|s| s.ide_command)
         .unwrap_or_else(|_| "code".to_string());
-    let full = format!("{} \"{}\"", ide_cmd, path.replace('"', "\\\""));
-    let res = Command::new("sh")
-        .arg("-lc")
-        .arg(&full)
+    let (bin, extra_args) = parse_ide_command(&ide_cmd)?;
+    let res = Command::new(&bin)
+        .args(&extra_args)
+        .arg(&safe_path)
         .env("PATH", worker::enriched_path_env())
         .spawn();
     if res.is_err() {
         Command::new("open")
-            .arg(&path)
+            .arg(&safe_path)
             .spawn()
             .map_err(|e| format!("打开目录失败: {}", e))?;
     }
@@ -298,11 +378,8 @@ fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let data_dir: PathBuf = dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".agent-teams");
     let db = Arc::new(
-        Database::open(data_dir.join("data.db")).expect("Failed to open SQLite database"),
+        Database::open(data_dir().join("data.db")).expect("Failed to open SQLite database"),
     );
 
     let app = tauri::Builder::default()
@@ -318,14 +395,15 @@ pub fn run() {
                 match mcp_server::start_mcp_server(Arc::clone(&orch_for_mcp)).await {
                     Ok(url) => {
                         orch_for_mcp.set_mcp_url(url.clone());
+                        logging::info("mcp", "内置 MCP Server 已启动");
                         let _ = master::prepare_master_workspace(&url);
                         // Pre-warm persistent ACP Master Agent so even the 1st message has 0 cold-start!
                         if let Err(e) = master::prewarm_master(&orch_for_mcp).await {
-                            eprintln!("Master ACP prewarm warning: {}", e);
+                            logging::warn("master-acp", &format!("预热常驻总控警告: {}", e));
                         }
                     }
                     Err(e) => {
-                        eprintln!("Failed to start embedded MCP server: {}", e);
+                        logging::error("mcp", &format!("启动内置 MCP Server 失败: {}", e));
                     }
                 }
             });
@@ -355,9 +433,14 @@ pub fn run() {
             cleanup_task_worktree,
             list_master_messages,
             send_master_message,
+            cancel_master_turn,
             reset_master_context,
             get_settings,
             save_settings,
+            check_health,
+            save_attachment_bytes,
+            save_attachment_path,
+            read_attachment_data_url,
             open_in_terminal,
             open_in_ide,
         ])
@@ -371,4 +454,21 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ide_command_blocks_shell_injection() {
+        assert!(parse_ide_command("code").is_ok());
+        assert_eq!(
+            parse_ide_command("open -a Cursor").unwrap(),
+            ("open".to_string(), vec!["-a".to_string(), "Cursor".to_string()])
+        );
+        assert!(parse_ide_command("code; rm -rf /").is_err());
+        assert!(parse_ide_command("$(whoami)").is_err());
+        assert!(parse_ide_command("").is_err());
+    }
 }

@@ -4,7 +4,9 @@ import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  Attachment,
   DiffResult,
+  HealthStatus,
   MasterBusyEvent,
   MasterMessage,
   MasterStreamEvent,
@@ -49,13 +51,21 @@ export const api = {
     isolation?: string;
     mode?: string;
     model?: string;
-  }) => invoke<Task>("dispatch_task", { input }),
+    attachmentIds?: string[];
+  }) =>
+    invoke<Task>("dispatch_task", {
+      input: {
+        ...input,
+        attachmentIds: input.attachmentIds ?? [],
+      },
+    }),
   sendToTask: (
     taskId: string,
     message: string,
     overrideMode?: string,
     forceSkipPermissions?: boolean,
-    overrideModel?: string
+    overrideModel?: string,
+    attachmentIds?: string[]
   ) =>
     invoke<Task>("send_to_task", {
       taskId,
@@ -63,6 +73,7 @@ export const api = {
       overrideMode: overrideMode ?? null,
       overrideModel: overrideModel ?? null,
       forceSkipPermissions: forceSkipPermissions ?? false,
+      attachmentIds: attachmentIds ?? [],
     }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),
@@ -89,13 +100,28 @@ export const api = {
     invoke<string>("cleanup_task_worktree", { taskId, deleteBranch }),
 
   listMasterMessages: () => invoke<MasterMessage[]>("list_master_messages"),
-  sendMasterMessage: (content: string) =>
-    invoke<MasterMessage>("send_master_message", { content }),
+  sendMasterMessage: (content: string, attachmentIds?: string[]) =>
+    invoke<MasterMessage>("send_master_message", {
+      content,
+      attachmentIds: attachmentIds ?? [],
+    }),
+  cancelMasterTurn: () => invoke<boolean>("cancel_master_turn"),
   resetMasterContext: () => invoke<void>("reset_master_context"),
 
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
+  checkHealth: () => invoke<HealthStatus>("check_health"),
+
+  saveAttachmentBytes: (bytes: number[], fileName?: string) =>
+    invoke<Attachment>("save_attachment_bytes", {
+      bytes,
+      fileName: fileName ?? null,
+    }),
+  saveAttachmentPath: (path: string) =>
+    invoke<Attachment>("save_attachment_path", { path }),
+  readAttachmentDataUrl: (attachmentId: string) =>
+    invoke<string>("read_attachment_data_url", { attachmentId }),
 
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInIde: (path: string) => invoke<void>("open_in_ide", { path }),
@@ -108,6 +134,23 @@ export const api = {
     });
     if (typeof selected === "string") return selected;
     return null;
+  },
+
+  pickImages: async (): Promise<string[]> => {
+    const selected = await openDialog({
+      directory: false,
+      multiple: true,
+      title: "选择图片附件",
+      filters: [
+        {
+          name: "Images",
+          extensions: ["png", "jpg", "jpeg", "webp", "gif"],
+        },
+      ],
+    });
+    if (typeof selected === "string") return [selected];
+    if (Array.isArray(selected)) return selected;
+    return [];
   },
 
   setCompactMode: async (compact: boolean) => {
@@ -127,6 +170,8 @@ export const api = {
 
   onTasksUpdated: (cb: (tasks: Task[]) => void): Promise<UnlistenFn> =>
     listen<Task[]>("tasks-updated", (e) => cb(e.payload)),
+  onTaskUpdated: (cb: (task: Task) => void): Promise<UnlistenFn> =>
+    listen<Task>("task-updated", (e) => cb(e.payload)),
   onProjectsUpdated: (cb: (projects: Project[]) => void): Promise<UnlistenFn> =>
     listen<Project[]>("projects-updated", (e) => cb(e.payload)),
   onMasterMessagesUpdated: (
