@@ -1,4 +1,9 @@
 pub mod agy;
+pub mod agy_provider;
+pub mod claude_provider;
+pub mod codex_provider;
+pub mod provider;
+pub mod registry;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
