@@ -9,6 +9,7 @@ use crate::master::{
 };
 use crate::models::{MasterMessage, ModelInfo, UiActionEvent};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
+use crate::worker::approval::{ApprovalBroker, ApprovalDecision, PendingApproval};
 use crate::worker::registry::ProviderRegistry;
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
@@ -33,6 +34,7 @@ pub(crate) struct QueuedLaunchSpec {
 pub struct Orchestrator {
     pub db: Arc<Database>,
     pub workers: Arc<WorkerPool>,
+    pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
     pub provider_registry: Arc<ProviderRegistry>,
     pub app: AppHandle,
@@ -90,6 +92,7 @@ impl Orchestrator {
         let orch = Arc::new(Self {
             db,
             workers: Arc::new(WorkerPool::new()),
+            approvals: Arc::new(ApprovalBroker::new()),
             scheduler,
             provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
             app,
@@ -164,6 +167,46 @@ impl Orchestrator {
         }
 
         orch
+    }
+
+    pub fn list_pending_approvals(&self) -> Vec<PendingApproval> {
+        self.approvals.list_pending()
+    }
+
+    pub fn resolve_approval(
+        &self,
+        approval_id: &str,
+        action: &str,
+        reason: Option<String>,
+    ) -> Result<PendingApproval> {
+        let decision = ApprovalDecision::from_action(action, reason)?;
+        let allowed = decision.is_allowed();
+        let allow_task = decision.is_allow_task();
+        let info = self.approvals.resolve(approval_id, decision)?;
+        let _ = self.app.emit(
+            "approval-resolved",
+            serde_json::json!({
+                "approvalId": info.approval_id,
+                "taskId": info.task_id,
+                "allowed": allowed,
+                "allowTask": allow_task,
+            }),
+        );
+        Ok(info)
+    }
+
+    pub(crate) fn cancel_task_approvals(&self, task_id: &str) {
+        for removed in self.approvals.cancel_for_task(task_id) {
+            let _ = self.app.emit(
+                "approval-resolved",
+                serde_json::json!({
+                    "approvalId": removed.approval_id,
+                    "taskId": removed.task_id,
+                    "allowed": false,
+                    "allowTask": false,
+                }),
+            );
+        }
     }
 
     pub(crate) fn project_git_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
@@ -567,6 +610,77 @@ impl Orchestrator {
                     }
                     self.emit_task_updated(&task_id);
                 }
+                WorkerEvent::ApprovalRequested { run_id, approval } => {
+                    if !self.workers.is_current_run(&approval.task_id, run_id) {
+                        self.cancel_task_approvals(&approval.task_id);
+                        continue;
+                    }
+                    self.stalled_notified
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&approval.task_id);
+                    let step_summary = format!("等待权限审批: {}", approval.title);
+                    let _ = self.db.update_task_status(
+                        &approval.task_id,
+                        "waiting_input",
+                        Some(&step_summary),
+                        None,
+                        Some(&approval.detail),
+                        None,
+                    );
+                    if let Ok(ev) = self.db.append_task_event(
+                        &approval.task_id,
+                        "step",
+                        None,
+                        Some("approval"),
+                        &format!("[approval:{}] {}", approval.tool_name, approval.detail),
+                    ) {
+                        let _ = self.app.emit("task-event", ev);
+                    }
+                    let _ = self.app.emit("approval-requested", &approval);
+                    self.emit_task_updated(&approval.task_id);
+                    self.send_native_notification(
+                        &format!("需要权限审批 · {}", approval.project_name),
+                        &format!("《{}》请求执行: {}", approval.task_title, approval.title),
+                    );
+                }
+                WorkerEvent::ApprovalResolved {
+                    task_id,
+                    run_id,
+                    approval_id,
+                    allowed,
+                    allow_task,
+                    title,
+                } => {
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+                    let status_text = if allow_task {
+                        format!("已放行本任务后续权限，继续: {}", title)
+                    } else if allowed {
+                        format!("已批准权限，继续: {}", title)
+                    } else {
+                        format!("已拒绝权限，等待 Agent 调整: {}", title)
+                    };
+                    let _ = self.db.update_task_status(
+                        &task_id,
+                        "running",
+                        Some(&status_text),
+                        None,
+                        None,
+                        None,
+                    );
+                    let _ = self.app.emit(
+                        "approval-resolved",
+                        serde_json::json!({
+                            "approvalId": approval_id,
+                            "taskId": task_id,
+                            "allowed": allowed,
+                            "allowTask": allow_task,
+                        }),
+                    );
+                    self.emit_task_updated(&task_id);
+                }
                 WorkerEvent::Done {
                     task_id,
                     run_id,
@@ -577,6 +691,7 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
+                    self.cancel_task_approvals(&task_id);
                     self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()
@@ -729,6 +844,7 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
+                    self.cancel_task_approvals(&task_id);
                     self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()
@@ -792,6 +908,7 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
+                    self.cancel_task_approvals(&task_id);
                     self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()

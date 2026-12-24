@@ -4,6 +4,8 @@ import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AppSettings,
+  ApprovalDecisionAction,
+  ApprovalResolvedEvent,
   Attachment,
   DiagnosticExportResult,
   DiffResult,
@@ -15,6 +17,7 @@ import type {
   MasterTraceEvent,
   MergeResult,
   ModelInfo,
+  PendingApproval,
   Project,
   ProjectDiffResponse,
   ProjectGitLog,
@@ -89,6 +92,18 @@ export const api = {
       overrideProvider: overrideProvider ?? null,
       forceSkipPermissions: forceSkipPermissions ?? false,
       attachmentIds: attachmentIds ?? [],
+    }),
+  listPendingApprovals: () =>
+    invoke<PendingApproval[]>("list_pending_approvals"),
+  resolveTaskApproval: (
+    approvalId: string,
+    decision: ApprovalDecisionAction,
+    reason?: string | null
+  ) =>
+    invoke<PendingApproval>("resolve_task_approval", {
+      approvalId,
+      decision,
+      reason: reason ?? null,
     }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),
@@ -247,6 +262,14 @@ export const api = {
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),
   onTaskStream: (cb: (evt: TaskStreamEvent) => void): Promise<UnlistenFn> =>
     listen<TaskStreamEvent>("task-stream", (e) => cb(e.payload)),
+  onApprovalRequested: (
+    cb: (approval: PendingApproval) => void
+  ): Promise<UnlistenFn> =>
+    listen<PendingApproval>("approval-requested", (e) => cb(e.payload)),
+  onApprovalResolved: (
+    cb: (evt: ApprovalResolvedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<ApprovalResolvedEvent>("approval-resolved", (e) => cb(e.payload)),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
     listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

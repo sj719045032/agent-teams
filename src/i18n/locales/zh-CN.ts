@@ -580,6 +580,22 @@ export const zhCN = {
       tipCompact: "按 ⌘M 随时切换迷你置顶浮窗",
     },
   },
+
+  approval: {
+    bannerTitle: "等待权限审批",
+    queueCount: "+{count} 条排队",
+    inspectTask: "查看任务详情",
+    kindCommand: "执行命令",
+    kindFileEdit: "文件修改",
+    kindPermissions: "权限申请",
+    kindTool: "工具调用",
+    allowOnce: "允许本次",
+    allowTask: "本任务全部允许",
+    deny: "拒绝",
+    toastAllowedOnce: "已允许本次操作，任务继续执行",
+    toastAllowedTask: "已放行本任务后续审批，任务继续执行",
+    toastDenied: "已拒绝该操作，等待子 Agent 调整",
+  },
 } as const satisfies TranslationDict;
 
 export type ZhCNDict = typeof zhCN;

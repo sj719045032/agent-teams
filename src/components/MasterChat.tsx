@@ -34,16 +34,19 @@ import {
   Terminal,
 } from "lucide-react";
 import type {
+  ApprovalDecisionAction,
   MasterBusyEvent,
   MasterMessage,
   MasterStreamEvent,
   MasterTraceEvent,
   ModelInfo,
+  PendingApproval,
   Project,
   ProviderBinaryStatus,
   Task,
 } from "../types";
 import { EngineConfigPopover } from "./EngineConfigPopover";
+import { ApprovalBanner } from "./ApprovalBanner";
 import { api } from "../lib/api";
 import { useI18n, type Locale } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -95,6 +98,12 @@ interface MasterChatProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
+  pendingApprovals?: PendingApproval[];
+  onResolveApproval?: (
+    approvalId: string,
+    decision: ApprovalDecisionAction,
+    reason?: string
+  ) => Promise<void>;
   onQuickMerge: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
@@ -1390,6 +1399,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onStopTask,
     onResumeTask,
     onQuickApprove,
+    pendingApprovals = [],
+    onResolveApproval,
     onQuickMerge,
     onArchiveTask,
     onQuoteTaskToMaster,
@@ -1701,6 +1712,15 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
             <ArrowDown className="w-3 h-3" />
             {t("masterChat.latestMessages")}
           </button>
+        )}
+
+        {/* Real-time Interactive Worker Permission Approval Banner */}
+        {onResolveApproval && pendingApprovals.length > 0 && (
+          <ApprovalBanner
+            approvals={pendingApprovals}
+            onResolve={onResolveApproval}
+            onInspectTask={onInspectTask}
+          />
         )}
 
         {/* Isolated Zero-Lag Single-Entry Composer */}

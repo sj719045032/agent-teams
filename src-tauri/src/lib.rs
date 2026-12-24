@@ -121,6 +121,26 @@ fn send_to_task(
 }
 
 #[tauri::command]
+fn list_pending_approvals(
+    state: State<'_, AppState>,
+) -> Vec<worker::approval::PendingApproval> {
+    state.orch.list_pending_approvals()
+}
+
+#[tauri::command]
+fn resolve_task_approval(
+    state: State<'_, AppState>,
+    approval_id: String,
+    decision: String,
+    reason: Option<String>,
+) -> Result<worker::approval::PendingApproval, String> {
+    state
+        .orch
+        .resolve_approval(&approval_id, &decision, reason)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_task_mode(
     state: State<'_, AppState>,
     task_id: String,
@@ -568,6 +588,8 @@ pub fn run() {
             get_task_events,
             dispatch_task,
             send_to_task,
+            list_pending_approvals,
+            resolve_task_approval,
             update_task_mode,
             update_task_model,
             update_task_provider,

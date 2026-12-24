@@ -8,7 +8,9 @@ use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput, Ta
 use crate::orchestrator::{Orchestrator, QueuedLaunchSpec};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::worker::agy::{run_agy_worker, AgyRunOptions};
-use crate::worker::provider::{AgentCliKind, ProviderRunRequest};
+use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
+use crate::worker::permission::{PermissionMode, PermissionPolicy};
+use crate::worker::provider::{select_program_binary, AgentCliKind, ProviderRunRequest};
 use crate::worker::runner::run_provider_worker;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -110,10 +112,27 @@ impl Orchestrator {
         let settings = self.db.load_settings().unwrap_or_default();
         let task_id = Uuid::new_v4().to_string();
         let req_iso = input.isolation.as_deref().unwrap_or("auto");
-        let mode = input
-            .mode
-            .map(|m| normalize_mode(&m).to_string())
-            .unwrap_or_else(|| normalize_mode(&settings.default_worker_mode).to_string());
+        let resolved_mode = PermissionPolicy::resolve_dispatch_mode(
+            input.mode.as_deref(),
+            &settings.default_worker_mode,
+            input.allow_mode_escalation,
+        );
+        if resolved_mode.clamped {
+            logging::warn(
+                "permission",
+                &format!(
+                    "任务 '{}' 请求权限模式 '{}' 超出用户全局默认上限 '{}'，已自动钳制为 '{}'",
+                    input.title,
+                    resolved_mode
+                        .requested
+                        .map(|m| m.as_str())
+                        .unwrap_or("unknown"),
+                    settings.default_worker_mode,
+                    resolved_mode.effective.as_str()
+                ),
+            );
+        }
+        let mode = resolved_mode.effective.as_str().to_string();
 
         let resolved_attachments = self.db.get_attachments_by_ids(
             &input
@@ -832,6 +851,57 @@ impl Orchestrator {
         let custom_paths = self.effective_provider_paths(&settings);
         let tx = self.worker_event_tx.clone();
         let workers = Arc::clone(&self.workers);
+        let perm_mode = PermissionMode::parse(&task.mode);
+
+        // Non-Turbo modes (`accept-edits`, `auto`, `plan`) run via native interactive
+        // bidirectional protocols (`agy acp`, `claude stream-json`, `codex app-server`)
+        // so permission prompts pause in real time and surface directly to the user UI.
+        if perm_mode.uses_interactive_approval(force_skip_permissions)
+            && !matches!(provider_kind, AgentCliKind::Custom(_))
+        {
+            let binary_path = if provider_kind == AgentCliKind::Agy {
+                custom_paths
+                    .get("agy")
+                    .cloned()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(settings.agy_path)
+            } else {
+                let provider = self
+                    .provider_registry
+                    .resolve_provider(Some(&provider_id), &custom_paths)
+                    .ok_or_else(|| anyhow!("找不到已注册的 CLI Provider: {}", provider_id))?;
+                let override_path = custom_paths
+                    .get(provider.id())
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                select_program_binary(
+                    override_path,
+                    &provider.default_binary_candidates(),
+                    provider.id(),
+                )
+            };
+
+            let interactive_req = InteractiveWorkerRequest {
+                task_id: task.id.clone(),
+                run_id,
+                project_name: task.project_name.clone(),
+                task_title: task.title.clone(),
+                provider_id: provider_id.clone(),
+                binary_path,
+                workdir: task.workdir.clone(),
+                prompt,
+                mode: perm_mode,
+                model: effective_model,
+                session_id: task.agy_conversation_id.clone(),
+                attachment_paths,
+                extra_dirs: vec![],
+            };
+            let approvals = Arc::clone(&self.approvals);
+            tauri::async_runtime::spawn(async move {
+                run_interactive_worker(interactive_req, tx, workers, approvals, cancel_rx).await;
+            });
+            return Ok(());
+        }
 
         if provider_kind == AgentCliKind::Agy {
             let agy_bin = custom_paths
@@ -901,6 +971,7 @@ impl Orchestrator {
 
     pub fn stop_task(&self, task_id: &str) -> Result<()> {
         let task_before = self.db.get_task(task_id).ok().flatten();
+        self.cancel_task_approvals(task_id);
         let stopped = self.workers.stop(task_id);
         self.stalled_notified
             .lock()
@@ -987,6 +1058,7 @@ impl Orchestrator {
                 }
             }
         }
+        self.cancel_task_approvals(task_id);
         self.db.delete_task(task_id)?;
         let was_active = task_before
             .as_ref()

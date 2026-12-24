@@ -537,6 +537,22 @@ export interface TranslationDict {
       tipCompact: string;
     };
   };
+
+  approval: {
+    bannerTitle: string;
+    queueCount: string;
+    inspectTask: string;
+    kindCommand: string;
+    kindFileEdit: string;
+    kindPermissions: string;
+    kindTool: string;
+    allowOnce: string;
+    allowTask: string;
+    deny: string;
+    toastAllowedOnce: string;
+    toastAllowedTask: string;
+    toastDenied: string;
+  };
 }
 
 /**

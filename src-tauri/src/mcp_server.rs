@@ -254,7 +254,7 @@ fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
-                    "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "权限模式，省略则用项目/全局默认值（默认 turbo）" },
+                    "mode": { "type": "string", "enum": ["turbo", "auto", "accept-edits", "plan"], "description": "可选权限模式。默认请省略以严格遵循用户全局默认权限；仅需降级为只读方案时可传 plan（后端会拦截超出用户默认上限的提权）" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
                     "attachment_ids": {
@@ -269,6 +269,19 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["project", "title", "prompt"]
+            }
+        },
+        {
+            "name": "resolve_approval",
+            "description": "处理正在实时等待权限审批的子 Agent 请求（允许本次、本任务全部允许或拒绝）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "approval_id": { "type": "string", "description": "待审批请求 ID；若当前仅有 1 条待审批请求可省略" },
+                    "decision": { "type": "string", "enum": ["allow_once", "allow_task", "deny"], "description": "审批决定：allow_once（仅允许本次）、allow_task（本任务全部允许）、deny（拒绝）" },
+                    "reason": { "type": "string", "description": "可选拒绝原因" }
+                },
+                "required": ["decision"]
             }
         },
         {
@@ -826,6 +839,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 provider,
                 attachment_ids,
                 depends_on,
+                allow_mode_escalation: false,
             })?;
             orch.record_turn_touched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
@@ -839,6 +853,46 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "workdir": task.workdir,
                 "mode": task.mode
             }))?)
+        }
+        "resolve_approval" => {
+            let decision = args
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 decision"))?;
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let approval_id = if let Some(id) = args
+                .get("approval_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                id.to_string()
+            } else {
+                let pending = orch.list_pending_approvals();
+                if pending.len() == 1 {
+                    pending[0].approval_id.clone()
+                } else if pending.is_empty() {
+                    return Err(anyhow::anyhow!("当前没有等待审批的权限请求"));
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "当前有 {} 条待审批请求，请明确指定 approval_id",
+                        pending.len()
+                    ));
+                }
+            };
+            let resolved = orch.resolve_approval(&approval_id, decision, reason)?;
+            let action_label = match decision {
+                "allow_task" => "已允许本次及本任务后续权限",
+                "allow_once" => "已允许本次操作",
+                _ => "已拒绝本次操作",
+            };
+            Ok(format!(
+                "{}：任务《{}》（{}）— {}",
+                action_label, resolved.task_title, resolved.project_name, resolved.title
+            ))
         }
         "list_tasks" => {
             let include_archived = args

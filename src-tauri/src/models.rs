@@ -291,6 +291,10 @@ pub struct DispatchTaskInput {
     pub attachment_ids: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// True only for explicit user-initiated UI dispatches; Master MCP dispatches
+    /// keep this `false` so `PermissionPolicy` enforces the user's global default ceiling.
+    #[serde(default)]
+    pub allow_mode_escalation: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

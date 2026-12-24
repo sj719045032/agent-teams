@@ -593,6 +593,22 @@ export const enUS = {
       tipCompact: "Press ⌘M anytime for mini always-on-top mode",
     },
   },
+
+  approval: {
+    bannerTitle: "Permission Approval Needed",
+    queueCount: "+{count} queued",
+    inspectTask: "Inspect task",
+    kindCommand: "Run Command",
+    kindFileEdit: "File Edit",
+    kindPermissions: "Permissions",
+    kindTool: "Tool Call",
+    allowOnce: "Allow Once",
+    allowTask: "Allow for Task",
+    deny: "Deny",
+    toastAllowedOnce: "Approved this action; worker resumed",
+    toastAllowedTask: "Approved all remaining actions for this task",
+    toastDenied: "Denied action; waiting for worker to adjust",
+  },
 } as const satisfies TranslationDict;
 
 export type EnUSDict = typeof enUS;

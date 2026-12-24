@@ -2,10 +2,12 @@ import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useStat
 import { api } from "./lib/api";
 import type {
   AppSettings,
+  ApprovalDecisionAction,
   MasterBusyEvent,
   MasterStreamEvent,
   MasterTraceEvent,
   ModelInfo,
+  PendingApproval,
   ProjectDiffResponse,
   ProviderBinaryStatus,
   Task,
@@ -70,6 +72,9 @@ function AppWorkspace({
     steps: [],
   });
   const [taskStreams, setTaskStreams] = useState<Record<string, string>>({});
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
+    []
+  );
 
   // Extreme Single-Canvas UI State: Master Console + Optional Read-Only Artifact Drawer + Settings Overview
   const [compact, setCompact] = useState(false);
@@ -98,6 +103,8 @@ function AppWorkspace({
   settingsRef.current = settings;
   const compactRef = useRef(compact);
   compactRef.current = compact;
+  const pendingApprovalsRef = useRef(pendingApprovals);
+  pendingApprovalsRef.current = pendingApprovals;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -156,6 +163,7 @@ function AppWorkspace({
       api.listAvailableModels(false).then(setModels).catch(() => {});
       api.detectProviders().then(setProviders).catch(() => {});
       api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
+      api.listPendingApprovals().then(setPendingApprovals).catch(() => {});
     } catch (e) {
       showToast(
         "error",
@@ -230,6 +238,25 @@ function AppWorkspace({
           }
           return { ...prev, [ev.taskId]: ev.text };
         });
+      })
+    );
+    register(
+      api.onApprovalRequested((approval) => {
+        setPendingApprovals((prev) => {
+          const filtered = prev.filter(
+            (a) => a.approvalId !== approval.approvalId
+          );
+          return [...filtered, approval].sort(
+            (a, b) => a.createdAt - b.createdAt
+          );
+        });
+      })
+    );
+    register(
+      api.onApprovalResolved((evt) => {
+        setPendingApprovals((prev) =>
+          prev.filter((a) => a.approvalId !== evt.approvalId)
+        );
       })
     );
     register(
@@ -671,21 +698,55 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleResolveApproval = useCallback(
+    async (
+      approvalId: string,
+      decision: ApprovalDecisionAction,
+      reason?: string
+    ) => {
+      try {
+        await api.resolveTaskApproval(approvalId, decision, reason);
+        setPendingApprovals((prev) =>
+          prev.filter((a) => a.approvalId !== approvalId)
+        );
+        if (decision === "allow_task") {
+          showToast("success", tRef.current("approval.toastAllowedTask"));
+        } else if (decision === "allow_once") {
+          showToast("success", tRef.current("approval.toastAllowedOnce"));
+        } else {
+          showToast("info", tRef.current("approval.toastDenied"));
+        }
+      } catch (e) {
+        showToast("error", String(e));
+        // Resync in case the approval already expired/completed
+        api.listPendingApprovals().then(setPendingApprovals).catch(() => {});
+      }
+    },
+    [showToast]
+  );
+
   const handleQuickApprove = useCallback(
     async (taskId: string) => {
+      const live = pendingApprovalsRef.current.find(
+        (a) => a.taskId === taskId
+      );
+      if (live) {
+        await handleResolveApproval(live.approvalId, "allow_once");
+        return;
+      }
       try {
         await api.sendToTask(
           taskId,
-          "我已确认批准，请切 Turbo 模式继续完成剩余工作。",
-          "turbo",
-          true
+          "我已确认批准，请继续完成剩余工作。",
+          undefined,
+          false
         );
         showToast("success", tRef.current("common.toast.taskApproved"));
       } catch (e) {
         showToast("error", String(e));
       }
     },
-    [showToast]
+    [handleResolveApproval, showToast]
   );
 
   const handleQuoteTaskToMaster = useCallback((task: Task, hint?: string) => {
@@ -995,6 +1056,8 @@ function AppWorkspace({
           onStopTask={handleStopTask}
           onResumeTask={handleResumeTask}
           onQuickApprove={handleQuickApprove}
+          pendingApprovals={pendingApprovals}
+          onResolveApproval={handleResolveApproval}
           onQuickMerge={handleQuickMerge}
           onArchiveTask={handleArchiveTask}
           onQuoteTaskToMaster={handleQuoteTaskToMaster}

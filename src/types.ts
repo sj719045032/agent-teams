@@ -214,6 +214,28 @@ export interface TaskStreamEvent {
   text: string;
 }
 
+export type ApprovalDecisionAction = "allow_once" | "allow_task" | "deny";
+
+export interface PendingApproval {
+  approvalId: string;
+  taskId: string;
+  projectName: string;
+  taskTitle: string;
+  provider: AgentCliProviderId;
+  toolName: string;
+  kind: "command" | "file_edit" | "permissions" | "tool" | string;
+  title: string;
+  detail: string;
+  createdAt: number;
+}
+
+export interface ApprovalResolvedEvent {
+  approvalId: string;
+  taskId: string;
+  allowed: boolean;
+  allowTask: boolean;
+}
+
 export interface SchedulerConfig {
   maxGlobalConcurrent: number;
   maxPerProjectConcurrent: number;

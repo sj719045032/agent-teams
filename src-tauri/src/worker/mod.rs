@@ -1,11 +1,15 @@
 pub mod agy;
 pub mod agy_provider;
+pub mod approval;
 pub mod claude_provider;
 pub mod codex_provider;
+pub mod interactive;
+pub mod permission;
 pub mod provider;
 pub mod registry;
 pub mod runner;
 
+use crate::worker::approval::PendingApproval;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -42,6 +46,20 @@ pub enum WorkerEvent {
         summary_text: String,
         raw_content: String,
         total_tokens: Option<i64>,
+    },
+    /// Live real-time permission approval requested by an interactive worker
+    ApprovalRequested {
+        run_id: u64,
+        approval: PendingApproval,
+    },
+    /// Live permission approval resolved (allowed or denied) so the worker resumes
+    ApprovalResolved {
+        task_id: String,
+        run_id: u64,
+        approval_id: String,
+        allowed: bool,
+        allow_task: bool,
+        title: String,
     },
     Done {
         task_id: String,
