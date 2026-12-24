@@ -114,9 +114,24 @@ export function App() {
     const unsubs: Array<() => void> = [];
     api.onTasksUpdated(setTasks).then((u) => unsubs.push(u));
     api.onProjectsUpdated(setProjects).then((u) => unsubs.push(u));
-    api.onMasterMessagesUpdated(setMessages).then((u) => unsubs.push(u));
+    api
+      .onMasterMessagesUpdated((msgs) => {
+        // Atomically swap messages + clear live stream bubble in one batched React commit (zero flash/jump!)
+        setMessages(msgs);
+        setMasterStream((cur) =>
+          cur.active ? { active: false, role: "assistant", text: "" } : cur
+        );
+      })
+      .then((u) => unsubs.push(u));
     api.onMasterBusy(setMasterBusy).then((u) => unsubs.push(u));
-    api.onMasterStream(setMasterStream).then((u) => unsubs.push(u));
+    api
+      .onMasterStream((ev) => {
+        // Keep the last streamed frame visible until `master-messages-updated` atomically replaces it
+        if (ev.active && ev.text) {
+          setMasterStream(ev);
+        }
+      })
+      .then((u) => unsubs.push(u));
     api.onSettingsUpdated(setSettings).then((u) => unsubs.push(u));
     api
       .onTaskStream((ev) => {

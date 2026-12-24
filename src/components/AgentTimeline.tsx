@@ -453,10 +453,9 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
         <Bubble
           placement="start"
           variant="outlined"
-          streaming
           avatar={
             <div className="w-7 h-7 rounded-full bg-sky-500/20 border border-sky-400/35 flex items-center justify-center">
-              <Bot className="w-3.5 h-3.5 text-sky-300 animate-pulse" />
+              <Bot className="w-3.5 h-3.5 text-sky-300" />
             </div>
           }
           header={
@@ -465,6 +464,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = ({
             </span>
           }
           styles={{
+            body: { flex: 1, minWidth: 0 },
             content: {
               background: "#121726",
               borderColor: "rgba(56,189,248,0.28)",

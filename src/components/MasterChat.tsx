@@ -104,12 +104,14 @@ export const MasterChat: React.FC<MasterChatProps> = ({
     setShowScrollBottom(!nearBottom && el.scrollHeight > el.clientHeight + 120);
   };
 
-  // Smart auto-scroll: only follow bottom if user hasn't scrolled up to read history
+  // Smart auto-scroll via rAF: smooth, zero layout thrash, never fights user scrolling up
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottomRef.current) {
+    if (!el || !stickToBottomRef.current) return;
+    const raf = requestAnimationFrame(() => {
       el.scrollTop = el.scrollHeight;
-    }
+    });
+    return () => cancelAnimationFrame(raf);
   }, [messages.length, busy.busy, stream.text]);
 
   const scrollToBottom = () => {
@@ -267,6 +269,7 @@ export const MasterChat: React.FC<MasterChatProps> = ({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        style={{ overflowAnchor: "none" }}
         className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-h-0"
       >
         {messages.length === 0 ? (
@@ -426,9 +429,11 @@ export const MasterChat: React.FC<MasterChatProps> = ({
                   </div>
                 }
                 styles={{
+                  body: { flex: 1, minWidth: 0 },
                   content: {
                     background: "#131724",
                     borderColor: "rgba(255,255,255,0.07)",
+                    width: "100%",
                   },
                 }}
                 content={msg.content}
@@ -443,42 +448,48 @@ export const MasterChat: React.FC<MasterChatProps> = ({
           })
         )}
 
-        {/* Live Streaming Bubble */}
+        {/* Live Streaming Bubble — exact same width/shape/footer height as final Bubble to guarantee ZERO layout jump! */}
         {stream.active && stream.text && (
           <Bubble
             placement="start"
             variant="outlined"
-            streaming
+            shape="corner"
             avatar={
-              <div className="w-7 h-7 rounded-full bg-indigo-500/20 border border-indigo-400/35 flex items-center justify-center">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-300 animate-pulse" />
+              <div className="w-7 h-7 rounded-full bg-indigo-500/18 border border-indigo-400/30 flex items-center justify-center">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
               </div>
             }
             header={
-              <span className="text-[11.5px] font-medium text-indigo-300">
-                {stream.role === "system_event"
-                  ? "总控进度汇报（生成中）"
-                  : "总控大管家"}
-              </span>
+              <div className="flex items-center gap-2 text-[11.5px]">
+                <span className="font-medium text-indigo-300">
+                  {stream.role === "system_event"
+                    ? "总控进度汇报"
+                    : "总控大管家"}
+                </span>
+                <span className="text-[10.5px] text-slate-500">输出中…</span>
+              </div>
             }
             styles={{
+              body: { flex: 1, minWidth: 0 },
               content: {
-                background: "#141928",
-                borderColor: "rgba(129,140,248,0.3)",
+                background: "#131724",
+                borderColor: "rgba(129,140,248,0.22)",
+                width: "100%",
               },
             }}
             content={stream.text}
             contentRender={(c) => <MarkdownBlock content={String(c)} />}
+            footer={<div className="h-[22px] pt-0.5" />}
           />
         )}
 
         {/* Loading Bubble */}
-        {isWorking && !(stream.active && stream.text) && (
+        {isWorking && !stream.text && (
           <Bubble
             placement="start"
             loading
             avatar={
-              <div className="w-7 h-7 rounded-full bg-indigo-500/20 border border-indigo-400/35 flex items-center justify-center">
+              <div className="w-7 h-7 rounded-full bg-indigo-500/18 border border-indigo-400/30 flex items-center justify-center">
                 <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
               </div>
             }
