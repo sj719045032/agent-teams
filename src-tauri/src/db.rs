@@ -908,10 +908,9 @@ impl Database {
                 s.default_worker_mode = crate::models::normalize_mode(&v).to_string();
             }
         }
-        if let Some(v) = self.get_setting("master_model")? {
-            if !v.is_empty() {
-                s.master_model = v;
-            }
+        let stored_master_model = self.get_setting("master_model")?;
+        if let Some(v) = stored_master_model.clone() {
+            s.master_model = v;
         }
         if let Some(v) = self.get_setting("worker_model")? {
             s.worker_model = v;
@@ -930,6 +929,9 @@ impl Database {
             if !v.trim().is_empty() {
                 s.master_provider = crate::models::normalize_provider_id(&v);
             }
+        }
+        if s.master_provider != "agy" && stored_master_model.is_none() {
+            s.master_model.clear();
         }
         if let Some(v) = self.get_setting("provider_paths")? {
             if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&v) {
@@ -1036,6 +1038,7 @@ mod tests {
         s.language = "en-US".to_string();
         s.default_worker_provider = "codex".to_string();
         s.master_provider = "claude-code".to_string();
+        s.master_model.clear();
         s.provider_paths
             .insert("codex".to_string(), "/opt/homebrew/bin/codex".to_string());
         db.save_settings(&s).unwrap();
@@ -1044,6 +1047,7 @@ mod tests {
         assert_eq!(loaded.language, "en-US");
         assert_eq!(loaded.default_worker_provider, "codex");
         assert_eq!(loaded.master_provider, "claude");
+        assert_eq!(loaded.master_model, "");
         assert_eq!(
             loaded.provider_paths.get("codex").map(String::as_str),
             Some("/opt/homebrew/bin/codex")

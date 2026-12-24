@@ -136,8 +136,12 @@ pub async fn run_agy_worker(
         cmd.arg("--add-dir").arg(att_dir.to_string_lossy().to_string());
     }
 
-    if !opts.model.trim().is_empty() {
-        cmd.arg("--model").arg(opts.model.trim());
+    let (base_model, effort) = crate::worker::provider::split_model_and_effort(&opts.model);
+    if !base_model.is_empty() {
+        cmd.arg("--model").arg(base_model);
+    }
+    if let Some(eff) = effort {
+        cmd.arg("--effort").arg(eff);
     }
 
     if opts.skip_permissions || auto_skip_perms {

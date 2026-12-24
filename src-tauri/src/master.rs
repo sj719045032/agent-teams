@@ -874,6 +874,31 @@ pub async fn sync_master_model(orch: &Orchestrator, model: &str) {
     }
 }
 
+/// Guards non-`agy` Master CLI invocations against stale `agy`-only model IDs
+/// (e.g. `gemini-4-hydrogen-low`), preserving any explicit `@effort` suffix.
+fn sanitize_cli_master_model(provider_id: &str, raw_model: &str) -> String {
+    let pid = normalize_provider_id(provider_id);
+    if pid == "agy" {
+        return raw_model.trim().to_string();
+    }
+    let (base, effort) = crate::worker::provider::split_model_and_effort(raw_model);
+    let lower = base.to_ascii_lowercase();
+    let is_agy_only = lower.starts_with("gemini-4-")
+        || lower.starts_with("gemini-helium")
+        || lower.starts_with("gemini-pro-orchestrator");
+    if is_agy_only {
+        logging::warn(
+            "master-cli",
+            &format!(
+                "检测到跨引擎模型 '{}' 与当前总控 CLI {} 不匹配，已自动回退为默认模型",
+                base, pid
+            ),
+        );
+        return effort.map(|e| format!("@{}", e)).unwrap_or_default();
+    }
+    raw_model.trim().to_string()
+}
+
 fn build_master_recent_history_block(orch: &Orchestrator) -> String {
     let msgs = orch.db.list_master_messages(10).unwrap_or_default();
     if msgs.len() <= 1 {
@@ -1143,7 +1168,15 @@ async fn run_provider_master_attempt(
                         NormalizedStreamEvent::Error { message } => {
                             pending_error = Some(message);
                         }
-                        NormalizedStreamEvent::Step { .. } => {}
+                        NormalizedStreamEvent::Step {
+                            step_type,
+                            summary_text,
+                            ..
+                        } => {
+                            if step_type == "api_retry" && !summary_text.trim().is_empty() {
+                                orch.emit_master_busy(true, &summary_text);
+                            }
+                        }
                     }
                 }
             }
@@ -1252,13 +1285,16 @@ async fn run_provider_master_turn(
         full_prompt.to_string()
     };
 
+    let sanitized_master_model =
+        sanitize_cli_master_model(master_provider_id, &settings.master_model);
+
     let mut req = ProviderRunRequest {
         task_id: "master".to_string(),
         run_id: 0,
         workdir: ws.to_string_lossy().to_string(),
         prompt: initial_prompt,
         mode: "turbo".to_string(),
-        model: settings.master_model.clone(),
+        model: sanitized_master_model,
         session_id: saved_session_id.clone(),
         fresh_retry_prompt: None,
         skip_permissions: true,

@@ -370,6 +370,8 @@ impl AgentCliProvider for ClaudeProvider {
             });
             args.push("--mcp-config".to_string());
             args.push(cfg.to_string());
+            // Isolate Master/MCP runs from unrelated global MCP servers that may hang on startup.
+            args.push("--strict-mcp-config".to_string());
         }
 
         let mut added_dirs: HashSet<String> = HashSet::new();
@@ -435,6 +437,35 @@ impl AgentCliProvider for ClaudeProvider {
                     return vec![NormalizedStreamEvent::Init {
                         session_id: sid.to_string(),
                         model,
+                    }];
+                }
+                if subtype == "api_retry" {
+                    let attempt = val.get("attempt").and_then(|v| v.as_i64()).unwrap_or(1);
+                    let max_retries = val
+                        .get("max_retries")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let status = val
+                        .get("error_status")
+                        .and_then(|v| v.as_i64())
+                        .map(|s| format!("HTTP {}", s))
+                        .unwrap_or_else(|| {
+                            val.get("error")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("api_error")
+                                .to_string()
+                        });
+                    let summary = if max_retries > 0 {
+                        format!("⚠ API 重试 ({}/{}): {}", attempt, max_retries, status)
+                    } else {
+                        format!("⚠ API 重试 #{}: {}", attempt, status)
+                    };
+                    return vec![NormalizedStreamEvent::Step {
+                        step_index: None,
+                        step_type: "api_retry".to_string(),
+                        summary_text: summary,
+                        raw_content: trimmed.to_string(),
+                        total_tokens: None,
                     }];
                 }
                 vec![]
@@ -744,6 +775,7 @@ mod tests {
             mcp_val["mcpServers"]["orchestrator"]["url"],
             "http://127.0.0.1:44123/mcp"
         );
+        assert!(spec.args.contains(&"--strict-mcp-config".to_string()));
         assert!(spec.args.windows(2).any(|w| w == ["--add-dir", "/tmp/shots"]));
         // Must place `--` right before the positional prompt so variadic `--add-dir` / `--mcp-config` cannot swallow it
         let len = spec.args.len();
