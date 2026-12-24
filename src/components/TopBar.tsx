@@ -468,7 +468,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     </button>
                                   )}
                                   {isDone &&
-                                    task.isolationType === "worktree" && (
+                                    task.isolationType === "worktree" &&
+                                    hasDiff && (
                                       <button
                                         onClick={() => onQuickMerge(task.id)}
                                         title={t("topBar.tasks.mergeTitle")}

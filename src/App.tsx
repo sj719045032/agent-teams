@@ -742,7 +742,36 @@ function AppWorkspace({
   const nativeDropEnabled =
     !activeArtifactTask && !directDiffTarget && !settingsOpen;
 
-  const onboardingSlot = onboarding.shouldShowQuickstart ? (
+  const showOnboardingInline =
+    onboarding.shouldShowQuickstart && messages.length === 0;
+  const showOnboardingModal =
+    onboarding.shouldShowQuickstart &&
+    messages.length > 0 &&
+    !onboarding.tourOpen;
+
+  useEffect(() => {
+    if (!showOnboardingModal) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        onboarding.dismiss();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showOnboardingModal, onboarding.dismiss]);
+
+  const handleOpenOnboardingGuide = useCallback(() => {
+    if (compactRef.current) {
+      setCompact(false);
+      void api.setCompactMode(false);
+    }
+    setSettingsOpen(false);
+    setInspectedTask(null);
+    setDirectDiffTarget(null);
+    onboarding.reopenQuickstart();
+  }, [onboarding.reopenQuickstart]);
+
+  const renderOnboardingCard = (closeAfterAction: boolean) => (
     <OnboardingQuickstart
       projects={projects}
       tasks={tasks}
@@ -750,19 +779,39 @@ function AppWorkspace({
       messages={messages}
       settings={settings}
       progress={onboarding.progress}
-      collapsed={onboarding.collapsed}
+      collapsed={closeAfterAction ? false : onboarding.collapsed}
       busy={masterBusy.busy}
-      onToggleCollapse={onboarding.toggleCollapsed}
+      onToggleCollapse={
+        closeAfterAction ? onboarding.dismiss : onboarding.toggleCollapsed
+      }
       onDismiss={onboarding.dismiss}
-      onStartTour={onboarding.startTour}
-      onSendPrompt={(prompt) => handleSendMaster(prompt, [])}
-      onFillPrompt={(prompt) => setChatPrefill(prompt)}
-      onPickFolder={handlePickFolderForOnboarding}
+      onStartTour={() => {
+        if (closeAfterAction) onboarding.dismiss();
+        onboarding.startTour(0);
+      }}
+      onSendPrompt={(prompt) => {
+        if (closeAfterAction) onboarding.dismiss();
+        return handleSendMaster(prompt, []);
+      }}
+      onFillPrompt={(prompt) => {
+        if (closeAfterAction) onboarding.dismiss();
+        setChatPrefill(prompt);
+      }}
+      onPickFolder={async () => {
+        await handlePickFolderForOnboarding();
+      }}
       onUpdateSettings={handleUpdatePartialSettings}
-      onOpenSettings={handleOpenSettings}
+      onOpenSettings={() => {
+        if (closeAfterAction) onboarding.dismiss();
+        handleOpenSettings();
+      }}
       onMarkFirstCommandSent={onboarding.markFirstCommandSent}
     />
-  ) : null;
+  );
+
+  const onboardingSlot = showOnboardingInline
+    ? renderOnboardingCard(false)
+    : null;
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
@@ -774,7 +823,7 @@ function AppWorkspace({
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
-        onOpenOnboarding={onboarding.reopenQuickstart}
+        onOpenOnboarding={handleOpenOnboardingGuide}
         onInspectTask={handleInspectTask}
         onStopTask={handleStopTask}
         onResumeTask={handleResumeTask}
@@ -842,9 +891,24 @@ function AppWorkspace({
           prefillInput={chatPrefill}
           onClearPrefill={handleClearPrefill}
           onboardingSlot={onboardingSlot}
-          onOpenOnboarding={onboarding.reopenQuickstart}
+          onOpenOnboarding={handleOpenOnboardingGuide}
         />
       </main>
+
+      {/* Centered Quickstart Guide Modal when opened from an active conversation */}
+      {showOnboardingModal && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          onClick={onboarding.dismiss}
+        >
+          <div
+            className="w-full max-w-[820px] max-h-[88vh] overflow-y-auto rounded-2xl shadow-[0_24px_80px_rgba(0,0,0,0.75)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {renderOnboardingCard(true)}
+          </div>
+        </div>
+      )}
 
       {/* Lazy Read-Only Output & Diff Drawer (Zero Sub-Agent Chat Box!) */}
       {activeArtifactTask && (

@@ -263,20 +263,25 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </button>
             )}
 
-            {task.isolationType === "worktree" && !isRunning && (
-              <button
-                disabled={merging}
-                onClick={() => void handleMerge()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-100 bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-40 cursor-pointer"
-              >
-                {merging ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <GitMerge className="w-3.5 h-3.5" />
-                )}
-                {t("common.actions.mergeToMain")}
-              </button>
-            )}
+            {task.isolationType === "worktree" &&
+              !isRunning &&
+              (task.diffFilesCount > 0 ||
+                task.diffAdditions > 0 ||
+                task.diffDeletions > 0 ||
+                (diff?.files?.length ?? 0) > 0) && (
+                <button
+                  disabled={merging}
+                  onClick={() => void handleMerge()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-100 bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-40 cursor-pointer"
+                >
+                  {merging ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <GitMerge className="w-3.5 h-3.5" />
+                  )}
+                  {t("common.actions.mergeToMain")}
+                </button>
+              )}
 
             <button
               onClick={() => api.openInIde(task.workdir)}

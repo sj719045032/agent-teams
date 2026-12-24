@@ -155,7 +155,10 @@ function inferFallbackActions(
   const waiting = related.find((t) => t.status === "waiting_input");
   const errored = related.find((t) => t.status === "error");
   const doneWorktree = related.find(
-    (t) => t.status === "done" && t.isolationType === "worktree"
+    (t) =>
+      t.status === "done" &&
+      t.isolationType === "worktree" &&
+      (t.diffFilesCount > 0 || t.diffAdditions > 0 || t.diffDeletions > 0)
   );
   const doneReadOnly = related.find(
     (t) =>

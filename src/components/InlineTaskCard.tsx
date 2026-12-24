@@ -174,7 +174,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               </button>
             )}
 
-            {isDone && task.isolationType === "worktree" && (
+            {isDone && task.isolationType === "worktree" && hasDiff && (
               <button
                 onClick={() => onQuickMerge(task.id)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/30 transition-colors cursor-pointer"
