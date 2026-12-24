@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   FilePenLine,
   HelpCircle,
   KeyRound,
@@ -35,21 +37,51 @@ interface ApprovalBannerProps {
 export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
   ({ approvals, onResolve, onInspectTask }) => {
     const { t } = useI18n();
+    const [activeId, setActiveId] = useState<string | null>(null);
     const [submittingId, setSubmittingId] = useState<string | null>(null);
-    const [selectedMap, setSelectedMap] = useState<Record<string, string[]>>(
-      {}
-    );
-    const [otherTextMap, setOtherTextMap] = useState<Record<string, string>>(
-      {}
-    );
+    // Store draft selections per approvalId so switching between queued items never loses progress
+    const [selectedByApproval, setSelectedByApproval] = useState<
+      Record<string, Record<string, string[]>>
+    >({});
+    const [otherTextByApproval, setOtherTextByApproval] = useState<
+      Record<string, Record<string, string>>
+    >({});
 
-    const current = approvals[0] ?? null;
+    const activeIndex = useMemo(() => {
+      if (approvals.length === 0) return -1;
+      if (!activeId) return 0;
+      const idx = approvals.findIndex((a) => a.approvalId === activeId);
+      return idx >= 0 ? idx : 0;
+    }, [approvals, activeId]);
+
+    const current = activeIndex >= 0 ? approvals[activeIndex] : null;
     const currentId = current?.approvalId ?? null;
 
+    // Keep activeId synced and prune draft state for resolved approvals
     useEffect(() => {
-      setSelectedMap({});
-      setOtherTextMap({});
-    }, [currentId]);
+      if (currentId !== activeId) {
+        setActiveId(currentId);
+      }
+      const liveIds = new Set(approvals.map((a) => a.approvalId));
+      setSelectedByApproval((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => liveIds.has(k))) return prev;
+        const next: Record<string, Record<string, string[]>> = {};
+        for (const k of keys) {
+          if (liveIds.has(k)) next[k] = prev[k];
+        }
+        return next;
+      });
+      setOtherTextByApproval((prev) => {
+        const keys = Object.keys(prev);
+        if (keys.every((k) => liveIds.has(k))) return prev;
+        const next: Record<string, Record<string, string>> = {};
+        for (const k of keys) {
+          if (liveIds.has(k)) next[k] = prev[k];
+        }
+        return next;
+      });
+    }, [approvals, currentId, activeId]);
 
     const questions: InteractionQuestion[] = useMemo(
       () => current?.questions ?? [],
@@ -57,6 +89,15 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
     );
     const isQuestion =
       current?.interactionType === "question" && questions.length > 0;
+
+    const selectedMap = useMemo(
+      () => (currentId ? selectedByApproval[currentId] ?? {} : {}),
+      [currentId, selectedByApproval]
+    );
+    const otherTextMap = useMemo(
+      () => (currentId ? otherTextByApproval[currentId] ?? {} : {}),
+      [currentId, otherTextByApproval]
+    );
 
     const compiledAnswers = useMemo(() => {
       const out: Record<string, string[]> = {};
@@ -81,36 +122,57 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
       return questions.every((q) => (compiledAnswers[q.id]?.length ?? 0) > 0);
     }, [isQuestion, questions, compiledAnswers]);
 
-    if (!current) return null;
+    if (!current || !currentId) return null;
 
-    const remaining = approvals.length - 1;
-    const isBusy = submittingId === current.approvalId;
+    const total = approvals.length;
+    const isBusy = submittingId === currentId;
+
+    const stepQueue = (delta: -1 | 1) => {
+      if (total <= 1) return;
+      const nextIdx = (activeIndex + delta + total) % total;
+      setActiveId(approvals[nextIdx].approvalId);
+    };
 
     const handleAction = async (
       decision: ApprovalDecisionAction,
       answers?: Record<string, string[]>
     ) => {
       if (isBusy) return;
-      setSubmittingId(current.approvalId);
+      setSubmittingId(currentId);
+      // Pre-select the neighboring item if there are multiple items in queue
+      if (total > 1) {
+        const nextIdx = activeIndex + 1 < total ? activeIndex + 1 : 0;
+        const nextItem = approvals[nextIdx];
+        if (nextItem && nextItem.approvalId !== currentId) {
+          setActiveId(nextItem.approvalId);
+        }
+      }
       try {
-        await onResolve(current.approvalId, decision, undefined, answers);
+        await onResolve(currentId, decision, undefined, answers);
       } finally {
-        setSubmittingId((prev) => (prev === current.approvalId ? null : prev));
+        setSubmittingId((prev) => (prev === currentId ? null : prev));
       }
     };
 
     const toggleOption = (q: InteractionQuestion, optionId: string) => {
       if (q.multiSelect) {
-        setSelectedMap((prev) => {
-          const cur = prev[q.id] ?? [];
+        setSelectedByApproval((prev) => {
+          const curMap = prev[currentId] ?? {};
+          const cur = curMap[q.id] ?? [];
           const next = cur.includes(optionId)
             ? cur.filter((x) => x !== optionId)
             : [...cur, optionId];
-          return { ...prev, [q.id]: next };
+          return { ...prev, [currentId]: { ...curMap, [q.id]: next } };
         });
       } else {
-        setSelectedMap((prev) => ({ ...prev, [q.id]: [optionId] }));
-        setOtherTextMap((prev) => ({ ...prev, [q.id]: "" }));
+        setSelectedByApproval((prev) => ({
+          ...prev,
+          [currentId]: { ...(prev[currentId] ?? {}), [q.id]: [optionId] },
+        }));
+        setOtherTextByApproval((prev) => ({
+          ...prev,
+          [currentId]: { ...(prev[currentId] ?? {}), [q.id]: "" },
+        }));
       }
     };
 
@@ -180,17 +242,37 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                     ? t("approval.questionBannerTitle")
                     : t("approval.bannerTitle")}
                 </span>
-                {remaining > 0 && (
-                  <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10.5px] font-medium border shrink-0 ${
+
+                {total > 1 && (
+                  <div
+                    className={`inline-flex items-center rounded-full border shrink-0 overflow-hidden ${
                       isQuestion
-                        ? "bg-indigo-400/20 text-indigo-200 border-indigo-400/30"
-                        : "bg-amber-400/20 text-amber-200 border-amber-400/30"
+                        ? "bg-indigo-500/15 border-indigo-400/30 text-indigo-100"
+                        : "bg-amber-500/15 border-amber-400/30 text-amber-100"
                     }`}
                   >
-                    {t("approval.queueCount", { count: remaining })}
-                  </span>
+                    <button
+                      type="button"
+                      onClick={() => stepQueue(-1)}
+                      title={t("approval.prevItem")}
+                      className="px-1 py-0.5 hover:bg-white/[0.12] transition-colors cursor-pointer"
+                    >
+                      <ChevronLeft className="w-3 h-3" />
+                    </button>
+                    <span className="px-1 text-[10.5px] font-mono tabular-nums select-none">
+                      {activeIndex + 1}/{total}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => stepQueue(1)}
+                      title={t("approval.nextItem")}
+                      className="px-1 py-0.5 hover:bg-white/[0.12] transition-colors cursor-pointer"
+                    >
+                      <ChevronRight className="w-3 h-3" />
+                    </button>
+                  </div>
                 )}
+
                 <span className="text-[11px] font-medium px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 shrink-0">
                   {current.projectName}
                 </span>
@@ -217,6 +299,43 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                 )}
               </div>
             </div>
+
+            {/* Multi-item quick jump tab strip */}
+            {total > 1 && (
+              <div className="px-2.5 py-1.5 border-b border-white/[0.06] bg-black/20 flex items-center gap-1.5 overflow-x-auto">
+                {approvals.map((item, idx) => {
+                  const selected = item.approvalId === currentId;
+                  const itemIsQ =
+                    item.interactionType === "question" &&
+                    (item.questions?.length ?? 0) > 0;
+                  return (
+                    <button
+                      key={item.approvalId}
+                      type="button"
+                      onClick={() => setActiveId(item.approvalId)}
+                      title={`${item.projectName} · ${item.taskTitle} — ${item.title}`}
+                      className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] border shrink-0 max-w-[200px] transition-colors cursor-pointer ${
+                        selected
+                          ? itemIsQ
+                            ? "bg-indigo-500/25 border-indigo-400/50 text-indigo-100 font-medium"
+                            : "bg-amber-500/22 border-amber-400/50 text-amber-100 font-medium"
+                          : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.07] text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {itemIsQ ? (
+                        <HelpCircle className="w-3 h-3 text-indigo-400 shrink-0" />
+                      ) : (
+                        <ShieldAlert className="w-3 h-3 text-amber-400 shrink-0" />
+                      )}
+                      <span className="font-mono text-[10px] opacity-70 shrink-0">
+                        {idx + 1}
+                      </span>
+                      <span className="truncate">{item.taskTitle}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Body */}
             {isQuestion ? (
@@ -299,14 +418,20 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                             value={otherVal}
                             onChange={(e) => {
                               const v = e.target.value;
-                              setOtherTextMap((prev) => ({
+                              setOtherTextByApproval((prev) => ({
                                 ...prev,
-                                [q.id]: v,
+                                [currentId]: {
+                                  ...(prev[currentId] ?? {}),
+                                  [q.id]: v,
+                                },
                               }));
                               if (!q.multiSelect && v.trim()) {
-                                setSelectedMap((prev) => ({
+                                setSelectedByApproval((prev) => ({
                                   ...prev,
-                                  [q.id]: [],
+                                  [currentId]: {
+                                    ...(prev[currentId] ?? {}),
+                                    [q.id]: [],
+                                  },
                                 }));
                               }
                             }}

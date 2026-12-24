@@ -585,6 +585,8 @@ export const zhCN = {
     bannerTitle: "等待权限审批",
     questionBannerTitle: "需要确认选项",
     queueCount: "+{count} 条排队",
+    prevItem: "上一条待处理",
+    nextItem: "下一条待处理",
     inspectTask: "查看任务详情",
     kindCommand: "执行命令",
     kindFileEdit: "文件修改",

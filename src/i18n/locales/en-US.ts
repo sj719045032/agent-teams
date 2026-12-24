@@ -598,6 +598,8 @@ export const enUS = {
     bannerTitle: "Permission Approval Needed",
     questionBannerTitle: "Choice Needed",
     queueCount: "+{count} queued",
+    prevItem: "Previous pending item",
+    nextItem: "Next pending item",
     inspectTask: "Inspect task",
     kindCommand: "Run Command",
     kindFileEdit: "File Edit",

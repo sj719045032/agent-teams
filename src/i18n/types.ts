@@ -542,6 +542,8 @@ export interface TranslationDict {
     bannerTitle: string;
     questionBannerTitle: string;
     queueCount: string;
+    prevItem: string;
+    nextItem: string;
     inspectTask: string;
     kindCommand: string;
     kindFileEdit: string;
