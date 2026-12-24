@@ -104,6 +104,10 @@ pub struct ProviderRunRequest {
     pub mode: String,
     pub model: String,
     pub session_id: Option<String>,
+    /// Optional self-contained fallback prompt used if resuming `session_id` fails
+    /// due to a corrupted/missing CLI session file and the runner retries fresh.
+    #[serde(default)]
+    pub fresh_retry_prompt: Option<String>,
     pub skip_permissions: bool,
     #[serde(default)]
     pub attachment_paths: Vec<String>,

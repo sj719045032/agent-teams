@@ -17,20 +17,110 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
+/// Detects CLI errors indicating that a persisted session/rollout cannot be resumed
+/// (e.g. Codex empty rollout `.jsonl` after an interrupted first run, or deleted Claude session).
+pub(crate) fn is_broken_session_resume_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("thread/resume")
+        || (lower.contains("rollout") && lower.contains("is empty"))
+        || lower.contains("failed to read session metadata")
+        || lower.contains("session not found")
+        || lower.contains("no conversation found")
+        || lower.contains("conversation not found")
+        || lower.contains("invalid session")
+        || lower.contains("cannot resume")
+}
+
+enum AttemptOutcome {
+    Finished,
+    RetryFreshSession(String),
+}
+
 pub async fn run_provider_worker(
     provider: Arc<dyn AgentCliProvider>,
-    req: ProviderRunRequest,
+    mut req: ProviderRunRequest,
     task_id: String,
     run_id: u64,
     workers: Arc<WorkerPool>,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    let allow_fresh_fallback = req
+        .session_id
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    match run_provider_attempt(
+        Arc::clone(&provider),
+        &req,
+        &task_id,
+        run_id,
+        Arc::clone(&workers),
+        &event_tx,
+        &mut cancel_rx,
+        allow_fresh_fallback,
+    )
+    .await
+    {
+        AttemptOutcome::Finished => return,
+        AttemptOutcome::RetryFreshSession(reason) => {
+            logging::warn(
+                "worker",
+                &format!(
+                    "[{}:{}] 历史 CLI 会话续跑失败，自动新建会话重试: {}",
+                    provider.id(),
+                    task_id,
+                    reason.lines().next().unwrap_or(&reason)
+                ),
+            );
+            let _ = event_tx.send(WorkerEvent::Step {
+                task_id: task_id.clone(),
+                run_id,
+                step_index: None,
+                step_type: "warning".to_string(),
+                summary_text: "历史 CLI 会话已失效，正在自动新建会话重试...".to_string(),
+                raw_content: reason,
+                total_tokens: None,
+            });
+            req.session_id = None;
+            if let Some(fresh_prompt) = req.fresh_retry_prompt.take() {
+                if !fresh_prompt.trim().is_empty() {
+                    req.prompt = fresh_prompt;
+                }
+            }
+            let _ = run_provider_attempt(
+                provider,
+                &req,
+                &task_id,
+                run_id,
+                workers,
+                &event_tx,
+                &mut cancel_rx,
+                false,
+            )
+            .await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_provider_attempt(
+    provider: Arc<dyn AgentCliProvider>,
+    req: &ProviderRunRequest,
+    task_id: &str,
+    run_id: u64,
+    workers: Arc<WorkerPool>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    allow_fresh_fallback: bool,
+) -> AttemptOutcome {
+    let task_id = task_id.to_string();
     let provider_id = provider.id().to_string();
     let perm_mapping = provider.map_permission_mode(&req.mode, req.skip_permissions);
     let auto_skip_perms = req.skip_permissions || perm_mapping.auto_skip_permissions;
 
-    let spec = match provider.build_worker_command(&req) {
+    let spec = match provider.build_worker_command(req) {
         Ok(s) => s,
         Err(e) => {
             let msg = format!("构造 {} 命令失败: {}", provider_id, e);
@@ -40,7 +130,7 @@ pub async fn run_provider_worker(
                 run_id,
                 message: msg,
             });
-            return;
+            return AttemptOutcome::Finished;
         }
     };
 
@@ -72,7 +162,7 @@ pub async fn run_provider_worker(
                 run_id,
                 message: msg,
             });
-            return;
+            return AttemptOutcome::Finished;
         }
     };
 
@@ -98,7 +188,7 @@ pub async fn run_provider_worker(
                 run_id,
                 message: format!("无法捕获 {} 标准输出", provider_id),
             });
-            return;
+            return AttemptOutcome::Finished;
         }
     };
 
@@ -137,14 +227,14 @@ pub async fn run_provider_worker(
 
     loop {
         tokio::select! {
-            _ = &mut cancel_rx => {
+            _ = &mut *cancel_rx => {
                 kill_process_group(child_pid);
                 let _ = child.kill().await;
                 let _ = event_tx.send(WorkerEvent::Stopped {
                     task_id: task_id.clone(),
                     run_id,
                 });
-                return;
+                return AttemptOutcome::Finished;
             }
             line_res = reader.next_line() => {
                 match line_res {
@@ -435,12 +525,15 @@ pub async fn run_provider_worker(
             text: String::new(),
         });
         if let Some(err_msg) = pending_error {
+            if allow_fresh_fallback && is_broken_session_resume_error(&err_msg) {
+                return AttemptOutcome::RetryFreshSession(err_msg);
+            }
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id,
                 run_id,
                 message: err_msg,
             });
-            return;
+            return AttemptOutcome::Finished;
         }
         match exit_status {
             Ok(st) if st.success() => {
@@ -457,6 +550,9 @@ pub async fn run_provider_worker(
                 });
             }
             Ok(st) => {
+                if allow_fresh_fallback && is_broken_session_resume_error(&stderr_text) {
+                    return AttemptOutcome::RetryFreshSession(stderr_text.trim().to_string());
+                }
                 let msg = if stderr_text.trim().is_empty() {
                     format!("{} 异常退出 (code: {:?})", provider_id, st.code())
                 } else {
@@ -477,6 +573,7 @@ pub async fn run_provider_worker(
             }
         }
     }
+    AttemptOutcome::Finished
 }
 
 #[cfg(test)]
@@ -716,6 +813,119 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             WorkerEvent::Done { response, .. } if response == "Recovered answer"
+        )));
+    }
+
+    struct BrokenResumeFallbackProvider;
+
+    impl AgentCliProvider for BrokenResumeFallbackProvider {
+        fn kind(&self) -> AgentCliKind {
+            AgentCliKind::Codex
+        }
+        fn id(&self) -> &str {
+            "codex"
+        }
+        fn display_name(&self) -> &str {
+            "Mock Codex Broken Resume"
+        }
+        fn capabilities(&self) -> AgentProviderCapabilities {
+            AgentProviderCapabilities::default()
+        }
+        fn default_binary_candidates(&self) -> Vec<String> {
+            vec!["/bin/sh".into()]
+        }
+        fn list_models(&self, _binary_path: Option<&str>) -> Vec<ModelInfo> {
+            vec![]
+        }
+        fn map_permission_mode(&self, mode: &str, skip: bool) -> PermissionModeMapping {
+            PermissionModeMapping {
+                normalized_mode: mode.to_string(),
+                cli_args: vec![],
+                auto_skip_permissions: skip || mode == "turbo",
+                description: "mock".into(),
+            }
+        }
+        fn build_worker_command(&self, req: &ProviderRunRequest) -> Result<ProviderCommandSpec> {
+            let script = if req.session_id.is_some() {
+                r#"echo 'Error: thread/resume failed: rollout at /tmp/x.jsonl is empty (code -32603)' >&2; exit 1"#
+            } else {
+                r#"printf '{"kind":"init","sid":"fresh-sess-2"}\n{"kind":"text","delta":"Fresh session ok"}\n{"kind":"done"}\n'"#
+            };
+            Ok(ProviderCommandSpec {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script.to_string()],
+                env: HashMap::new(),
+                stdin_payload: None,
+                workdir: req.workdir.clone(),
+            })
+        }
+        fn parse_stream_line(&self, line: &str) -> Vec<NormalizedStreamEvent> {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                return vec![];
+            };
+            match v.get("kind").and_then(|k| k.as_str()) {
+                Some("init") => vec![NormalizedStreamEvent::Init {
+                    session_id: v["sid"].as_str().unwrap_or_default().to_string(),
+                    model: None,
+                }],
+                Some("text") => vec![NormalizedStreamEvent::TextDelta {
+                    step_index: Some(1),
+                    delta: v["delta"].as_str().unwrap_or_default().to_string(),
+                    is_final: true,
+                }],
+                Some("done") => vec![NormalizedStreamEvent::Result {
+                    response: String::new(),
+                    total_tokens: None,
+                    denied_actions: vec![],
+                    session_id: None,
+                }],
+                _ => vec![],
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_runner_auto_retries_fresh_session_on_broken_resume() {
+        let workers = Arc::new(WorkerPool::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("task-3".to_string(), cancel_tx);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        let req = ProviderRunRequest {
+            task_id: "task-3".to_string(),
+            run_id,
+            workdir: std::env::temp_dir().to_string_lossy().to_string(),
+            prompt: "continue".to_string(),
+            fresh_retry_prompt: Some("original full task prompt".to_string()),
+            mode: "turbo".to_string(),
+            session_id: Some("broken-sess-1".to_string()),
+            ..Default::default()
+        };
+
+        run_provider_worker(
+            Arc::new(BrokenResumeFallbackProvider),
+            req,
+            "task-3".to_string(),
+            run_id,
+            workers,
+            tx,
+            cancel_rx,
+        )
+        .await;
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events.push(ev);
+        }
+
+        assert!(!events.iter().any(|e| matches!(e, WorkerEvent::Error { .. })));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Init { conversation_id, .. } if conversation_id == "fresh-sess-2"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            WorkerEvent::Done { response, .. } if response == "Fresh session ok"
         )));
     }
 }

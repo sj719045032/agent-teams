@@ -520,7 +520,10 @@ function AppWorkspace({
   const handleResumeTask = useCallback(
     async (task: Task) => {
       try {
-        const msg = task.agyConversationId
+        const hasPriorProgress =
+          Boolean(task.agyConversationId) &&
+          (Boolean(task.finalSummary?.trim()) || task.status !== "error");
+        const msg = hasPriorProgress
           ? "上次执行被中断，请从中断处继续完成剩余任务。"
           : task.prompt;
         await api.sendToTask(

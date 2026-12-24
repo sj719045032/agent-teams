@@ -455,6 +455,7 @@ mod tests {
             mode: "turbo".into(),
             model: "gemini-4-hydrogen-low".into(),
             session_id: None,
+            fresh_retry_prompt: None,
             skip_permissions: false,
             attachment_paths: vec![],
             mcp_url: None,

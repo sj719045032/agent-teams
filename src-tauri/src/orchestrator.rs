@@ -832,7 +832,11 @@ impl Orchestrator {
             let mut batch = vec![first];
             tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
             while let Ok(more) = rx.try_recv() {
-                batch.push(more);
+                if let Some(existing) = batch.iter_mut().find(|e| e.task_id == more.task_id) {
+                    *existing = more;
+                } else {
+                    batch.push(more);
+                }
             }
 
             let related_ids: Vec<String> = batch.iter().map(|e| e.task_id.clone()).collect();
@@ -879,7 +883,7 @@ impl Orchestrator {
                 attachments: vec![],
                 created_at: Utc::now().timestamp_millis(),
             };
-            let _ = self.db.append_master_message(&msg);
+            let _ = self.db.upsert_or_append_system_event(&msg);
             self.emit_master_messages_changed();
             let _ = self.app.emit(
                 "master-stream",

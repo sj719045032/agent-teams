@@ -863,6 +863,19 @@ impl Orchestrator {
                 .get(provider.id())
                 .cloned()
                 .filter(|s| !s.trim().is_empty());
+            let fresh_retry_prompt = if task.agy_conversation_id.is_some() {
+                if prompt.contains(&task.prompt) {
+                    Some(prompt.clone())
+                } else {
+                    let orig: String = task.prompt.chars().take(1200).collect();
+                    Some(format!(
+                        "<TASK_CONTEXT>\n任务标题：{}\n原始目标：{}\n</TASK_CONTEXT>\n\n{}",
+                        task.title, orig, prompt
+                    ))
+                }
+            } else {
+                None
+            };
             let req = ProviderRunRequest {
                 task_id: task.id.clone(),
                 run_id,
@@ -871,6 +884,7 @@ impl Orchestrator {
                 mode: task.mode.clone(),
                 model: effective_model,
                 session_id: task.agy_conversation_id.clone(),
+                fresh_retry_prompt,
                 skip_permissions: force_skip_permissions || task.mode == "turbo",
                 attachment_paths,
                 mcp_url: None,

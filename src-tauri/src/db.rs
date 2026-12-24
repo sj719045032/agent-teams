@@ -611,6 +611,33 @@ impl Database {
         Ok(())
     }
 
+    /// Updates the latest message in place if it is already a `system_event` covering the same
+    /// task(s), avoiding stacked duplicate background reports when a task is retried repeatedly.
+    /// Returns `Ok(true)` when updated in place, `Ok(false)` when appended as a new message.
+    pub fn upsert_or_append_system_event(&self, msg: &MasterMessage) -> Result<bool> {
+        if msg.role == "system_event" && !msg.related_task_ids.is_empty() {
+            if let Ok(mut latest_list) = self.list_master_messages(1) {
+                if let Some(latest) = latest_list.pop() {
+                    let all_covered = latest.role == "system_event"
+                        && msg
+                            .related_task_ids
+                            .iter()
+                            .all(|id| latest.related_task_ids.contains(id));
+                    if all_covered {
+                        let conn = self.lock_conn();
+                        conn.execute(
+                            "UPDATE master_messages SET content = ?1, created_at = ?2 WHERE id = ?3",
+                            params![msg.content, msg.created_at, latest.id],
+                        )?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        self.append_master_message(msg)?;
+        Ok(false)
+    }
+
     pub fn list_master_messages(&self, limit: i64) -> Result<Vec<MasterMessage>> {
         let active_session_id = self.get_setting("active_master_session_id")?;
         let conn = self.lock_conn();
@@ -1161,6 +1188,48 @@ mod tests {
         let sess = db.create_master_session("架构重构", None).unwrap();
         assert_eq!(sess.title, "架构重构");
         assert_eq!(db.list_master_sessions(false).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_upsert_or_append_system_event_deduplicates_consecutive_reports() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-sysevt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open(dir.join("test.db")).unwrap();
+
+        let make_msg = |id: &str, role: &str, content: &str, task_ids: Vec<&str>, ts: i64| MasterMessage {
+            id: id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            related_task_ids: task_ids.into_iter().map(String::from).collect(),
+            attachments: vec![],
+            created_at: ts,
+        };
+
+        // 1st report appends
+        assert!(!db
+            .upsert_or_append_system_event(&make_msg("m1", "system_event", "First err", vec!["t1"], 100))
+            .unwrap());
+        // 2nd consecutive report for same task updates in place instead of duplicating!
+        assert!(db
+            .upsert_or_append_system_event(&make_msg("m2", "system_event", "Retry done", vec!["t1"], 200))
+            .unwrap());
+        let msgs = db.list_master_messages(10).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(msgs[0].content, "Retry done");
+
+        // Intervening user message breaks consecutive streak -> next system_event appends
+        db.append_master_message(&make_msg("u1", "user", "hi", vec![], 300))
+            .unwrap();
+        assert!(!db
+            .upsert_or_append_system_event(&make_msg("m3", "system_event", "New update", vec!["t1"], 400))
+            .unwrap());
+        assert_eq!(db.list_master_messages(10).unwrap().len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -525,6 +525,7 @@ mod tests {
             mode: "accept-edits".into(),
             model: "sonnet".into(),
             session_id: None,
+            fresh_retry_prompt: None,
             skip_permissions: false,
             attachment_paths: vec![],
             mcp_url: None,

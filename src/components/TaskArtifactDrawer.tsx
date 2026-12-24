@@ -204,7 +204,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       >
         {/* Crisp 1-Row Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
-          <div className="flex items-center gap-2 min-w-0 flex-1">
+          <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
             {isRunning && (
               <span className="w-2 h-2 rounded-full bg-sky-400 status-pulse shrink-0" />
             )}
@@ -226,78 +226,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               {task.projectName}
             </span>
 
-            {!isRunning && !isArchived && onChangeTaskProvider ? (
-              <div
-                title={t("artifactDrawer.switchCliTitle")}
-                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
-              >
-                {(providers.length > 0
-                  ? providers.map((p) => p.providerId)
-                  : [...KNOWN_PROVIDERS]
-                ).map((pid) => {
-                  const cur = normalizeProviderId(task.provider);
-                  const active = cur === pid;
-                  const status = providers.find((x) => x.providerId === pid);
-                  return (
-                    <button
-                      key={pid}
-                      type="button"
-                      disabled={switchingProvider}
-                      title={
-                        status && !status.installed
-                          ? t("composer.workerCliNotInstalled", {
-                              provider: pid,
-                            })
-                          : `${pid} CLI`
-                      }
-                      onClick={async () => {
-                        if (active) return;
-                        setSwitchingProvider(true);
-                        try {
-                          await onChangeTaskProvider(task.id, pid);
-                          setJustSwitchedProvider(true);
-                        } finally {
-                          setSwitchingProvider(false);
-                        }
-                      }}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
-                        active
-                          ? getProviderActiveButtonStyle(pid)
-                          : "text-slate-400 hover:text-slate-200 border-transparent"
-                      }`}
-                    >
-                      {status && (
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            status.installed
-                              ? "bg-emerald-400"
-                              : "bg-slate-600"
-                          }`}
-                        />
-                      )}
-                      <span>{pid}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <ProviderBadge provider={task.provider} />
-            )}
-
-            <h3 className="text-[13.5px] font-semibold text-white truncate">
+            <h3
+              className="text-[13.5px] font-semibold text-white truncate min-w-0"
+              title={task.title}
+            >
               {task.title}
             </h3>
-
-            {task.isolationType === "worktree" && task.branchName && (
-              <span className="hidden lg:inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono shrink-0">
-                <GitBranch className="w-3 h-3" />
-                <span className="max-w-[130px] truncate">{task.branchName}</span>
-              </span>
-            )}
-
-            <span className="hidden sm:inline text-[11px] text-slate-500 font-mono tabular-nums shrink-0">
-              {elapsed}
-            </span>
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
@@ -397,6 +331,80 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               <X className="w-4 h-4" />
             </button>
           </div>
+        </div>
+
+        {/* Compact Task Metadata Bar: CLI Switcher + Branch + Elapsed (Zero Header Overflow) */}
+        <div className="px-4 py-1.5 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-2 flex-wrap shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            {!isRunning && !isArchived && onChangeTaskProvider ? (
+              <div
+                title={t("artifactDrawer.switchCliTitle")}
+                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
+              >
+                {(providers.length > 0
+                  ? providers.map((p) => p.providerId)
+                  : [...KNOWN_PROVIDERS]
+                ).map((pid) => {
+                  const cur = normalizeProviderId(task.provider);
+                  const active = cur === pid;
+                  const status = providers.find((x) => x.providerId === pid);
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      disabled={switchingProvider}
+                      title={
+                        status && !status.installed
+                          ? t("composer.workerCliNotInstalled", {
+                              provider: pid,
+                            })
+                          : `${pid} CLI`
+                      }
+                      onClick={async () => {
+                        if (active) return;
+                        setSwitchingProvider(true);
+                        try {
+                          await onChangeTaskProvider(task.id, pid);
+                          setJustSwitchedProvider(true);
+                        } finally {
+                          setSwitchingProvider(false);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? getProviderActiveButtonStyle(pid)
+                          : "text-slate-400 hover:text-slate-200 border-transparent"
+                      }`}
+                    >
+                      {status && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            status.installed
+                              ? "bg-emerald-400"
+                              : "bg-slate-600"
+                          }`}
+                        />
+                      )}
+                      <span>{pid}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <ProviderBadge provider={task.provider} />
+            )}
+
+            {task.isolationType === "worktree" && task.branchName && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono shrink-0">
+                <GitBranch className="w-3 h-3" />
+                <span className="max-w-[200px] truncate">{task.branchName}</span>
+              </span>
+            )}
+          </div>
+
+          <span className="text-[11px] text-slate-500 font-mono tabular-nums shrink-0">
+            {elapsed}
+          </span>
         </div>
 
         {/* Clean Tab Bar */}
