@@ -15,7 +15,8 @@
   - `TaskStatus`: `queued | running | standby | waiting_input | done | error | stopped | archived`
     - `standby` 专用于“休眠待命、等待 `@mention` 或依赖触发的小队成员”，绝不与用户中止的 `stopped` 混用。
   - `TeamStatus`: `active | paused | completed | disbanded`
-    - 小队必须有明确的收敛逻辑：所有成员结算且无未消费 `@mention` 时自动进入 `completed`；用户干预或新 `@mention` 时切回 `active`。
+    - 小队必须有明确的收敛逻辑：无活跃成员且无未消费 `@mention` 时，全员成功/待命自动进入 `completed`，若存在 `error` 成员则进入 `paused`，并向总控发 1 条合并阶段汇报；用户或总控在留言板再次 `@mention` 时恢复 `active`。
+    - 安全解散契约（`disband_team`）：停止活跃成员、归档非报错成员，**仅自动清理无未合并改动的临时 Worktree**；存在未合并代码改动时保留 Worktree 并提示用户验收。
 - 状态迁移必须集中在后端服务层（`services/*` / `orchestrator.rs`），前后端状态判断优先走共享辅助函数/Selector，不散落裸字符串对比。
 
 ### 1.3 领域事件与 LLM Prompt 彻底解耦（Events ≠ Prompts）
@@ -29,8 +30,12 @@
 - **协作面（Worker Team MCP `/mcp/team/{token}/{team_id}/{task_id}`）**：Worker 仅挂载独立受限协作端点（`team_roster`、`team_read`、`team_post`），绝对不能暴露任何控制面或项目管理工具。
 
 ### 1.5 策略与工具归一化单一真相源（Centralized Policy & Normalization）
-- 所有 CLI 引擎（`agy`、`claude`、`codex`）的原始工具调用必须先通过统一的 **`ToolDescriptor` 归一化器**映射到规范名、信任分级（`InternalSafe | ReadOnly | WorkspaceWrite | ShellExec`）和可读中文标签。
-- 审批是否自动放行（例如平台内置安全协作工具 `agent-teams-board` 免打扰放行 vs 敏感命令弹窗审批）**必须由 `PermissionPolicy` 单一入口判定**，禁止在各个 CLI Runner 或前端时间线里各自写一套 `.contains("team_post")` 字符串特判。
+- 所有 CLI 引擎（`agy`、`claude`、`codex`）的原始工具调用必须先通过统一的 **`ToolDescriptor` 归一化器**映射到规范名、严格信任分级（`InternalSafe | ReadOnly | WorkspaceWrite | ExternalTool | ShellExec | InteractiveQuestion`）和可读中文标签：
+  - `InternalSafe`（仅平台内置 `agent-teams-board`）与 `ReadOnly` 全模式自动放行；
+  - `WorkspaceWrite` 在 `plan` 下拦截/审批，`accept-edits` 及以上放行；
+  - `ExternalTool`（一切第三方外部 MCP）与 `ShellExec` 在 `plan / accept-edits` 下弹窗审批，`auto / turbo` 放行；
+  - `InteractiveQuestion`（`ask_question` / `AskUserQuestion`）无论任何模式都必须弹窗给用户选择。
+- 审批是否自动放行**必须由 `PermissionPolicy` 单一入口判定**，禁止在各个 CLI Runner 或前端时间线里各自写一套 `.contains("team_post")` 字符串特判。
 
 ### 1.6 前端单一状态源与 Selector 分层（Single Source of Truth）
 - 跨组件共享的领域状态（`projects`、`tasks`、`teams`、`pendingApprovals`、`masterMessages`、`settings`、`health`）统一收口到 `src/store/appStore.ts`（React 19 `useSyncExternalStore` + `shallowEqual`）。
@@ -41,12 +46,13 @@
 - 涉及 `agy`、`claude`、`codex` CLI 参数、JSON-RPC / stream-json 报文格式、MCP 挂载方式或权限/提问协议时，**必须先对本机真实 CLI 二进制做只读探针实测验证**，严禁凭主观推测写协议解析逻辑。
 - 单引擎重型多 Agent 编排优先透传官方原生能力（`agy /swarm`、`claude` 原生技能与 Agent Teams、`codex multi_agent_v2`）；Agent Teams 自研编排聚焦跨引擎异构协同与跨仓库联动。
 
-### 1.8 模块边界与文件规模控制
-- 保持职责清晰、高内聚低耦合：
-  - 新增后端服务放 `src-tauri/src/services/`，`orchestrator.rs` 保持为薄协调层。
-  - CLI 协议适配按引擎分模块（`worker/interactive/{mod,agy_acp,claude_stdio,codex_app_server}.rs`），避免单个文件膨胀至数千行。
-  - MCP 路由与工具按安全平面分模块（Master Control Plane vs Worker Team Bus）。
-  - React 单文件超过 ~600 行时优先按视觉岛屿拆分独立组件，保持 Vite Fast Refresh 兼容。
+### 1.8 内核与 GUI 壳编译期隔离 + 模块规模控制
+- **GUI 可替换性（Cargo Workspace 强隔离）**：全部业务内核位于 `crates/agent-teams-core`（零 `tauri` 依赖，通过 `HostBridge` trait 输出事件与系统通知）；`src-tauri` 仅作薄桌面壳（`TauriHostBridge` + 命令转发），以便未来低成本切换至原生 SwiftUI / GPUI / Iced / Slint 或无头守护进程。
+- 保持职责清晰、高内聚低耦合（详见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)）：
+  - 新增后端服务放 `crates/agent-teams-core/src/services/`，`orchestrator.rs` 保持为薄协调层。
+  - 所有 Worker 统一走双向 `worker/interactive/{mod,agy_acp,claude_stdio,codex_app_server}.rs`，不再保留平行的非交互旧执行器。
+  - MCP 路由与工具按安全平面物理分模块（`mcp/{mod,master_tools,team_tools}.rs`）。
+  - React 前端遵循严格二分法：后端同步领域状态统一收口到 `src/store/appStore.ts` + `src/hooks/useBackendBridge.ts`，纯界面瞬态留在组件内；单文件超过 ~600 行时按视觉岛屿拆分独立组件，保持 Vite Fast Refresh 兼容。
 
 ---
 
