@@ -451,6 +451,7 @@ export const zhCN = {
     tabs: {
       engines: "引擎与模型",
       preferences: "运行与偏好",
+      skills: "技能",
       diagnostics: "诊断与维护",
     },
     language: {
@@ -534,20 +535,31 @@ export const zhCN = {
       label: "外部 IDE 打开命令",
       placeholder: "code 或 cursor",
     },
-    preferences: {
-      skills: {
-        label: "自定义技能",
-        loadedSummary:
-          "已从 ~/.agent-teams/skills/ 加载 {count} 个自定义技能",
-        emptyHint:
-          "~/.agent-teams/skills/ 暂无自定义技能，点「打开技能目录」按 _README.md 添加",
-        openDirBtn: "打开技能目录",
-        reloadBtn: "重新扫描",
-        reloadingBtn: "扫描中...",
-        reloadedToast: "已刷新技能：内置 {builtin} 个 · 自定义 {custom} 个",
-        reloadFailedToast: "重新扫描技能失败：{error}",
-        openDirFailedToast: "打开技能目录失败：{error}",
-      },
+    skills: {
+      dirTitle: "技能目录（~/.agent-teams/skills/）",
+      dirDesc:
+        "在输入框键入 / 即可调用；将自定义 SKILL.md 放入此目录可新增技能或覆盖同名内置技能。",
+      openDirBtn: "打开技能目录",
+      reloadBtn: "重新扫描",
+      reloadingBtn: "扫描中...",
+      reloadedToast: "已刷新技能：内置 {builtin} 个 · 自定义 {custom} 个",
+      reloadFailedToast: "重新扫描技能失败：{error}",
+      openDirFailedToast: "打开技能目录失败：{error}",
+      customSectionTitle: "自定义技能",
+      customEmptyTitle: "暂无自定义技能",
+      customEmptyHint:
+        "点击右上角「打开技能目录」按 _README.md 新建 SKILL.md，或在下方任意内置技能点「覆写模板」微调。",
+      builtinSectionTitle: "内置核心技能",
+      builtinSectionHint: "随应用编译内置，不占用磁盘目录；可一键生成覆写模板自定义",
+      overrideBtn: "覆写模板",
+      overridingBtn: "生成中...",
+      overrideCreatedToast:
+        "已生成 {path}，修改后点「重新扫描」即可覆盖内置版",
+      overrideExistsToast: "已存在 {path}，已直接为你打开",
+      overrideFailedToast: "生成覆写模板失败：{error}",
+      targetMaster: "总控",
+      targetWorker: "子 Agent",
+      targetBoth: "总控 + 子 Agent",
     },
     diagnostics: {
       logFile: "诊断日志：{path}",

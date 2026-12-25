@@ -518,3 +518,8 @@ export interface SkillDef {
   promptSeed: string | null;
   aliases: string[];
 }
+
+export interface ScaffoldSkillResult {
+  path: string;
+  created: boolean;
+}

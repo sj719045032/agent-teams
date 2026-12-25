@@ -448,6 +448,7 @@ export interface TranslationDict {
     tabs: {
       engines: string;
       preferences: string;
+      skills: string;
       diagnostics: string;
     };
     language: {
@@ -516,18 +517,28 @@ export interface TranslationDict {
       label: string;
       placeholder: string;
     };
-    preferences: {
-      skills: {
-        label: string;
-        loadedSummary: string;
-        emptyHint: string;
-        openDirBtn: string;
-        reloadBtn: string;
-        reloadingBtn: string;
-        reloadedToast: string;
-        reloadFailedToast: string;
-        openDirFailedToast: string;
-      };
+    skills: {
+      dirTitle: string;
+      dirDesc: string;
+      openDirBtn: string;
+      reloadBtn: string;
+      reloadingBtn: string;
+      reloadedToast: string;
+      reloadFailedToast: string;
+      openDirFailedToast: string;
+      customSectionTitle: string;
+      customEmptyTitle: string;
+      customEmptyHint: string;
+      builtinSectionTitle: string;
+      builtinSectionHint: string;
+      overrideBtn: string;
+      overridingBtn: string;
+      overrideCreatedToast: string;
+      overrideExistsToast: string;
+      overrideFailedToast: string;
+      targetMaster: string;
+      targetWorker: string;
+      targetBoth: string;
     };
     diagnostics: {
       logFile: string;

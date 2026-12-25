@@ -490,36 +490,68 @@ fn reload_skills(state: State<'_, AppState>) -> Vec<agent_teams_core::skills::Sk
     state.orch.reload_skills()
 }
 
-#[tauri::command]
-fn open_skills_dir() -> Result<String, String> {
-    let dir = agent_teams_core::skills::ensure_user_skills_dir_with_readme()
-        .map_err(|e| e.to_string())?;
-    let dir_str = dir.to_string_lossy().to_string();
-
+fn open_path_in_os(path: &std::path::Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let status = std::process::Command::new("open")
-        .arg(&dir)
+        .arg(path)
         .status()
-        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+        .map_err(|e| format!("无法打开路径: {}", e))?;
     #[cfg(target_os = "linux")]
     let status = std::process::Command::new("xdg-open")
-        .arg(&dir)
+        .arg(path)
         .status()
-        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+        .map_err(|e| format!("无法打开路径: {}", e))?;
     #[cfg(target_os = "windows")]
     let status = std::process::Command::new("explorer")
-        .arg(&dir)
+        .arg(path)
         .status()
-        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+        .map_err(|e| format!("无法打开路径: {}", e))?;
 
     #[cfg(not(target_os = "windows"))]
     if !status.success() {
-        return Err(format!("打开技能目录失败 (exit: {:?})", status.code()));
+        return Err(format!("打开路径失败 (exit: {:?})", status.code()));
     }
     #[cfg(target_os = "windows")]
     let _ = status;
 
-    Ok(dir_str)
+    Ok(())
+}
+
+#[tauri::command]
+fn open_skills_dir() -> Result<String, String> {
+    let dir = agent_teams_core::skills::ensure_user_skills_dir_with_readme()
+        .map_err(|e| e.to_string())?;
+    open_path_in_os(&dir)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn create_skill_override(
+    state: State<'_, AppState>,
+    skill_id: String,
+) -> Result<agent_teams_core::skills::ScaffoldSkillResult, String> {
+    let locale = agent_teams_core::i18n::normalize_locale(
+        &state
+            .orch
+            .db
+            .load_settings()
+            .map(|s| s.language)
+            .unwrap_or_default(),
+    );
+    let result = agent_teams_core::skills::scaffold_builtin_override(&skill_id, locale)
+        .map_err(|e| e.to_string())?;
+
+    // Open in configured IDE first; fall back to system opener for the file or parent directory.
+    if state.orch.open_path_in_ide(&result.path).is_err() {
+        let target = std::path::Path::new(&result.path);
+        if open_path_in_os(target).is_err() {
+            if let Some(parent) = target.parent() {
+                let _ = open_path_in_os(parent);
+            }
+        }
+    }
+
+    Ok(result)
 }
 
 #[tauri::command]
@@ -850,6 +882,7 @@ pub fn run() {
             list_skills,
             reload_skills,
             open_skills_dir,
+            create_skill_override,
             send_master_message,
             cancel_master_turn,
             reset_master_context,

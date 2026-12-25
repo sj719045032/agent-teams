@@ -458,6 +458,7 @@ export const enUS = {
     tabs: {
       engines: "Engines & Models",
       preferences: "Runtime & Preferences",
+      skills: "Skills",
       diagnostics: "Diagnostics",
     },
     language: {
@@ -543,20 +544,32 @@ export const enUS = {
       label: "External IDE Command",
       placeholder: "code or cursor",
     },
-    preferences: {
-      skills: {
-        label: "Custom Skills",
-        loadedSummary:
-          "Loaded {count} custom skills from ~/.agent-teams/skills/",
-        emptyHint:
-          "No custom skills in ~/.agent-teams/skills/ yet. Click Open Skills Folder to add SKILL.md",
-        openDirBtn: "Open Skills Folder",
-        reloadBtn: "Reload Skills",
-        reloadingBtn: "Reloading...",
-        reloadedToast: "Skills reloaded: {builtin} built-in · {custom} custom",
-        reloadFailedToast: "Failed to reload skills: {error}",
-        openDirFailedToast: "Failed to open skills folder: {error}",
-      },
+    skills: {
+      dirTitle: "Skills Directory (~/.agent-teams/skills/)",
+      dirDesc:
+        "Type / in the composer to invoke. Add SKILL.md folders here to create new skills or override built-ins.",
+      openDirBtn: "Open Skills Folder",
+      reloadBtn: "Reload Skills",
+      reloadingBtn: "Reloading...",
+      reloadedToast: "Skills reloaded: {builtin} built-in · {custom} custom",
+      reloadFailedToast: "Failed to reload skills: {error}",
+      openDirFailedToast: "Failed to open skills folder: {error}",
+      customSectionTitle: "Custom Skills",
+      customEmptyTitle: "No custom skills yet",
+      customEmptyHint:
+        "Click Open Skills Folder and follow _README.md to add a SKILL.md, or click Override on any built-in skill below.",
+      builtinSectionTitle: "Built-in Core Skills",
+      builtinSectionHint:
+        "Bundled with the app (not stored on disk). Generate an override template anytime to customize.",
+      overrideBtn: "Override",
+      overridingBtn: "Creating...",
+      overrideCreatedToast:
+        "Created {path}. Edit and click Reload Skills to activate.",
+      overrideExistsToast: "Opened existing override at {path}",
+      overrideFailedToast: "Failed to create override template: {error}",
+      targetMaster: "Master",
+      targetWorker: "Worker",
+      targetBoth: "Master + Worker",
     },
     diagnostics: {
       logFile: "Diagnostic log: {path}",

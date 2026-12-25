@@ -9,7 +9,10 @@
 pub mod builtin;
 pub mod loader;
 
-pub use loader::{ensure_user_skills_dir_with_readme, user_skills_dir};
+pub use loader::{
+    ensure_user_skills_dir_with_readme, scaffold_builtin_override, user_skills_dir,
+    ScaffoldSkillResult,
+};
 
 use crate::i18n::Locale;
 use crate::models::Project;

@@ -24,6 +24,7 @@ import type {
   Project,
   ProviderBinaryStatus,
   PushBranchResult,
+  ScaffoldSkillResult,
   SchedulerSnapshot,
   SkillDef,
   Task,
@@ -209,6 +210,8 @@ export const api = {
   listSkills: () => invoke<SkillDef[]>("list_skills"),
   reloadSkills: () => invoke<SkillDef[]>("reload_skills"),
   openSkillsDir: () => invoke<string>("open_skills_dir"),
+  createSkillOverride: (skillId: string) =>
+    invoke<ScaffoldSkillResult>("create_skill_override", { skillId }),
   sendMasterMessage: (
     content: string,
     attachmentIds?: string[],

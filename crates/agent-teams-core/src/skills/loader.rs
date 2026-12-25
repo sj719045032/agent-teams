@@ -18,13 +18,22 @@
 use crate::i18n::Locale;
 use crate::logging;
 use crate::models::{data_dir, Project};
-use crate::skills::builtin::{category_label, BUILTIN_SKILLS};
+use crate::skills::builtin::{category_label, BuiltinSkillSpec, BUILTIN_SKILLS};
 use crate::skills::{SkillCategory, SkillDef, SkillExecutionMode, SkillSource, SkillTarget};
 use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+
+/// Result of scaffolding a built-in skill override into `~/.agent-teams/skills/<id>/SKILL.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScaffoldSkillResult {
+    pub path: String,
+    pub created: bool,
+}
 
 /// Hard size limit per `SKILL.md` file (32 KB).
 pub const MAX_SKILL_FILE_BYTES: usize = 32 * 1024;
@@ -120,6 +129,117 @@ pub fn ensure_skills_dir_with_readme(dir: &Path) -> Result<PathBuf> {
             .map_err(|e| anyhow!("无法写入技能说明文件 {}: {}", readme_path.display(), e))?;
     }
     Ok(dir.to_path_buf())
+}
+
+/// Scaffolds an editable override template for a built-in skill at
+/// `~/.agent-teams/skills/<id>/SKILL.md` without overwriting an existing user file.
+pub fn scaffold_builtin_override(skill_id: &str, locale: Locale) -> Result<ScaffoldSkillResult> {
+    scaffold_builtin_override_in_dir(&user_skills_dir(), skill_id, locale)
+}
+
+/// Scaffolds a built-in skill override inside `dir` (never overwrites existing files).
+pub fn scaffold_builtin_override_in_dir(
+    dir: &Path,
+    skill_id: &str,
+    locale: Locale,
+) -> Result<ScaffoldSkillResult> {
+    let trimmed = skill_id.trim();
+    let spec = BUILTIN_SKILLS
+        .iter()
+        .find(|s| s.id.eq_ignore_ascii_case(trimmed))
+        .ok_or_else(|| anyhow!("未找到内置技能: {}", trimmed))?;
+
+    ensure_skills_dir_with_readme(dir)?;
+
+    let skill_dir = dir.join(spec.id);
+    std::fs::create_dir_all(&skill_dir)
+        .map_err(|e| anyhow!("无法创建技能目录 {}: {}", skill_dir.display(), e))?;
+
+    let target_file = skill_dir.join("SKILL.md");
+    if target_file.exists() {
+        return Ok(ScaffoldSkillResult {
+            path: target_file.to_string_lossy().to_string(),
+            created: false,
+        });
+    }
+
+    let content = render_builtin_override_markdown(spec, locale);
+    std::fs::write(&target_file, content)
+        .map_err(|e| anyhow!("无法写入技能模板 {}: {}", target_file.display(), e))?;
+
+    Ok(ScaffoldSkillResult {
+        path: target_file.to_string_lossy().to_string(),
+        created: true,
+    })
+}
+
+fn category_key(category: SkillCategory) -> &'static str {
+    match category {
+        SkillCategory::Orchestrate => "orchestrate",
+        SkillCategory::Inspect => "inspect",
+        SkillCategory::Ship => "ship",
+        SkillCategory::Workspace => "workspace",
+    }
+}
+
+fn escape_yaml_double_quoted(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_builtin_override_markdown(spec: &BuiltinSkillSpec, locale: Locale) -> String {
+    let def = spec.to_def(locale);
+    let aliases_yaml = def
+        .aliases
+        .iter()
+        .map(|a| escape_yaml_double_quoted(a))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body = spec
+        .playbook
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&def.desc);
+
+    format!(
+        "---\n\
+         id: {id}\n\
+         cmd: {cmd}\n\
+         name: {name}\n\
+         description: {desc}\n\
+         category: {category}\n\
+         icon: {icon}\n\
+         target: {target}\n\
+         requires_target: {requires_target}\n\
+         auto_send: {auto_send}\n\
+         aliases: [{aliases}]\n\
+         placeholder: {placeholder}\n\
+         ---\n\n\
+         {body}\n",
+        id = def.id,
+        cmd = def.cmd,
+        name = escape_yaml_double_quoted(&def.label),
+        desc = escape_yaml_double_quoted(&def.desc),
+        category = category_key(def.category),
+        icon = def.icon,
+        target = def.target.as_str(),
+        requires_target = def.requires_target,
+        auto_send = def.auto_send,
+        aliases = aliases_yaml,
+        placeholder = escape_yaml_double_quoted(&def.placeholder),
+        body = body,
+    )
 }
 
 /// Loads and merges Builtin + User global skills with strict precedence
@@ -1135,6 +1255,60 @@ Follow safe coding standards.
         fs::write(&readme, "custom user notes").unwrap();
         let _ = ensure_skills_dir_with_readme(&skills_dir).expect("should succeed again");
         assert_eq!(fs::read_to_string(&readme).unwrap(), "custom user notes");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scaffold_builtin_override_roundtrips_all_builtins_and_never_overwrites() {
+        let root = temp_test_dir("scaffold-override");
+        let skills_dir = root.join("skills");
+
+        // Rejects unknown or traversal IDs
+        assert!(scaffold_builtin_override_in_dir(&skills_dir, "../etc/passwd", Locale::ZhCn).is_err());
+        assert!(scaffold_builtin_override_in_dir(&skills_dir, "nonexistent", Locale::EnUs).is_err());
+
+        // Every built-in skill scaffolds cleanly and round-trips through scan_skills_root
+        for spec in BUILTIN_SKILLS {
+            let res = scaffold_builtin_override_in_dir(&skills_dir, spec.id, Locale::ZhCn)
+                .expect("scaffold should succeed");
+            assert!(res.created);
+            assert!(Path::new(&res.path).is_file());
+        }
+
+        let loaded = scan_skills_root(&skills_dir, SkillSource::User, None, Locale::ZhCn);
+        assert_eq!(loaded.len(), BUILTIN_SKILLS.len());
+
+        for spec in BUILTIN_SKILLS {
+            let expected = spec.to_def(Locale::ZhCn);
+            let actual = loaded
+                .iter()
+                .find(|s| s.def.id == expected.id)
+                .expect("roundtripped skill should exist");
+            assert_eq!(actual.def.cmd, expected.cmd);
+            assert_eq!(actual.def.label, expected.label);
+            assert_eq!(actual.def.desc, expected.desc);
+            assert_eq!(actual.def.category, expected.category);
+            assert_eq!(actual.def.icon, expected.icon);
+            assert_eq!(actual.def.target, expected.target);
+            assert_eq!(actual.def.requires_target, expected.requires_target);
+            assert_eq!(actual.def.auto_send, expected.auto_send);
+            assert_eq!(actual.def.source, SkillSource::User);
+            assert_eq!(
+                actual.playbook.as_deref(),
+                spec.playbook.map(str::trim)
+            );
+        }
+
+        // Calling again must NOT overwrite user edits
+        let team_file = skills_dir.join("team").join("SKILL.md");
+        fs::write(&team_file, "---\nid: team\nname: My Custom Team\n---\nCustom body\n").unwrap();
+        let second = scaffold_builtin_override_in_dir(&skills_dir, "team", Locale::ZhCn)
+            .expect("second call should succeed without overwriting");
+        assert!(!second.created);
+        assert!(fs::read_to_string(&team_file)
+            .unwrap()
+            .contains("My Custom Team"));
 
         let _ = fs::remove_dir_all(&root);
     }

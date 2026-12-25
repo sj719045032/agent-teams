@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Cpu, Settings, SlidersHorizontal, X } from "lucide-react";
+import { Activity, Cpu, Settings, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type {
   AppSettings,
   ModelInfo,
@@ -11,6 +11,7 @@ import { useI18n } from "../i18n";
 import { normalizeProviderId, useProviderModels } from "../providers";
 import { EnginesModelsTab } from "./settings/EnginesModelsTab";
 import { PreferencesTab } from "./settings/PreferencesTab";
+import { SkillsTab } from "./settings/SkillsTab";
 import { DiagnosticsTab } from "./settings/DiagnosticsTab";
 
 interface SettingsModalProps {
@@ -26,7 +27,7 @@ interface SettingsModalProps {
   onToast?: (type: "info" | "success" | "error", text: string) => void;
 }
 
-type SettingsTab = "engines" | "preferences" | "diagnostics";
+type SettingsTab = "engines" | "preferences" | "skills" | "diagnostics";
 
 const MODE_SHORT_LABEL_KEY = {
   turbo: "settings.workerMode.turboShort",
@@ -215,6 +216,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   icon: SlidersHorizontal,
                 },
                 {
+                  id: "skills" as const,
+                  label: t("settings.tabs.skills"),
+                  icon: Sparkles,
+                },
+                {
                   id: "diagnostics" as const,
                   label: t("settings.tabs.diagnostics"),
                   icon: Activity,
@@ -261,6 +267,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {activeTab === "preferences" && (
             <PreferencesTab form={form} onPatchForm={setForm} />
           )}
+
+          {activeTab === "skills" && <SkillsTab />}
 
           {activeTab === "diagnostics" && (
             <DiagnosticsTab
