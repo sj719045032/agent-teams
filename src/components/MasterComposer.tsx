@@ -2,11 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   ArrowUp,
-  AtSign,
   FolderGit2,
   ImagePlus,
   RotateCcw,
-  Slash,
   Sparkles,
   Square,
   X,
@@ -830,9 +828,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                   onClick={() => insertTrigger("@")}
                   disabled={isWorking || projects.length === 0}
                   title={t("composer.mentionProjectTitle")}
-                  className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
+                  className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
-                  <AtSign className="w-3.5 h-3.5" />
+                  <kbd className="inline-flex items-center justify-center w-4 h-4 rounded bg-white/[0.06] border border-white/[0.1] group-hover:border-indigo-400/40 group-hover:text-indigo-200 font-mono text-[10.5px] leading-none text-slate-300 transition-colors">
+                    @
+                  </kbd>
                   <span className="hidden sm:inline">
                     {t("composer.mentionProject")}
                   </span>
@@ -843,9 +843,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                   onClick={() => insertTrigger("/")}
                   disabled={isWorking}
                   title={t("composer.slashMenuTitle")}
-                  className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
+                  className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
-                  <Slash className="w-3.5 h-3.5" />
+                  <kbd className="inline-flex items-center justify-center w-4 h-4 rounded bg-white/[0.06] border border-white/[0.1] group-hover:border-indigo-400/40 group-hover:text-indigo-200 font-mono text-[10.5px] leading-none text-slate-300 transition-colors">
+                    /
+                  </kbd>
                   <span className="hidden sm:inline">
                     {t("composer.slashMenu")}
                   </span>
