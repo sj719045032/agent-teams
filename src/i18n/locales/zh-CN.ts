@@ -239,6 +239,8 @@ export const zhCN = {
     paletteKeyHint: "↑↓ 选择 · Enter 确认 · Esc 关闭",
     badgeProject: "项目",
     badgeTask: "任务",
+    skillSourceUser: "个人",
+    skillSourceWorkspace: "项目",
     attachments: {
       unsupportedImage: "仅支持上传 PNG / JPEG / WebP / GIF 图片",
       maxLimit: "单条消息最多附带 {max} 张图片",
@@ -515,6 +517,21 @@ export const zhCN = {
     ide: {
       label: "外部 IDE 打开命令",
       placeholder: "code 或 cursor",
+    },
+    preferences: {
+      skills: {
+        label: "自定义技能",
+        loadedSummary:
+          "已加载 {total} 个自定义技能（个人 {user} · 项目 {workspace}）",
+        emptyHint:
+          "未发现自定义技能，可在 ~/.agent-teams/skills/ 或 <repo>/.agents/skills/ 添加 SKILL.md",
+        openDirBtn: "打开技能目录",
+        reloadBtn: "重新扫描",
+        reloadingBtn: "扫描中...",
+        reloadedToast: "已重新扫描技能（共 {total} 个，其中自定义 {custom} 个）",
+        reloadFailedToast: "重新扫描技能失败：{error}",
+        openDirFailedToast: "打开技能目录失败：{error}",
+      },
     },
     diagnostics: {
       logFile: "诊断日志：{path}",

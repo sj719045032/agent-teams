@@ -522,6 +522,62 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         (selectedSkill && !selectedSkill.requiresTarget)
     );
 
+    const renderSlashSkillRow = (skill: SkillDef, idx: number) => {
+      const active = idx === paletteIdx;
+      const wsLabel = skill.projectName
+        ? `${t("composer.skillSourceWorkspace")} · ${skill.projectName}`
+        : t("composer.skillSourceWorkspace");
+
+      return (
+        <button
+          key={skill.id}
+          type="button"
+          onMouseEnter={() => setPaletteIdx(idx)}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            applyPaletteItem({
+              kind: "slash",
+              key: skill.id,
+              skill,
+            });
+          }}
+          className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
+            active
+              ? "bg-indigo-500/20 text-white"
+              : "text-slate-300 hover:bg-white/[0.05]"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <SkillIcon icon={skill.icon} />
+            <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
+              {skill.cmd}
+            </span>
+            <span className="text-[12.5px] font-medium truncate">
+              {skill.label}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 min-w-0 max-w-[52%] justify-end">
+            <span className="text-[11px] text-slate-400 truncate">
+              {skill.desc}
+            </span>
+            {skill.source === "user" && (
+              <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-violet-500/12 text-violet-300/90 border border-violet-400/20 shrink-0 leading-none">
+                {t("composer.skillSourceUser")}
+              </span>
+            )}
+            {skill.source === "workspace" && (
+              <span
+                title={wsLabel}
+                className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-emerald-500/12 text-emerald-300/90 border border-emerald-400/20 shrink-0 max-w-[140px] truncate leading-none"
+              >
+                {wsLabel}
+              </span>
+            )}
+          </div>
+        </button>
+      );
+    };
+
     return (
       <div className="px-4 pt-2.5 pb-3.5 border-t border-white/[0.06] bg-[#0a0d14] shrink-0">
         <div className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full relative space-y-1.5">
@@ -548,83 +604,16 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                           <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-medium tracking-wide text-slate-500 select-none">
                             {group.label}
                           </div>
-                          {group.items.map((skill) => {
-                            const idx = flatIdx++;
-                            const active = idx === paletteIdx;
-                            return (
-                              <button
-                                key={skill.id}
-                                type="button"
-                                onMouseEnter={() => setPaletteIdx(idx)}
-                                onMouseDown={(e) => {
-                                  e.preventDefault();
-                                  applyPaletteItem({
-                                    kind: "slash",
-                                    key: skill.id,
-                                    skill,
-                                  });
-                                }}
-                                className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                                  active
-                                    ? "bg-indigo-500/20 text-white"
-                                    : "text-slate-300 hover:bg-white/[0.05]"
-                                }`}
-                              >
-                                <div className="flex items-center gap-2.5 min-w-0">
-                                  <SkillIcon icon={skill.icon} />
-                                  <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
-                                    {skill.cmd}
-                                  </span>
-                                  <span className="text-[12.5px] font-medium truncate">
-                                    {skill.label}
-                                  </span>
-                                </div>
-                                <span className="text-[11px] text-slate-400 truncate max-w-[46%]">
-                                  {skill.desc}
-                                </span>
-                              </button>
-                            );
-                          })}
+                          {group.items.map((skill) =>
+                            renderSlashSkillRow(skill, flatIdx++)
+                          )}
                         </div>
                       ));
                     })()
                   ) : (
-                    filteredSlashSkills.map((skill, idx) => {
-                      const active = idx === paletteIdx;
-                      return (
-                        <button
-                          key={skill.id}
-                          type="button"
-                          onMouseEnter={() => setPaletteIdx(idx)}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            applyPaletteItem({
-                              kind: "slash",
-                              key: skill.id,
-                              skill,
-                            });
-                          }}
-                          className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                            active
-                              ? "bg-indigo-500/20 text-white"
-                              : "text-slate-300 hover:bg-white/[0.05]"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2.5 min-w-0">
-                            <SkillIcon icon={skill.icon} />
-                            <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
-                              {skill.cmd}
-                            </span>
-                            <span className="text-[12.5px] font-medium truncate">
-                              {skill.label}
-                            </span>
-                          </div>
-                          <span className="text-[11px] text-slate-400 truncate max-w-[46%]">
-                            {skill.desc}
-                          </span>
-                        </button>
-                      );
-                    })
+                    filteredSlashSkills.map((skill, idx) =>
+                      renderSlashSkillRow(skill, idx)
+                    )
                   )
                 ) : (
                   paletteItems.map((item, idx) => {
@@ -779,6 +768,14 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     {selectedSkill.cmd}
                   </span>
                   <span className="text-slate-200">{selectedSkill.label}</span>
+                  {selectedSkill.source !== "builtin" && (
+                    <span className="px-1.5 py-0.5 rounded text-[10px] bg-white/[0.08] text-indigo-200/85 leading-none max-w-[120px] truncate">
+                      {selectedSkill.source === "user"
+                        ? t("composer.skillSourceUser")
+                        : selectedSkill.projectName ||
+                          t("composer.skillSourceWorkspace")}
+                    </span>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
