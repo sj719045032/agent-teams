@@ -715,10 +715,16 @@ function AppWorkspace({
     [handleResolveApproval, showToast]
   );
 
-  const handleQuoteTaskToMaster = useCallback((task: Task, hint?: string) => {
-    const prefix = `针对 [${task.projectName}] 任务「${task.title}」(${task.id.slice(0, 8)}) `;
-    setChatPrefill(hint ? `${prefix}${hint}` : `${prefix}：`);
-  }, []);
+  const handleQuoteTaskToMaster = useCallback(
+    (task: Task, hint?: string) => {
+      const prefix =
+        locale === "en-US"
+          ? `Regarding ${task.projectName} task "${task.title}" `
+          : `针对 ${task.projectName} 的任务「${task.title}」`;
+      setChatPrefill(hint ? `${prefix}${hint}` : `${prefix}：`);
+    },
+    [locale]
+  );
 
   const handleDeleteProject = useCallback(
     async (projectId: string) => {

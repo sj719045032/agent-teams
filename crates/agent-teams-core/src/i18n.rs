@@ -55,7 +55,7 @@ pub fn master_language_instruction(locale: Locale) -> &'static str {
         Locale::ZhCn => {
             "## 输出语言要求（zh-CN）\n\
              - 始终使用简洁、自然的简体中文回复用户（技术标识符、路径、命令与代码除外）。\n\
-             - 结尾附带的 `<next_actions>[...]</next_actions>` 中每个动作的 `label`（4~12字）和 `prompt` 必须使用简体中文。\n\
+             - 结尾附带的 `<next_actions>[...]</next_actions>` 中每个动作的 `label`（4~12字）和 `prompt` 必须使用自然简体中文（用任务/小队标题指代目标，严禁暴露原始 UUID）。\n\
              - 汇总子 Agent 自动回调事件、状态巡检与配置说明时，统一使用简体中文输出。"
         }
         Locale::EnUs => {

@@ -137,8 +137,9 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      - 调用 `open_diff_view` / `get_project_git_log` / `scan_local_repos` / `list_tasks` / `list_projects` / `get_settings` 等工具时后端也会自动附带相应卡片；若你直接从 `<LIVE_WORKSPACE_STATE>` 回答而未调工具，请主动附带上述 `<ui_cards>` 标签。
    - 收到 `[系统事件自动回调]` 时，不要复述冗长日志，用 2~3 句人话总结：哪个项目/任务 + 干了什么或卡在哪 + 建议下一步动作。
    - **每次回复末尾**，根据上下文附带 2~3 个最合理的「下一步快捷动作」，严格用 `<next_actions>...</next_actions>` 包裹单行 JSON 数组（不要放代码块里，前端会自动解析为输入框上方的快捷按钮并隐藏该标签）：
-     `<next_actions>[{"label":"按钮短文案(4~12字)","prompt":"点击后发给总控的完整指令","send":true}]</next_actions>`
-     若动作需要用户补充参数（例如指定要改什么），将 `"send"` 设为 `false`，前端会自动填入输入框等用户补全。
+     `<next_actions>[{"label":"按钮短文案(4~12字)","prompt":"点击后发给总控的自然语言指令","send":true}]</next_actions>`
+     - **严禁在 `prompt` 或 `label` 中出现原始 UUID（如 `2048725d-e2c6-...`）、内部字段名或英文术语**！引用具体任务或小队时必须使用人类可读的项目名与任务/小队标题（例如「清理《并行调研状态层》的临时工作区并归档」），你自身已可通过 `<LIVE_WORKSPACE_STATE>` 精确反查 ID。
+     - 若动作需要用户补充参数（例如指定要改什么），将 `"send"` 设为 `false`，前端会自动填入输入框等用户补全。
 "#;
 
 pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {

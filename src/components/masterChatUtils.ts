@@ -1,6 +1,36 @@
 import type { Locale } from "../i18n";
-import type { MasterMessage, Project, Task } from "../types";
+import type { MasterMessage, Task, TeamDetail } from "../types";
 import type { NextActionChip } from "./widgets/widgetDirectives";
+
+const UUID_RE =
+  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
+
+/**
+ * Safeguard ensuring clickable `<next_actions>` prompts never expose raw 36-char
+ * task/team UUIDs inside user chat bubbles if the model forgets the prompt rule.
+ */
+export function humanizeActionPrompt(
+  prompt: string,
+  taskMap: Map<string, Task>,
+  teams: TeamDetail[],
+  locale: Locale
+): string {
+  if (!UUID_RE.test(prompt)) return prompt;
+  UUID_RE.lastIndex = 0;
+  const teamMap = new Map<string, string>();
+  for (const item of teams) {
+    teamMap.set(item.team.id.toLowerCase(), item.team.title);
+  }
+  const wrap = (title: string) =>
+    locale === "en-US" ? `"${title}"` : `「${title}」`;
+  return prompt.replace(UUID_RE, (id) => {
+    const task = taskMap.get(id) ?? taskMap.get(id.toLowerCase());
+    if (task) return wrap(task.title);
+    const teamTitle = teamMap.get(id.toLowerCase());
+    if (teamTitle) return wrap(teamTitle);
+    return id;
+  });
+}
 
 export const INITIAL_VISIBLE_MESSAGES = 24;
 export const LOAD_MORE_STEP = 30;
@@ -73,8 +103,8 @@ export function inferFallbackActions(
     chips.push({
       label: isEn ? "Approve & Continue" : "放行并继续执行",
       prompt: isEn
-        ? `Approve permissions for [${waiting.projectName}] task "${waiting.title}" (${waiting.id.slice(0, 8)}) and continue in Turbo mode.`
-        : `批准 [${waiting.projectName}] 任务「${waiting.title}」(${waiting.id.slice(0, 8)}) 的权限请求并切 Turbo 继续完成。`,
+        ? `Approve permissions for [${waiting.projectName}] task "${waiting.title}" and continue.`
+        : `批准 ${waiting.projectName} 的任务「${waiting.title}」权限请求并继续完成。`,
       send: true,
     });
   }
@@ -82,8 +112,8 @@ export function inferFallbackActions(
     chips.push({
       label: isEn ? "Retry Task" : "重试该任务",
       prompt: isEn
-        ? `Please retry [${errored.projectName}] task "${errored.title}" (${errored.id.slice(0, 8)}).`
-        : `请重试 [${errored.projectName}] 任务「${errored.title}」(${errored.id.slice(0, 8)})。`,
+        ? `Please retry [${errored.projectName}] task "${errored.title}".`
+        : `请重试 ${errored.projectName} 的任务「${errored.title}」。`,
       send: true,
     });
   }
@@ -91,8 +121,8 @@ export function inferFallbackActions(
     chips.push({
       label: isEn ? "Review Diff & Merge" : "检查 Diff 并合回主分支",
       prompt: isEn
-        ? `Review the diff of [${doneWorktree.projectName}] task "${doneWorktree.title}" (${doneWorktree.id.slice(0, 8)}) and merge into main if clean.`
-        : `检查 [${doneWorktree.projectName}] 任务「${doneWorktree.title}」(${doneWorktree.id.slice(0, 8)}) 的 Diff，没问题就直接合回主分支。`,
+        ? `Review the diff of [${doneWorktree.projectName}] task "${doneWorktree.title}" and merge into main if clean.`
+        : `检查 ${doneWorktree.projectName} 的任务「${doneWorktree.title}」改动，没问题就直接合回主分支。`,
       send: true,
     });
   }
@@ -100,8 +130,8 @@ export function inferFallbackActions(
     chips.push({
       label: isEn ? "Dispatch Fixes from Checklist" : "按清单派发优化任务",
       prompt: isEn
-        ? `Based on the findings of [${doneReadOnly.projectName}] task "${doneReadOnly.title}" (${doneReadOnly.id.slice(0, 8)}), dispatch prioritized fix tasks and verify with tests.`
-        : `基于 [${doneReadOnly.projectName}] 任务「${doneReadOnly.title}」(${doneReadOnly.id.slice(0, 8)}) 的结论，按优先级派发代码修复与优化任务并验证测试。`,
+        ? `Based on the findings of [${doneReadOnly.projectName}] task "${doneReadOnly.title}", dispatch prioritized fix tasks and verify with tests.`
+        : `基于 ${doneReadOnly.projectName} 的任务「${doneReadOnly.title}」结论，按优先级派发代码修复与优化任务并验证测试。`,
       send: true,
     });
   }
@@ -111,10 +141,10 @@ export function inferFallbackActions(
       prompt: isEn
         ? related.filter((t) => t.status === "done").length > 1
           ? "Archive these completed tasks."
-          : `Archive task "${doneAny.title}" (${doneAny.id.slice(0, 8)}).`
+          : `Archive task "${doneAny.title}".`
         : related.filter((t) => t.status === "done").length > 1
         ? "帮我把这几个已完成的任务归档。"
-        : `帮我归档任务「${doneAny.title}」(${doneAny.id.slice(0, 8)})。`,
+        : `帮我归档任务「${doneAny.title}」。`,
       send: true,
     });
   }
@@ -129,13 +159,6 @@ export function inferFallbackActions(
         send: false,
       });
     } else if (/全局配置|偏好|权限模式|IDE|settings|preferences/i.test(text)) {
-      chips.push({
-        label: isEn ? "Switch IDE to Cursor" : "修改 IDE 为 Cursor",
-        prompt: isEn
-          ? "Change external IDE command to cursor"
-          : "把外部 IDE 命令改成 cursor",
-        send: true,
-      });
       chips.push({
         label: isEn ? "Adjust Model or Preferences" : "调整模型或偏好",
         prompt: isEn ? "Update my settings: " : "帮我调整配置：",

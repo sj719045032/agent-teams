@@ -33,6 +33,7 @@ import type { WidgetContext } from "./widgets/WidgetRegistry";
 import {
   INITIAL_VISIBLE_MESSAGES,
   LOAD_MORE_STEP,
+  humanizeActionPrompt,
   inferFallbackActions,
 } from "./masterChatUtils";
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
@@ -174,14 +175,21 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       return m;
     }, [tasks]);
 
+    const teams = useAppStore((s) => s.teams);
+
     const nextActions = useMemo<NextActionChip[]>(() => {
       if (messages.length === 0) return [];
       const last = messages[messages.length - 1];
       if (last.role === "user") return [];
       const { actions } = parseMessageDirectives(last.content);
-      if (actions.length > 0) return actions;
+      if (actions.length > 0) {
+        return actions.map((a) => ({
+          ...a,
+          prompt: humanizeActionPrompt(a.prompt, taskMap, teams, locale),
+        }));
+      }
       return inferFallbackActions(last, taskMap, locale);
-    }, [messages, taskMap, locale]);
+    }, [messages, taskMap, teams, locale]);
 
     const hiddenCount = Math.max(0, messages.length - visibleCount);
     const visibleMessages = useMemo(

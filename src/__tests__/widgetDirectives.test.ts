@@ -4,7 +4,11 @@ import {
   getWidgetLifecycle,
   parseMessageDirectives,
 } from "../components/widgets/widgetDirectives";
-import { splitCardLeadAndVerbose } from "../components/masterChatUtils";
+import {
+  humanizeActionPrompt,
+  splitCardLeadAndVerbose,
+} from "../components/masterChatUtils";
+import type { Task } from "../types";
 
 describe("parseMessageDirectives", () => {
   it("extracts valid <ui_cards> and <next_actions> and strips them from cleanText", () => {
@@ -211,5 +215,55 @@ describe("computeLatestSingletonOwners", () => {
       projects: "m2",
       settings: "m3",
     });
+  });
+});
+
+describe("humanizeActionPrompt", () => {
+  it("replaces raw task and team UUIDs with human-readable titles", () => {
+    const taskId = "2048725d-e2c6-44d5-8922-3e0b285e3c54";
+    const taskMap = new Map<string, Task>([
+      [
+        taskId,
+        {
+          id: taskId,
+          projectId: "p1",
+          projectName: "agent-teams",
+          title: "盘点 package.json 脚本",
+          prompt: "",
+          status: "done",
+          mode: "plan",
+          model: "",
+          provider: "codex",
+          isolationType: "worktree",
+          workdir: "/tmp",
+          branchName: null,
+          baseBranch: null,
+          agyConversationId: null,
+          latestStepText: "",
+          finalSummary: null,
+          errorMessage: null,
+          waitingReason: null,
+          totalTokens: 0,
+          diffFilesCount: 0,
+          diffAdditions: 0,
+          diffDeletions: 0,
+          lastActivityAt: 1,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    ]);
+
+    expect(
+      humanizeActionPrompt(
+        `清理任务 ${taskId} 的 worktree 并归档`,
+        taskMap,
+        [],
+        "zh-CN"
+      )
+    ).toBe("清理任务 「盘点 package.json 脚本」 的 worktree 并归档");
+    expect(
+      humanizeActionPrompt(`Archive task ${taskId}`, taskMap, [], "en-US")
+    ).toBe('Archive task "盘点 package.json 脚本"');
   });
 });
