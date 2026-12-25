@@ -60,6 +60,7 @@ interface MasterChatProps {
   ) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
+  onCompact: () => Promise<void>;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
@@ -133,6 +134,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onSend,
     onCancelMaster,
     onReset,
+    onCompact,
     onInspectTask,
     onOpenTeamBoard,
     onStopTask,
@@ -538,6 +540,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onSend={onSend}
           onCancelMaster={onCancelMaster}
           onReset={onReset}
+          onCompact={onCompact}
           onSendingChange={setSending}
           onBeforeSendScroll={handleBeforeSendScroll}
           onDragOverChange={setDragOver}

@@ -1,55 +1,52 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { RotateCcw, X, Zap } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Loader2, Minimize2, X, Zap } from "lucide-react";
 import { useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import {
+  COMPACT_BUTTON_MIN_MESSAGES,
+  canCompactSession,
+  countActiveUncompactedMessages,
   reconcileLongSessionDismiss,
   shouldShowLongSessionHint,
 } from "./longSessionHintHelpers";
 
 export interface LongSessionHintProps {
   isWorking: boolean;
-  onReset: () => Promise<void>;
+  compacting: boolean;
+  onCompact: () => Promise<void>;
 }
 
 /**
  * Unobtrusive 1-line speedup hint shown right above the Master composer once
- * the conversation accumulates >= 60 messages (~30+ turns).
+ * active (post-compaction) messages reach >= 60 (~30+ turns).
  *
- * Reads `masterMessages.length` directly from `appStore` so `MasterComposer`
- * never re-renders on unrelated message updates, and renders nothing (< 60)
- * for zero visual clutter.
+ * Subscribes directly to `countActiveUncompactedMessages(s.masterMessages)`
+ * from `appStore` (single source of truth) so `MasterComposer` never re-renders
+ * on message churn, and renders nothing (< 60) for zero visual clutter.
  */
 export const LongSessionHint: React.FC<LongSessionHintProps> = React.memo(
-  ({ isWorking, onReset }) => {
+  ({ isWorking, compacting, onCompact }) => {
     const { t } = useI18n();
-    const messageCount = useAppStore((s) => s.masterMessages.length);
+    const activeMessageCount = useAppStore((s) =>
+      countActiveUncompactedMessages(s.masterMessages)
+    );
     const [dismissedAtCount, setDismissedAtCount] = useState<number | null>(
       null
     );
-    const [resetting, setResetting] = useState(false);
 
     useEffect(() => {
       setDismissedAtCount((prev) =>
-        reconcileLongSessionDismiss(prev, messageCount)
+        reconcileLongSessionDismiss(prev, activeMessageCount)
       );
-    }, [messageCount]);
+    }, [activeMessageCount]);
 
-    const handleNewSession = useCallback(async () => {
-      if (isWorking || resetting) return;
-      setResetting(true);
-      try {
-        await onReset();
-      } finally {
-        setResetting(false);
-      }
-    }, [isWorking, resetting, onReset]);
-
-    if (!shouldShowLongSessionHint(messageCount, dismissedAtCount)) {
+    if (!shouldShowLongSessionHint(activeMessageCount, dismissedAtCount)) {
       return null;
     }
 
-    const hintText = t("composer.longSessionHint", { count: messageCount });
+    const hintText = t("composer.longSessionHint", {
+      count: activeMessageCount,
+    });
 
     return (
       <div
@@ -67,16 +64,24 @@ export const LongSessionHint: React.FC<LongSessionHintProps> = React.memo(
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
-            disabled={isWorking || resetting}
-            onClick={() => void handleNewSession()}
+            disabled={isWorking || compacting}
+            onClick={() => void onCompact()}
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-400/30 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           >
-            <RotateCcw className="w-3 h-3" />
-            <span>{t("composer.longSessionNewBtn")}</span>
+            {compacting ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : (
+              <Minimize2 className="w-3 h-3" />
+            )}
+            <span>
+              {compacting
+                ? t("composer.compactingSession")
+                : t("composer.compactSession")}
+            </span>
           </button>
           <button
             type="button"
-            onClick={() => setDismissedAtCount(messageCount)}
+            onClick={() => setDismissedAtCount(activeMessageCount)}
             title={t("composer.longSessionDismissTitle")}
             aria-label={t("composer.longSessionDismissTitle")}
             className="p-0.5 rounded-md text-amber-200/65 hover:text-amber-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
@@ -88,3 +93,51 @@ export const LongSessionHint: React.FC<LongSessionHintProps> = React.memo(
     );
   }
 );
+
+export interface CompactSessionToolbarButtonProps {
+  isWorking: boolean;
+  compacting: boolean;
+  onCompact: () => Promise<void>;
+}
+
+/**
+ * Sleek secondary composer toolbar button placed next to "New Session".
+ * Enabled once >= 8 uncompacted messages have accumulated and Master is idle.
+ */
+export const CompactSessionToolbarButton: React.FC<CompactSessionToolbarButtonProps> =
+  React.memo(({ isWorking, compacting, onCompact }) => {
+    const { t } = useI18n();
+    const activeMessageCount = useAppStore((s) =>
+      countActiveUncompactedMessages(s.masterMessages)
+    );
+    const eligible = canCompactSession(activeMessageCount);
+    const disabled = !eligible || isWorking || compacting;
+
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => void onCompact()}
+        data-testid="compact-session-btn"
+        title={
+          eligible
+            ? t("composer.compactSessionTitle")
+            : t("composer.compactSessionMinHint", {
+                min: COMPACT_BUTTON_MIN_MESSAGES,
+              })
+        }
+        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] text-slate-500 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+      >
+        {compacting ? (
+          <Loader2 className="w-3 h-3 animate-spin" />
+        ) : (
+          <Minimize2 className="w-3 h-3" />
+        )}
+        <span className="hidden sm:inline">
+          {compacting
+            ? t("composer.compactingSession")
+            : t("composer.compactSession")}
+        </span>
+      </button>
+    );
+  });

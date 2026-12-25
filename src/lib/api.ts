@@ -233,6 +233,7 @@ export const api = {
     }),
   cancelMasterTurn: () => invoke<boolean>("cancel_master_turn"),
   resetMasterContext: () => invoke<void>("reset_master_context"),
+  compactMasterContext: () => invoke<MasterMessage>("compact_master_context"),
 
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>

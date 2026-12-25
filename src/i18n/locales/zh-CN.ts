@@ -87,6 +87,7 @@ export const zhCN = {
       taskProviderSwitched:
         "已将任务工作 CLI 切换为 {provider}，续跑或追问时将自动交接上下文",
       masterReset: "总控对话已重置，项目与任务进度均保留。",
+      masterCompacted: "已压缩总控会话上下文，后续回复将更轻快。",
       taskStopRequested: "已请求停止该任务。",
       taskResumed: "已恢复任务「{title}」继续执行",
       tasksArchivedAll: "已批量归档 {count} 个已完成任务",
@@ -241,9 +242,12 @@ export const zhCN = {
     attachImageTitle: "添加图片附件（或直接 Cmd+V 粘贴截图 / 拖入图片）",
     newSession: "新会话",
     newSessionTitle: "重置总控上下文",
+    compactSession: "压缩会话",
+    compactingSession: "压缩中...",
+    compactSessionTitle: "压缩会话上下文：保留对话要点并重建轻量底层会话，显著提速",
+    compactSessionMinHint: "至少累积 {min} 条未压缩消息后可压缩会话",
     longSessionHint:
-      "当前对话已累计 {count} 条消息，开启新会话可显著加快总控派单速度（项目与任务进度均保留）",
-    longSessionNewBtn: "开启新会话",
+      "当前上下文已累积 {count} 条消息，压缩会话可保留要点并显著提速",
     longSessionDismissTitle: "暂时隐藏提示",
     shortcutHint: "⌘K 聚焦 · 拖文件夹接入",
     stopTurnTitle: "中止当前总控轮次",

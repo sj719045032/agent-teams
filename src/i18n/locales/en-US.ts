@@ -90,6 +90,7 @@ export const enUS = {
       taskProviderSwitched:
         "Task Worker CLI switched to {provider}; context will hand off automatically on resume",
       masterReset: "Master chat reset. Projects and tasks are preserved.",
+      masterCompacted: "Master session context compacted for faster replies.",
       taskStopRequested: "Stop requested for this task.",
       taskResumed: "Resumed task \"{title}\"",
       tasksArchivedAll: "Archived {count} completed tasks",
@@ -248,9 +249,13 @@ export const enUS = {
     attachImageTitle: "Attach images (or paste with Cmd+V / drag & drop)",
     newSession: "New Chat",
     newSessionTitle: "Reset Master context",
+    compactSession: "Compact Session",
+    compactingSession: "Compacting...",
+    compactSessionTitle:
+      "Compact session context: keep key summary in a fresh lightweight session",
+    compactSessionMinHint: "Available after at least {min} uncompacted messages",
     longSessionHint:
-      "This conversation has {count} messages — starting a new session significantly speeds up dispatch (projects & tasks are preserved)",
-    longSessionNewBtn: "New Session",
+      "Context reached {count} messages — compacting keeps key context while speeding up replies",
     longSessionDismissTitle: "Dismiss hint",
     shortcutHint: "⌘K focus · Drop folder to add",
     stopTurnTitle: "Cancel current Master turn",
