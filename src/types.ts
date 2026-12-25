@@ -289,6 +289,44 @@ export interface TeamDetail {
   messages: TeamMessage[];
 }
 
+export type NativeMultiAgentEngine =
+  | "agy_swarm"
+  | "codex_multi_agent"
+  | "claude_subagents"
+  | string;
+
+export type NativeSubAgentRole = "coordinator" | "worker" | "subagent" | string;
+
+export type NativeSubAgentStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "stopped"
+  | string;
+
+export interface NativeSubAgentInfo {
+  name: string;
+  role: NativeSubAgentRole;
+  model: string;
+  status: NativeSubAgentStatus;
+  detail: string;
+}
+
+export interface NativeBoardMessage {
+  seq: number;
+  agent: string;
+  text: string;
+  time: string;
+  kind: string;
+}
+
+export interface NativeMultiAgentSnapshot {
+  engine: NativeMultiAgentEngine;
+  title: string;
+  agents: NativeSubAgentInfo[];
+  boardMessages: NativeBoardMessage[];
+}
+
 export interface SchedulerConfig {
   maxGlobalConcurrent: number;
   maxPerProjectConcurrent: number;

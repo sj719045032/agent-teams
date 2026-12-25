@@ -13,6 +13,7 @@ use agent_teams_core::models::{
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
 use agent_teams_core::scheduler::SchedulerSnapshot;
+use agent_teams_core::services::native_swarm::NativeMultiAgentSnapshot;
 use agent_teams_core::worker::approval;
 use agent_teams_core::worker::provider::ProviderBinaryStatus;
 use serde::Serialize;
@@ -521,6 +522,17 @@ fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn get_task_native_swarm(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<NativeMultiAgentSnapshot>, String> {
+    state
+        .orch
+        .get_task_native_swarm(&task_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn export_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<DiagnosticExportResult, String> {
@@ -689,6 +701,7 @@ pub fn run() {
             classify_dropped_paths,
             open_in_terminal,
             open_in_ide,
+            get_task_native_swarm,
             export_diagnostics,
             get_telemetry_summary,
             get_scheduler_snapshot,

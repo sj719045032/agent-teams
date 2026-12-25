@@ -302,6 +302,7 @@ export const zhCN = {
   artifactDrawer: {
     tabSummary: "产出结论",
     tabTimeline: "执行轨迹",
+    tabSwarm: "Swarm / 子 Agent",
     tabDiff: "代码 Diff",
     refreshDiff: "刷新 Diff",
     copyFullText: "复制全文",
@@ -335,6 +336,7 @@ export const zhCN = {
       workerStreaming: "子 Agent 实时输出中…",
       workerRunning: "子 Agent 执行中",
       toolSteps: "执行了 {count} 步工具调用",
+      commandNonZeroExit: "命令返回非 0",
       tools: {
         readFile: "读取文件",
         writeFile: "写入文件",
@@ -345,6 +347,26 @@ export const zhCN = {
         findFiles: "查找文件",
         listDir: "查看目录",
       },
+    },
+    swarm: {
+      engineAgySwarm: "AGY Swarm",
+      engineCodexMultiAgent: "Codex Multi-Agent",
+      engineClaudeSubagents: "Claude Subagents",
+      refresh: "刷新",
+      rosterTitle: "成员花名册",
+      boardTitle: "共享留言板",
+      noBoardNote:
+        "该引擎采用父子委派模式，无独立共享留言板，详细执行步骤可在「执行轨迹」标签页查看。",
+      roleCoordinator: "总协调",
+      roleWorker: "成员",
+      roleSubagent: "子 Agent",
+      statusRunning: "运行中",
+      statusWaiting: "等待中",
+      statusCompleted: "已完成",
+      statusStopped: "已停止",
+      kindBrief: "任务书",
+      kindMessage: "消息",
+      kindSystem: "系统",
     },
   },
 

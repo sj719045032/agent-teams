@@ -276,6 +276,7 @@ export interface TranslationDict {
   artifactDrawer: {
     tabSummary: string;
     tabTimeline: string;
+    tabSwarm: string;
     tabDiff: string;
     refreshDiff: string;
     copyFullText: string;
@@ -309,6 +310,7 @@ export interface TranslationDict {
       workerStreaming: string;
       workerRunning: string;
       toolSteps: string;
+      commandNonZeroExit: string;
       tools: {
         readFile: string;
         writeFile: string;
@@ -319,6 +321,25 @@ export interface TranslationDict {
         findFiles: string;
         listDir: string;
       };
+    };
+    swarm: {
+      engineAgySwarm: string;
+      engineCodexMultiAgent: string;
+      engineClaudeSubagents: string;
+      refresh: string;
+      rosterTitle: string;
+      boardTitle: string;
+      noBoardNote: string;
+      roleCoordinator: string;
+      roleWorker: string;
+      roleSubagent: string;
+      statusRunning: string;
+      statusWaiting: string;
+      statusCompleted: string;
+      statusStopped: string;
+      kindBrief: string;
+      kindMessage: string;
+      kindSystem: string;
     };
   };
 

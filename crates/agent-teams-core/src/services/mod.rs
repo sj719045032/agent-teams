@@ -1,5 +1,6 @@
 pub mod diagnostics_service;
 pub mod git_service;
+pub mod native_swarm;
 pub mod project_service;
 pub mod report_batch;
 pub mod settings_service;

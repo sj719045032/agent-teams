@@ -14,6 +14,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Network,
   PanelRight,
   PauseCircle,
   Play,
@@ -28,7 +29,13 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import type { DiffResult, ProviderBinaryStatus, Task, TaskEvent } from "../types";
+import type {
+  DiffResult,
+  NativeMultiAgentSnapshot,
+  ProviderBinaryStatus,
+  Task,
+  TaskEvent,
+} from "../types";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
@@ -36,6 +43,7 @@ import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
 import { DiffViewer } from "./DiffViewer";
+import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
 import {
@@ -45,7 +53,7 @@ import {
   normalizeProviderId,
 } from "./ProviderBadge";
 
-export type ArtifactTab = "summary" | "timeline" | "diff";
+export type ArtifactTab = "summary" | "timeline" | "swarm" | "diff";
 
 interface TaskArtifactDrawerProps {
   task: Task;
@@ -113,6 +121,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [expanded, setExpanded] = useState<boolean>(initialTab === "diff");
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
+  const [nativeSwarm, setNativeSwarm] =
+    useState<NativeMultiAgentSnapshot | null>(null);
+  const [swarmLoading, setSwarmLoading] = useState(false);
   const [merging, setMerging] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
@@ -122,10 +133,53 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const swarmReqSeqRef = useRef(0);
+  const prevTaskIdRef = useRef(task.id);
 
   useEffect(() => {
     onRefreshEvents(task.id);
   }, [task.id, onRefreshEvents]);
+
+  const loadNativeSwarm = useCallback(
+    async (showSpinner = false) => {
+      const reqSeq = ++swarmReqSeqRef.current;
+      if (showSpinner) setSwarmLoading(true);
+      try {
+        const snap = await api.getTaskNativeSwarm(task.id);
+        if (reqSeq !== swarmReqSeqRef.current) return;
+        const valid = snap && snap.agents.length > 0 ? snap : null;
+        setNativeSwarm(valid);
+        if (!valid) {
+          setTab((prev) => (prev === "swarm" ? "summary" : prev));
+        }
+      } catch {
+        if (reqSeq !== swarmReqSeqRef.current) return;
+        setNativeSwarm(null);
+        setTab((prev) => (prev === "swarm" ? "summary" : prev));
+      } finally {
+        if (showSpinner && reqSeq === swarmReqSeqRef.current) {
+          setSwarmLoading(false);
+        }
+      }
+    },
+    [task.id]
+  );
+
+  useEffect(() => {
+    if (prevTaskIdRef.current !== task.id) {
+      prevTaskIdRef.current = task.id;
+      setNativeSwarm(null);
+    }
+    void loadNativeSwarm(false);
+  }, [task.id, events.length, loadNativeSwarm]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = setInterval(() => {
+      void loadNativeSwarm(false);
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [isRunning, loadNativeSwarm]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -514,6 +568,23 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )}
             </button>
 
+            {nativeSwarm && nativeSwarm.agents.length > 0 && (
+              <button
+                onClick={() => handleSwitchTab("swarm")}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
+                  tab === "swarm"
+                    ? "bg-indigo-500/20 text-indigo-200"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                }`}
+              >
+                <Network className="w-3.5 h-3.5" />
+                {t("artifactDrawer.tabSwarm")}
+                <span className="text-[10.5px] font-mono text-slate-500">
+                  ({nativeSwarm.agents.length})
+                </span>
+              </button>
+            )}
+
             <button
               onClick={() => handleSwitchTab("diff")}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
@@ -545,7 +616,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 />
                 {t("artifactDrawer.refreshDiff")}
               </button>
-            ) : latestOutputText ? (
+            ) : tab === "swarm" ? null : latestOutputText ? (
               <CopyButton
                 text={latestOutputText}
                 label={t("artifactDrawer.copyFullText")}
@@ -586,6 +657,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         {/* Main Pure Read-Only Content Area */}
         {tab === "diff" ? (
           <DiffViewer diff={diff} loading={diffLoading} />
+        ) : tab === "swarm" && nativeSwarm ? (
+          <NativeSwarmPanel
+            snapshot={nativeSwarm}
+            loading={swarmLoading}
+            onRefresh={() => void loadNativeSwarm(true)}
+          />
         ) : tab === "timeline" ? (
           <div className="flex-1 overflow-y-auto px-5 py-4 min-h-0">
             <AgentTimeline

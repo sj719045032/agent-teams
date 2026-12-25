@@ -311,6 +311,7 @@ export const enUS = {
   artifactDrawer: {
     tabSummary: "Summary",
     tabTimeline: "Timeline",
+    tabSwarm: "Swarm / Subagents",
     tabDiff: "Code Diff",
     refreshDiff: "Refresh Diff",
     copyFullText: "Copy all",
@@ -344,6 +345,7 @@ export const enUS = {
       workerStreaming: "Worker streaming…",
       workerRunning: "Worker running",
       toolSteps: "Ran {count} tool calls",
+      commandNonZeroExit: "Command exited non-zero",
       tools: {
         readFile: "Read file",
         writeFile: "Write file",
@@ -354,6 +356,26 @@ export const enUS = {
         findFiles: "Find files",
         listDir: "List directory",
       },
+    },
+    swarm: {
+      engineAgySwarm: "AGY Swarm",
+      engineCodexMultiAgent: "Codex Multi-Agent",
+      engineClaudeSubagents: "Claude Subagents",
+      refresh: "Refresh",
+      rosterTitle: "Agent Roster",
+      boardTitle: "Shared Message Board",
+      noBoardNote:
+        "This engine uses parent-child subagent delegation without a shared message board. Inspect detailed steps in the Timeline tab.",
+      roleCoordinator: "Coordinator",
+      roleWorker: "Worker",
+      roleSubagent: "Subagent",
+      statusRunning: "Running",
+      statusWaiting: "Waiting",
+      statusCompleted: "Completed",
+      statusStopped: "Stopped",
+      kindBrief: "Brief",
+      kindMessage: "Message",
+      kindSystem: "System",
     },
   },
 

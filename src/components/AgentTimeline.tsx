@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import type { Attachment, Task, TaskEvent } from "../types";
 import { formatClock } from "../lib/format";
+import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AttachmentGallery } from "./AttachmentStrip";
@@ -28,12 +29,14 @@ interface AgentTimelineProps {
   liveStreamText?: string;
 }
 
+export type ToolSeverity = "normal" | "warn" | "error";
+
 type ToolEntry = {
   id: number;
   label: string;
   toolName: string;
   detail: string;
-  isError: boolean;
+  severity: ToolSeverity;
   createdAt: number;
 };
 
@@ -78,17 +81,43 @@ type TimelineItem =
       createdAt: number;
     };
 
-function parseToolEvent(raw: string): {
+function isBenignShellNonZeroExit(toolName: string, detail: string): boolean {
+  if (toolName !== "tool_result") return false;
+  const hasFatalOrPermissionSignal =
+    /\b(permission denied|operation not permitted|access denied|eacces|eperm|unauthorized|forbidden|segmentation fault|sigsegv|sigabrt|sigkill|sigbus|core dumped|fatal|panic|panicked|out of memory|oom|aborted)\b/i.test(
+      detail
+    );
+  if (hasFatalOrPermissionSignal) return false;
+  const startsWithExit1or2 = /^exit code [12](?:\b|$)/i.test(detail);
+  const hasNoSuchFile = /no such file or directory/i.test(detail);
+  return startsWithExit1or2 || hasNoSuchFile;
+}
+
+export function parseToolEvent(
+  raw: string,
+  nonZeroExitLabel = "命令返回非 0"
+): {
   toolName: string;
   label: string;
   detail: string;
-  isError: boolean;
+  severity: ToolSeverity;
 } {
   const m = raw.match(/^\[tool:([^\s\]]+)\s+([^\]]+)\]\s*(.*)$/s);
   const toolName = m?.[1] ?? "tool";
   const state = m?.[2] ?? "";
   const detail = (m?.[3] ?? raw).trim();
-  const isError = state.toUpperCase() === "ERROR";
+  const rawError = state.toUpperCase() === "ERROR";
+
+  if (rawError && isBenignShellNonZeroExit(toolName, detail)) {
+    return {
+      toolName,
+      label: nonZeroExitLabel,
+      detail,
+      severity: "warn",
+    };
+  }
+
+  const severity: ToolSeverity = rawError ? "error" : "normal";
 
   const labelMap: Record<string, string> = {
     read_file: "读取文件",
@@ -120,12 +149,17 @@ function parseToolEvent(raw: string): {
     toolName,
     label: normalizedLabel || toolName,
     detail,
-    isError,
+    severity,
   };
 }
 
-function toolIcon(toolName: string, isError: boolean) {
-  if (isError) return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+function toolIcon(toolName: string, severity: ToolSeverity) {
+  if (severity === "error") {
+    return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+  }
+  if (severity === "warn") {
+    return <AlertTriangle className="w-3.5 h-3.5 text-amber-400/75 shrink-0" />;
+  }
   switch (toolName) {
     case "run_command":
       return <Terminal className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
@@ -153,7 +187,7 @@ const ToolGroupCard: React.FC<{
 }> = React.memo(({ tools, isActiveGroup }) => {
   const collapsible = tools.length > 4;
   const [expanded, setExpanded] = useState(!collapsible);
-  const hasError = tools.some((t) => t.isError);
+  const hasError = tools.some((t) => t.severity === "error");
 
   return (
     <div className="cv-auto pl-9">
@@ -191,7 +225,7 @@ const ToolGroupCard: React.FC<{
           <div className={`space-y-1.5 ${collapsible ? "mt-2.5 pt-2 border-t border-white/[0.05]" : ""}`}>
             {tools.map((t, idx) => {
               const isActive =
-                isActiveGroup && idx === tools.length - 1 && !t.isError;
+                isActiveGroup && idx === tools.length - 1 && t.severity === "normal";
               return (
                 <div
                   key={t.id}
@@ -201,11 +235,19 @@ const ToolGroupCard: React.FC<{
                     {isActive ? (
                       <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
                     ) : (
-                      toolIcon(t.toolName, t.isError)
+                      toolIcon(t.toolName, t.severity)
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <span className="text-slate-200 font-medium mr-2">
+                    <span
+                      className={`font-medium mr-2 ${
+                        t.severity === "warn"
+                          ? "text-amber-200/80"
+                          : t.severity === "error"
+                          ? "text-rose-200"
+                          : "text-slate-200"
+                      }`}
+                    >
                       {t.label}
                     </span>
                     <span
@@ -227,6 +269,8 @@ const ToolGroupCard: React.FC<{
 
 export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
   ({ task, events, liveStreamText = "" }) => {
+    const { t } = useI18n();
+    const nonZeroExitLabel = t("artifactDrawer.timeline.commandNonZeroExit");
     const isRunning = task.status === "running" || task.status === "queued";
 
     const items = useMemo<TimelineItem[]>(() => {
@@ -270,7 +314,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         }
 
         if (ev.stepType === "tool") {
-          const parsed = parseToolEvent(ev.content);
+          const parsed = parseToolEvent(ev.content, nonZeroExitLabel);
           const last = result[result.length - 1];
           if (last && last.kind === "tool_group") {
             const prev = last.tools[last.tools.length - 1];
@@ -278,7 +322,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
               prev &&
               prev.toolName === parsed.toolName &&
               prev.detail === parsed.detail &&
-              !parsed.isError
+              parsed.severity === "normal"
             ) {
               continue;
             }
@@ -369,7 +413,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
       }
 
       return result;
-    }, [events, task.prompt, task.createdAt]);
+    }, [events, task.prompt, task.createdAt, nonZeroExitLabel]);
 
     const lastAssistantIdx = useMemo(() => {
       for (let i = items.length - 1; i >= 0; i--) {

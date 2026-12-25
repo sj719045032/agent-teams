@@ -17,6 +17,7 @@ import type {
   MasterTraceEvent,
   MergeResult,
   ModelInfo,
+  NativeMultiAgentSnapshot,
   PendingApproval,
   Project,
   ProjectDiffResponse,
@@ -60,6 +61,10 @@ export const api = {
     invoke<Task[]>("list_tasks", { includeArchived }),
   getTaskEvents: (taskId: string) =>
     invoke<TaskEvent[]>("get_task_events", { taskId }),
+  getTaskNativeSwarm: (taskId: string) =>
+    invoke<NativeMultiAgentSnapshot | null>("get_task_native_swarm", {
+      taskId,
+    }),
   dispatchTask: (input: {
     projectId: string;
     title: string;
