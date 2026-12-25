@@ -1,10 +1,16 @@
-import React from "react";
+import React, { useState } from "react";
 import {
+  CheckCircle2,
+  FileText,
   Info,
+  ListChecks,
+  Loader2,
   MessageSquare,
   Network,
   RefreshCw,
   Users,
+  X,
+  XCircle,
 } from "lucide-react";
 import type {
   NativeBoardMessage,
@@ -12,6 +18,7 @@ import type {
   NativeMultiAgentSnapshot,
   NativeSubAgentRole,
   NativeSubAgentStatus,
+  NativeSubAgentStep,
 } from "../types";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
@@ -20,6 +27,61 @@ interface NativeSwarmPanelProps {
   snapshot: NativeMultiAgentSnapshot;
   loading?: boolean;
   onRefresh?: () => void;
+  initialSelectedAgent?: string | null;
+}
+
+function localizeStepLabel(
+  rawLabel: string,
+  t: ReturnType<typeof useI18n>["t"]
+): string {
+  switch (rawLabel) {
+    case "read_file":
+    case "view_file":
+    case "Read":
+      return t("artifactDrawer.timeline.tools.readFile");
+    case "write_file":
+    case "write_to_file":
+    case "Write":
+      return t("artifactDrawer.timeline.tools.writeFile");
+    case "edit_file":
+    case "replace_file_content":
+    case "Edit":
+    case "file_change":
+      return t("artifactDrawer.timeline.tools.editFile");
+    case "multi_replace_file_content":
+    case "MultiEdit":
+      return t("artifactDrawer.timeline.tools.batchEdit");
+    case "run_command":
+    case "Bash":
+    case "command_execution":
+    case "exec_command":
+    case "shell":
+      return t("artifactDrawer.timeline.tools.runCommand");
+    case "grep_search":
+    case "Grep":
+      return t("artifactDrawer.timeline.tools.grepSearch");
+    case "find_by_name":
+    case "Glob":
+      return t("artifactDrawer.timeline.tools.findFiles");
+    case "list_dir":
+    case "LS":
+      return t("artifactDrawer.timeline.tools.listDir");
+    default:
+      return rawLabel;
+  }
+}
+
+function renderStepStatusIcon(status: NativeSubAgentStep["status"]) {
+  const normalized = status.trim().toLowerCase();
+  if (normalized === "error" || normalized === "failed") {
+    return <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />;
+  }
+  if (normalized === "running" || normalized === "active") {
+    return (
+      <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+    );
+  }
+  return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />;
 }
 
 function getEngineMeta(
@@ -146,9 +208,18 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
   snapshot,
   loading = false,
   onRefresh,
+  initialSelectedAgent = null,
 }) => {
   const { t } = useI18n();
   const engineMeta = getEngineMeta(snapshot.engine, t);
+  const [selectedName, setSelectedName] = useState<string | null>(
+    initialSelectedAgent
+  );
+
+  const selectedAgent =
+    selectedName !== null
+      ? snapshot.agents.find((a) => a.name === selectedName) ?? null
+      : null;
 
   return (
     <div className="flex-1 overflow-y-auto px-5 py-4 min-h-0">
@@ -195,19 +266,37 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                 ({snapshot.agents.length})
               </span>
             </span>
+            {!selectedAgent && snapshot.agents.length > 0 && (
+              <span className="text-[11px] text-slate-500 truncate">
+                {t("artifactDrawer.swarm.memberDetailHint")}
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             {snapshot.agents.map((agent) => {
               const statusMeta = getStatusMeta(agent.status, t);
               const roleMeta = getRoleMeta(agent.role, t);
+              const isSelected = selectedAgent?.name === agent.name;
+              const stepCount = agent.steps?.length ?? 0;
 
               return (
-                <div
+                <button
                   key={`${agent.role}-${agent.name}`}
-                  className="rounded-xl px-3 py-2.5 bg-white/[0.03] border border-white/[0.07] flex flex-col gap-1.5 min-w-0"
+                  type="button"
+                  aria-pressed={isSelected}
+                  onClick={() =>
+                    setSelectedName((prev) =>
+                      prev === agent.name ? null : agent.name
+                    )
+                  }
+                  className={`text-left rounded-xl px-3 py-2.5 border flex flex-col gap-1.5 min-w-0 transition-colors cursor-pointer ${
+                    isSelected
+                      ? "bg-violet-500/[0.11] border-violet-400/60 ring-1 ring-violet-400/50"
+                      : "bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06] hover:border-white/[0.14]"
+                  }`}
                 >
-                  <div className="flex items-center justify-between gap-2 min-w-0">
+                  <div className="flex items-center justify-between gap-2 min-w-0 w-full">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <span
                         className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dotClass}`}
@@ -224,15 +313,24 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                         {roleMeta.label}
                       </span>
                     </div>
-                    <span
-                      className={`text-[10.5px] font-medium shrink-0 ${statusMeta.textClass}`}
-                    >
-                      {statusMeta.label}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {stepCount > 0 && (
+                        <span className="px-1.5 py-0.2 rounded bg-violet-500/15 border border-violet-400/30 font-mono text-[10px] text-violet-200">
+                          {t("artifactDrawer.swarm.stepsCount", {
+                            count: stepCount,
+                          })}
+                        </span>
+                      )}
+                      <span
+                        className={`text-[10.5px] font-medium ${statusMeta.textClass}`}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    </div>
                   </div>
 
                   {(agent.model || agent.detail) && (
-                    <div className="flex items-center gap-2 flex-wrap text-[11px] min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap text-[11px] min-w-0 w-full">
                       {agent.model && (
                         <span
                           className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-300 truncate max-w-full"
@@ -251,11 +349,116 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                       )}
                     </div>
                   )}
-                </div>
+                </button>
               );
             })}
           </div>
         </div>
+
+        {/* Selected Member Detail Drilldown */}
+        {selectedAgent && (() => {
+          const detailStatusMeta = getStatusMeta(selectedAgent.status, t);
+          const detailRoleMeta = getRoleMeta(selectedAgent.role, t);
+          const hasOutput = Boolean(selectedAgent.output?.trim());
+          const steps = selectedAgent.steps ?? [];
+          const hasSteps = steps.length > 0;
+
+          return (
+            <div className="rounded-2xl border border-violet-400/30 bg-[#101424] p-4 space-y-3.5">
+              {/* Detail Header */}
+              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
+                <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${detailStatusMeta.dotClass}`}
+                  />
+                  <span className="font-mono text-[13px] font-semibold text-violet-200 truncate">
+                    @{selectedAgent.name}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] font-medium border shrink-0 ${detailRoleMeta.cls}`}
+                  >
+                    {detailRoleMeta.label}
+                  </span>
+                  <span
+                    className={`text-[11px] font-medium shrink-0 ${detailStatusMeta.textClass}`}
+                  >
+                    {detailStatusMeta.label}
+                  </span>
+                  {selectedAgent.model && (
+                    <span className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-400 truncate max-w-[200px]">
+                      {selectedAgent.model}
+                    </span>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedName(null)}
+                  title={t("artifactDrawer.swarm.closeDetail")}
+                  aria-label={t("artifactDrawer.swarm.closeDetail")}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              {/* Output / Report */}
+              {hasOutput && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300">
+                    <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{t("artifactDrawer.swarm.memberOutputTitle")}</span>
+                  </div>
+                  <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-3.5 py-2.5 text-[12.5px] text-slate-200 overflow-x-auto">
+                    <MarkdownBlock content={selectedAgent.output} />
+                  </div>
+                </div>
+              )}
+
+              {/* Execution Steps */}
+              {hasSteps && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300">
+                    <ListChecks className="w-3.5 h-3.5 text-violet-400" />
+                    <span>{t("artifactDrawer.swarm.memberStepsTitle")}</span>
+                    <span className="font-mono text-[11px] text-slate-500">
+                      ({steps.length})
+                    </span>
+                  </div>
+                  <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-3 py-2 max-h-[300px] overflow-y-auto space-y-1.5">
+                    {steps.map((step, idx) => (
+                      <div
+                        key={`${idx}-${step.label}-${step.detail}`}
+                        className="flex items-center gap-2 text-[12px] leading-snug min-w-0"
+                      >
+                        {renderStepStatusIcon(step.status)}
+                        <span className="font-medium text-slate-200 shrink-0">
+                          {localizeStepLabel(step.label, t)}
+                        </span>
+                        {step.detail && (
+                          <span
+                            className="font-mono text-[11px] text-slate-400 truncate min-w-0 flex-1"
+                            title={step.detail}
+                          >
+                            {step.detail}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Empty hint for historical or pre-tool subagents */}
+              {!hasOutput && !hasSteps && (
+                <div className="rounded-xl px-3.5 py-2.5 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
+                  <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                  <span>{t("artifactDrawer.swarm.memberEmptyHint")}</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {/* Shared Board Messages OR Delegation Note */}
         {snapshot.boardMessages.length > 0 ? (

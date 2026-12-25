@@ -554,4 +554,109 @@ mod tests {
         assert!(!is_root_codex_thread(&json!({ "threadId": "child-2" }), "root-1"));
         assert!(is_root_codex_thread(&json!({}), "root-1"));
     }
+
+    #[test]
+    fn test_claude_subagent_tracker_attribution_and_reports() {
+        let mut tracker = ClaudeSubagentTracker::default();
+
+        // Top-level assistant spawns two subagents (Agent + Task)
+        let spawn = json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "tu_a1", "name": "Agent", "input": { "description": "Audit UI" } },
+                    { "type": "tool_use", "id": "tu_a2", "name": "Task", "input": { "description": "Audit DB" } }
+                ]
+            }
+        });
+        let (parent, reports) = tracker.observe_stream_value(&spawn);
+        assert!(parent.is_none());
+        assert!(reports.is_empty());
+
+        // Child tool call under tu_a1 resolves to subagent-1
+        let child_call = json!({
+            "type": "assistant",
+            "parent_tool_use_id": "tu_a1",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "tu_bash", "name": "Bash", "input": { "command": "pnpm test" } }
+                ]
+            }
+        });
+        let (parent, reports) = tracker.observe_stream_value(&child_call);
+        assert_eq!(parent.as_deref(), Some("subagent-1"));
+        assert!(reports.is_empty());
+
+        // Subagent 1 returns structured array tool_result; subagent 2 returns plain string tool_result
+        let res1 = json!({
+            "type": "user",
+            "parent_tool_use_id": null,
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_a1",
+                        "content": [
+                            { "type": "text", "text": "UI audit complete." },
+                            { "type": "text", "text": "Zero regressions." }
+                        ]
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu_a2",
+                        "content": "DB schema verified."
+                    }
+                ]
+            }
+        });
+        let (parent, reports) = tracker.observe_stream_value(&res1);
+        assert!(parent.is_none());
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[0], ("subagent-1".to_string(), "UI audit complete.\n\nZero regressions.".to_string()));
+        assert_eq!(reports[1], ("subagent-2".to_string(), "DB schema verified.".to_string()));
+    }
+
+    #[test]
+    fn test_codex_subagent_name_tracking_and_resolution() {
+        assert_eq!(normalize_codex_subagent_name("/root/db_audit").as_deref(), Some("db_audit"));
+        assert_eq!(normalize_codex_subagent_name("/root"), None);
+        assert_eq!(normalize_codex_subagent_name("root"), None);
+
+        let mut names = std::collections::HashMap::new();
+        record_codex_subagent_names_from_item(
+            "subAgentActivity",
+            &json!({
+                "type": "subAgentActivity",
+                "agentThreadId": "thr_child_abc123",
+                "agentPath": "/root/db_audit",
+                "kind": "started"
+            }),
+            &mut names,
+        );
+        record_codex_subagent_names_from_item(
+            "collabAgentToolCall",
+            &json!({
+                "type": "collabAgentToolCall",
+                "receiverThreadIds": ["thr_child_xyz789"],
+                "agentsStates": {
+                    "thr_child_xyz789": { "agentPath": "/root/ui_review", "status": "running" }
+                }
+            }),
+            &mut names,
+        );
+
+        assert_eq!(
+            resolve_codex_subagent_name(&json!({ "threadId": "thr_child_abc123" }), &names),
+            "db_audit"
+        );
+        assert_eq!(
+            resolve_codex_subagent_name(&json!({ "threadId": "thr_child_xyz789" }), &names),
+            "ui_review"
+        );
+        assert_eq!(
+            resolve_codex_subagent_name(&json!({ "threadId": "thr_unknown_999999" }), &names),
+            "subagent-999999"
+        );
+    }
 }

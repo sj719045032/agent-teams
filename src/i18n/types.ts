@@ -311,6 +311,7 @@ export interface TranslationDict {
       workerRunning: string;
       toolSteps: string;
       commandNonZeroExit: string;
+      subagentReported: string;
       tools: {
         readFile: string;
         writeFile: string;
@@ -340,6 +341,12 @@ export interface TranslationDict {
       kindBrief: string;
       kindMessage: string;
       kindSystem: string;
+      stepsCount: string;
+      memberDetailHint: string;
+      memberOutputTitle: string;
+      memberStepsTitle: string;
+      memberEmptyHint: string;
+      closeDetail: string;
     };
   };
 

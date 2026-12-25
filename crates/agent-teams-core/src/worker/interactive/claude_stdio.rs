@@ -18,7 +18,7 @@ use crate::worker::provider::{
 };
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -283,6 +283,151 @@ pub(crate) fn build_claude_control_response(
     }
 }
 
+/// Tracks top-level Claude Code `Agent` / `Task` subagent spawns so child
+/// `tool_use` / `tool_result` lines (linked via `parent_tool_use_id`) can be
+/// attributed to `subagent-1`, `subagent-2`, ... and completed subagent
+/// `tool_result` blocks emit structured `subagent_report` events.
+#[derive(Debug, Default)]
+pub(crate) struct ClaudeSubagentTracker {
+    tool_id_to_key: HashMap<String, String>,
+    next_index: usize,
+}
+
+fn extract_claude_tool_result_text(block: &Value, line_val: &Value) -> String {
+    if let Some(content) = block.get("content") {
+        if let Some(s) = content.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        } else if let Some(arr) = content.as_array() {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let t = s.trim();
+                    if !t.is_empty() {
+                        parts.push(t.to_string());
+                    }
+                } else if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join("\n\n");
+            }
+        }
+    }
+    if let Some(tur) = line_val.get("tool_use_result") {
+        if let Some(s) = tur.as_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        } else if let Some(arr) = tur.get("content").and_then(|v| v.as_array()) {
+            let mut parts = Vec::new();
+            for item in arr {
+                if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join("\n\n");
+            }
+        } else if let Some(t) = tur.get("text").and_then(|v| v.as_str()) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+impl ClaudeSubagentTracker {
+    /// Inspects a parsed Claude Code `stream-json` object and returns:
+    /// - `parent_subagent_key`: `Some("subagent-N")` if this line belongs to a tracked subagent via `parent_tool_use_id`.
+    /// - `completed_reports`: any `(subagent_key, truncated_report)` pairs extracted from `tool_result` blocks matching a tracked `Agent`/`Task` spawn.
+    pub(crate) fn observe_stream_value(
+        &mut self,
+        val: &Value,
+    ) -> (Option<String>, Vec<(String, String)>) {
+        let raw_parent = val
+            .get("parent_tool_use_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let parent_key = raw_parent.and_then(|pid| self.tool_id_to_key.get(pid).cloned());
+        let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let mut completed_reports = Vec::new();
+
+        if msg_type == "assistant" && raw_parent.is_none() {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                        continue;
+                    }
+                    let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    if name != "Agent" && name != "Task" {
+                        continue;
+                    }
+                    let Some(id) = block
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !self.tool_id_to_key.contains_key(id) {
+                        self.next_index += 1;
+                        self.tool_id_to_key
+                            .insert(id.to_string(), format!("subagent-{}", self.next_index));
+                    }
+                }
+            }
+        } else if msg_type == "user" {
+            if let Some(blocks) = val
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_array())
+            {
+                for block in blocks {
+                    if block.get("type").and_then(|v| v.as_str()) != Some("tool_result") {
+                        continue;
+                    }
+                    let Some(tid) = block
+                        .get("tool_use_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if let Some(subagent_key) = self.tool_id_to_key.get(tid) {
+                        let text = extract_claude_tool_result_text(block, val);
+                        if !text.is_empty() {
+                            completed_reports
+                                .push((subagent_key.clone(), truncate_hint(&text, 4000)));
+                        }
+                    }
+                }
+            }
+        }
+
+        (parent_key, completed_reports)
+    }
+}
+
 /// Extracts `(tool_name, kind, title, detail)` from Codex `app-server` approval server requests.
 
 pub(super) async fn run_claude_interactive_worker(
@@ -475,6 +620,7 @@ pub(super) async fn run_claude_interactive_worker(
     }
 
     let parser = ClaudeProvider::new();
+    let mut subagent_tracker = ClaudeSubagentTracker::default();
     let mut lines = BufReader::new(stdout).lines();
     let mut accumulated_response = String::new();
     let mut last_tokens: Option<i64> = None;
@@ -499,7 +645,8 @@ pub(super) async fn run_claude_interactive_worker(
                 if trimmed.is_empty() {
                     continue;
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                let parsed_val = serde_json::from_str::<Value>(trimmed).ok();
+                if let Some(ref val) = parsed_val {
                     if val.get("type").and_then(|v| v.as_str()) == Some("control_request") {
                         let request_id = val
                             .get("request_id")
@@ -593,6 +740,23 @@ pub(super) async fn run_claude_interactive_worker(
                     }
                 }
 
+                let (parent_subagent_key, subagent_reports) = parsed_val
+                    .as_ref()
+                    .map(|val| subagent_tracker.observe_stream_value(val))
+                    .unwrap_or_else(|| (None, Vec::new()));
+
+                for (subagent_key, report) in subagent_reports {
+                    let _ = event_tx.send(WorkerEvent::Step {
+                        task_id: req.task_id.clone(),
+                        run_id: req.run_id,
+                        step_index: None,
+                        step_type: "subagent_report".to_string(),
+                        summary_text: format!("子 Agent @{} 已回报结果", subagent_key),
+                        raw_content: format!("[subagent_report:{}] {}", subagent_key, report),
+                        total_tokens: last_tokens,
+                    });
+                }
+
                 for evt in parser.parse_stream_line(trimmed) {
                     match evt {
                         NormalizedStreamEvent::Init { session_id, model } => {
@@ -607,6 +771,9 @@ pub(super) async fn run_claude_interactive_worker(
                             }
                         }
                         NormalizedStreamEvent::TextDelta { delta, is_final, .. } => {
+                            if parent_subagent_key.is_some() {
+                                continue;
+                            }
                             if !delta.is_empty() {
                                 accumulated_response.push_str(&delta);
                                 if is_final || last_stream_emit.elapsed() >= STREAM_THROTTLE {
@@ -630,13 +797,22 @@ pub(super) async fn run_claude_interactive_worker(
                             if total_tokens.is_some() {
                                 last_tokens = total_tokens;
                             }
+                            let (attributed_summary, attributed_raw) =
+                                if let Some(ref agent_key) = parent_subagent_key {
+                                    (
+                                        format!("@{} · {}", agent_key, summary_text),
+                                        format!("[@{}] {}", agent_key, raw_content),
+                                    )
+                                } else {
+                                    (summary_text, raw_content)
+                                };
                             let _ = event_tx.send(WorkerEvent::Step {
                                 task_id: req.task_id.clone(),
                                 run_id: req.run_id,
                                 step_index,
                                 step_type: "tool".to_string(),
-                                summary_text,
-                                raw_content,
+                                summary_text: attributed_summary,
+                                raw_content: attributed_raw,
                                 total_tokens: last_tokens,
                             });
                         }
