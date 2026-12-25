@@ -305,37 +305,13 @@ pub struct DiffResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitCommitInfo {
-    pub hash: String,
-    pub short_hash: String,
-    pub subject: String,
-    pub author: String,
-    pub relative_time: String,
-    pub timestamp: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectGitLog {
-    pub project_id: String,
-    pub project_name: String,
-    pub project_path: String,
-    pub branch: String,
-    pub is_git_repo: bool,
-    pub dirty_files_count: i64,
-    pub commits: Vec<GitCommitInfo>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProjectDiffResponse {
-    pub project_id: String,
-    pub project_name: String,
-    pub project_path: String,
-    pub scope: String,
-    pub commit_ref: Option<String>,
-    pub commit_subject: Option<String>,
-    pub diff: DiffResult,
+pub struct CreatePrResult {
+    pub pr_url: String,
+    pub branch_name: String,
+    pub base_branch: String,
+    pub created: bool,
+    pub used_fallback_url: bool,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

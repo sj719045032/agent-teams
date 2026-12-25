@@ -40,7 +40,6 @@ pub enum SkillSource {
 pub enum DirectActionKind {
     OpenOnboarding,
     OpenSettings,
-    OpenDiffView,
 }
 
 /// Public skill descriptor exposed to GUI shells (never leaks internal playbook text).
@@ -200,13 +199,20 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn builtin_skills_are_unique_and_fully_localized() {
+    fn builtin_skills_are_five_flagships_unique_and_fully_localized() {
         let mut ids = HashSet::new();
         let mut cmds = HashSet::new();
         let zh = list_skills(Locale::ZhCn, &[]);
         let en = list_skills(Locale::EnUs, &[]);
-        assert_eq!(zh.len(), en.len());
-        assert!(zh.len() >= 12);
+        assert_eq!(zh.len(), 5);
+        assert_eq!(en.len(), 5);
+
+        let expected_ids = ["team", "swarm", "audit", "status", "clean"];
+        let expected_cmds = ["/team", "/swarm", "/audit", "/status", "/clean"];
+        let actual_ids: Vec<&str> = zh.iter().map(|s| s.id.as_str()).collect();
+        let actual_cmds: Vec<&str> = zh.iter().map(|s| s.cmd.as_str()).collect();
+        assert_eq!(actual_ids, expected_ids);
+        assert_eq!(actual_cmds, expected_cmds);
 
         for (z, e) in zh.iter().zip(en.iter()) {
             assert!(ids.insert(z.id.clone()), "duplicate skill id: {}", z.id);
@@ -216,6 +222,8 @@ mod tests {
             assert!(!e.label.trim().is_empty(), "empty en label for {}", e.id);
             assert!(!z.desc.trim().is_empty(), "empty zh desc for {}", z.id);
             assert!(!e.desc.trim().is_empty(), "empty en desc for {}", e.id);
+            assert!(!z.placeholder.trim().is_empty(), "empty zh placeholder for {}", z.id);
+            assert!(!e.placeholder.trim().is_empty(), "empty en placeholder for {}", e.id);
             assert!(!z.category_label.trim().is_empty());
             assert!(!e.category_label.trim().is_empty());
             assert!(!z.icon.trim().is_empty());
@@ -293,6 +301,8 @@ mod tests {
         assert!(resolve_playbook(None, "/audit-custom something", Locale::ZhCn).is_none());
         assert!(resolve_playbook(None, "normal user message", Locale::ZhCn).is_none());
         assert!(resolve_playbook(Some("config"), "", Locale::ZhCn).is_none());
+        assert!(resolve_playbook(None, "/diff @agent-teams", Locale::ZhCn).is_none());
+        assert!(resolve_playbook(None, "/log @agent-teams", Locale::ZhCn).is_none());
     }
 
     #[test]

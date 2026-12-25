@@ -361,31 +361,6 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
-            "name": "open_diff_view",
-            "description": "毫秒级直接计算并在界面弹出指定项目或任务的双栏代码 Diff 抽屉（绝不启动子 Agent）。支持工作区改动、最新提交 HEAD 或指定 commit。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "target": { "type": "string", "description": "项目名称/ID 或 task_id（或前 6+ 位）" },
-                    "scope": { "type": "string", "enum": ["auto", "working", "last_commit", "commit"], "description": "Diff 范围：auto（默认，优先工作区改动，干净则自动回退到最新提交 HEAD）、working、last_commit、commit" },
-                    "commit_ref": { "type": "string", "description": "可选：查看指定 commit 时的提交哈希或 ref（如 HEAD~1）" }
-                },
-                "required": ["target"]
-            }
-        },
-        {
-            "name": "get_project_git_log",
-            "description": "毫秒级获取指定项目的 Git 分支、未提交改动数和最近提交历史（绝不启动子 Agent），并自动展示可点击查看 Diff 的提交卡片。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "project": { "type": "string", "description": "项目 ID 或项目名称" },
-                    "limit": { "type": "integer", "description": "返回的提交条数（1~50，默认 8）" }
-                },
-                "required": ["project"]
-            }
-        },
-        {
             "name": "open_in_ide",
             "description": "使用用户配置的外部 IDE 打开指定任务工作区或项目目录。",
             "inputSchema": {
@@ -623,8 +598,7 @@ fn execute_tool_structured(
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "settings": settings,
                 "health": health
-            }))?)
-            .with_card(json!({ "type": "settings" })))
+            }))?))
         }
         "update_settings" => {
             if args.get("ide_command").is_some() {
@@ -1176,35 +1150,6 @@ fn execute_tool_structured(
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             let diff = orch.get_task_diff(&task_id)?;
-            let task_opt = orch.db.get_task(&task_id).ok().flatten();
-            let files_preview: Vec<Value> = diff
-                .files
-                .iter()
-                .take(8)
-                .map(|f| {
-                    json!({
-                        "path": f.path,
-                        "status": f.status,
-                        "additions": f.additions,
-                        "deletions": f.deletions
-                    })
-                })
-                .collect();
-            let diff_card = json!({
-                "type": "diff",
-                "taskId": task_id,
-                "taskTitle": task_opt.as_ref().map(|t| t.title.clone()),
-                "projectId": task_opt.as_ref().map(|t| t.project_id.clone()),
-                "projectName": task_opt.as_ref().map(|t| t.project_name.clone()),
-                "projectPath": task_opt.as_ref().map(|t| t.workdir.clone()),
-                "scope": "working",
-                "branch": diff.branch,
-                "isGitRepo": diff.is_git_repo,
-                "filesCount": diff.files.len(),
-                "additions": diff.total_additions,
-                "deletions": diff.total_deletions,
-                "files": files_preview
-            });
             let preview_diff: String = diff.raw_diff.chars().take(6000).collect();
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "branch": diff.branch,
@@ -1213,190 +1158,7 @@ fn execute_tool_structured(
                 "total_deletions": diff.total_deletions,
                 "diff_preview": preview_diff
             }))?)
-            .with_touched_task(task_id)
-            .with_card(diff_card))
-        }
-        "open_diff_view" => {
-            let target = args
-                .get("target")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 target"))?
-                .trim();
-            let scope = args
-                .get("scope")
-                .and_then(|v| v.as_str())
-                .unwrap_or("auto");
-            let commit_ref = args
-                .get("commit_ref")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty());
-
-            if let Ok(tid) = resolve_task_id(orch, target) {
-                let task = orch
-                    .db
-                    .get_task(&tid)?
-                    .ok_or_else(|| anyhow::anyhow!("找不到任务: {}", tid))?;
-
-                let (diff, resolved_scope, resolved_ref, commit_subject) =
-                    if commit_ref.is_some()
-                        || matches!(
-                            scope.trim().to_ascii_lowercase().as_str(),
-                            "last_commit" | "head" | "commit"
-                        )
-                    {
-                        crate::git::get_project_diff(&task.workdir, scope, commit_ref)?
-                    } else {
-                        let d = orch.get_task_diff(&tid)?;
-                        (
-                            d,
-                            "working".to_string(),
-                            None,
-                            Some(format!("任务: {}", task.title)),
-                        )
-                    };
-
-                let resp = crate::models::ProjectDiffResponse {
-                    project_id: task.project_id.clone(),
-                    project_name: task.project_name.clone(),
-                    project_path: task.workdir.clone(),
-                    scope: resolved_scope.clone(),
-                    commit_ref: resolved_ref.clone(),
-                    commit_subject: commit_subject.clone(),
-                    diff: diff.clone(),
-                };
-                let mut payload = serde_json::to_value(&resp)?;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("taskId".to_string(), json!(task.id));
-                    obj.insert("taskTitle".to_string(), json!(task.title));
-                }
-
-                let files_preview: Vec<Value> = diff
-                    .files
-                    .iter()
-                    .take(8)
-                    .map(|f| {
-                        json!({
-                            "path": f.path,
-                            "status": f.status,
-                            "additions": f.additions,
-                            "deletions": f.deletions
-                        })
-                    })
-                    .collect();
-                let diff_card = json!({
-                    "type": "diff",
-                    "taskId": task.id,
-                    "taskTitle": task.title,
-                    "projectId": task.project_id,
-                    "projectName": task.project_name,
-                    "projectPath": task.workdir,
-                    "scope": resolved_scope,
-                    "commitRef": resolved_ref,
-                    "commitSubject": commit_subject,
-                    "branch": diff.branch,
-                    "isGitRepo": diff.is_git_repo,
-                    "filesCount": diff.files.len(),
-                    "additions": diff.total_additions,
-                    "deletions": diff.total_deletions,
-                    "files": files_preview
-                });
-
-                let preview_diff: String = diff.raw_diff.chars().take(4000).collect();
-                Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
-                    "opened": true,
-                    "task_id": task.id,
-                    "project": task.project_name,
-                    "scope": resolved_scope,
-                    "commit_ref": resolved_ref,
-                    "commit_subject": commit_subject,
-                    "branch": diff.branch,
-                    "files_count": diff.files.len(),
-                    "total_additions": diff.total_additions,
-                    "total_deletions": diff.total_deletions,
-                    "files": files_preview,
-                    "diff_preview": preview_diff
-                }))?)
-                .with_touched_task(tid)
-                .with_ui_action("open_diff", payload)
-                .with_card(diff_card))
-            } else if let Some(proj) = orch.db.find_project_by_name_or_id(target)? {
-                let resp = orch.get_project_diff(&proj.id, scope, commit_ref)?;
-                let action_payload = serde_json::to_value(&resp)?;
-
-                let files_preview: Vec<Value> = resp
-                    .diff
-                    .files
-                    .iter()
-                    .take(8)
-                    .map(|f| {
-                        json!({
-                            "path": f.path,
-                            "status": f.status,
-                            "additions": f.additions,
-                            "deletions": f.deletions
-                        })
-                    })
-                    .collect();
-                let diff_card = json!({
-                    "type": "diff",
-                    "projectId": resp.project_id,
-                    "projectName": resp.project_name,
-                    "projectPath": resp.project_path,
-                    "scope": resp.scope,
-                    "commitRef": resp.commit_ref,
-                    "commitSubject": resp.commit_subject,
-                    "branch": resp.diff.branch,
-                    "isGitRepo": resp.diff.is_git_repo,
-                    "filesCount": resp.diff.files.len(),
-                    "additions": resp.diff.total_additions,
-                    "deletions": resp.diff.total_deletions,
-                    "files": files_preview
-                });
-
-                let preview_diff: String = resp.diff.raw_diff.chars().take(4000).collect();
-                Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
-                    "opened": true,
-                    "project_id": resp.project_id,
-                    "project": resp.project_name,
-                    "scope": resp.scope,
-                    "commit_ref": resp.commit_ref,
-                    "commit_subject": resp.commit_subject,
-                    "branch": resp.diff.branch,
-                    "is_git_repo": resp.diff.is_git_repo,
-                    "files_count": resp.diff.files.len(),
-                    "total_additions": resp.diff.total_additions,
-                    "total_deletions": resp.diff.total_deletions,
-                    "files": files_preview,
-                    "diff_preview": preview_diff
-                }))?)
-                .with_ui_action("open_diff", action_payload)
-                .with_card(diff_card))
-            } else {
-                Err(anyhow::anyhow!("找不到匹配的项目或任务: {}", target))
-            }
-        }
-        "get_project_git_log" => {
-            let project_key = args
-                .get("project")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(8) as usize;
-            let log = orch.get_project_git_log(project_key, limit)?;
-            let card = json!({
-                "type": "git_log",
-                "projectId": log.project_id,
-                "projectName": log.project_name,
-                "projectPath": log.project_path,
-                "branch": log.branch,
-                "isGitRepo": log.is_git_repo,
-                "dirtyFilesCount": log.dirty_files_count,
-                "commits": log.commits
-            });
-            Ok(ToolExecResult::query(serde_json::to_string_pretty(&log)?).with_card(card))
+            .with_touched_task(task_id))
         }
         "stop_task" => {
             let raw_id = args
@@ -1597,5 +1359,24 @@ mod tests {
         assert_eq!(db.load_settings().unwrap().ide_command, original_ide);
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_master_tool_schema_slimming_and_control_plane_isolation() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        // Deprecated local Git/Diff GUI tools & control-plane-only PR push must NOT be exposed
+        assert!(!names.contains(&"open_diff_view"));
+        assert!(!names.contains(&"get_project_git_log"));
+        assert!(!names.contains(&"create_task_pr"));
+        // Core task/team/project & task-diff tools remain intact
+        assert!(names.contains(&"get_task_diff"));
+        assert!(names.contains(&"dispatch_task"));
+        assert!(names.contains(&"create_team"));
     }
 }

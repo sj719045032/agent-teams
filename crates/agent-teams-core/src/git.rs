@@ -1,4 +1,4 @@
-use crate::models::{data_dir, DiffFile, DiffResult, GitCommitInfo, MergeResult};
+use crate::models::{data_dir, CreatePrResult, DiffFile, DiffResult, MergeResult};
 use anyhow::{anyhow, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -384,319 +384,458 @@ pub fn truncate_utf8_safely(s: &mut String, max_bytes: usize) {
     }
 }
 
-pub fn validate_commit_ref(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("commit_ref 不能为空"));
-    }
-    if trimmed.len() > 200 {
-        return Err(anyhow!("commit_ref 过长"));
-    }
-    if trimmed.starts_with('-') {
-        return Err(anyhow!("非法 commit_ref：禁止以 '-' 开头"));
-    }
-    if trimmed.contains("..") {
-        return Err(anyhow!("非法 commit_ref：不支持范围语法 '..'"));
-    }
-    if trimmed.chars().any(|c| {
-        c.is_whitespace()
-            || c.is_control()
-            || matches!(
-                c,
-                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\\' | '\'' | '"' | '(' | ')' | '{' | '}' | '*' | '?' | '[' | ']' | '!'
-            )
-    }) {
-        return Err(anyhow!("非法 commit_ref：包含空白、控制字符或 shell 特殊字符"));
-    }
-    Ok(trimmed.to_string())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitHostKind {
+    GitHub,
+    GitLab,
+    Bitbucket,
+    Other,
 }
 
-fn parse_name_status_map(stdout: &[u8]) -> std::collections::HashMap<String, String> {
-    let mut status_map = std::collections::HashMap::<String, String>::new();
-    for line in String::from_utf8_lossy(stdout).lines() {
-        let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() >= 3 {
-            let st = parts[0]
-                .trim()
-                .chars()
-                .next()
-                .map(|c| c.to_string())
-                .unwrap_or_else(|| "R".to_string());
-            status_map.insert(parts[2].trim().to_string(), st);
-        } else if parts.len() == 2 {
-            status_map.insert(parts[1].trim().to_string(), parts[0].trim().to_string());
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedGitRemote {
+    scheme: String,
+    host: String,
+    authority: String,
+    repo_path: String,
+    kind: GitHostKind,
+}
+
+fn classify_git_host(host: &str) -> GitHostKind {
+    let lower = host.to_ascii_lowercase();
+    if lower == "github.com" || lower.ends_with(".github.com") || lower.contains("github") {
+        GitHostKind::GitHub
+    } else if lower == "gitlab.com" || lower.ends_with(".gitlab.com") || lower.contains("gitlab") {
+        GitHostKind::GitLab
+    } else if lower == "bitbucket.org"
+        || lower.ends_with(".bitbucket.org")
+        || lower.contains("bitbucket")
+    {
+        GitHostKind::Bitbucket
+    } else {
+        GitHostKind::Other
+    }
+}
+
+fn normalize_repo_path(raw_path: &str) -> Option<String> {
+    let mut path = raw_path.trim().trim_matches('/');
+    if let Some(stripped) = path.strip_suffix(".git") {
+        path = stripped.trim_end_matches('/');
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() < 2
+        || segments.iter().any(|s| {
+            s.is_empty()
+                || *s == "."
+                || *s == ".."
+                || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+    {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+fn parse_git_remote(remote_url: &str) -> Option<ParsedGitRemote> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+
+    let (scheme, raw_authority, raw_path, keep_port) =
+        if let Some(rest) = trimmed.strip_prefix("https://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("https", auth, path, true)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("http", auth, path, true)
+        } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("https", auth, path, false)
+        } else if !trimmed.contains("://") {
+            // SCP-style SSH: e.g. git@github.com:org/repo.git
+            let (user_host, path) = trimmed.split_once(':')?;
+            if !user_host.contains('@') || user_host.contains('/') {
+                return None;
+            }
+            ("https", user_host, path, false)
+        } else {
+            return None;
+        };
+
+    // Strip any embedded credentials (`user:token@`) so secrets are never leaked into browser URLs
+    let host_and_port = match raw_authority.rsplit_once('@') {
+        Some((_, after_at)) => after_at,
+        None => raw_authority,
+    };
+    if host_and_port.is_empty() {
+        return None;
+    }
+
+    let (host, port_opt) = match host_and_port.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p))
+        }
+        None => (host_and_port, None),
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+
+    let authority = match (keep_port, port_opt) {
+        (true, Some(port)) => format!("{}:{}", host, port),
+        _ => host.to_string(),
+    };
+    let repo_path = normalize_repo_path(raw_path)?;
+    let kind = classify_git_host(host);
+
+    Some(ParsedGitRemote {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        authority,
+        repo_path,
+        kind,
+    })
+}
+
+fn percent_encode(input: &str, preserve_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved || (preserve_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
         }
     }
-    status_map
+    out
 }
 
-fn get_commit_diff(
-    project_path: &str,
-    commit_ref: &str,
-) -> Result<(DiffResult, String, String)> {
-    let safe_ref = validate_commit_ref(commit_ref)?;
-    let verify_arg = format!("{}^{{commit}}", safe_ref);
-    let verify = git_cmd(project_path, &["rev-parse", "--verify", &verify_arg])?;
-    if !verify.status.success() {
-        return Err(anyhow!("找不到指定的提交: {}", safe_ref));
+/// Builds a browser PR / MR creation URL for GitHub, GitLab, or Bitbucket remotes
+/// (supporting both SSH `git@host:org/repo.git` / `ssh://...` and HTTPS/HTTP remotes).
+pub fn build_web_pr_url(
+    remote_url: &str,
+    base_branch: &str,
+    branch_name: &str,
+    title: &str,
+) -> Option<String> {
+    let base = base_branch.trim();
+    let branch = branch_name.trim();
+    if base.is_empty() || branch.is_empty() {
+        return None;
     }
-    let full_hash = String::from_utf8_lossy(&verify.stdout).trim().to_string();
-    let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
+    let parsed = parse_git_remote(remote_url)?;
+    let title_trimmed = title.trim();
+    let enc_title = percent_encode(title_trimmed, false);
 
-    let meta_out = git_cmd(
-        project_path,
-        &["show", "-s", "--format=%h%x1f%s", &full_hash],
-    )?;
-    let meta_str = String::from_utf8_lossy(&meta_out.stdout);
-    let meta_line = meta_str.lines().next().unwrap_or("");
-    let mut meta_parts = meta_line.splitn(2, '\x1f');
-    let short_hash = meta_parts
-        .next()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| full_hash.chars().take(7).collect());
-    let subject = meta_parts
-        .next()
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
+    match parsed.kind {
+        GitHostKind::GitHub => {
+            let enc_base = percent_encode(base, true);
+            let enc_branch = percent_encode(branch, true);
+            let mut url = format!(
+                "{}://{}/{}/compare/{}...{}?expand=1",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_base, enc_branch
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&title=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::GitLab => {
+            let enc_base = percent_encode(base, false);
+            let enc_branch = percent_encode(branch, false);
+            let mut url = format!(
+                "{}://{}/{}/-/merge_requests/new?merge_request%5Bsource_branch%5D={}&merge_request%5Btarget_branch%5D={}",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_branch, enc_base
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&merge_request%5Btitle%5D=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::Bitbucket => {
+            let enc_base = percent_encode(base, false);
+            let enc_branch = percent_encode(branch, false);
+            let mut url = format!(
+                "{}://{}/{}/pull-requests/new?source={}&dest={}&t=1",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_branch, enc_base
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&title=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::Other => None,
+    }
+}
 
-    let numstat = git_cmd(
-        project_path,
-        &["show", "-m", "--first-parent", "--format=", "--numstat", &full_hash],
-    )?;
-    let name_status = git_cmd(
-        project_path,
-        &["show", "-m", "--first-parent", "--format=", "--name-status", &full_hash],
-    )?;
-
-    let status_map = if name_status.status.success() {
-        parse_name_status_map(&name_status.stdout)
+fn sanitize_remote_for_display(remote_url: &str) -> String {
+    if let Some(parsed) = parse_git_remote(remote_url) {
+        format!("{}://{}/{}", parsed.scheme, parsed.authority, parsed.repo_path)
     } else {
-        std::collections::HashMap::new()
-    };
+        remote_url.trim().to_string()
+    }
+}
 
-    let mut files: Vec<DiffFile> = Vec::new();
-    let mut seen_paths = std::collections::HashSet::<String>::new();
-    let mut total_additions: i64 = 0;
-    let mut total_deletions: i64 = 0;
-
-    if numstat.status.success() {
-        for line in String::from_utf8_lossy(&numstat.stdout).lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 3 {
-                let add = parts[0].trim().parse::<i64>().unwrap_or(0);
-                let del = parts[1].trim().parse::<i64>().unwrap_or(0);
-                let path = parts[2].trim().to_string();
-                if path.is_empty() || !seen_paths.insert(path.clone()) {
-                    continue;
+fn count_commits_ahead(worktree_dir: &str, base_branch: &str) -> Option<u64> {
+    let candidates = [
+        format!("{}..HEAD", base_branch),
+        format!("origin/{}..HEAD", base_branch),
+    ];
+    for range in &candidates {
+        if let Ok(out) = git_cmd(worktree_dir, &["rev-list", "--count", range]) {
+            if out.status.success() {
+                if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    return Some(n);
                 }
-                let st = status_map
-                    .get(&path)
-                    .cloned()
-                    .unwrap_or_else(|| "M".to_string());
-                total_additions += add;
-                total_deletions += del;
-                files.push(DiffFile {
-                    path,
-                    status: st,
-                    additions: add,
-                    deletions: del,
-                });
             }
         }
     }
-
-    let mut raw_diff = String::new();
-    let patch_out = git_cmd(
-        project_path,
-        &["show", "-m", "--first-parent", "--format=", "--patch", &full_hash],
-    )?;
-    if patch_out.status.success() {
-        raw_diff = String::from_utf8_lossy(&patch_out.stdout).to_string();
-    }
-    truncate_utf8_safely(&mut raw_diff, 300_000);
-
-    Ok((
-        DiffResult {
-            files,
-            raw_diff,
-            total_additions,
-            total_deletions,
-            branch,
-            is_git_repo: true,
-        },
-        short_hash,
-        subject,
-    ))
+    None
 }
 
-pub fn get_project_diff(
-    project_path: &str,
-    scope: &str,
-    commit_ref: Option<&str>,
-) -> Result<(DiffResult, String, Option<String>, Option<String>)> {
-    let trimmed_scope = scope.trim().to_ascii_lowercase();
-    let trimmed_ref = commit_ref.map(|s| s.trim()).filter(|s| !s.is_empty());
+fn run_gh_cmd(worktree_dir: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("gh")
+        .args(args)
+        .current_dir(worktree_dir)
+        .env("PATH", crate::worker::enriched_path_env())
+        .output()
+}
 
-    // Always validate commit_ref upfront if provided so malicious refs are rejected immediately
-    if let Some(r) = trimmed_ref {
-        validate_commit_ref(r)?;
-    }
+fn extract_http_url_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .map(str::to_string)
+}
 
-    if !Path::new(project_path).exists() || !is_git_repo(project_path) {
-        let fallback_scope = if trimmed_scope.is_empty() || trimmed_scope == "auto" {
-            "working".to_string()
-        } else {
-            trimmed_scope
-        };
-        return Ok((
-            DiffResult {
-                files: vec![],
-                raw_diff: String::new(),
-                total_additions: 0,
-                total_deletions: 0,
-                branch: String::new(),
-                is_git_repo: false,
-            },
-            fallback_scope,
-            None,
-            None,
+/// Pushes a task's isolated feature branch (auto-committing dirty files inside ONLY `worktree_dir`)
+/// and creates or reuses a GitHub PR via `gh`, or gracefully falls back to a browser PR URL
+/// for GitHub / GitLab / Bitbucket.
+///
+/// Security invariants:
+/// - Never pushes `main`, `master`, or `base_branch`.
+/// - Never runs `git push --force`.
+/// - Never runs `gh auth switch` or mutates global `gh` config.
+pub fn push_branch_and_create_pr(
+    worktree_dir: &str,
+    base_branch: &str,
+    branch_name: &str,
+    title: &str,
+    body: &str,
+    draft: bool,
+) -> Result<CreatePrResult> {
+    let branch = branch_name.trim();
+    let base = base_branch.trim();
+
+    if branch.is_empty()
+        || branch.eq_ignore_ascii_case("main")
+        || branch.eq_ignore_ascii_case("master")
+        || branch == base
+    {
+        return Err(anyhow!(
+            "安全保护：禁止直接对空分支、主分支或基线分支（{}）推送并创建 PR。",
+            if branch.is_empty() { "<empty>" } else { branch }
         ));
     }
+    if base.is_empty() || branch.starts_with('-') || base.starts_with('-') {
+        return Err(anyhow!("分支名参数非法，无法创建 PR。"));
+    }
+    if !Path::new(worktree_dir).exists() || !is_git_repo(worktree_dir) {
+        return Err(anyhow!("任务 Worktree 目录不存在或不是有效的 Git 仓库。"));
+    }
 
-    let effective_scope = if trimmed_scope == "commit"
-        || ((trimmed_scope.is_empty() || trimmed_scope == "auto") && trimmed_ref.is_some())
-    {
-        "commit"
-    } else if trimmed_scope == "working" {
-        "working"
-    } else if trimmed_scope == "last_commit" || trimmed_scope == "head" {
-        "last_commit"
+    if let Some(checked_out) = current_branch(worktree_dir) {
+        if checked_out != branch {
+            return Err(anyhow!(
+                "安全保护：Worktree 当前检出分支为 '{}'，与预期特性分支 '{}' 不一致，已中止推送。",
+                checked_out,
+                branch
+            ));
+        }
+    }
+
+    let resolved_title = if title.trim().is_empty() {
+        branch
     } else {
-        "auto"
+        title.trim()
     };
 
-    match effective_scope {
-        "working" => {
-            let diff = get_diff(project_path, None, "direct")?;
-            Ok((diff, "working".to_string(), None, None))
+    // 1. Inside ONLY `worktree_dir`, commit uncommitted changes if present
+    if is_dirty(worktree_dir) {
+        let add = git_cmd(worktree_dir, &["add", "-A"])?;
+        if !add.status.success() {
+            let err = String::from_utf8_lossy(&add.stderr);
+            return Err(anyhow!("在 worktree 中暂存变更失败: {}", err.trim()));
         }
-        "last_commit" => {
-            let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD^{commit}"])
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !has_head {
-                let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
-                return Ok((
-                    DiffResult {
-                        files: vec![],
-                        raw_diff: String::new(),
-                        total_additions: 0,
-                        total_deletions: 0,
-                        branch,
-                        is_git_repo: true,
-                    },
-                    "last_commit".to_string(),
-                    None,
-                    None,
-                ));
-            }
-            let (diff, short_hash, subject) = get_commit_diff(project_path, "HEAD")?;
-            Ok((
-                diff,
-                "last_commit".to_string(),
-                Some(short_hash),
-                Some(subject),
-            ))
-        }
-        "commit" => {
-            let target_ref = trimmed_ref
-                .ok_or_else(|| anyhow!("scope 为 commit 时必须提供 commit_ref"))?;
-            let (diff, short_hash, subject) = get_commit_diff(project_path, target_ref)?;
-            Ok((
-                diff,
-                "commit".to_string(),
-                Some(short_hash),
-                Some(subject),
-            ))
-        }
-        _ => {
-            // auto: prefer working tree changes; if clean, fall back to latest commit HEAD
-            let working = get_diff(project_path, None, "direct")?;
-            if !working.files.is_empty() || !working.raw_diff.trim().is_empty() {
-                return Ok((working, "working".to_string(), None, None));
-            }
-            let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD^{commit}"])
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if has_head {
-                let (diff, short_hash, subject) = get_commit_diff(project_path, "HEAD")?;
-                return Ok((
-                    diff,
-                    "last_commit".to_string(),
-                    Some(short_hash),
-                    Some(subject),
-                ));
-            }
-            Ok((working, "working".to_string(), None, None))
-        }
-    }
-}
-
-pub fn get_git_log(
-    project_path: &str,
-    limit: usize,
-) -> Result<(String, bool, i64, Vec<GitCommitInfo>)> {
-    if !Path::new(project_path).exists() || !is_git_repo(project_path) {
-        return Ok((String::new(), false, 0, vec![]));
-    }
-
-    let branch = current_branch(project_path).unwrap_or_else(|| "HEAD".to_string());
-    let dirty_files_count = git_cmd(project_path, &["status", "--porcelain"])
-        .map(|o| {
-            if o.status.success() {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .count() as i64
+        let commit = git_cmd(worktree_dir, &["commit", "-m", resolved_title])?;
+        if !commit.status.success() {
+            let err = String::from_utf8_lossy(&commit.stderr);
+            let out = String::from_utf8_lossy(&commit.stdout);
+            let detail = if !err.trim().is_empty() {
+                err.trim()
             } else {
-                0
-            }
-        })
-        .unwrap_or(0);
-
-    let max_count = limit.clamp(1, 50).to_string();
-    let log_out = git_cmd(
-        project_path,
-        &[
-            "log",
-            "-n",
-            &max_count,
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr%x1f%ct",
-        ],
-    )?;
-
-    if !log_out.status.success() {
-        return Ok((branch, true, dirty_files_count, vec![]));
-    }
-
-    let mut commits = Vec::new();
-    for line in String::from_utf8_lossy(&log_out.stdout).lines() {
-        let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() >= 6 {
-            let ts_sec = parts[5].trim().parse::<i64>().unwrap_or(0);
-            commits.push(GitCommitInfo {
-                hash: parts[0].trim().to_string(),
-                short_hash: parts[1].trim().to_string(),
-                subject: parts[2].trim().to_string(),
-                author: parts[3].trim().to_string(),
-                relative_time: parts[4].trim().to_string(),
-                timestamp: ts_sec * 1000,
-            });
+                out.trim()
+            };
+            return Err(anyhow!("在 worktree 中提交变更失败: {}", detail));
         }
     }
 
-    Ok((branch, true, dirty_files_count, commits))
+    // 2. Verify at least 1 commit ahead of base_branch
+    match count_commits_ahead(worktree_dir, base) {
+        Some(count) if count > 0 => {}
+        Some(_) => {
+            return Err(anyhow!(
+                "分支 '{}' 相对 '{}' 没有新的提交改动，无法创建 PR（no commits ahead of base branch）。",
+                branch,
+                base
+            ));
+        }
+        None => {
+            return Err(anyhow!(
+                "无法比对分支 '{}' 与基线 '{}' 的提交差异，请确认基线分支存在。",
+                branch,
+                base
+            ));
+        }
+    }
+
+    // 3. Push ONLY that feature branch (never --force, never main/master)
+    let push = git_cmd(worktree_dir, &["push", "-u", "origin", branch])?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
+    }
+
+    // 4. Inspect `origin` remote URL
+    let remote_out = git_cmd(worktree_dir, &["remote", "get-url", "origin"])?;
+    if !remote_out.status.success() {
+        let stderr = String::from_utf8_lossy(&remote_out.stderr).trim().to_string();
+        return Err(anyhow!(
+            "分支 '{}' 已推送，但读取 origin 远程地址失败: {}",
+            branch,
+            stderr
+        ));
+    }
+    let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+    let is_github = parse_git_remote(&remote_url)
+        .map(|p| p.kind == GitHostKind::GitHub)
+        .unwrap_or(false);
+
+    // 5. If GitHub and `gh` CLI is available: reuse existing PR or create a new one
+    let mut gh_fallback_note: Option<String> = None;
+    if is_github {
+        match run_gh_cmd(worktree_dir, &["pr", "view", branch, "--json", "url"]) {
+            Ok(view_out) if view_out.status.success() => {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&view_out.stdout) {
+                    if let Some(existing_url) = val
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+                    {
+                        return Ok(CreatePrResult {
+                            pr_url: existing_url.to_string(),
+                            branch_name: branch.to_string(),
+                            base_branch: base.to_string(),
+                            created: false,
+                            used_fallback_url: false,
+                            message: format!("分支 {} 已推送更新，复用已存在的 PR。", branch),
+                        });
+                    }
+                }
+            }
+            Ok(_) | Err(_) => {}
+        }
+
+        let mut create_args: Vec<&str> = vec![
+            "pr",
+            "create",
+            "--base",
+            base,
+            "--head",
+            branch,
+            "--title",
+            resolved_title,
+            "--body",
+            body,
+        ];
+        if draft {
+            create_args.push("--draft");
+        }
+
+        match run_gh_cmd(worktree_dir, &create_args) {
+            Ok(create_out) if create_out.status.success() => {
+                let stdout = String::from_utf8_lossy(&create_out.stdout);
+                if let Some(pr_url) = extract_http_url_from_text(&stdout) {
+                    return Ok(CreatePrResult {
+                        pr_url,
+                        branch_name: branch.to_string(),
+                        base_branch: base.to_string(),
+                        created: true,
+                        used_fallback_url: false,
+                        message: if draft {
+                            format!("已推送分支 {} 并创建草稿 PR。", branch)
+                        } else {
+                            format!("已推送分支 {} 并创建 PR。", branch)
+                        },
+                    });
+                }
+            }
+            Ok(create_out) => {
+                let err = String::from_utf8_lossy(&create_out.stderr).trim().to_string();
+                if !err.is_empty() {
+                    gh_fallback_note = Some(err.chars().take(160).collect());
+                }
+            }
+            Err(_) => {
+                gh_fallback_note = Some("gh CLI 不可用".to_string());
+            }
+        }
+    }
+
+    // 6. Graceful fallback to Web Compare / New PR URL
+    if let Some(fallback_url) = build_web_pr_url(&remote_url, base, branch, resolved_title) {
+        let message = match gh_fallback_note {
+            Some(_) => format!(
+                "分支 {} 已推送，已生成浏览器 PR 创建链接（可在网页中一键确认提交）。",
+                branch
+            ),
+            None => format!("分支 {} 已推送，请在浏览器中确认创建 PR / MR。", branch),
+        };
+        return Ok(CreatePrResult {
+            pr_url: fallback_url,
+            branch_name: branch.to_string(),
+            base_branch: base.to_string(),
+            created: false,
+            used_fallback_url: true,
+            message,
+        });
+    }
+
+    Err(anyhow!(
+        "分支 '{}' 已推送至 origin，但无法为远程地址（{}）自动生成浏览器 PR 链接，请前往托管平台手动创建 PR。",
+        branch,
+        sanitize_remote_for_display(&remote_url)
+    ))
 }
 
 /// Returns `true` if the worktree has uncommitted working-tree changes (staged, unstaged,
@@ -956,117 +1095,172 @@ mod tests {
     }
 
     #[test]
-    fn test_project_diff_auto_commit_and_security() {
-        let repo = init_temp_repo("agent-teams-project-diff-test");
-        let repo_str = repo.to_string_lossy().to_string();
-
-        // 1. Clean repo -> auto falls back to HEAD (first commit works with git show)
-        let (diff1, scope1, ref1, subj1) = get_project_diff(&repo_str, "auto", None).unwrap();
-        assert!(diff1.is_git_repo);
-        assert_eq!(scope1, "last_commit");
-        assert!(ref1.is_some());
-        assert_eq!(subj1.as_deref(), Some("init"));
-        assert_eq!(diff1.files.len(), 1);
-        assert_eq!(diff1.files[0].path, "hello.txt");
-        assert!(diff1.raw_diff.contains("line1"));
-
-        let first_hash = String::from_utf8_lossy(
-            &git_cmd(&repo_str, &["rev-parse", "HEAD"]).unwrap().stdout,
+    fn test_build_web_pr_url_github_gitlab_bitbucket_ssh_and_https() {
+        // GitHub SSH & HTTPS
+        assert_eq!(
+            build_web_pr_url(
+                "git@github.com:acme/agent-teams.git",
+                "main",
+                "agent/fix-auth-1234",
+                "Fix auth & login"
+            )
+            .as_deref(),
+            Some("https://github.com/acme/agent-teams/compare/main...agent/fix-auth-1234?expand=1&title=Fix%20auth%20%26%20login")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://ghp_secret@github.com/acme/agent-teams.git/",
+                "main",
+                "agent/pr-flow",
+                "一键 PR"
+            )
+            .as_deref(),
+            Some("https://github.com/acme/agent-teams/compare/main...agent/pr-flow?expand=1&title=%E4%B8%80%E9%94%AE%20PR")
+        );
+        // Credential must never leak
+        let gh_url = build_web_pr_url(
+            "https://user:supersecret@github.com/acme/repo.git",
+            "main",
+            "agent/x",
+            "t",
         )
-        .trim()
-        .to_string();
+        .unwrap();
+        assert!(!gh_url.contains("supersecret"));
 
-        // 2. Make a second commit
-        fs::write(repo.join("hello.txt"), "line1\nline2\n").unwrap();
-        fs::write(repo.join("second.txt"), "second\n").unwrap();
-        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
-        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: second commit"]).unwrap().status.success());
+        // GitLab SSH (nested group) & HTTPS with custom port
+        assert_eq!(
+            build_web_pr_url(
+                "git@gitlab.com:org/sub/service.git",
+                "develop",
+                "agent/add-cache",
+                "Add cache"
+            )
+            .as_deref(),
+            Some("https://gitlab.com/org/sub/service/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Fadd-cache&merge_request%5Btarget_branch%5D=develop&merge_request%5Btitle%5D=Add%20cache")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://gitlab.corp.internal:8443/team/api.git",
+                "main",
+                "agent/feat",
+                ""
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal:8443/team/api/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Ffeat&merge_request%5Btarget_branch%5D=main")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "ssh://git@gitlab.corp.internal:2222/team/api.git",
+                "main",
+                "agent/feat",
+                "Title"
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal/team/api/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Ffeat&merge_request%5Btarget_branch%5D=main&merge_request%5Btitle%5D=Title")
+        );
 
-        // 3. Explicit commit_ref (first commit)
-        let (diff_c1, scope_c1, ref_c1, subj_c1) =
-            get_project_diff(&repo_str, "commit", Some(&first_hash)).unwrap();
-        assert_eq!(scope_c1, "commit");
-        assert!(ref_c1.is_some());
-        assert_eq!(subj_c1.as_deref(), Some("init"));
-        assert_eq!(diff_c1.files.len(), 1);
-        assert_eq!(diff_c1.files[0].path, "hello.txt");
+        // Bitbucket SSH & HTTPS
+        assert_eq!(
+            build_web_pr_url(
+                "git@bitbucket.org:workspace/mobile-app.git",
+                "main",
+                "agent/ui-polish",
+                "UI polish?"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/workspace/mobile-app/pull-requests/new?source=agent%2Fui-polish&dest=main&t=1&title=UI%20polish%3F")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://alice@bitbucket.org/workspace/mobile-app.git",
+                "main",
+                "agent/ui-polish",
+                "Fix"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/workspace/mobile-app/pull-requests/new?source=agent%2Fui-polish&dest=main&t=1&title=Fix")
+        );
 
-        // 4. Merge commit compatibility (-m --first-parent)
-        assert!(git_cmd(&repo_str, &["checkout", "-b", "feat/merge-test"]).unwrap().status.success());
-        fs::write(repo.join("merged.txt"), "from branch\n").unwrap();
-        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
-        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: branch work"]).unwrap().status.success());
-        assert!(git_cmd(&repo_str, &["checkout", "main"]).unwrap().status.success());
-        assert!(git_cmd(&repo_str, &["merge", "--no-ff", "feat/merge-test", "-m", "merge feat"]).unwrap().status.success());
-
-        let (diff_merge, scope_merge, ref_merge, subj_merge) =
-            get_project_diff(&repo_str, "last_commit", None).unwrap();
-        assert_eq!(scope_merge, "last_commit");
-        assert!(ref_merge.is_some());
-        assert_eq!(subj_merge.as_deref(), Some("merge feat"));
-        assert!(diff_merge.files.iter().any(|f| f.path == "merged.txt"));
-        assert!(diff_merge.raw_diff.contains("from branch"));
-
-        // 5. Dirty working tree -> auto prefers working tree
-        fs::write(repo.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
-        let (diff_dirty, scope_dirty, ref_dirty, subj_dirty) =
-            get_project_diff(&repo_str, "auto", None).unwrap();
-        assert_eq!(scope_dirty, "working");
-        assert!(ref_dirty.is_none());
-        assert!(subj_dirty.is_none());
-        assert_eq!(diff_dirty.files.len(), 1);
-        assert!(diff_dirty.raw_diff.contains("line3"));
-
-        // 6. Malicious commit_ref values must be rejected
-        for bad_ref in [
-            "-p",
-            "--output=/tmp/pwn",
-            "HEAD; rm -rf /",
-            "HEAD | cat /etc/passwd",
-            "HEAD && echo hi",
-            "$(whoami)",
-            "HEAD\n--stat",
-            "HEAD foo",
-            "HEAD..main",
-            "",
-            "   ",
-        ] {
-            assert!(
-                get_project_diff(&repo_str, "commit", Some(bad_ref)).is_err(),
-                "expected bad_ref {:?} to be rejected",
-                bad_ref
-            );
-        }
-
-        let _ = fs::remove_dir_all(&repo);
+        // Invalid / unsupported remotes or empty branches return None
+        assert!(build_web_pr_url("https://git.example.org/org/repo.git", "main", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("/local/bare/repo.git", "main", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("file:///tmp/repo", "main", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("git@github.com:acme/repo.git", "", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("git@github.com:acme/repo.git", "main", "   ", "t").is_none());
     }
 
     #[test]
-    fn test_get_git_log() {
-        let repo = init_temp_repo("agent-teams-git-log-test");
+    fn test_push_branch_and_create_pr_safety_guards_and_worktree_commit() {
+        let repo = init_temp_repo("agent-teams-pr-test");
         let repo_str = repo.to_string_lossy().to_string();
 
-        fs::write(repo.join("a.txt"), "hello\n").unwrap();
-        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
-        assert!(git_cmd(&repo_str, &["commit", "-m", "second"]).unwrap().status.success());
+        // Prepare a bare local origin so push can be exercised without network
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-pr-bare-{}.git",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["push", "-u", "origin", "main"])
+            .unwrap()
+            .status
+            .success());
 
-        // Clean state
-        let (branch, is_repo, dirty, commits) = get_git_log(&repo_str, 5).unwrap();
-        assert_eq!(branch, "main");
-        assert!(is_repo);
-        assert_eq!(dirty, 0);
-        assert_eq!(commits.len(), 2);
-        assert_eq!(commits[0].subject, "second");
-        assert_eq!(commits[1].subject, "init");
-        assert!(!commits[0].short_hash.is_empty());
-        assert!(commits[0].hash.starts_with(&commits[0].short_hash));
+        // Reject protected / invalid branches
+        for bad_branch in ["", "   ", "main", "MAIN", "master", "develop"] {
+            let base = if bad_branch == "develop" { "develop" } else { "main" };
+            assert!(
+                push_branch_and_create_pr(&repo_str, base, bad_branch, "t", "b", false).is_err(),
+                "expected branch {:?} to be rejected",
+                bad_branch
+            );
+        }
 
-        // Dirty state
-        fs::write(repo.join("untracked.txt"), "dirty\n").unwrap();
-        let (_, _, dirty2, _) = get_git_log(&repo_str, 5).unwrap();
-        assert_eq!(dirty2, 1);
+        // Create worktree branch
+        let wt = prepare_workdir(
+            &repo_str,
+            "demo",
+            "aaaa1111-pr",
+            "pr feature",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
 
+        // 0 commits ahead and clean worktree -> must fail cleanly
+        let no_commits_err =
+            push_branch_and_create_pr(&wt.workdir, "main", &br, "PR title", "body", false)
+                .unwrap_err();
+        assert!(
+            no_commits_err.to_string().contains("没有新的提交改动")
+                || no_commits_err.to_string().contains("no commits ahead")
+        );
+
+        // Add uncommitted change ONLY inside worktree; push succeeds against bare origin,
+        // then fails only at URL synthesis because bare origin is a local filesystem path.
+        fs::write(Path::new(&wt.workdir).join("pr_file.txt"), "hello pr\n").unwrap();
+        let res = push_branch_and_create_pr(&wt.workdir, "main", &br, "feat: add pr file", "body", false);
+        assert!(res.is_err());
+        assert!(res.unwrap_err().to_string().contains("已推送至 origin"));
+        // Verify branch was pushed to bare remote and main repo stayed clean
+        let remote_ref = format!("refs/heads/{}", br);
+        assert!(git_cmd(&bare_str, &["rev-parse", "--verify", &remote_ref])
+            .unwrap()
+            .status
+            .success());
+        assert!(!is_dirty(&wt.workdir));
+        assert!(!is_dirty(&repo_str));
+
+        let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
     }
 
     #[test]

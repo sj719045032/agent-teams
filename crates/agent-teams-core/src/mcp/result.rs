@@ -105,12 +105,12 @@ mod tests {
 
     #[test]
     fn test_cqrs_ui_card_policy_allows_query_and_suppresses_mutation_cards() {
-        let q = ToolExecResult::query("ok").with_card(json!({ "type": "settings" }));
+        let q = ToolExecResult::query("ok").with_card(json!({ "type": "projects" }));
         assert_eq!(q.effective_ui_cards().len(), 1);
-        assert_eq!(q.effective_ui_cards()[0]["type"], "settings");
+        assert_eq!(q.effective_ui_cards()[0]["type"], "projects");
 
         // Even if a mutation erroneously attaches a full card, centralized policy suppresses it
-        let m = ToolExecResult::mutation("updated").with_card(json!({ "type": "settings" }));
+        let m = ToolExecResult::mutation("updated").with_card(json!({ "type": "projects" }));
         assert!(m.effective_ui_cards().is_empty());
     }
 }

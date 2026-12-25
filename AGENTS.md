@@ -61,14 +61,26 @@
 
 ---
 
-## 2. 安全与数据红线
+## 2. 产品边界与绝不做清单（Product Boundary & Not-To-Do）
+
+Agent Teams 坚持 **「重内核、极薄界面」的个人多 Agent 总控台（Chief-of-Staff）+ PR-Centric 交付闭环**：一句话派活 → 多引擎并发执行与异构自检 → 扫一眼改动文件范围 → 一键推分支提 PR（去浏览器 PR 页 Review）或本地合入 / 跳外部 IDE 精审。
+
+**明确绝不做（Not-To-Do）**：
+- **绝不内置 PTY 终端、代码编辑器或内嵌浏览器**：重度编辑、调试与终端交互一律交还用户本机外部 IDE 与系统终端。
+- **绝不做多标签页工作区或左侧文件树**：保持极简单一总控画布，拒绝把产品做成半吊子 IDE 壳。
+- **绝不做独立本地 Git / Diff 客户端**：不保留独立项目级 Diff 抽屉、提交历史浏览器或重型双栏 Diff 审阅器；任务抽屉仅提供轻量改动文件清单、按需文件预览与可选原始补丁折叠。
+- **绝不做重型 Ticket / 看板系统**：任务与小队状态通过自然语言总控、实时抽屉与极简交互卡片（`tasks` / `projects` / `repos`）呈现。
+
+---
+
+## 3. 安全与数据红线
 - 绝不修改 `~/.gemini/config/mcp_config.json`，绝不清空或覆盖 `~/.agent-teams/data.db`。
 - 绝不向日志或诊断包输出密钥/Token/敏感凭证；所有 Schema 变更必须走 `src-tauri/src/migrations.rs` 的幂等版本迁移（`PRAGMA user_version` + Savepoint）。
 - 除非用户明确要求，不要自动 `git push`；推送时注意不要改动全局 `gh` 活跃账号。
 
 ---
 
-## 3. 提交前必须通过的验证门禁（Verification Gate）
+## 4. 提交前必须通过的验证门禁（Verification Gate）
 每次代码变更提交前，必须全部通过且 0 警告：
 ```bash
 pnpm exec tsc --noEmit

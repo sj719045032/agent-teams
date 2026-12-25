@@ -6,9 +6,8 @@ use agent_teams_core::master;
 use agent_teams_core::mcp;
 use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
-    self, data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
-    MasterMessage, MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task,
-    TaskEvent,
+    self, data_dir, AppSettings, Attachment, CreatePrResult, DiffResult, DispatchTaskInput,
+    HealthStatus, MasterMessage, MergeResult, ModelInfo, Project, Task, TaskEvent,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -317,34 +316,89 @@ fn get_task_diff(state: State<'_, AppState>, task_id: String) -> Result<DiffResu
 }
 
 #[tauri::command]
-async fn get_project_diff(
+async fn create_task_pr(
     state: State<'_, AppState>,
-    project_id: String,
-    scope: Option<String>,
-    commit_ref: Option<String>,
-) -> Result<ProjectDiffResponse, String> {
+    task_id: String,
+    title: Option<String>,
+    body: Option<String>,
+    draft: Option<bool>,
+) -> Result<CreatePrResult, String> {
     let orch = Arc::clone(&state.orch);
-    let scope = scope.unwrap_or_else(|| "auto".to_string());
+    let is_draft = draft.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        orch.get_project_diff(&project_id, &scope, commit_ref.as_deref())
+        orch.create_task_pr(&task_id, title.as_deref(), body.as_deref(), is_draft)
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
 }
 
+/// Pure URL validator strictly allowing only safe `http://` and `https://` external URLs.
+/// Rejects `file://`, `javascript:`, empty strings, control chars, whitespace, and shell metacharacters.
+pub fn validate_external_http_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接不能为空".to_string());
+    }
+    if trimmed.len() > 4096 {
+        return Err("外部链接过长".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return Err("仅允许打开 http:// 或 https:// 协议的外部链接".to_string());
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('&') {
+        return Err("外部链接缺少有效主机名".to_string());
+    }
+
+    if trimmed.contains("&&")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|' | '`' | '$' | '\'' | '"' | '\\' | '<' | '>' | '(' | ')' | '{' | '}' | '^' | '*'
+                )
+        })
+    {
+        return Err("外部链接包含非法空白、控制字符或危险字符".to_string());
+    }
+
+    Ok(trimmed)
+}
+
 #[tauri::command]
-async fn get_project_git_log(
-    state: State<'_, AppState>,
-    project_id: String,
-    limit: Option<usize>,
-) -> Result<ProjectGitLog, String> {
-    let orch = Arc::clone(&state.orch);
-    let lim = limit.unwrap_or(10);
-    tokio::task::spawn_blocking(move || orch.get_project_git_log(&project_id, lim))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+fn open_external_url(url: String) -> Result<(), String> {
+    let valid = validate_external_http_url(&url)?;
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open")
+        .arg(valid)
+        .status()
+        .map_err(|e| format!("无法打开默认浏览器: {}", e))?;
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open")
+        .arg(valid)
+        .status()
+        .map_err(|e| format!("无法打开默认浏览器: {}", e))?;
+    #[cfg(target_os = "windows")]
+    let status = {
+        let escaped = valid.replace('&', "^&");
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &escaped])
+            .status()
+            .map_err(|e| format!("无法打开默认浏览器: {}", e))?
+    };
+    if !status.success() {
+        return Err(format!("打开外部链接失败 (exit: {:?})", status.code()));
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -699,8 +753,8 @@ pub fn run() {
             unarchive_task,
             delete_task,
             get_task_diff,
-            get_project_diff,
-            get_project_git_log,
+            create_task_pr,
+            open_external_url,
             merge_task_worktree,
             cleanup_task_worktree,
             list_master_messages,
@@ -741,6 +795,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    use super::validate_external_http_url;
     use agent_teams_core::orchestrator::parse_ide_command;
 
     #[test]
@@ -753,5 +808,50 @@ mod tests {
         assert!(parse_ide_command("code; rm -rf /").is_err());
         assert!(parse_ide_command("$(whoami)").is_err());
         assert!(parse_ide_command("").is_err());
+    }
+
+    #[test]
+    fn test_validate_external_http_url_allows_safe_http_and_blocks_dangerous_inputs() {
+        for ok in [
+            "https://github.com/acme/repo/pull/42",
+            "https://github.com/acme/repo/compare/main...agent/pr-1?expand=1&title=Fix%20Bug",
+            "https://gitlab.com/org/repo/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Ffeat&merge_request%5Btarget_branch%5D=main",
+            "https://bitbucket.org/ws/repo/pull-requests/new?source=agent%2Ffeat&dest=main&t=1",
+            "http://localhost:3000/org/repo/pulls/1",
+            "  https://github.com/acme/repo  ",
+        ] {
+            assert!(
+                validate_external_http_url(ok).is_ok(),
+                "expected url {:?} to be allowed",
+                ok
+            );
+        }
+
+        for bad in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://git@github.com/acme/repo.git",
+            "ftp://example.com/file",
+            "https://",
+            "https:///no-host",
+            "https://github.com/org/repo;rm -rf /",
+            "https://github.com/org/repo$(whoami)",
+            "https://github.com/org/repo`id`",
+            "https://github.com/org/repo|cat",
+            "https://github.com/org/repo&&whoami",
+            "https://github.com/org/repo with spaces",
+            "https://github.com/org/repo\nwhoami",
+            "https://github.com/org/repo'quote",
+            "https://github.com/org/repo\"quote",
+        ] {
+            assert!(
+                validate_external_http_url(bad).is_err(),
+                "expected url {:?} to be rejected",
+                bad
+            );
+        }
     }
 }

@@ -1,5 +1,5 @@
 use crate::git;
-use crate::models::{data_dir, DiffResult, MergeResult, ProjectDiffResponse, ProjectGitLog};
+use crate::models::{data_dir, CreatePrResult, DiffResult, MergeResult};
 use crate::orchestrator::Orchestrator;
 use crate::recovery::{self, WorktreeGcReport};
 use anyhow::{anyhow, Result};
@@ -25,49 +25,82 @@ impl Orchestrator {
         Ok(diff)
     }
 
-    pub fn get_project_diff(
+    pub fn create_task_pr(
         &self,
-        project_key: &str,
-        scope: &str,
-        commit_ref: Option<&str>,
-    ) -> Result<ProjectDiffResponse> {
-        let project = self
+        task_id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: bool,
+    ) -> Result<CreatePrResult> {
+        let task = self
             .db
-            .find_project_by_name_or_id(project_key)?
-            .ok_or_else(|| anyhow!("找不到项目: {}", project_key))?;
-        let (diff, resolved_scope, resolved_ref, commit_subject) =
-            git::get_project_diff(&project.path, scope, commit_ref)?;
-        Ok(ProjectDiffResponse {
-            project_id: project.id,
-            project_name: project.name,
-            project_path: project.path,
-            scope: resolved_scope,
-            commit_ref: resolved_ref,
-            commit_subject,
-            diff,
-        })
-    }
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.isolation_type != "worktree" {
+            return Err(anyhow!(
+                "该任务未运行在独立 Worktree 分支上，无法一键推送创建 PR。"
+            ));
+        }
+        let branch = task
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("任务没有记录独立特性分支名，无法创建 PR。"))?;
+        let base = task
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("main");
 
-    pub fn get_project_git_log(
-        &self,
-        project_key: &str,
-        limit: usize,
-    ) -> Result<ProjectGitLog> {
-        let project = self
-            .db
-            .find_project_by_name_or_id(project_key)?
-            .ok_or_else(|| anyhow!("找不到项目: {}", project_key))?;
-        let (branch, is_git_repo, dirty_files_count, commits) =
-            git::get_git_log(&project.path, limit)?;
-        Ok(ProjectGitLog {
-            project_id: project.id,
-            project_name: project.name,
-            project_path: project.path,
+        let resolved_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| task.title.trim());
+        let resolved_title = if resolved_title.is_empty() {
+            branch
+        } else {
+            resolved_title
+        };
+
+        let resolved_body = match body.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom) => custom.to_string(),
+            None => match task
+                .final_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(summary) => {
+                    format!("## Summary\n\n{}\n\n---\n_Created via Agent Teams_", summary)
+                }
+                None => format!(
+                    "## Summary\n\n{}\n\n---\n_Created via Agent Teams_",
+                    resolved_title
+                ),
+            },
+        };
+
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let res = git::push_branch_and_create_pr(
+            &task.workdir,
+            base,
             branch,
-            is_git_repo,
-            dirty_files_count,
-            commits,
-        })
+            resolved_title,
+            &resolved_body,
+            draft,
+        )?;
+        let _ = self.db.append_task_event(
+            task_id,
+            "pr",
+            None,
+            None,
+            &format!("{} ({})", res.message, res.pr_url),
+        );
+        self.emit_task_updated(task_id);
+        Ok(res)
     }
 
     pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {

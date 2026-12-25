@@ -38,7 +38,6 @@ pub(crate) fn category_label(category: SkillCategory, locale: Locale) -> &'stati
 }
 
 pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
-    // ==================== 1. Orchestrate ====================
     BuiltinSkillSpec {
         id: "team",
         cmd: "/team",
@@ -96,212 +95,35 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
     BuiltinSkillSpec {
         id: "audit",
         cmd: "/audit",
-        category: SkillCategory::Orchestrate,
+        category: SkillCategory::Inspect,
         icon: "shield-check",
         execution_mode: SkillExecutionMode::Playbook,
         requires_target: true,
         auto_send: false,
         direct_action: None,
-        aliases: &["audit", "审计", "体检", "排查", "安全", "并发", "只读", "inspect"],
-        label_zh: "并行只读深度审计",
-        label_en: "Parallel Read-Only Audit",
-        desc_zh: "多视角/多引擎只读排查架构、安全与并发风险，按 P0/P1/P2 汇总",
-        desc_en: "Read-only parallel audit across architecture, security & concurrency (P0/P1/P2)",
-        placeholder_zh: "选择 @项目 后可补充重点审计方向（默认全维度架构/安全/并发）...",
-        placeholder_en: "Pick @project and optional focus areas (default: arch, security & concurrency)...",
-        prompt_seed_zh: Some("发起并行只读深度审计，按 P0/P1/P2 汇总问题清单"),
-        prompt_seed_en: Some("Run a parallel read-only audit and report P0/P1/P2 findings"),
+        aliases: &[
+            "audit", "审计", "体检", "排查", "安全", "并发", "只读", "inspect",
+            "review", "cr", "评审", "审代码", "plan", "方案", "规划", "设计", "架构",
+        ],
+        label_zh: "只读深度审计 / 评审",
+        label_en: "Read-Only Audit & Review",
+        desc_zh: "多视角只读审计架构/安全/并发、深度 Code Review 或输出设计方案，绝不修改代码",
+        desc_en: "Read-only parallel audit, code review, or design plan (P0/P1/P2) without editing code",
+        placeholder_zh: "选择 @项目 后说明审计、Code Review 或设计方案重点（默认全维度）...",
+        placeholder_en: "Pick @project and describe audit, code review, or design focus...",
+        prompt_seed_zh: Some("发起只读深度审计，按 P0/P1/P2 汇总问题清单或输出设计方案"),
+        prompt_seed_en: Some("Run a read-only audit/review grouped by P0/P1/P2 or propose a design plan"),
         playbook: Some(
-            "用户启用了「并行只读深度审计（/audit）」技能。\n\
+            "用户启用了「只读深度审计 / 评审（/audit）」技能（覆盖全面体检、Code Review 与架构方案规划）。\n\
              执行约束：\n\
              1. **强制只读红线**：所有派发的子 Agent 必须传 `read_only: true`，并在指令中严令不得修改任何源码或提交改动。\n\
-             2. 根据 `<LIVE_WORKSPACE_STATE>.installed_providers` 和目标复杂度，优先并行派发 2~3 个职责互不重叠的只读审计视角（若用户要求多引擎交叉验证，则分配不同 CLI 引擎，并可结合 `native_team: true`）。\n\
-             3. 要求每个子 Agent 带精确文件路径与行号引用，按 P0 / P1 / P2 严重级别输出去重清单与修复建议。\n\
-             4. 严禁传 `mode` 参数；派发后仅做极简自然语言汇报，不附带 `<ui_cards>[{\"type\":\"tasks\"}]</ui_cards>`。",
+             2. 按用户意图灵活适配：\n\
+                - 全面体检/安全并发排查：根据 `<LIVE_WORKSPACE_STATE>.installed_providers` 并行派发 2~3 个互不重叠的只读视角（可按需跨引擎交叉验证或结合 `native_team: true`）。\n\
+                - 分支/PR/任务 Code Review：聚焦目标改动，按 P0/P1/P2 分级给出带文件路径与行号的可执行建议。\n\
+                - 架构调研与设计方案：输出核心抽象、影响文件清单、风险与分步验证计划。\n\
+             3. 严禁传 `mode` 参数；派发后仅做极简自然语言汇报，不附带 `<ui_cards>[{\"type\":\"tasks\"}]</ui_cards>`。",
         ),
     },
-    BuiltinSkillSpec {
-        id: "fix",
-        cmd: "/fix",
-        category: SkillCategory::Orchestrate,
-        icon: "wrench",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: true,
-        auto_send: false,
-        direct_action: None,
-        aliases: &["fix", "修复", "修", "bug", "实现", "改造", "debug"],
-        label_zh: "派发修复并验证",
-        label_en: "Fix & Verify",
-        desc_zh: "派发子 Agent 定位并修复问题，完成后自动验证构建与测试",
-        desc_en: "Dispatch a worker to fix an issue and verify build & tests pass",
-        placeholder_zh: "选择 @项目 后描述要修复的问题或报错现象...",
-        placeholder_en: "Pick @project and describe the bug or error to fix...",
-        prompt_seed_zh: Some("修复以下问题并验证构建与测试通过"),
-        prompt_seed_en: Some("Fix the issue and verify build & tests pass"),
-        playbook: Some(
-            "用户启用了「派发修复并验证（/fix）」技能。\n\
-             执行约束：\n\
-             1. 调用 `dispatch_task` 派发修复任务（默认遵循用户当前 UI 权限模式，严禁传 `mode` 或强行提权）。\n\
-             2. 在子 Agent 的 `prompt` 中要求：先定位根因并遵循仓库规范修复（拒绝打补丁式特判），改完后必须执行项目对应的类型检查、单测与构建门禁，最终汇报根因、改动文件与验证结果。\n\
-             3. 派发后用 1~2 句自然语言确认，不附带冗余任务列表卡片。",
-        ),
-    },
-    BuiltinSkillSpec {
-        id: "plan",
-        cmd: "/plan",
-        category: SkillCategory::Orchestrate,
-        icon: "compass",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: true,
-        auto_send: false,
-        direct_action: None,
-        aliases: &["plan", "方案", "规划", "设计", "架构", "调研", "design"],
-        label_zh: "只读设计方案",
-        label_en: "Read-Only Design & Plan",
-        desc_zh: "只读调研代码并输出架构方案与分步实施计划，不修改代码",
-        desc_en: "Research codebase read-only and produce a step-by-step design plan",
-        placeholder_zh: "选择 @项目 后描述你想规划的新需求或重构目标...",
-        placeholder_en: "Pick @project and describe the feature or refactor to plan...",
-        prompt_seed_zh: Some("做只读调研并输出设计方案与实施步骤"),
-        prompt_seed_en: Some("Research read-only and propose a design and implementation plan"),
-        playbook: Some(
-            "用户启用了「只读设计方案（/plan）」技能。\n\
-             执行约束：\n\
-             1. 调用 `dispatch_task` 时必须传 `read_only: true`，严禁修改任何业务文件。\n\
-             2. 要求子 Agent 输出：现状诊断、核心抽象/模块设计、影响文件清单、潜在风险与分步实施与验证计划。\n\
-             3. 派发后用自然语言简短确认即可，不暴露内部字段名。",
-        ),
-    },
-    // ==================== 2. Inspect ====================
-    BuiltinSkillSpec {
-        id: "diff",
-        cmd: "/diff",
-        category: SkillCategory::Inspect,
-        icon: "file-diff",
-        execution_mode: SkillExecutionMode::DirectOrPlaybook,
-        requires_target: true,
-        auto_send: false,
-        direct_action: Some(DirectActionKind::OpenDiffView),
-        aliases: &["diff", "改动", "差异", "变更", "代码diff", "changes"],
-        label_zh: "直出最新 Diff",
-        label_en: "Open Latest Diff",
-        desc_zh: "0 延迟打开项目或任务双栏 Diff；附带追问时由总控同步总结改动",
-        desc_en: "Instantly open side-by-side diff; add a question to get a Master summary too",
-        placeholder_zh: "选择 @项目 或任务直接回车秒开 Diff，或追加问题让总控解读...",
-        placeholder_en: "Pick @project or task and press Enter for instant Diff, or add a question...",
-        prompt_seed_zh: Some("直接打开最新代码 Diff"),
-        prompt_seed_en: Some("Open the latest code diff"),
-        playbook: Some(
-            "用户启用了「直出最新 Diff（/diff）」技能。\n\
-             执行约束：\n\
-             1. **严禁为看 Diff 启动子 Agent（`dispatch_task`）**！必须毫秒级直接调用 `open_diff_view`。\n\
-             2. 根据工具返回摘要用极简自然语言回答用户附带的问题；不要逐行复述 Diff 原文。",
-        ),
-    },
-    BuiltinSkillSpec {
-        id: "log",
-        cmd: "/log",
-        category: SkillCategory::Inspect,
-        icon: "git-commit",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: true,
-        auto_send: false,
-        direct_action: None,
-        aliases: &["log", "git", "提交", "历史", "commit", "history"],
-        label_zh: "查看 Git 提交历史",
-        label_en: "Project Git Log",
-        desc_zh: "毫秒级展示最近提交记录卡片，点击任意提交直接查看双栏 Diff",
-        desc_en: "Show recent commits card with one-click side-by-side diff inspection",
-        placeholder_zh: "选择 @项目 后回车查看最近提交历史（可指定条数）...",
-        placeholder_en: "Pick @project to view recent Git commits (optional limit)...",
-        prompt_seed_zh: Some("查看最近 Git 提交历史"),
-        prompt_seed_en: Some("Show recent Git commit history"),
-        playbook: Some(
-            "用户启用了「查看 Git 提交历史（/log）」技能。\n\
-             执行约束：\n\
-             1. **严禁启动子 Agent（`dispatch_task`）**！必须直接调用 `get_project_git_log`。\n\
-             2. 工具会自动附带可点击查看 Diff 的提交记录卡片；回复正文只写 1 句极简总览（≤30字），不要再用列表重复罗列提交记录。",
-        ),
-    },
-    BuiltinSkillSpec {
-        id: "review",
-        cmd: "/review",
-        category: SkillCategory::Inspect,
-        icon: "search-code",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: true,
-        auto_send: false,
-        direct_action: None,
-        aliases: &["review", "cr", "评审", "审代码", "代码审查", "pr"],
-        label_zh: "深度 Code Review",
-        label_en: "Deep Code Review",
-        desc_zh: "对分支、PR 或任务改动做只读评审，按 P0/P1/P2 输出问题清单",
-        desc_en: "Read-only review of branch, PR, or task diff grouped by P0/P1/P2",
-        placeholder_zh: "选择 @项目 或任务后说明要评审的分支/PR/改动范围...",
-        placeholder_en: "Pick @project or task and specify the branch, PR, or scope to review...",
-        prompt_seed_zh: Some("做深度只读 Code Review 并按 P0/P1/P2 输出清单"),
-        prompt_seed_en: Some("Run a deep read-only Code Review grouped by P0/P1/P2"),
-        playbook: Some(
-            "用户启用了「深度 Code Review（/review）」技能。\n\
-             执行约束：\n\
-             1. 调用 `dispatch_task` 时必须设置 `read_only: true`，绝不修改代码。\n\
-             2. 聚焦本次目标改动（工作区 / 指定分支 / 任务 Worktree Diff），按 P0（阻塞/正确性/安全）、P1（边界/并发/可维护性）、P2（风格/优化建议）分级输出，每条带精确文件路径与行号及可执行修复建议。",
-        ),
-    },
-    // ==================== 3. Ship & Clean ====================
-    BuiltinSkillSpec {
-        id: "merge",
-        cmd: "/merge",
-        category: SkillCategory::Ship,
-        icon: "git-merge",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: false,
-        auto_send: false,
-        direct_action: None,
-        aliases: &["merge", "合并", "合入", "worktree", "验收", "合分支"],
-        label_zh: "验收并合并分支",
-        label_en: "Review & Merge Worktrees",
-        desc_zh: "汇总已完成任务与小队的 Worktree Diff，并协助安全合回主分支",
-        desc_en: "Inspect completed task & team worktree diffs and merge into main",
-        placeholder_zh: "可直接回车检查全部待合并分支，或 @指定项目/任务...",
-        placeholder_en: "Press Enter to inspect all ready worktrees, or @project / task...",
-        prompt_seed_zh: Some("检查已完成任务与协作小队的 Worktree Diff 并协助合回主分支"),
-        prompt_seed_en: Some("Review completed task and team worktree diffs and help merge into main"),
-        playbook: Some(
-            "用户启用了「验收并合并分支（/merge）」技能。\n\
-             执行约束：\n\
-             1. 先从 `<LIVE_WORKSPACE_STATE>` 盘点带 Worktree 分支的已完成独立任务与协作小队成员。\n\
-             2. 若用户已指定单个任务且明确要求合并，先核对 Diff 概况再调用 `merge_task_worktree`；若有多个候选或用户未明确确认，先简明列出各自改动摘要并通过 `<next_actions>` 让用户一键确认合并（严禁在未确认时盲目批量合并多个分支）。\n\
-             3. 提及任务/小队时仅用人类可读标题，严禁暴露原始 UUID。",
-        ),
-    },
-    BuiltinSkillSpec {
-        id: "clean",
-        cmd: "/clean",
-        category: SkillCategory::Ship,
-        icon: "trash",
-        execution_mode: SkillExecutionMode::Playbook,
-        requires_target: false,
-        auto_send: true,
-        direct_action: None,
-        aliases: &["clean", "清理", "归档", "解散", "gc", "archive"],
-        label_zh: "归档与清理工作区",
-        label_en: "Archive & Clean Workspaces",
-        desc_zh: "归档已完成任务，检查可安全清理的无改动 Worktree 与已结束小队",
-        desc_en: "Archive finished tasks and check cleanable worktrees & completed teams",
-        placeholder_zh: "直接回车执行归档与工作区清理巡检...",
-        placeholder_en: "Press Enter to archive finished tasks and check cleanable worktrees...",
-        prompt_seed_zh: Some("归档已完成任务，并检查可安全清理的临时工作区与已结束协作小队"),
-        prompt_seed_en: Some("Archive completed tasks and list cleanable worktrees and finished teams"),
-        playbook: Some(
-            "用户启用了「归档与清理工作区（/clean）」技能。\n\
-             执行约束：\n\
-             1. 调用 `archive_completed_tasks` 归档已完成的独立任务。\n\
-             2. 盘点 `<LIVE_WORKSPACE_STATE>` 中的临时 Worktree 与已完成/已暂停的协作小队：仅建议或清理无未合并改动的安全 Worktree；存在未合并代码改动的 Worktree 必须明确保留并提醒用户验收，切勿丢失代码。\n\
-             3. 在 `<next_actions>` 中提供无 UUID 的自然语言一键清理/解散建议。",
-        ),
-    },
-    // ==================== 4. Workspace ====================
     BuiltinSkillSpec {
         id: "status",
         cmd: "/status",
@@ -329,64 +151,30 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         ),
     },
     BuiltinSkillSpec {
-        id: "add",
-        cmd: "/add",
-        category: SkillCategory::Workspace,
-        icon: "folder-plus",
-        execution_mode: SkillExecutionMode::PromptSeed,
+        id: "clean",
+        cmd: "/clean",
+        category: SkillCategory::Ship,
+        icon: "trash",
+        execution_mode: SkillExecutionMode::Playbook,
         requires_target: false,
-        auto_send: false,
+        auto_send: true,
         direct_action: None,
-        aliases: &["add", "接入", "项目", "扫描", "仓库", "repo", "project", "import"],
-        label_zh: "接入本地项目",
-        label_en: "Connect Local Projects",
-        desc_zh: "扫描指定目录下的 Git 仓库，或按路径接入本地代码项目",
-        desc_en: "Scan a local directory for Git repositories or register a project path",
-        placeholder_zh: "输入要扫描的本地代码目录路径，如 ~/work 或 ~/learn ...",
-        placeholder_en: "Enter a local folder path to scan, e.g. ~/work ...",
-        prompt_seed_zh: Some("请扫描以下目录中的 Git 仓库并列出可接入项目：~/"),
-        prompt_seed_en: Some("Scan local Git repositories in this directory: ~/"),
-        playbook: None,
-    },
-    BuiltinSkillSpec {
-        id: "config",
-        cmd: "/config",
-        category: SkillCategory::Workspace,
-        icon: "sliders",
-        execution_mode: SkillExecutionMode::DirectAction,
-        requires_target: false,
-        auto_send: false,
-        direct_action: Some(DirectActionKind::OpenSettings),
-        aliases: &["config", "settings", "设置", "配置", "模型", "偏好", "权限"],
-        label_zh: "全局设置与模型",
-        label_en: "Global Settings & Models",
-        desc_zh: "直接打开全局设置弹窗，调整引擎、模型、权限模式、IDE 与通知",
-        desc_en: "Open Global Settings to configure engines, models, permissions, IDE & alerts",
-        placeholder_zh: "",
-        placeholder_en: "",
-        prompt_seed_zh: None,
-        prompt_seed_en: None,
-        playbook: None,
-    },
-    BuiltinSkillSpec {
-        id: "guide",
-        cmd: "/guide",
-        category: SkillCategory::Workspace,
-        icon: "help-circle",
-        execution_mode: SkillExecutionMode::DirectAction,
-        requires_target: false,
-        auto_send: false,
-        direct_action: Some(DirectActionKind::OpenOnboarding),
-        aliases: &["guide", "help", "新手", "指引", "帮助", "教程", "onboarding"],
-        label_zh: "打开新手指引",
-        label_en: "Open Quickstart Guide",
-        desc_zh: "打开 60 秒交互式快速上手清单与工作台功能导览",
-        desc_en: "Open the 60-second quickstart checklist and interactive tour",
-        placeholder_zh: "",
-        placeholder_en: "",
-        prompt_seed_zh: None,
-        prompt_seed_en: None,
-        playbook: None,
+        aliases: &["clean", "清理", "归档", "解散", "gc", "archive"],
+        label_zh: "归档与清理工作区",
+        label_en: "Archive & Clean Workspaces",
+        desc_zh: "归档已完成任务，检查可安全清理的无改动 Worktree 与已结束小队",
+        desc_en: "Archive finished tasks and check cleanable worktrees & completed teams",
+        placeholder_zh: "直接回车执行归档与工作区清理巡检...",
+        placeholder_en: "Press Enter to archive finished tasks and check cleanable worktrees...",
+        prompt_seed_zh: Some("归档已完成任务，并检查可安全清理的临时工作区与已结束协作小队"),
+        prompt_seed_en: Some("Archive completed tasks and list cleanable worktrees and finished teams"),
+        playbook: Some(
+            "用户启用了「归档与清理工作区（/clean）」技能。\n\
+             执行约束：\n\
+             1. 调用 `archive_completed_tasks` 归档已完成的独立任务。\n\
+             2. 盘点 `<LIVE_WORKSPACE_STATE>` 中的临时 Worktree 与已完成/已暂停的协作小队：仅建议或清理无未合并改动的安全 Worktree；存在未合并代码改动的 Worktree 必须明确保留并提醒用户验收，切勿丢失代码。\n\
+             3. 在 `<next_actions>` 中提供无 UUID 的自然语言一键清理/解散建议。",
+        ),
     },
 ];
 
