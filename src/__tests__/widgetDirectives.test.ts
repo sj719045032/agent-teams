@@ -104,6 +104,120 @@ describe("parseMessageDirectives", () => {
     expect(parsed.cards).toEqual([]);
     expect(parsed.actions).toEqual([]);
   });
+
+  it("preserves inline code mentions of <next_actions> and <ui_cards> without truncating prose", () => {
+    const rawWithTrailing = [
+      "不需要改代码。",
+      "",
+      "底层能力（`send_to_task` 复用原任务和 worktree）已经完备，刚才只是我生成 `<next_actions>` 时的措辞问题。",
+      '<next_actions>[{"label":"继续微调","prompt":"续跑原任务","send":true}]</next_actions>',
+    ].join("\n");
+
+    const parsed1 = parseMessageDirectives(rawWithTrailing);
+    expect(parsed1.cleanText).toBe(
+      "不需要改代码。\n\n底层能力（`send_to_task` 复用原任务和 worktree）已经完备，刚才只是我生成 `<next_actions>` 时的措辞问题。"
+    );
+    expect(parsed1.actions).toEqual([
+      { label: "继续微调", prompt: "续跑原任务", send: true },
+    ]);
+
+    const rawWithoutTrailing = [
+      "确实，只靠模型“记住”在长对话压缩后容易失效。",
+      "",
+      "- 在 `MASTER_SYSTEM_RULES`（`master.rs`）中加一条硬约束：**同一功能的后续微调、改文案或补测试，只要原可写任务的 worktree 尚未清理，必须优先通过 `send_to_task` 续跑原任务，禁止在 `<next_actions>` 中引导新建 worktree。**",
+    ].join("\n");
+
+    const parsed2 = parseMessageDirectives(rawWithoutTrailing);
+    expect(parsed2.cleanText).toBe(rawWithoutTrailing);
+    expect(parsed2.actions).toEqual([]);
+
+    const rawInlineExample =
+      '不要在正文里手写 `<ui_cards>[{"type":"tasks"}]</ui_cards>`，也不要写 ``<next_actions>`` 标签。';
+    const parsed3 = parseMessageDirectives(rawInlineExample);
+    expect(parsed3.cleanText).toBe(rawInlineExample);
+    expect(parsed3.cards).toEqual([]);
+    expect(parsed3.actions).toEqual([]);
+  });
+
+  it("preserves unbackticked prose mentions and fenced code blocks while stripping real directives", () => {
+    const rawPlainProse = [
+      "禁止在 <next_actions> 中引导新建 worktree，也不要随意加 <ui_cards> 标签。",
+      '<next_actions>[{"label":"执行修改","prompt":"续跑原任务","send":true}]</next_actions>',
+    ].join("\n");
+
+    const parsedPlain = parseMessageDirectives(rawPlainProse);
+    expect(parsedPlain.cleanText).toBe(
+      "禁止在 <next_actions> 中引导新建 worktree，也不要随意加 <ui_cards> 标签。"
+    );
+    expect(parsedPlain.actions).toEqual([
+      { label: "执行修改", prompt: "续跑原任务", send: true },
+    ]);
+
+    const rawCodeBlock = [
+      "规则示例：",
+      "```rust",
+      'const RULE: &str = "末尾附 <next_actions>[{\\"label\\":\\"A\\"}]</next_actions>";',
+      "```",
+      '<next_actions>[{"label":"确认","prompt":"继续","send":true}]</next_actions>',
+    ].join("\n");
+
+    const parsedCode = parseMessageDirectives(rawCodeBlock);
+    expect(parsedCode.cleanText).toBe(
+      [
+        "规则示例：",
+        "```rust",
+        'const RULE: &str = "末尾附 <next_actions>[{\\"label\\":\\"A\\"}]</next_actions>";',
+        "```",
+      ].join("\n")
+    );
+    expect(parsedCode.actions).toEqual([
+      { label: "确认", prompt: "继续", send: true },
+    ]);
+  });
+
+  it("extracts and strips directive-only fenced code blocks and guards streaming edge cases", () => {
+    const rawFencedDirective = [
+      "任务状态如下：",
+      "```json",
+      '<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>',
+      "```",
+      "```",
+      '<next_actions>[{"label":"查看","prompt":"查看详情","send":true}]</next_actions>',
+      "```",
+    ].join("\n");
+
+    const parsed = parseMessageDirectives(rawFencedDirective);
+    expect(parsed.cleanText).toBe("任务状态如下：");
+    expect(parsed.cards).toEqual([{ type: "tasks", filter: "active" }]);
+    expect(parsed.actions).toEqual([
+      { label: "查看", prompt: "查看详情", send: true },
+    ]);
+
+    // Streaming inline backtick mention should not be cut mid-tag
+    expect(parseMessageDirectives("禁止在 `<next_").cleanText).toBe(
+      "禁止在 `<next_"
+    );
+    // Streaming unclosed directive fence is hidden, while normal code fence is preserved
+    expect(
+      parseMessageDirectives('状态如下：\n```json\n<next_actions>[{"label":"A"').cleanText
+    ).toBe("状态如下：");
+    expect(
+      parseMessageDirectives("示例代码：\n```ts\nconst x = 1;").cleanText
+    ).toBe("示例代码：\n```ts\nconst x = 1;");
+
+    // Stray unclosed backtick in an earlier paragraph does not prevent stripping trailing directive
+    const strayBacktick = [
+      "前文漏了一个反引号 `foo",
+      "",
+      "正文结束。",
+      '<next_actions>[{"label":"继续","prompt":"继续","send":true}]</next_actions>',
+    ].join("\n");
+    const parsedStray = parseMessageDirectives(strayBacktick);
+    expect(parsedStray.cleanText).toBe("前文漏了一个反引号 `foo\n\n正文结束。");
+    expect(parsedStray.actions).toEqual([
+      { label: "继续", prompt: "继续", send: true },
+    ]);
+  });
 });
 
 describe("splitCardLeadAndVerbose", () => {

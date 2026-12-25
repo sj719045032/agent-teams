@@ -343,20 +343,20 @@ export const enUS = {
       modePlan: "Plan (Read-Only)",
       modeWritable: "Writable · {mode}",
       modeWorktree: "Fork to Worktree",
-      planHint: "Read-only mode — investigates without modifying files",
-      inPlaceHint: "Reuses active session in place with zero cold-start",
-      worktreeHint: "Creates an isolated branch carrying investigation findings",
+      planHint: "Read-only mode — analyzes and plans without modifying files",
+      inPlaceHint: "Reuses active session to execute in place with zero cold-start",
+      worktreeHint: "Creates an isolated branch carrying the current plan and context",
       inPlacePlaceholder:
-        "Describe fix details, or click \"Fix in Place\" to apply the proposed plan…",
+        "Enter instructions, or click \"Execute in Place\" to proceed with the current plan…",
       worktreePlaceholder:
-        "Describe fix details, or click \"Run in Worktree\" to fix on an isolated branch…",
-      sendInPlace: "Fix in Place",
+        "Enter instructions, or click \"Run in Worktree\" to execute on an isolated branch…",
+      sendInPlace: "Execute in Place",
       sendWorktree: "Run in Worktree",
       defaultInPlacePrompt:
-        "Apply the fix based on the investigation findings and run verification.",
+        "Execute the proposed plan in place and run relevant verification.",
       defaultWorktreePrompt:
-        "Implement the fix based on the investigation findings in this isolated Worktree branch and run verification.",
-      worktreePromotedToast: "Started isolated Worktree fix task \"{title}\"",
+        "Execute the proposed plan in this isolated Worktree branch and run relevant verification.",
+      worktreePromotedToast: "Started isolated Worktree task \"{title}\"",
     },
     changes: {
       filesCount: "{count} changed files",

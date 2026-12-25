@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { I18nProvider } from "../i18n";
+import { I18nProvider, createTranslator } from "../i18n";
 import {
   TaskArtifactDrawer,
   resolveWritableUpgradeMode,
@@ -79,7 +79,58 @@ describe("TaskArtifactDrawer Plan -> Writable mode switch capsule", () => {
     expect(html).toContain("Plan 只读");
     expect(html).toContain("可写执行 · ");
     expect(html).toContain("转独立 Worktree");
-    expect(html).toContain("复用原热会话原地修改");
+    expect(html).toContain("复用原热会话原地执行");
+    expect(html).toContain("仅分析规划不改文件");
+  });
+
+  it("uses generic execution copy (Execute in Place / 原地执行) for Plan upgrade labels, hints, placeholders, and default prompts", () => {
+    const tZh = createTranslator("zh-CN");
+    const tEn = createTranslator("en-US");
+
+    expect(tZh("artifactDrawer.planUpgrade.sendInPlace")).toBe("原地执行");
+    expect(tZh("artifactDrawer.planUpgrade.inPlacePlaceholder")).toContain("原地执行");
+    expect(tZh("artifactDrawer.planUpgrade.inPlacePlaceholder")).not.toContain("修复");
+    expect(tZh("artifactDrawer.planUpgrade.inPlacePlaceholder")).not.toContain("排查");
+    expect(tZh("artifactDrawer.planUpgrade.worktreePlaceholder")).not.toContain("修复");
+    expect(tZh("artifactDrawer.planUpgrade.planHint")).not.toContain("排查");
+    expect(tZh("artifactDrawer.planUpgrade.inPlaceHint")).toContain("原地执行");
+    expect(tZh("artifactDrawer.planUpgrade.worktreeHint")).not.toContain("排查");
+    expect(tZh("artifactDrawer.planUpgrade.defaultInPlacePrompt")).not.toContain("修复");
+    expect(tZh("artifactDrawer.planUpgrade.defaultInPlacePrompt")).not.toContain("排查");
+    expect(tZh("artifactDrawer.planUpgrade.defaultWorktreePrompt")).not.toContain("修复");
+    expect(tZh("artifactDrawer.planUpgrade.defaultWorktreePrompt")).not.toContain("排查");
+    expect(
+      tZh("artifactDrawer.planUpgrade.worktreePromotedToast", { title: "Demo" })
+    ).not.toContain("修复");
+
+    expect(tEn("artifactDrawer.planUpgrade.sendInPlace")).toBe("Execute in Place");
+    expect(tEn("artifactDrawer.planUpgrade.inPlacePlaceholder")).toContain(
+      "Execute in Place"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.inPlacePlaceholder").toLowerCase()).not.toContain(
+      "fix"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.worktreePlaceholder").toLowerCase()).not.toContain(
+      "fix"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.planHint").toLowerCase()).not.toContain(
+      "investigate"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.inPlaceHint").toLowerCase()).toContain(
+      "execute in place"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.worktreeHint").toLowerCase()).not.toContain(
+      "investigation"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.defaultInPlacePrompt").toLowerCase()).not.toContain(
+      "fix"
+    );
+    expect(tEn("artifactDrawer.planUpgrade.defaultWorktreePrompt").toLowerCase()).not.toContain(
+      "fix"
+    );
+    expect(
+      tEn("artifactDrawer.planUpgrade.worktreePromotedToast", { title: "Demo" }).toLowerCase()
+    ).not.toContain("fix");
   });
 
   it("hides the Plan mode capsule for tasks that are already writable", () => {

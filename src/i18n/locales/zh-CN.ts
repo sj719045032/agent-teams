@@ -335,19 +335,19 @@ export const zhCN = {
       modePlan: "Plan 只读",
       modeWritable: "可写执行 · {mode}",
       modeWorktree: "转独立 Worktree",
-      planHint: "当前为只读模式，仅排查不改文件",
-      inPlaceHint: "复用原热会话原地修改，零冷启动",
-      worktreeHint: "新建隔离分支并无缝携带排查结论",
+      planHint: "当前为只读模式，仅分析规划不改文件",
+      inPlaceHint: "复用原热会话原地执行，零冷启动",
+      worktreeHint: "新建隔离分支并无缝携带上述方案与结论",
       inPlacePlaceholder:
-        "输入修复要求，或直接点「原地修复」按刚才排查方案执行…",
+        "输入执行要求，或直接点「原地执行」按上述方案继续…",
       worktreePlaceholder:
-        "输入修复要求，或直接点「转 Worktree」在新隔离分支中修复…",
-      sendInPlace: "原地修复",
+        "输入执行要求，或直接点「转 Worktree」在新隔离分支中执行…",
+      sendInPlace: "原地执行",
       sendWorktree: "转 Worktree",
-      defaultInPlacePrompt: "请按刚才的排查结论直接修复代码，并运行相关验证。",
+      defaultInPlacePrompt: "请按上述方案直接执行，并运行相关验证。",
       defaultWorktreePrompt:
-        "请基于上述只读排查结论，在独立 Worktree 分支中完成代码修复并运行验证。",
-      worktreePromotedToast: "已创建独立 Worktree 修复任务《{title}》",
+        "请基于上述方案与结论，在独立 Worktree 分支中执行并运行相关验证。",
+      worktreePromotedToast: "已创建独立 Worktree 执行任务《{title}》",
     },
     changes: {
       filesCount: "{count} 个改动文件",
