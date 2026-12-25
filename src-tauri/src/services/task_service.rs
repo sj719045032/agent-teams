@@ -342,7 +342,12 @@ impl Orchestrator {
             )
         };
         if !immediate_handoff.is_empty() {
-            effective_prompt = format!("{}\n\n{}", immediate_handoff, effective_prompt);
+            // Preserve leading native slash command (e.g. `/swarm`, `/batch`) at position 0
+            if effective_prompt.trim_start().starts_with('/') {
+                effective_prompt = format!("{}\n\n{}", effective_prompt, immediate_handoff);
+            } else {
+                effective_prompt = format!("{}\n\n{}", immediate_handoff, effective_prompt);
+            }
         }
 
         let att_paths: Vec<String> = resolved_attachments
@@ -361,6 +366,7 @@ impl Orchestrator {
                     prompt: effective_prompt,
                     force_skip_permissions: false,
                     attachment_paths: att_paths,
+                    native_team: input.native_team,
                 },
             );
 
@@ -395,6 +401,7 @@ impl Orchestrator {
                             spec.prompt,
                             spec.force_skip_permissions,
                             spec.attachment_paths,
+                            spec.native_team,
                         ) {
                             let err_str = e.to_string();
                             let _ = self.db.update_task_status(
@@ -485,6 +492,7 @@ impl Orchestrator {
                         prompt,
                         force_skip_permissions: false,
                         attachment_paths: vec![],
+                        native_team: false,
                     }
                 });
 
@@ -504,6 +512,7 @@ impl Orchestrator {
                 spec.prompt,
                 spec.force_skip_permissions,
                 spec.attachment_paths,
+                spec.native_team,
             ) {
                 let err_msg = e.to_string();
                 let _ = self.db.update_task_status(
@@ -619,6 +628,7 @@ impl Orchestrator {
                         prompt: downstream_task.prompt.clone(),
                         force_skip_permissions: false,
                         attachment_paths: vec![],
+                        native_team: false,
                     });
                 if !entry.prompt.contains("<UPSTREAM_HANDOFF>") {
                     entry.prompt = format!("{}\n\n{}", handoff, entry.prompt);
@@ -823,7 +833,13 @@ impl Orchestrator {
             .iter()
             .map(|a| a.storage_path.clone())
             .collect();
-        self.spawn_worker_run(&refreshed, worker_prompt, force_skip_permissions, att_paths)?;
+        self.spawn_worker_run(
+            &refreshed,
+            worker_prompt,
+            force_skip_permissions,
+            att_paths,
+            false,
+        )?;
         Ok(refreshed)
     }
 
@@ -833,6 +849,7 @@ impl Orchestrator {
         prompt: String,
         force_skip_permissions: bool,
         attachment_paths: Vec<String>,
+        native_team: bool,
     ) -> Result<()> {
         let settings = self.db.load_settings().unwrap_or_default();
         let (cancel_tx, cancel_rx) = oneshot::channel();
@@ -904,6 +921,7 @@ impl Orchestrator {
                 session_id: task.agy_conversation_id.clone(),
                 attachment_paths,
                 extra_dirs: vec![],
+                native_team,
             };
             let approvals = Arc::clone(&self.approvals);
             tauri::async_runtime::spawn(async move {

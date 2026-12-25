@@ -29,6 +29,7 @@ pub(crate) struct QueuedLaunchSpec {
     pub prompt: String,
     pub force_skip_permissions: bool,
     pub attachment_paths: Vec<String>,
+    pub native_team: bool,
 }
 
 pub struct Orchestrator {
@@ -1314,12 +1315,19 @@ impl Orchestrator {
                     notified.retain(|id| active_ids.contains(id));
 
                     for t in tasks {
-                        if t.status == "running"
-                            && now - t.last_activity_at >= threshold_ms
-                            && !notified.contains(&t.id)
-                        {
-                            notified.insert(t.id.clone());
-                            to_notify.push(t);
+                        if t.status == "running" && !notified.contains(&t.id) {
+                            let is_swarm_wait = t.latest_step_text.contains("等待团队")
+                                || t.latest_step_text.contains("Swarm")
+                                || t.latest_step_text.contains("swarm_wait");
+                            let effective_threshold = if is_swarm_wait {
+                                threshold_ms.saturating_mul(3)
+                            } else {
+                                threshold_ms
+                            };
+                            if now - t.last_activity_at >= effective_threshold {
+                                notified.insert(t.id.clone());
+                                to_notify.push(t);
+                            }
                         }
                     }
                 }

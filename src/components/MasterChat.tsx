@@ -779,6 +779,22 @@ const MasterComposer = React.memo<MasterComposerProps>(
           action: "open_onboarding",
         },
         {
+          cmd: "/swarm",
+          label:
+            locale === "en-US"
+              ? "Native Multi-Agent Swarm"
+              : "原生多 Agent 攻坚",
+          desc:
+            locale === "en-US"
+              ? "Invoke engine-native team mode (agy /swarm, claude /batch, codex multi-agent)"
+              : "透传引擎原生多 Agent 编排（agy /swarm · claude /batch · codex multi-agent）",
+          icon: <Zap className="w-3.5 h-3.5 text-violet-400" />,
+          template:
+            locale === "en-US"
+              ? "Use native multi-agent team mode (native_team: true) on project @"
+              : "启用原生多 Agent 团队模式（native_team: true），针对项目 @",
+        },
+        {
           cmd: "/fix",
           label: t("composer.slash.fix.label"),
           desc: t("composer.slash.fix.desc"),

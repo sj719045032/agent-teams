@@ -295,6 +295,10 @@ pub struct DispatchTaskInput {
     /// keep this `false` so `PermissionPolicy` enforces the user's global default ceiling.
     #[serde(default)]
     pub allow_mode_escalation: bool,
+    /// Enable the target CLI's native multi-agent / swarm orchestration
+    /// (`agy` -> `/swarm`, `claude` -> Agent Teams & slash skills, `codex` -> `multi_agent_v2`).
+    #[serde(default)]
+    pub native_team: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

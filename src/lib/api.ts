@@ -67,6 +67,7 @@ export const api = {
     provider?: string;
     attachmentIds?: string[];
     dependsOn?: string[];
+    nativeTeam?: boolean;
   }) =>
     invoke<Task>("dispatch_task", {
       input: {

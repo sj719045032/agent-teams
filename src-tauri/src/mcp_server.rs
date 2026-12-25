@@ -242,6 +242,7 @@ fn tool_definitions() -> Value {
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
                     "read_only": { "type": "boolean", "description": "可选：设为 true 时强制以只读规划模式运行（不修改任何文件）；省略或 false 时完全遵循用户配置的默认权限模式" },
+                    "native_team": { "type": "boolean", "description": "可选：设为 true 时启用目标引擎的原生多 Agent/Swarm 编排（agy 自动透传 /swarm，claude 启用原生 Agent Teams 与斜杠技能，codex 启用 multi_agent_v2）" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
                     "attachment_ids": {
@@ -747,6 +748,10 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 .get("read_only")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let native_team = args
+                .get("native_team")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let mode = if read_only {
                 Some("plan".to_string())
             } else {
@@ -787,6 +792,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 attachment_ids,
                 depends_on,
                 allow_mode_escalation: false,
+                native_team,
             })?;
             orch.record_turn_dispatched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({

@@ -50,6 +50,36 @@ pub struct InteractiveWorkerRequest {
     pub session_id: Option<String>,
     pub attachment_paths: Vec<String>,
     pub extra_dirs: Vec<String>,
+    /// Enable the target CLI's native multi-agent / swarm orchestration.
+    pub native_team: bool,
+}
+
+/// Detects whether a prompt explicitly invokes a native slash orchestration command.
+pub(crate) fn prompt_starts_with_native_team_slash(prompt: &str) -> bool {
+    let trimmed = prompt.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("/swarm ")
+        || lower == "/swarm"
+        || lower.starts_with("/dev-swarm ")
+        || lower == "/dev-swarm"
+        || lower.starts_with("/teamwork ")
+        || lower == "/teamwork"
+        || lower.starts_with("/boost ")
+        || lower == "/boost"
+        || lower.starts_with("/batch ")
+        || lower == "/batch"
+        || lower.starts_with("/feature-dev")
+}
+
+/// Prepares the prompt for `agy acp`: if `native_team` is enabled and no explicit `/`
+/// command is already at position 0, prepends `/swarm ` so `agy acp` engages its native Swarm.
+pub(crate) fn prepare_agy_acp_prompt(prompt: &str, native_team: bool) -> String {
+    let trimmed = prompt.trim_start();
+    if native_team && !trimmed.starts_with('/') {
+        format!("/swarm {}", trimmed)
+    } else {
+        prompt.to_string()
+    }
 }
 
 /// Dispatches an interactive worker run to the appropriate CLI protocol adapter.
@@ -1317,8 +1347,9 @@ async fn run_agy_acp_worker(
     });
 
     // 4. session/prompt
+    let base_prompt = prepare_agy_acp_prompt(&req.prompt, req.native_team);
     let effective_prompt =
-        append_image_attachment_instructions(&req.prompt, &req.attachment_paths, "read_file");
+        append_image_attachment_instructions(&base_prompt, &req.attachment_paths, "read_file");
     let mut prompt_rpc_id = next_id;
     next_id += 1;
     if let Err(e) = write_json_line(
@@ -1671,8 +1702,17 @@ async fn run_claude_interactive_worker(
     approvals: Arc<ApprovalBroker>,
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
+    let native_team_active = req.native_team || prompt_starts_with_native_team_slash(&req.prompt);
+    let base_prompt = if req.native_team && !req.prompt.trim_start().starts_with('/') {
+        format!(
+            "{}\n\n[原生多 Agent 协同模式已启用：请对可并行的独立子模块合理使用原生 Task/子 Agent 并行拆分执行与复核，最后统一汇总结果]",
+            req.prompt
+        )
+    } else {
+        req.prompt.clone()
+    };
     let effective_prompt =
-        append_image_attachment_instructions(&req.prompt, &req.attachment_paths, "Read");
+        append_image_attachment_instructions(&base_prompt, &req.attachment_paths, "Read");
     let claude_perm_mode = PermissionPolicy::claude_interactive_permission_mode(req.mode);
 
     let mut args = vec![
@@ -1682,7 +1722,6 @@ async fn run_claude_interactive_worker(
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--verbose".to_string(),
-        "--disable-slash-commands".to_string(),
         "--permission-mode".to_string(),
         claude_perm_mode.to_string(),
         "--permission-prompt-tool".to_string(),
@@ -1736,6 +1775,9 @@ async fn run_claude_interactive_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if native_team_active {
+        cmd.env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1");
+    }
 
     #[cfg(unix)]
     {
@@ -2106,8 +2148,11 @@ async fn run_codex_app_server_worker(
     mut cancel_rx: oneshot::Receiver<()>,
 ) {
     let mut cmd = Command::new(&req.binary_path);
-    cmd.current_dir(&req.workdir)
-        .args(["app-server", "--stdio"])
+    cmd.current_dir(&req.workdir);
+    if req.native_team {
+        cmd.args(["-c", "features.multi_agent_v2=true"]);
+    }
+    cmd.args(["app-server", "--stdio"])
         .envs(default_provider_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2332,8 +2377,16 @@ async fn run_codex_app_server_worker(
     });
 
     // 3. turn/start
+    let codex_base_prompt = if req.native_team {
+        format!(
+            "{}\n\n[Codex multi_agent_v2 原生多 Agent 模式已启用：请将独立子模块并行委派给子 Agent 协同完成，并在收尾时统一验证与汇总]",
+            req.prompt
+        )
+    } else {
+        req.prompt.clone()
+    };
     let effective_prompt =
-        append_image_attachment_instructions(&req.prompt, &req.attachment_paths, "read_file");
+        append_image_attachment_instructions(&codex_base_prompt, &req.attachment_paths, "read_file");
     let mut turn_params = json!({
         "threadId": thread_id,
         "input": [{ "type": "text", "text": effective_prompt }]
@@ -2906,5 +2959,24 @@ mod tests {
             format_acp_question_reply(&questions, &ApprovalDecision::Answer { answers: ans }),
             "Banana"
         );
+    }
+
+    #[test]
+    fn test_native_team_prompt_helpers() {
+        assert_eq!(
+            prepare_agy_acp_prompt("重构认证模块", true),
+            "/swarm 重构认证模块"
+        );
+        assert_eq!(
+            prepare_agy_acp_prompt("/dev-swarm 重构认证模块", true),
+            "/dev-swarm 重构认证模块"
+        );
+        assert_eq!(
+            prepare_agy_acp_prompt("重构认证模块", false),
+            "重构认证模块"
+        );
+        assert!(prompt_starts_with_native_team_slash("/swarm fix bugs"));
+        assert!(prompt_starts_with_native_team_slash("/batch migrate files"));
+        assert!(!prompt_starts_with_native_team_slash("normal task"));
     }
 }
