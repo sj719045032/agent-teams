@@ -313,6 +313,7 @@ export const enUS = {
       draftLabel: "Create as Draft PR",
       confirmBtn: "Push & Create PR",
       createdBadge: "PR Created",
+      updatedBadge: "PR Updated",
       fallbackBadge: "Compare URL Ready",
       openInBrowser: "Open PR in Browser",
       copyUrl: "Copy PR URL",
