@@ -41,7 +41,7 @@ export const ONBOARDING_TOUR_STEPS: OnboardingTourStep[] = [
     tag: "全局态势雷达",
     title: "顶部任务态势胶囊",
     description:
-      "随时展开查看所有并发子 Agent 的实时进度、运行耗时与待处理事项，一键放行权限、看 Diff、合回分支或批量归档。",
+      "随时展开查看所有并发子 Agent 的实时进度、运行耗时与待处理事项，一键放行权限、看改动文件、提 PR / 合入分支或批量归档。",
     tip: "当子 Agent 需要你拍板或报错时，这里会自动亮起琥珀色提醒。",
     preferredPlacement: "bottom",
   },
@@ -51,7 +51,7 @@ export const ONBOARDING_TOUR_STEPS: OnboardingTourStep[] = [
     tag: "多项目工作区",
     title: "项目列表胶囊",
     description:
-      "集中管理已接入的本地仓库：点击项目即可带入 @ 指挥，支持一键用 IDE / 终端打开、查看 Diff 或通过 AI 扫描快速接入新项目。",
+      "集中管理已接入的本地仓库：点击项目即可带入 @ 指挥，支持一键用 IDE 打开或通过 AI 扫描快速接入新项目。",
     tip: "也可以直接从 Finder 把代码文件夹拖进窗口自动接入。",
     preferredPlacement: "bottom",
   },
@@ -71,7 +71,7 @@ export const ONBOARDING_TOUR_STEPS: OnboardingTourStep[] = [
     tag: "交互式交付流",
     title: "对话流与交互卡片",
     description:
-      "子 Agent 完成后会自动在这里回调汇报，附带可交互的任务卡片与「下一步」建议胶囊；点击卡片即可直达双栏 Diff 与完整输出。",
+      "子 Agent 完成后会自动在这里回调汇报，附带可交互的任务卡片与「下一步」建议胶囊；点击卡片即可直达改动文件清单、一键创建 PR 与完整输出。",
     tip: "写代码想省空间？按 ⌘M 一键切换为迷你置顶浮窗。",
     preferredPlacement: "inside-bottom",
   },

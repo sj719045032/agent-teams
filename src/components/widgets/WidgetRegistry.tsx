@@ -3,10 +3,7 @@ import { ArrowDownRight } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { TasksWidget } from "./TasksWidget";
 import { ProjectsWidget } from "./ProjectsWidget";
-import { SettingsWidget } from "./SettingsWidget";
-import { DiffSummaryWidget } from "./DiffSummaryWidget";
 import { ReposWidget } from "./ReposWidget";
-import { GitLogWidget } from "./GitLogWidget";
 import {
   getWidgetLifecycle,
   type NextActionChip,
@@ -31,18 +28,15 @@ interface WidgetRegistration {
   titleKey:
     | "widgets.tasks.title"
     | "widgets.projects.title"
-    | "widgets.settings.title"
-    | "widgets.diff.title"
-    | "widgets.repos.title"
-    | "widgets.gitLog.title";
+    | "widgets.repos.title";
 }
 
 /**
  * Declarative plugin registry for inline interactive chat widgets.
- * - `live-singleton` widgets (`tasks`, `projects`, `settings`) mount live ONLY on
+ * - `live-singleton` widgets (`tasks`, `projects`) mount live ONLY on
  *   their newest message; older occurrences automatically render as a zero-subscription
  *   1-line static stub linking down to the latest live view.
- * - `snapshot` widgets (`diff`, `git_log`, `repos`) remain immutable point-in-time cards.
+ * - `snapshot` widgets (`repos`) remain immutable point-in-time cards.
  */
 const WIDGET_REGISTRY: Record<string, WidgetRegistration> = {
   tasks: {
@@ -55,25 +49,10 @@ const WIDGET_REGISTRY: Record<string, WidgetRegistration> = {
     lifecycle: getWidgetLifecycle("projects"),
     titleKey: "widgets.projects.title",
   },
-  settings: {
-    component: SettingsWidget,
-    lifecycle: getWidgetLifecycle("settings"),
-    titleKey: "widgets.settings.title",
-  },
-  diff: {
-    component: DiffSummaryWidget,
-    lifecycle: getWidgetLifecycle("diff"),
-    titleKey: "widgets.diff.title",
-  },
   repos: {
     component: ReposWidget,
     lifecycle: getWidgetLifecycle("repos"),
     titleKey: "widgets.repos.title",
-  },
-  git_log: {
-    component: GitLogWidget,
-    lifecycle: getWidgetLifecycle("git_log"),
-    titleKey: "widgets.gitLog.title",
   },
 };
 

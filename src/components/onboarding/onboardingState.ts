@@ -26,7 +26,6 @@ export interface OnboardingPersistedState {
   collapsed: boolean;
   tourCompleted: boolean;
   firstCommandSent: boolean;
-  hasOpenedDiff: boolean;
   explicitlyOpened: boolean;
   updatedAt: number;
 }
@@ -36,7 +35,6 @@ export const DEFAULT_ONBOARDING_STATE: OnboardingPersistedState = {
   collapsed: false,
   tourCompleted: false,
   firstCommandSent: false,
-  hasOpenedDiff: false,
   explicitlyOpened: false,
   updatedAt: 0,
 };
@@ -87,7 +85,6 @@ function sanitizeState(raw: unknown): OnboardingPersistedState {
     collapsed: Boolean(obj.collapsed),
     tourCompleted: Boolean(obj.tourCompleted),
     firstCommandSent: Boolean(obj.firstCommandSent),
-    hasOpenedDiff: Boolean(obj.hasOpenedDiff),
     explicitlyOpened: Boolean(obj.explicitlyOpened),
     updatedAt: typeof obj.updatedAt === "number" ? obj.updatedAt : 0,
   };
@@ -140,7 +137,6 @@ export function resetOnboarding(): OnboardingPersistedState {
     collapsed: false,
     tourCompleted: false,
     firstCommandSent: false,
-    hasOpenedDiff: false,
     explicitlyOpened: true,
     updatedAt: Date.now(),
   };
@@ -229,7 +225,6 @@ export interface UseOnboardingReturn {
   closeTour: () => void;
   completeTour: () => void;
   markFirstCommandSent: () => void;
-  markOpenedDiff: () => void;
   reset: () => void;
 }
 
@@ -341,12 +336,6 @@ export function useOnboarding(
     }
   }, []);
 
-  const markOpenedDiff = useCallback(() => {
-    setState((prev) =>
-      prev.hasOpenedDiff ? prev : saveOnboardingState({ hasOpenedDiff: true })
-    );
-  }, []);
-
   const reset = useCallback(() => {
     setTourOpen(false);
     setTourStep(0);
@@ -369,7 +358,6 @@ export function useOnboarding(
     closeTour,
     completeTour,
     markFirstCommandSent,
-    markOpenedDiff,
     reset,
   };
 }

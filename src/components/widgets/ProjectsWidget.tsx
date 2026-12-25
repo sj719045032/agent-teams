@@ -1,12 +1,9 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo } from "react";
 import {
   AtSign,
   Code2,
-  FileDiff,
   FolderGit2,
   FolderPlus,
-  History,
-  Terminal,
   Trash2,
 } from "lucide-react";
 import { api } from "../../lib/api";
@@ -93,11 +90,12 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    onClick={() => ctx.onOpenProjectDiff(p.id, "auto")}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/18 hover:bg-indigo-500/30 border border-indigo-400/25 cursor-pointer"
+                    onClick={() => ctx.onPromptMaster(`@${p.name} `, false)}
+                    title={t("widgets.projects.dispatch")}
+                    className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11px] font-medium text-emerald-300 hover:text-emerald-100 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/20 cursor-pointer"
                   >
-                    <FileDiff className="w-3 h-3" />
-                    {t("widgets.projects.viewDiff")}
+                    <AtSign className="w-3 h-3" />
+                    {t("widgets.projects.dispatch")}
                   </button>
                   <button
                     type="button"
@@ -109,26 +107,6 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                     <span className="hidden sm:inline">
                       {t("widgets.projects.openIde")}
                     </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void api.openInTerminal(p.path)}
-                    title={t("topBar.projects.openTerminal")}
-                    className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-                  >
-                    <Terminal className="w-3 h-3" />
-                    <span className="hidden sm:inline">
-                      {t("widgets.projects.openTerminal")}
-                    </span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => ctx.onPromptMaster(`@${p.name} `, false)}
-                    title={t("widgets.projects.dispatch")}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-1 rounded-md text-[11px] text-emerald-300 hover:text-emerald-100 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/20 cursor-pointer"
-                  >
-                    <AtSign className="w-3 h-3" />
-                    {t("widgets.projects.dispatch")}
                   </button>
                   <ConfirmPopover
                     title={t("common.confirm.removeProjectTitle", {

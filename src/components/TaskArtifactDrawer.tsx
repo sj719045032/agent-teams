@@ -7,10 +7,12 @@ import {
   CheckCircle2,
   Code2,
   CornerDownLeft,
+  ExternalLink,
   FileDiff,
   FileText,
   GitBranch,
   GitMerge,
+  GitPullRequest,
   Loader2,
   Maximize2,
   Minimize2,
@@ -30,6 +32,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type {
+  CreatePrResult,
   DiffResult,
   NativeMultiAgentSnapshot,
   ProviderBinaryStatus,
@@ -43,7 +46,8 @@ import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
-import { DiffViewer } from "./DiffViewer";
+import { TaskChangesPanel } from "./TaskChangesPanel";
+import { CreatePrPopover } from "./CreatePrPopover";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
@@ -118,12 +122,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     if (isRunning) return "timeline";
     return "summary";
   });
-  const [expanded, setExpanded] = useState<boolean>(initialTab === "diff");
+  const [expanded, setExpanded] = useState<boolean>(false);
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [nativeSwarm, setNativeSwarm] =
     useState<NativeMultiAgentSnapshot | null>(null);
   const [swarmLoading, setSwarmLoading] = useState(false);
+  const [creatingPr, setCreatingPr] = useState(false);
+  const [prResult, setPrResult] = useState<CreatePrResult | null>(null);
   const [merging, setMerging] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
@@ -169,6 +175,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     if (prevTaskIdRef.current !== task.id) {
       prevTaskIdRef.current = task.id;
       setNativeSwarm(null);
+      setPrResult(null);
+      setFeedback(null);
     }
     void loadNativeSwarm(false);
   }, [task.id, events.length, loadNativeSwarm]);
@@ -223,7 +231,35 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
   const handleSwitchTab = (next: ArtifactTab) => {
     setTab(next);
-    if (next === "diff") setExpanded(true);
+  };
+
+  const hasFeatureBranch = Boolean(
+    task.branchName && task.branchName !== task.baseBranch
+  );
+  const hasAnyChanges = hasDiff || (diff?.files?.length ?? 0) > 0;
+  const canCreatePr =
+    !isRunning && hasFeatureBranch && (hasAnyChanges || isDone);
+  const canMerge =
+    task.isolationType === "worktree" && !isRunning && hasAnyChanges;
+
+  const handleCreatePr = async (options: { title: string; draft: boolean }) => {
+    setCreatingPr(true);
+    setFeedback(null);
+    try {
+      const res = await api.createTaskPr(task.id, {
+        title: options.title,
+        draft: options.draft,
+      });
+      setPrResult(res);
+      if (res.prUrl) {
+        api.openExternalUrl(res.prUrl).catch(() => {});
+      }
+      void loadDiff();
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    } finally {
+      setCreatingPr(false);
+    }
   };
 
   const handleMerge = async () => {
@@ -364,25 +400,42 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )
             )}
 
-            {task.isolationType === "worktree" &&
-              !isRunning &&
-              (task.diffFilesCount > 0 ||
-                task.diffAdditions > 0 ||
-                task.diffDeletions > 0 ||
-                (diff?.files?.length ?? 0) > 0) && (
+            {canCreatePr && task.branchName && (
+              <CreatePrPopover
+                branchName={task.branchName}
+                baseBranch={task.baseBranch || "main"}
+                defaultTitle={task.title}
+                submitting={creatingPr}
+                onConfirm={handleCreatePr}
+              >
                 <button
-                  disabled={merging}
-                  onClick={() => void handleMerge()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-100 bg-emerald-600/80 hover:bg-emerald-500 disabled:opacity-40 cursor-pointer"
+                  disabled={creatingPr}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 shadow-[0_2px_10px_rgba(99,102,241,0.3)] transition-colors cursor-pointer"
                 >
-                  {merging ? (
+                  {creatingPr ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
-                    <GitMerge className="w-3.5 h-3.5" />
+                    <GitPullRequest className="w-3.5 h-3.5" />
                   )}
-                  {t("common.actions.mergeToMain")}
+                  {t("artifactDrawer.pr.createBtn")}
                 </button>
-              )}
+              </CreatePrPopover>
+            )}
+
+            {canMerge && (
+              <button
+                disabled={merging}
+                onClick={() => void handleMerge()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-200 bg-white/[0.05] hover:bg-emerald-500/20 border border-emerald-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                {merging ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <GitMerge className="w-3.5 h-3.5" />
+                )}
+                {t("common.actions.mergeToMain")}
+              </button>
+            )}
 
             <button
               onClick={() => api.openInIde(task.workdir)}
@@ -625,9 +678,56 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         </div>
 
-        {/* Optional Status Feedback Banner */}
-        {(feedback || task.errorMessage || task.waitingReason) && (
-          <div className="px-4 py-2 border-b border-white/[0.06] bg-[#121623] text-[12px] shrink-0">
+        {/* Optional Status Feedback & Created PR Banner */}
+        {(prResult || feedback || task.errorMessage || task.waitingReason) && (
+          <div className="px-4 py-2 border-b border-white/[0.06] bg-[#121623] text-[12px] space-y-1.5 shrink-0">
+            {prResult && (
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border shrink-0 ${
+                      prResult.created
+                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                        : "bg-indigo-500/15 text-indigo-200 border-indigo-400/30"
+                    }`}
+                  >
+                    <GitPullRequest className="w-3 h-3" />
+                    {prResult.created
+                      ? t("artifactDrawer.pr.createdBadge")
+                      : t("artifactDrawer.pr.fallbackBadge")}
+                  </span>
+                  {prResult.prUrl && (
+                    <button
+                      type="button"
+                      onClick={() => void api.openExternalUrl(prResult.prUrl)}
+                      title={t("artifactDrawer.pr.openInBrowser")}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11.5px] font-mono text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/28 border border-indigo-400/30 max-w-[340px] truncate transition-colors cursor-pointer"
+                    >
+                      <span className="truncate">{prResult.prUrl}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </button>
+                  )}
+                  {prResult.prUrl && (
+                    <CopyButton
+                      text={prResult.prUrl}
+                      title={t("artifactDrawer.pr.copyUrl")}
+                    />
+                  )}
+                  {prResult.message && (
+                    <span className="text-[11.5px] text-slate-300">
+                      {prResult.message}
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPrResult(null)}
+                  className="p-0.5 rounded text-slate-500 hover:text-slate-200 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {feedback && (
               <p
                 className={
@@ -656,7 +756,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
         {/* Main Pure Read-Only Content Area */}
         {tab === "diff" ? (
-          <DiffViewer diff={diff} loading={diffLoading} />
+          <TaskChangesPanel
+            diff={diff}
+            loading={diffLoading}
+            workdir={task.workdir}
+          />
         ) : tab === "swarm" && nativeSwarm ? (
           <NativeSwarmPanel
             snapshot={nativeSwarm}

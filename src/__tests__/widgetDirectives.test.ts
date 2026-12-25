@@ -13,18 +13,22 @@ import type { Task } from "../types";
 describe("parseMessageDirectives", () => {
   it("extracts valid <ui_cards> and <next_actions> and strips them from cleanText", () => {
     const raw = [
-      "已打开最新代码变更摘要。",
-      '<ui_cards>[{"type":"diff","projectId":"p1","filesCount":3}]</ui_cards>',
-      '<next_actions>[{"label":"查看完整 Diff","prompt":"打开 p1 完整 diff","send":true},{"label":"合回主分支","prompt":"把任务合回 main","send":false}]</next_actions>',
+      "已发现本地代码仓库。",
+      '<ui_cards>[{"type":"repos","root":"~/dev","repos":[{"name":"demo","path":"/tmp/demo"}]}]</ui_cards>',
+      '<next_actions>[{"label":"接入全部仓库","prompt":"接入全部发现的仓库","send":true},{"label":"合回主分支","prompt":"把任务合回 main","send":false}]</next_actions>',
     ].join("\n");
 
     const parsed = parseMessageDirectives(raw);
-    expect(parsed.cleanText).toBe("已打开最新代码变更摘要。");
+    expect(parsed.cleanText).toBe("已发现本地代码仓库。");
     expect(parsed.cards).toEqual([
-      { type: "diff", projectId: "p1", filesCount: 3 },
+      {
+        type: "repos",
+        root: "~/dev",
+        repos: [{ name: "demo", path: "/tmp/demo" }],
+      },
     ]);
     expect(parsed.actions).toEqual([
-      { label: "查看完整 Diff", prompt: "打开 p1 完整 diff", send: true },
+      { label: "接入全部仓库", prompt: "接入全部发现的仓库", send: true },
       { label: "合回主分支", prompt: "把任务合回 main", send: false },
     ]);
   });
@@ -33,20 +37,20 @@ describe("parseMessageDirectives", () => {
     const raw = [
       "状态如下：",
       '<UI_CARDS>{"type":"tasks","filter":"active"}</UI_CARDS>',
-      '<ui_cards>[{"type":"tasks","filter":"all"},{"type":"projects"},{"type":"diff","projectId":"a"},{"type":"diff","projectId":"b"}]</ui_cards>',
+      '<ui_cards>[{"type":"tasks","filter":"all"},{"type":"projects"},{"type":"repos","root":"~/a"},{"type":"repos","root":"~/b"}]</ui_cards>',
     ].join("\n");
 
     const parsed = parseMessageDirectives(raw);
     expect(parsed.cleanText).toBe("状态如下：");
-    expect(parsed.cards).toHaveLength(4);
+    expect(parsed.cards).toHaveLength(3);
     expect(parsed.cards.map((c) => c.type)).toEqual([
       "tasks",
       "projects",
-      "diff",
-      "diff",
+      "repos",
     ]);
     // First singleton wins
     expect(parsed.cards[0].filter).toBe("active");
+    expect(parsed.cards[2].root).toBe("~/a");
   });
 
   it("caps next_actions to 3 items, clamps label to 20 chars, and defaults send=true", () => {
@@ -176,10 +180,8 @@ describe("computeLatestSingletonOwners", () => {
   it("tracks only the newest message ID per live-singleton widget and ignores snapshots & user messages", () => {
     expect(getWidgetLifecycle("tasks")).toBe("live-singleton");
     expect(getWidgetLifecycle("projects")).toBe("live-singleton");
-    expect(getWidgetLifecycle("settings")).toBe("live-singleton");
-    expect(getWidgetLifecycle("diff")).toBe("snapshot");
-    expect(getWidgetLifecycle("git_log")).toBe("snapshot");
     expect(getWidgetLifecycle("repos")).toBe("snapshot");
+    expect(getWidgetLifecycle("unknown_legacy")).toBe("snapshot");
 
     const owners = computeLatestSingletonOwners([
       {
@@ -190,12 +192,12 @@ describe("computeLatestSingletonOwners", () => {
       {
         id: "m2",
         role: "assistant",
-        content: '项目列表<ui_cards>[{"type":"projects"},{"type":"diff","projectId":"p1"}]</ui_cards>',
+        content: '项目列表<ui_cards>[{"type":"projects"},{"type":"repos","root":"~"}]</ui_cards>',
       },
       {
         id: "m3",
         role: "assistant",
-        content: '最新任务列表<ui_cards>[{"type":"tasks"},{"type":"settings"}]</ui_cards>',
+        content: '最新任务列表<ui_cards>[{"type":"tasks"}]</ui_cards>',
       },
       {
         id: "m4",
@@ -206,14 +208,13 @@ describe("computeLatestSingletonOwners", () => {
       {
         id: "m5",
         role: "user",
-        content: '用户贴了<ui_cards>[{"type":"tasks"},{"type":"settings"}]</ui_cards>',
+        content: '用户贴了<ui_cards>[{"type":"tasks"},{"type":"projects"}]</ui_cards>',
       },
     ]);
 
     expect(owners).toEqual({
       tasks: "m3",
       projects: "m2",
-      settings: "m3",
     });
   });
 });

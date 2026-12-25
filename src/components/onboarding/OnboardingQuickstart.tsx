@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   Compass,
-  FileDiff,
   FolderGit2,
   FolderInput,
   FolderPlus,
@@ -18,6 +17,7 @@ import {
   Settings,
   Shield,
   Sparkles,
+  Users,
   X,
   Zap,
 } from "lucide-react";
@@ -117,30 +117,30 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
             requiresProject: true,
           },
           {
-            id: "diff",
-            badge: "直出双栏 Diff",
+            id: "team",
+            badge: "/team 小队协作",
             badgeClass:
               "bg-indigo-500/15 text-indigo-300 border-indigo-400/25",
-            icon: <FileDiff className="w-3.5 h-3.5 text-indigo-400" />,
-            title: "⚡ 查看项目最新代码 Diff",
+            icon: <Users className="w-3.5 h-3.5 text-indigo-400" />,
+            title: "🤝 拉起开发 + 异构审查小队",
             subtitle: primaryProject
-              ? `检查 ${targetLabel} 工作区与近期改动，秒看 Diff`
-              : `示例：查看 ${targetLabel} 代码 Diff（先完成第 1 步）`,
+              ? `用 /team 在 ${targetLabel} 组建写-审小队，完成后一键提 PR`
+              : `示例：组建跨引擎协作小队（先完成第 1 步）`,
             prompt: primaryProject
-              ? `帮我检查 @${primaryProject.name} 当前工作区和最近一次提交的代码 Diff 概况，总结核心改动。`
+              ? `[/team] @${primaryProject.name} 组建开发 + 异构只读审查小队，先盘点最值得优化的 1 个模块并给出落地计划。`
               : "",
             requiresProject: true,
           },
           {
-            id: "capabilities",
-            badge: "/ 斜杠能力",
+            id: "status",
+            badge: "/status 巡检",
             badgeClass:
               "bg-emerald-500/15 text-emerald-300 border-emerald-400/25",
             icon: <LayoutList className="w-3.5 h-3.5 text-emerald-400" />,
-            title: "📋 查看当前工作台全部能力",
-            subtitle: "一键了解 / 指令、@ 提及与并发任务闭环",
+            title: "📋 全局状态与核心技能速览",
+            subtitle: "一键了解 5 个核心 / 技能、@ 提及与并发任务态势",
             prompt:
-              "请用简洁清单介绍 Agent Teams 当前工作台的核心能力、常用 / 斜杠指令与 @ 项目提及玩法，并汇总当前工作台状态。",
+              "[/status] 巡检当前工作台状态，并简要介绍 /team、/swarm、/audit、/status、/clean 5 个核心技能的用法。",
             requiresProject: false,
           },
         ];
@@ -246,7 +246,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                 <p className="text-[11.5px] text-slate-400 truncate mt-0.5">
                   {collapsed
                     ? nextStepHint
-                    : "单画布总控工作台：接项目、派并发、看 Diff 一句话搞定"}
+                    : "单画布总控工作台：接项目、派并发、验收提 PR 一句话搞定"}
                 </p>
               </div>
             </div>
@@ -621,8 +621,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                 </div>
 
                 <span className="text-[10.5px] text-slate-500">
-                  随时可通过顶栏 <span className="font-mono text-slate-300">?</span> 或{" "}
-                  <span className="font-mono text-indigo-300">/guide</span> 重新打开指引
+                  随时可通过顶栏 <span className="font-mono text-slate-300">?</span> 重新打开指引
                 </span>
               </div>
             </div>

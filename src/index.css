@@ -1,5 +1,4 @@
 @import "tailwindcss";
-@import "@git-diff-view/react/styles/diff-view-pure.css";
 
 @layer base {
   :root {
@@ -129,20 +128,4 @@
 
 .ant-thought-chain-item-title {
   font-size: 13px !important;
-}
-
-/* Crisp dark styling for @git-diff-view/react */
-.diff-tailwindcss-wrapper {
-  background: #080a0f !important;
-  border-radius: 0 !important;
-}
-
-.diff-view-wrapper {
-  --diff-border--: rgba(255, 255, 255, 0.06);
-  --diff-plain-content--: #080a0f;
-  --diff-plain-lineNumber--: #0b0e15;
-  --diff-plain-lineNumber-color--: #475569;
-  --diff-hunk-content--: rgba(99, 102, 241, 0.12);
-  --diff-hunk-lineNumber--: rgba(99, 102, 241, 0.18);
-  --diff-hunk-content-color--: #a5b4fc;
 }

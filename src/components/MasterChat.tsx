@@ -38,23 +38,18 @@ import {
 } from "./masterChatUtils";
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
 import { MasterComposer } from "./MasterComposer";
-import type { DirectDiffResolution } from "./composer/skillHelpers";
 
 interface MasterChatProps {
   messages: MasterMessage[];
   tasks: Task[];
   projects: Project[];
   models: ModelInfo[];
-  masterProvider?: string;
-  masterModel: string;
   providers?: ProviderBinaryStatus[];
   defaultWorkerProvider?: string;
   workerModel?: string;
   defaultWorkerMode?: string;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
-  onChangeMasterProvider?: (provider: string) => void;
-  onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
@@ -85,7 +80,6 @@ interface MasterChatProps {
   onboardingSlot?: React.ReactNode;
   onOpenOnboarding?: () => void;
   onOpenSettings?: () => void;
-  onDirectOpenDiff?: (target: DirectDiffResolution) => void;
 }
 
 /* ============================================================================
@@ -127,16 +121,12 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     tasks,
     projects,
     models,
-    masterProvider = "agy",
-    masterModel,
     providers = [],
     defaultWorkerProvider = "agy",
     workerModel = "",
     defaultWorkerMode = "turbo",
     widgetContext,
     nativeDropEnabled = true,
-    onChangeMasterProvider,
-    onChangeMasterModel,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
@@ -158,7 +148,6 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onboardingSlot,
     onOpenOnboarding,
     onOpenSettings,
-    onDirectOpenDiff,
   }) => {
     const { t, locale } = useI18n();
     const masterBusy = useAppStore((s) => s.masterBusy);
@@ -527,8 +516,6 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           projects={projects}
           activeTasks={activeTasks}
           models={models}
-          masterProvider={masterProvider}
-          masterModel={masterModel}
           providers={providers}
           defaultWorkerProvider={defaultWorkerProvider}
           workerModel={workerModel}
@@ -539,8 +526,6 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           nextActions={nextActions}
           prefillInput={effectivePrefill}
           onClearPrefill={clearEffectivePrefill}
-          onChangeMasterProvider={onChangeMasterProvider}
-          onChangeMasterModel={onChangeMasterModel}
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onChangeWorkerModel={onChangeWorkerModel}
           onChangeWorkerMode={onChangeWorkerMode}
@@ -552,7 +537,6 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onDragOverChange={setDragOver}
           onOpenOnboarding={onOpenOnboarding}
           onOpenSettings={onOpenSettings}
-          onDirectOpenDiff={onDirectOpenDiff}
         />
       </section>
     );

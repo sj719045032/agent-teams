@@ -143,37 +143,17 @@ export interface DiffResult {
   isGitRepo: boolean;
 }
 
-export interface GitCommitInfo {
-  hash: string;
-  shortHash: string;
-  subject: string;
-  author: string;
-  relativeTime: string;
-  timestamp: number;
-}
-
-export interface ProjectGitLog {
-  projectId: string;
-  projectName: string;
-  projectPath: string;
-  branch: string;
-  isGitRepo: boolean;
-  dirtyFilesCount: number;
-  commits: GitCommitInfo[];
-}
-
-export interface ProjectDiffResponse {
-  projectId: string;
-  projectName: string;
-  projectPath: string;
-  scope: "working" | "last_commit" | "commit" | string;
-  commitRef: string | null;
-  commitSubject: string | null;
-  diff: DiffResult;
+export interface CreatePrResult {
+  prUrl: string;
+  branchName: string;
+  baseBranch: string;
+  created: boolean;
+  usedFallbackUrl: boolean;
+  message: string;
 }
 
 export interface UiActionEvent {
-  kind: "open_diff" | "open_task" | "open_settings" | "toast" | string;
+  kind: "open_task" | "open_settings" | "toast" | string;
   payload: Record<string, unknown>;
 }
 
@@ -500,10 +480,7 @@ export type SkillExecutionMode =
 
 export type SkillSource = "builtin" | "user" | "workspace";
 
-export type DirectActionKind =
-  | "open_onboarding"
-  | "open_settings"
-  | "open_diff_view";
+export type DirectActionKind = "open_onboarding" | "open_settings";
 
 export interface SkillDef {
   id: string;
