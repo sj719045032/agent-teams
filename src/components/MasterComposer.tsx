@@ -487,9 +487,17 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       if (item.kind === "project") {
         setInput(`${prefix}@${item.project.name} `);
       } else {
-        setInput(
-          `${prefix}[${item.task.projectName}] 任务「${item.task.title}」(${item.task.id.slice(0, 8)}) `
-        );
+        const hasDuplicateTitle =
+          activeTasks.filter((t) => t.title === item.task.title).length > 1;
+        const mention =
+          locale === "en-US"
+            ? hasDuplicateTitle
+              ? `"${item.task.title}" (${item.task.projectName})`
+              : `"${item.task.title}"`
+            : hasDuplicateTitle
+            ? `「${item.task.title}」(${item.task.projectName})`
+            : `「${item.task.title}」`;
+        setInput(`${prefix}${mention} `);
       }
       focusComposer();
     };
