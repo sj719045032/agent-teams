@@ -612,6 +612,24 @@ pub(crate) fn parse_codex_subagents_from_events(
             };
             states.insert(display_name.clone(), mapped.to_string());
             details.insert(display_name, path.to_string());
+            continue;
+        }
+        // Root coordinator's own `[tool:collab/...]` delegation/wait steps
+        if let Some(tool_rest) = content.strip_prefix("[tool:collab/") {
+            if let Some((header, detail_raw)) = tool_rest.split_once(']') {
+                let mut parts = header.split_whitespace();
+                if let Some(tool_name) = parts.next() {
+                    let state_raw = parts.next().unwrap_or("completed");
+                    push_capped_step(
+                        steps_by_agent.entry("root".to_string()).or_default(),
+                        NativeSubAgentStep {
+                            label: format!("collab/{}", tool_name),
+                            detail: truncate_hint(detail_raw.trim(), 180),
+                            status: normalize_step_status(state_raw),
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -638,7 +656,10 @@ pub(crate) fn parse_codex_subagents_from_events(
         status: root_status.to_string(),
         detail: String::new(),
         steps: root_steps,
-        output: output_by_agent.remove("root").unwrap_or_default(),
+        output: output_by_agent
+            .remove("root")
+            .or_else(|| task.final_summary.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_default(),
     });
 
     for name in order {
