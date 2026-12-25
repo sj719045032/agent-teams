@@ -50,6 +50,7 @@ interface TaskArtifactDrawerProps {
   events: TaskEvent[];
   liveStreamText: string;
   initialTab?: ArtifactTab;
+  stacked?: boolean;
   providers?: ProviderBinaryStatus[];
   onClose: () => void;
   onBackToTeam?: () => void;
@@ -71,6 +72,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   events,
   liveStreamText,
   initialTab,
+  stacked = false,
   providers = [],
   onClose,
   onBackToTeam,
@@ -204,15 +206,25 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/45"
+      className={`fixed inset-0 flex justify-end ${
+        stacked ? "z-50 bg-black/28" : "z-40 bg-black/45"
+      }`}
       onClick={onClose}
     >
       <aside
         onClick={(e) => e.stopPropagation()}
         style={{
-          width: expanded ? "min(1280px, 94vw)" : "min(720px, 56vw)",
+          width: expanded
+            ? "min(1280px, 94vw)"
+            : stacked
+            ? "min(680px, 52vw)"
+            : "min(720px, 56vw)",
         }}
-        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)] flex flex-col transition-[width] duration-200"
+        className={`h-full max-w-full bg-[#0d111b] border-l ${
+          stacked
+            ? "border-indigo-400/25 shadow-[-28px_0_72px_rgba(0,0,0,0.85)]"
+            : "border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
+        } flex flex-col transition-[width] duration-200`}
       >
         {/* Crisp 1-Row Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">

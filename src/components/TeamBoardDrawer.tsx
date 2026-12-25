@@ -24,6 +24,7 @@ import { useI18n } from "../i18n";
 interface TeamBoardDrawerProps {
   teams: TeamDetail[];
   activeTeamId: string | null;
+  isTopLayer?: boolean;
   onSelectTeam: (teamId: string) => void;
   onClose: () => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
@@ -34,7 +35,7 @@ interface TeamBoardDrawerProps {
 export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   teams,
   activeTeamId,
-  onSelectTeam,
+  isTopLayer = true,
   onClose,
   onInspectTask,
   onPostMessage,
@@ -60,12 +61,13 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   }, [teams, activeTeamId]);
 
   useEffect(() => {
+    if (!isTopLayer) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, isTopLayer]);
 
   useEffect(() => {
     if (scrollRef.current) {

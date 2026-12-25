@@ -1038,7 +1038,34 @@ function AppWorkspace({
         </div>
       )}
 
-      {/* Lazy Read-Only Output & Diff Drawer (Zero Sub-Agent Chat Box!) */}
+      {/* Lazy Team Collaboration Board Drawer (Base Layer z-40; stays mounted when member drawer stacks on top) */}
+      {teamBoardDrawer.open && (
+        <Suspense fallback={null}>
+          <LazyTeamBoardDrawer
+            teams={teams}
+            activeTeamId={teamBoardDrawer.teamId}
+            isTopLayer={!activeArtifactTask}
+            onSelectTeam={(tid) =>
+              setTeamBoardDrawer({ open: true, teamId: tid })
+            }
+            onClose={() =>
+              setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
+            }
+            onInspectTask={(taskId, tab) => {
+              const sourceTeamId =
+                teamBoardDrawer.teamId ??
+                teams.find((x) => x.members.some((m) => m.id === taskId))?.team
+                  .id ??
+                null;
+              handleInspectTask(taskId, tab, sourceTeamId);
+            }}
+            onPostMessage={handlePostTeamMessage}
+            onDisbandTeam={handleDisbandTeam}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy Read-Only Output & Diff Drawer (Stacks at z-50 above TeamBoardDrawer when opened from a Team) */}
       {activeArtifactTask && (
         <Suspense fallback={null}>
           <LazyTaskArtifactDrawer
@@ -1047,10 +1074,13 @@ function AppWorkspace({
             events={inspectedTaskEvents}
             liveStreamText={taskStreams[activeArtifactTask.id] || ""}
             initialTab={inspectedTask?.tab}
+            stacked={teamBoardDrawer.open}
             providers={providers}
             onClose={() => setInspectedTask(null)}
             onBackToTeam={
-              inspectedTask?.returnTeamId
+              teamBoardDrawer.open
+                ? () => setInspectedTask(null)
+                : inspectedTask?.returnTeamId
                 ? () => handleOpenTeamBoard(inspectedTask.returnTeamId!)
                 : undefined
             }
@@ -1077,33 +1107,6 @@ function AppWorkspace({
             target={directDiffTarget}
             onClose={() => setDirectDiffTarget(null)}
             onQuoteToMaster={handleQuoteTextToMaster}
-          />
-        </Suspense>
-      )}
-
-      {/* Lazy Team Collaboration Board Drawer */}
-      {teamBoardDrawer.open && (
-        <Suspense fallback={null}>
-          <LazyTeamBoardDrawer
-            teams={teams}
-            activeTeamId={teamBoardDrawer.teamId}
-            onSelectTeam={(tid) =>
-              setTeamBoardDrawer({ open: true, teamId: tid })
-            }
-            onClose={() =>
-              setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
-            }
-            onInspectTask={(taskId, tab) => {
-              const sourceTeamId =
-                teamBoardDrawer.teamId ??
-                teams.find((x) => x.members.some((m) => m.id === taskId))?.team
-                  .id ??
-                null;
-              setTeamBoardDrawer((prev) => ({ ...prev, open: false }));
-              handleInspectTask(taskId, tab, sourceTeamId);
-            }}
-            onPostMessage={handlePostTeamMessage}
-            onDisbandTeam={handleDisbandTeam}
           />
         </Suspense>
       )}
