@@ -307,6 +307,7 @@ export const enUS = {
       copyRawPatch: "Copy diff",
       truncatedNotice:
         "Diff exceeds 300KB and was truncated. Open in IDE for the full diff.",
+      vsBase: "vs {base}",
     },
     push: {
       btn: "Push",

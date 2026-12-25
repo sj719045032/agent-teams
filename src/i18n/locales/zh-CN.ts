@@ -300,6 +300,7 @@ export const zhCN = {
       copyRawPatch: "复制 Diff",
       truncatedNotice:
         "Diff 内容超出 300KB 上限已截断，建议在 IDE 中查看完整改动。",
+      vsBase: "相对 {base}",
     },
     push: {
       btn: "推送远端",
