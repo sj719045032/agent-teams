@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   CheckCircle2,
+  Clock,
   CornerDownLeft,
   Eye,
   FileDiff,
@@ -50,7 +51,19 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     const isError = task.status === "error";
     const isDone = task.status === "done";
     const isStopped = task.status === "stopped";
+    const isStandby =
+      isStopped &&
+      Boolean(task.teamId) &&
+      !task.agyConversationId &&
+      !task.finalSummary;
     const isArchived = task.status === "archived";
+    const displayTitle =
+      task.teamId && task.memberName
+        ? task.title.replace(
+            new RegExp(`^@${task.memberName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[·\\-:]\\s*`, "i"),
+            ""
+          )
+        : task.title;
     const hasDiff =
       task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
 
@@ -95,8 +108,12 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             {isDone && (
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             )}
-            {isStopped && (
-              <PauseCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            {isStandby ? (
+              <Clock className="w-3.5 h-3.5 text-violet-400/90 shrink-0" />
+            ) : (
+              isStopped && (
+                <PauseCircle className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )
             )}
             {isArchived && (
               <Archive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
@@ -123,7 +140,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             )}
 
             <span className="text-[12.5px] font-medium text-slate-100 truncate">
-              {task.title}
+              {displayTitle}
             </span>
 
             {task.isolationType === "worktree" && task.branchName && (
@@ -177,14 +194,23 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               </button>
             )}
 
-            {(isStopped || isError) && (
-              <button
-                onClick={() => onResumeTask(task)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
+            {isStandby ? (
+              <span
+                title="休眠待命中，队友 @提及时将自动唤醒"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-violet-200/90 bg-violet-500/12 border border-violet-400/25 shrink-0 select-none"
               >
-                <Play className="w-2.5 h-2.5 fill-current" />
-                {isError ? "重试" : "续跑"}
-              </button>
+                待命中
+              </span>
+            ) : (
+              (isStopped || isError) && (
+                <button
+                  onClick={() => onResumeTask(task)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" />
+                  {isError ? "重试" : "续跑"}
+                </button>
+              )
             )}
 
             {isDone && (

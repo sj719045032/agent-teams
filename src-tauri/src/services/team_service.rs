@@ -341,7 +341,7 @@ impl Orchestrator {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("@{} · {}", norm_name, title));
+                .unwrap_or_else(|| title.clone());
 
             let task = self.dispatch_task(DispatchTaskInput {
                 project_id: member.project,

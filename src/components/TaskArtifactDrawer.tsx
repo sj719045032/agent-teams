@@ -89,6 +89,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const isError = task.status === "error";
   const isDone = task.status === "done";
   const isStopped = task.status === "stopped";
+  const isStandby =
+    isStopped &&
+    Boolean(task.teamId) &&
+    !task.agyConversationId &&
+    !task.finalSummary;
   const isArchived = task.status === "archived";
   const hasDiff =
     task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
@@ -257,14 +262,20 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </button>
             )}
 
-            {(isStopped || isError) && (
-              <button
-                onClick={() => onResumeTask(task)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
-              >
-                <Play className="w-3 h-3 fill-current" />
-                {isError ? t("common.actions.retry") : t("common.actions.resume")}
-              </button>
+            {isStandby ? (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-violet-200 bg-violet-500/15 border border-violet-400/30 select-none">
+                待命中
+              </span>
+            ) : (
+              (isStopped || isError) && (
+                <button
+                  onClick={() => onResumeTask(task)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  {isError ? t("common.actions.retry") : t("common.actions.resume")}
+                </button>
+              )
             )}
 
             {task.isolationType === "worktree" &&

@@ -1638,8 +1638,27 @@ async fn run_agy_acp_worker(
                             if (kind == "tool_call" || is_terminal)
                                 && reported_tools.insert(dedup_key)
                             {
-                                let label = localize_tool_label(name);
-                                let summary = if title.is_empty() {
+                                let effective_tool = if name == "call_mcp_tool" {
+                                    if title.contains("team_post") {
+                                        "team_post"
+                                    } else if title.contains("team_read") {
+                                        "team_read"
+                                    } else if title.contains("team_roster") {
+                                        "team_roster"
+                                    } else {
+                                        name
+                                    }
+                                } else {
+                                    name
+                                };
+                                let label = localize_tool_label(effective_tool);
+                                let summary = if effective_tool != name {
+                                    if matches!(status, "failed" | "error") {
+                                        format!("⚠ {} 失败", label)
+                                    } else {
+                                        label.to_string()
+                                    }
+                                } else if title.is_empty() {
                                     format!("{} ({})", label, status)
                                 } else if matches!(status, "failed" | "error") {
                                     format!("⚠ {} 失败: {}", label, truncate_hint(title, 64))
