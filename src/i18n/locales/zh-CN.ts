@@ -626,6 +626,12 @@ export const zhCN = {
     disbandConfirmDesc: "将停止该小队内仍在运行的成员，但不会删除已产生的代码改动。",
     mentionHint: "点 @ 插入提及",
     openBoard: "团队留言板",
+    tabActive: "活跃 ({count})",
+    tabDisbanded: "已解散 ({count})",
+    emptyActive: "暂无活跃小队",
+    emptyDisbanded: "暂无已解散小队",
+    searchPlaceholder: "筛选小队名称或目标...",
+    backToBoard: "返回小队",
   },
 } as const satisfies TranslationDict;
 

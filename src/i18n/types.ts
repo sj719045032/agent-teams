@@ -583,6 +583,12 @@ export interface TranslationDict {
     disbandConfirmDesc: string;
     mentionHint: string;
     openBoard: string;
+    tabActive: string;
+    tabDisbanded: string;
+    emptyActive: string;
+    emptyDisbanded: string;
+    searchPlaceholder: string;
+    backToBoard: string;
   };
 }
 

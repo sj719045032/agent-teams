@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowLeft,
   CheckCircle2,
   Code2,
   CornerDownLeft,
@@ -51,6 +52,7 @@ interface TaskArtifactDrawerProps {
   initialTab?: ArtifactTab;
   providers?: ProviderBinaryStatus[];
   onClose: () => void;
+  onBackToTeam?: () => void;
   onRefreshEvents: (taskId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -71,6 +73,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   initialTab,
   providers = [],
   onClose,
+  onBackToTeam,
   onRefreshEvents,
   onStopTask,
   onResumeTask,
@@ -142,11 +145,17 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (onBackToTeam) {
+          onBackToTeam();
+        } else {
+          onClose();
+        }
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [onClose, onBackToTeam]);
 
   const latestOutputText = useMemo(() => {
     if (liveStreamText.trim()) return liveStreamText;
@@ -208,6 +217,23 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         {/* Crisp 1-Row Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
+            {(onBackToTeam || (task.teamId && onOpenTeamBoard)) && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (onBackToTeam) {
+                    onBackToTeam();
+                  } else if (task.teamId && onOpenTeamBoard) {
+                    onOpenTeamBoard(task.teamId);
+                  }
+                }}
+                title={t("team.backToBoard")}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium bg-violet-500/15 hover:bg-violet-500/28 border border-violet-400/30 text-violet-200 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{t("team.backToBoard")}</span>
+              </button>
+            )}
             {isRunning && (
               <span className="w-2 h-2 rounded-full bg-sky-400 status-pulse shrink-0" />
             )}

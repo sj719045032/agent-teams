@@ -8,6 +8,7 @@ import {
   createAppStore,
   createSelectorSnapshot,
   selectActiveTeams,
+  selectDisbandedTeams,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   shallowEqual,
@@ -435,6 +436,9 @@ describe("appStore", () => {
       expect(selectActiveTeams(store.getState().teams).map((t) => t.team.id)).toEqual([
         "t-active",
         "t-completed",
+      ]);
+      expect(selectDisbandedTeams(store.getState().teams).map((t) => t.team.id)).toEqual([
+        "t-disbanded",
       ]);
     });
   });

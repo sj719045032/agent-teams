@@ -86,6 +86,7 @@ function AppWorkspace({
   const [inspectedTask, setInspectedTask] = useState<{
     id: string;
     tab?: ArtifactTab;
+    returnTeamId?: string | null;
   } | null>(null);
   const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
   const [directDiffTarget, setDirectDiffTarget] =
@@ -467,14 +468,17 @@ function AppWorkspace({
     }
   }, [showToast]);
 
-  const handleInspectTask = useCallback((taskId: string, tab?: ArtifactTab) => {
-    if (compactRef.current) {
-      setCompact(false);
-      void api.setCompactMode(false);
-    }
-    setDirectDiffTarget(null);
-    setInspectedTask({ id: taskId, tab });
-  }, []);
+  const handleInspectTask = useCallback(
+    (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
+      if (compactRef.current) {
+        setCompact(false);
+        void api.setCompactMode(false);
+      }
+      setDirectDiffTarget(null);
+      setInspectedTask({ id: taskId, tab, returnTeamId: returnTeamId ?? null });
+    },
+    []
+  );
 
   const handleOpenProjectDiff = useCallback(
     (
@@ -935,6 +939,7 @@ function AppWorkspace({
         onOpenSettings={handleOpenSettings}
         onOpenOnboarding={handleOpenOnboardingGuide}
         onOpenTeamBoard={handleOpenTeamBoard}
+        onDisbandTeam={handleDisbandTeam}
         onInspectTask={handleInspectTask}
         onStopTask={handleStopTask}
         onResumeTask={handleResumeTask}
@@ -1044,6 +1049,11 @@ function AppWorkspace({
             initialTab={inspectedTask?.tab}
             providers={providers}
             onClose={() => setInspectedTask(null)}
+            onBackToTeam={
+              inspectedTask?.returnTeamId
+                ? () => handleOpenTeamBoard(inspectedTask.returnTeamId!)
+                : undefined
+            }
             onRefreshEvents={loadTaskEvents}
             onStopTask={handleStopTask}
             onResumeTask={handleResumeTask}
@@ -1084,8 +1094,13 @@ function AppWorkspace({
               setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
             }
             onInspectTask={(taskId, tab) => {
+              const sourceTeamId =
+                teamBoardDrawer.teamId ??
+                teams.find((x) => x.members.some((m) => m.id === taskId))?.team
+                  .id ??
+                null;
               setTeamBoardDrawer((prev) => ({ ...prev, open: false }));
-              handleInspectTask(taskId, tab);
+              handleInspectTask(taskId, tab, sourceTeamId);
             }}
             onPostMessage={handlePostTeamMessage}
             onDisbandTeam={handleDisbandTeam}

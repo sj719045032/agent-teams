@@ -639,6 +639,12 @@ export const enUS = {
     disbandConfirmDesc: "Stops running members in this team without deleting any code changes.",
     mentionHint: "Click @ to mention",
     openBoard: "Team Board",
+    tabActive: "Active ({count})",
+    tabDisbanded: "Disbanded ({count})",
+    emptyActive: "No active teams",
+    emptyDisbanded: "No disbanded teams",
+    searchPlaceholder: "Filter teams by title or goal...",
+    backToBoard: "Back to Team",
   },
 } as const satisfies TranslationDict;
 

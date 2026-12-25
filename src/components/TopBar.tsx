@@ -35,7 +35,11 @@ import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
-import { selectStandaloneTasks } from "../store/appStore";
+import {
+  selectActiveTeams,
+  selectDisbandedTeams,
+  selectStandaloneTasks,
+} from "../store/appStore";
 
 interface TopBarProps {
   tasks: Task[];
@@ -48,6 +52,7 @@ interface TopBarProps {
   onOpenSettings: () => void;
   onOpenOnboarding?: () => void;
   onOpenTeamBoard?: (teamId?: string) => void;
+  onDisbandTeam?: (teamId: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -79,6 +84,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenSettings,
     onOpenOnboarding,
     onOpenTeamBoard,
+    onDisbandTeam,
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -94,9 +100,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onPromptMaster,
   }) => {
     const { t, locale, formatRelativeTime } = useI18n();
-    const [openMenu, setOpenMenu] = useState<"tasks" | "projects" | null>(null);
+    const [openMenu, setOpenMenu] = useState<
+      "tasks" | "teams" | "projects" | null
+    >(null);
     const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
     const [taskSearch, setTaskSearch] = useState("");
+    const [teamFilter, setTeamFilter] = useState<"active" | "disbanded">("active");
+    const [teamSearch, setTeamSearch] = useState("");
     const [nowTs, setNowTs] = useState(() => Date.now());
     const menuAreaRef = useRef<HTMLDivElement>(null);
 
@@ -171,6 +181,41 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         return d !== 0 ? d : b.lastActivityAt - a.lastActivityAt;
       });
     }, [activeTasks, archivedTasks, taskFilter, taskSearch]);
+
+    // Teams — symmetric Active vs Disbanded selectors from appStore
+    const activeTeams = useMemo(() => selectActiveTeams(teams), [teams]);
+    const disbandedTeams = useMemo(() => selectDisbandedTeams(teams), [teams]);
+    const visibleTeams = useMemo(() => {
+      const base = teamFilter === "active" ? activeTeams : disbandedTeams;
+      const q = teamSearch.trim().toLowerCase();
+      const filtered = q
+        ? base.filter(
+            (item) =>
+              item.team.title.toLowerCase().includes(q) ||
+              item.team.goal.toLowerCase().includes(q) ||
+              item.members.some((m) =>
+                (m.memberName ?? "").toLowerCase().includes(q)
+              )
+          )
+        : base;
+      const rank = (item: TeamDetail) => {
+        if (item.team.status === "paused") return 0;
+        if (
+          item.members.some(
+            (m) => m.status === "running" || m.status === "queued"
+          )
+        ) {
+          return 1;
+        }
+        if (item.team.status === "active") return 2;
+        if (item.team.status === "completed") return 3;
+        return 4;
+      };
+      return [...filtered].sort((a, b) => {
+        const d = rank(a) - rank(b);
+        return d !== 0 ? d : b.team.updatedAt - a.team.updatedAt;
+      });
+    }, [activeTeams, disbandedTeams, teamFilter, teamSearch]);
 
     const activeCountByProject = useMemo(() => {
       const m = new Map<string, number>();
@@ -549,36 +594,227 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 )}
               </div>
 
-              {/* Capsule 1.5: Team Collaboration Board Trigger (only shown when teams exist) */}
+              {/* Capsule 1.5: Symmetric Team Collaboration Popover (mirrors Tasks Popover) */}
               {!compact && teams.length > 0 && onOpenTeamBoard && (() => {
-                const activeTeams = teams.filter((x) => x.team.status !== "disbanded");
                 const hasRunning = activeTeams.some((x) =>
-                  x.members.some((m) => m.status === "running" || m.status === "queued")
+                  x.members.some(
+                    (m) => m.status === "running" || m.status === "queued"
+                  )
                 );
-                const hasPaused = activeTeams.some((x) => x.team.status === "paused");
+                const hasPaused = activeTeams.some(
+                  (x) => x.team.status === "paused"
+                );
                 return (
-                  <button
-                    type="button"
-                    onClick={() => onOpenTeamBoard(activeTeams[0]?.team.id ?? teams[0]?.team.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
-                      hasPaused
-                        ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
-                        : hasRunning
-                        ? "bg-violet-500/15 text-violet-200 border-violet-400/35 hover:bg-violet-500/25"
-                        : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
-                    }`}
-                  >
-                    {hasRunning ? (
-                      <span className="w-1.5 h-1.5 rounded-full bg-violet-400 status-pulse shrink-0" />
-                    ) : (
-                      <Users className="w-3 h-3 text-violet-400 shrink-0" />
+                  <div className="relative">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setOpenMenu((cur) => (cur === "teams" ? null : "teams"))
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
+                        openMenu === "teams"
+                          ? "bg-violet-500/22 text-violet-100 border-violet-400/45"
+                          : hasPaused
+                          ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
+                          : hasRunning
+                          ? "bg-violet-500/15 text-violet-200 border-violet-400/35 hover:bg-violet-500/25"
+                          : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
+                      }`}
+                    >
+                      {hasPaused ? (
+                        <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />
+                      ) : hasRunning ? (
+                        <span className="w-1.5 h-1.5 rounded-full bg-violet-400 status-pulse shrink-0" />
+                      ) : (
+                        <Users className="w-3 h-3 text-violet-400 shrink-0" />
+                      )}
+                      <span className="tabular-nums">
+                        {t("team.topBarCapsule", {
+                          count: activeTeams.length,
+                        })}
+                      </span>
+                      <ChevronDown
+                        className={`w-3 h-3 opacity-70 transition-transform ${
+                          openMenu === "teams" ? "rotate-180" : ""
+                        }`}
+                      />
+                    </button>
+
+                    {openMenu === "teams" && (
+                      <div className="absolute left-0 top-full mt-2 w-[450px] max-w-[92vw] rounded-2xl bg-[#111522] border border-white/[0.11] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
+                        {/* Popover Header: Active vs Disbanded Tabs */}
+                        <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#141928]">
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setTeamFilter("active")}
+                              className={`px-2 py-0.5 rounded-md text-[11.5px] font-medium cursor-pointer ${
+                                teamFilter === "active"
+                                  ? "bg-violet-500/25 text-violet-200"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {t("team.tabActive", {
+                                count: activeTeams.length,
+                              })}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setTeamFilter("disbanded")}
+                              className={`px-2 py-0.5 rounded-md text-[11.5px] font-medium cursor-pointer ${
+                                teamFilter === "disbanded"
+                                  ? "bg-violet-500/25 text-violet-200"
+                                  : "text-slate-400 hover:text-slate-200"
+                              }`}
+                            >
+                              {t("team.tabDisbanded", {
+                                count: disbandedTeams.length,
+                              })}
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Optional Search */}
+                        {(activeTeams.length > 5 ||
+                          disbandedTeams.length > 5) && (
+                          <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0e121d]">
+                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                              <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <input
+                                value={teamSearch}
+                                onChange={(e) => setTeamSearch(e.target.value)}
+                                placeholder={t("team.searchPlaceholder")}
+                                className="w-full bg-transparent text-[12px] text-slate-200 placeholder:text-slate-500 focus:outline-none"
+                              />
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Team Rows */}
+                        <div className="max-h-[420px] overflow-y-auto p-2 space-y-1.5">
+                          {visibleTeams.length === 0 ? (
+                            <div className="py-10 text-center text-[12px] text-slate-500">
+                              {teamFilter === "active"
+                                ? t("team.emptyActive")
+                                : t("team.emptyDisbanded")}
+                            </div>
+                          ) : (
+                            visibleTeams.map((item) => {
+                              const isRunning = item.members.some(
+                                (m) =>
+                                  m.status === "running" ||
+                                  m.status === "queued"
+                              );
+                              const statusMeta =
+                                item.team.status === "paused"
+                                  ? {
+                                      dot: "bg-amber-400",
+                                      label: t("team.statusPaused"),
+                                      badge:
+                                        "bg-amber-500/15 text-amber-200 border-amber-400/30",
+                                    }
+                                  : item.team.status === "completed"
+                                  ? {
+                                      dot: "bg-sky-400",
+                                      label: t("team.statusCompleted"),
+                                      badge:
+                                        "bg-sky-500/15 text-sky-200 border-sky-400/30",
+                                    }
+                                  : item.team.status === "disbanded"
+                                  ? {
+                                      dot: "bg-slate-600",
+                                      label: t("team.statusDisbanded"),
+                                      badge:
+                                        "bg-slate-500/15 text-slate-400 border-white/[0.08]",
+                                    }
+                                  : {
+                                      dot: isRunning
+                                        ? "bg-violet-400 status-pulse"
+                                        : "bg-emerald-400",
+                                      label: t("team.statusActive"),
+                                      badge:
+                                        "bg-emerald-500/15 text-emerald-200 border-emerald-400/30",
+                                    };
+
+                              return (
+                                <div
+                                  key={item.team.id}
+                                  onClick={() => {
+                                    setOpenMenu(null);
+                                    onOpenTeamBoard(item.team.id);
+                                  }}
+                                  className="group rounded-xl border border-white/[0.07] hover:border-violet-400/40 bg-white/[0.025] hover:bg-white/[0.05] px-3 py-2.5 transition-colors cursor-pointer"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dot}`}
+                                      />
+                                      <span className="text-[12.5px] font-medium text-slate-100 truncate">
+                                        {item.team.title}
+                                      </span>
+                                      <span
+                                        className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium border shrink-0 ${statusMeta.badge}`}
+                                      >
+                                        {statusMeta.label}
+                                      </span>
+                                    </div>
+                                    <span className="text-[10.5px] text-slate-500 shrink-0 tabular-nums">
+                                      {formatRelativeTime(item.team.updatedAt)}
+                                    </span>
+                                  </div>
+
+                                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                      {item.members.map((m) => (
+                                        <span
+                                          key={m.id}
+                                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[10.5px] text-slate-300"
+                                        >
+                                          <span className="font-mono text-indigo-200">
+                                            @{m.memberName || m.id.slice(0, 6)}
+                                          </span>
+                                          <ProviderBadge provider={m.provider} />
+                                        </span>
+                                      ))}
+                                    </div>
+
+                                    {item.team.status !== "disbanded" &&
+                                      onDisbandTeam && (
+                                        <div
+                                          className="shrink-0"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          <ConfirmPopover
+                                            title={t("team.disbandConfirmTitle")}
+                                            description={t(
+                                              "team.disbandConfirmDesc"
+                                            )}
+                                            okText={t("team.disband")}
+                                            cancelText={t("common.actions.cancel")}
+                                            onConfirm={() =>
+                                              onDisbandTeam(item.team.id)
+                                            }
+                                          >
+                                            <button
+                                              type="button"
+                                              title={t("team.disband")}
+                                              className="px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                                            >
+                                              {t("team.disband")}
+                                            </button>
+                                          </ConfirmPopover>
+                                        </div>
+                                      )}
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      </div>
                     )}
-                    <span className="tabular-nums">
-                      {t("team.topBarCapsule", {
-                        count: activeTeams.length > 0 ? activeTeams.length : teams.length,
-                      })}
-                    </span>
-                  </button>
+                  </div>
                 );
               })()}
 

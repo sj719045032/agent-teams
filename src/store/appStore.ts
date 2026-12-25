@@ -669,3 +669,7 @@ export function selectStandaloneTaskCounts(tasks: Task[]): {
 export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {
   return teams.filter((t) => t.team.status !== "disbanded");
 }
+
+export function selectDisbandedTeams(teams: TeamDetail[]): TeamDetail[] {
+  return teams.filter((t) => t.team.status === "disbanded");
+}

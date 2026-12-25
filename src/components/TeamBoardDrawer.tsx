@@ -202,45 +202,6 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
           </div>
         </div>
 
-        {/* Team switcher tabs if multiple teams exist */}
-        {teams.length > 1 && (
-          <div className="px-3 py-1.5 border-b border-white/[0.06] bg-[#0b0e17] flex items-center gap-1.5 overflow-x-auto shrink-0">
-            {teams.map((item) => {
-              const selected = item.team.id === current?.team.id;
-              const running = item.members.some(
-                (m) => m.status === "running" || m.status === "queued"
-              );
-              return (
-                <button
-                  key={item.team.id}
-                  type="button"
-                  onClick={() => onSelectTeam(item.team.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] border shrink-0 transition-colors cursor-pointer ${
-                    selected
-                      ? "bg-indigo-500/22 border-indigo-400/45 text-indigo-100 font-medium"
-                      : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.07] text-slate-400 hover:text-slate-200"
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      running
-                        ? "bg-sky-400 status-pulse"
-                        : item.team.status === "paused"
-                        ? "bg-amber-400"
-                        : item.team.status === "disbanded"
-                        ? "bg-slate-600"
-                        : "bg-emerald-400"
-                    }`}
-                  />
-                  <span className="max-w-[160px] truncate">
-                    {item.team.title}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
         {!current ? (
           <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-[13px] px-6 text-center gap-2">
             <Users className="w-8 h-8 text-slate-600" />
