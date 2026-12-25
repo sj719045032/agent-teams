@@ -22,6 +22,7 @@ import {
   Play,
   RefreshCw,
   ScrollText,
+  Send,
   ShieldCheck,
   Sparkles,
   Square,
@@ -134,6 +135,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [merging, setMerging] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const [followupInput, setFollowupInput] = useState("");
+  const [sendingFollowup, setSendingFollowup] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
@@ -179,6 +182,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       setNativeSwarm(null);
       setPrResult(null);
       setFeedback(null);
+      setFollowupInput("");
     }
     void loadNativeSwarm(false);
   }, [task.id, events.length, loadNativeSwarm]);
@@ -294,6 +298,25 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       void loadDiff();
     } finally {
       setMerging(false);
+    }
+  };
+
+  const handleSendFollowup = async () => {
+    const text = followupInput.trim();
+    if (!text || isRunning || isArchived || sendingFollowup) return;
+    setSendingFollowup(true);
+    setFeedback(null);
+    try {
+      await api.sendToTask(task.id, text);
+      setFollowupInput("");
+      if (tab === "diff") {
+        setTab("timeline");
+      }
+      onRefreshEvents(task.id);
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    } finally {
+      setSendingFollowup(false);
     }
   };
 
@@ -877,8 +900,46 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         )}
 
-        {/* Slim Read-Only Footer: Route ALL follow-up back to Master Console */}
-        <div className="px-4 h-12 border-t border-white/[0.07] bg-[#0a0d14] flex items-center justify-between gap-3 shrink-0">
+        {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip) */}
+        {!isArchived && (
+          <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#0e121e] flex items-end gap-2 shrink-0">
+            <textarea
+              rows={1}
+              value={followupInput}
+              disabled={isRunning || sendingFollowup}
+              onChange={(e) => setFollowupInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendFollowup();
+                }
+              }}
+              placeholder={
+                isRunning
+                  ? t("artifactDrawer.directChatRunningPlaceholder")
+                  : t("artifactDrawer.directChatPlaceholder")
+              }
+              className="flex-1 resize-none max-h-24 rounded-xl bg-[#090c13] border border-white/[0.09] focus:border-indigo-400/55 px-3 py-2 text-[12.5px] leading-[1.45] text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
+            />
+            <button
+              type="button"
+              onClick={() => void handleSendFollowup()}
+              disabled={isRunning || sendingFollowup || !followupInput.trim()}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12px] font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+            >
+              {sendingFollowup ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              <span>{t("artifactDrawer.directChatSend")}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Slim Utility Footer */}
+        <div className="px-4 h-11 border-t border-white/[0.06] bg-[#0a0d14] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <span
               className="text-[11px] font-mono text-slate-500 truncate max-w-[260px]"
@@ -961,7 +1022,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 );
                 onClose();
               }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-indigo-200 bg-indigo-500/14 hover:bg-indigo-500/24 border border-indigo-400/25 transition-colors cursor-pointer"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
               {t("artifactDrawer.quoteToMaster")}

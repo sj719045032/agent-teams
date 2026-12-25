@@ -278,6 +278,11 @@ export const zhCN = {
     deleteTaskTitle: "删除任务",
     quoteToMaster: "引用给总控继续指挥",
     quoteDiffHint: "请基于最新代码改动：",
+    directChatPlaceholder:
+      "直接追问此子 Agent（原地续跑 · Enter 发送，Shift+Enter 换行）…",
+    directChatRunningPlaceholder:
+      "子 Agent 正在执行中，待完成或停止后即可继续追问…",
+    directChatSend: "发送",
     switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",
     handoffContinue: "用 {provider} 接力",
     changes: {

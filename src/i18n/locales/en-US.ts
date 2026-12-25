@@ -285,6 +285,11 @@ export const enUS = {
     deleteTaskTitle: "Delete task",
     quoteToMaster: "Quote to Master",
     quoteDiffHint: "Based on the latest code changes: ",
+    directChatPlaceholder:
+      "Message this worker directly (resumes in place · Enter to send, Shift+Enter for newline)…",
+    directChatRunningPlaceholder:
+      "Worker is running — wait for completion or stop before sending a follow-up…",
+    directChatSend: "Send",
     switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",
     handoffContinue: "Continue with {provider}",
     changes: {

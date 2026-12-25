@@ -283,6 +283,9 @@ export interface TranslationDict {
     deleteTaskTitle: string;
     quoteToMaster: string;
     quoteDiffHint: string;
+    directChatPlaceholder: string;
+    directChatRunningPlaceholder: string;
+    directChatSend: string;
     switchCliTitle: string;
     handoffContinue: string;
     changes: {
