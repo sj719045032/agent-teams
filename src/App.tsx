@@ -3,7 +3,6 @@ import { api } from "./lib/api";
 import type {
   AppSettings,
   ApprovalDecisionAction,
-  MasterBusyEvent,
   ProjectDiffResponse,
   Task,
   TaskEvent,
@@ -73,16 +72,7 @@ function AppWorkspace({
   const toasts = useAppStore((s) => s.toasts);
   const models = useAppStore((s) => s.availableModels);
   const providers = useAppStore((s) => s.providers);
-  const masterBusyFlag = useAppStore((s) => s.masterBusy);
-  const masterStatusText = useAppStore((s) => s.masterStatusText);
-  const masterStream = useAppStore((s) => s.masterStream);
-  const masterTrace = useAppStore((s) => s.masterTrace);
-  const taskStreams = useAppStore((s) => s.taskStreams);
   const previewFile = useAppStore((s) => s.previewFile);
-  const masterBusy = useMemo<MasterBusyEvent>(
-    () => ({ busy: masterBusyFlag, statusText: masterStatusText }),
-    [masterBusyFlag, masterStatusText]
-  );
 
   // Pure ephemeral UI state (drawers, modals, input prefill) stays local to App shell
   const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
@@ -925,7 +915,6 @@ function AppWorkspace({
       settings={settings}
       progress={onboarding.progress}
       collapsed={closeAfterAction ? false : onboarding.collapsed}
-      busy={masterBusy.busy}
       onToggleCollapse={
         closeAfterAction ? onboarding.dismiss : onboarding.toggleCollapsed
       }
@@ -1024,9 +1013,6 @@ function AppWorkspace({
           messages={messages}
           tasks={tasks}
           projects={projects}
-          busy={masterBusy}
-          stream={masterStream}
-          trace={masterTrace}
           models={models}
           masterProvider={settings.masterProvider || "agy"}
           masterModel={settings.masterModel}
@@ -1112,7 +1098,6 @@ function AppWorkspace({
             key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
             task={activeArtifactTask}
             events={inspectedTaskEvents}
-            liveStreamText={taskStreams[activeArtifactTask.id] || ""}
             initialTab={inspectedTask?.tab}
             stacked={teamBoardDrawer.open}
             pinned={effectiveDrawerPinned}

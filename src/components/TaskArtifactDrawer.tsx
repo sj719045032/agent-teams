@@ -37,6 +37,7 @@ import type {
   TaskEvent,
 } from "../types";
 import { api } from "../lib/api";
+import { useAppStore } from "../store/appStore";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
@@ -58,7 +59,6 @@ export type ArtifactTab = "summary" | "timeline" | "swarm" | "diff";
 interface TaskArtifactDrawerProps {
   task: Task;
   events: TaskEvent[];
-  liveStreamText: string;
   initialTab?: ArtifactTab;
   stacked?: boolean;
   pinned?: boolean;
@@ -82,7 +82,6 @@ interface TaskArtifactDrawerProps {
 export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   task,
   events,
-  liveStreamText,
   initialTab,
   stacked = false,
   pinned = false,
@@ -103,6 +102,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   onQuoteToMaster,
 }) => {
   const { t, formatRelativeTime } = useI18n();
+  const liveStreamText = useAppStore((s) => s.taskStreams[task.id] ?? "");
   const isRunning = task.status === "running" || task.status === "queued";
   const isStandby = task.status === "standby";
   const isWaiting = task.status === "waiting_input";

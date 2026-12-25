@@ -276,6 +276,12 @@ impl Orchestrator {
         }
     }
 
+    pub fn emit_settings_changed(&self) {
+        if let Ok(settings) = self.db.load_settings() {
+            self.emit_event("settings-updated", settings);
+        }
+    }
+
     pub fn clear_turn_touched_tasks(&self) {
         self.turn_touched_task_ids
             .lock()
@@ -539,6 +545,7 @@ impl Orchestrator {
         self.db.save_settings(&settings)?;
         let _ = master::reset_warm_master(self).await;
         self.db.clear_master_messages()?;
+        self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(())
     }
