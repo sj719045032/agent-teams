@@ -373,6 +373,18 @@ pub(crate) fn build_codex_mcp_elicitation_response(
     }
 }
 
+/// Returns whether a Codex `app-server` notification belongs to the root thread.
+/// In `multi_agent_v2` mode, child subagents emit their own `item/agentMessage/delta`
+/// and `turn/completed` notifications with distinct `threadId` values — those MUST NOT
+/// pollute the root response or prematurely terminate the root worker.
+pub(crate) fn is_root_codex_thread(params: &Value, root_thread_id: &str) -> bool {
+    params
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .map(|tid| tid == root_thread_id)
+        .unwrap_or(true)
+}
+
 pub(super) async fn run_codex_app_server_worker(
     req: InteractiveWorkerRequest,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -649,6 +661,8 @@ pub(super) async fn run_codex_app_server_worker(
     }
 
     let mut accumulated_response = String::new();
+    let mut current_root_msg_item_id: Option<String> = None;
+    let mut last_root_final_answer: Option<String> = None;
     let mut last_tokens: Option<i64> = None;
     let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
     let mut allow_all_for_run = false;
@@ -822,10 +836,28 @@ pub(super) async fn run_codex_app_server_worker(
 
                 // Server notifications
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
+                let is_root_thread = is_root_codex_thread(&params, &thread_id);
                 match method {
                     "item/agentMessage/delta" => {
+                        if !is_root_thread {
+                            continue;
+                        }
                         let delta = params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
                         if !delta.is_empty() {
+                            let item_id = params
+                                .get("itemId")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string);
+                            if item_id.is_some()
+                                && current_root_msg_item_id.is_some()
+                                && item_id != current_root_msg_item_id
+                                && !accumulated_response.trim_end().is_empty()
+                            {
+                                accumulated_response.push_str("\n\n");
+                            }
+                            if item_id.is_some() {
+                                current_root_msg_item_id = item_id;
+                            }
                             accumulated_response.push_str(delta);
                             if last_stream_emit.elapsed() >= STREAM_THROTTLE {
                                 last_stream_emit = Instant::now();
@@ -845,10 +877,19 @@ pub(super) async fn run_codex_app_server_worker(
                         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         match item_type {
                             "agentMessage" | "agent_message" => {
-                                if method == "item/completed" {
+                                if is_root_thread && method == "item/completed" {
                                     if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
-                                        if accumulated_response.trim().is_empty() {
-                                            accumulated_response = txt.to_string();
+                                        let trimmed_txt = txt.trim();
+                                        if !trimmed_txt.is_empty() {
+                                            if item.get("phase").and_then(|v| v.as_str())
+                                                == Some("final_answer")
+                                            {
+                                                last_root_final_answer =
+                                                    Some(trimmed_txt.to_string());
+                                            }
+                                            if accumulated_response.trim().is_empty() {
+                                                accumulated_response = trimmed_txt.to_string();
+                                            }
                                         }
                                     }
                                 }
@@ -985,6 +1026,10 @@ pub(super) async fn run_codex_app_server_worker(
                                 });
                             }
                             "subAgentActivity" | "sub_agent_activity" => {
+                                // Emit once per activity item (`item/completed`) to avoid duplicate rows
+                                if method != "item/completed" {
+                                    continue;
+                                }
                                 let agent_path = item
                                     .get("agentPath")
                                     .and_then(|v| v.as_str())
@@ -1017,6 +1062,10 @@ pub(super) async fn run_codex_app_server_worker(
                         }
                     }
                     "turn/completed" => {
+                        if !is_root_thread {
+                            // Child subagent turn finished; keep listening until the root thread finishes!
+                            continue;
+                        }
                         saw_terminal = true;
                         let _ = event_tx.send(WorkerEvent::Stream {
                             task_id: req.task_id.clone(),
@@ -1061,7 +1110,9 @@ pub(super) async fn run_codex_app_server_worker(
                                     }
                                 }
                             }
-                            let final_resp = if accumulated_response.trim().is_empty() {
+                            let final_resp = if let Some(ans) = last_root_final_answer.take() {
+                                ans
+                            } else if accumulated_response.trim().is_empty() {
                                 "任务已执行结束。".to_string()
                             } else {
                                 accumulated_response.clone()

@@ -547,4 +547,11 @@ mod tests {
         assert_eq!(decline["result"]["action"], "decline");
         assert!(decline["result"]["content"].is_null());
     }
+
+    #[test]
+    fn test_codex_root_thread_filtering() {
+        assert!(is_root_codex_thread(&json!({ "threadId": "root-1" }), "root-1"));
+        assert!(!is_root_codex_thread(&json!({ "threadId": "child-2" }), "root-1"));
+        assert!(is_root_codex_thread(&json!({}), "root-1"));
+    }
 }
