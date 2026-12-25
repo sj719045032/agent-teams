@@ -23,14 +23,14 @@ use uuid::Uuid;
 fn test_fresh_db_migrates_v0_to_latest() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 8);
+    assert_eq!(all_migrations().len(), 9);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
-    assert_eq!(report.applied_names.len(), 8);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(report.applied_names.len(), 9);
     assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
     // Core + v3 + v4 + v5 tables exist
@@ -191,7 +191,7 @@ fn test_legacy_db_upgrades_losslessly() {
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -263,7 +263,7 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
 
     let second = run_migrations(&conn).unwrap();
     assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
@@ -290,13 +290,15 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded = run_migrations(&pre_altered).unwrap();
     assert_eq!(upgraded.from_version, 5);
     assert_eq!(upgraded.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded.applied_versions, vec![6, 7, 8]);
+    assert_eq!(upgraded.applied_versions, vec![6, 7, 8, 9]);
     assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
     assert!(column_exists(&pre_altered, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_altered, "master_messages", "client_message_id").unwrap());
+    assert!(column_exists(&pre_altered, "master_messages", "ui_cards_json").unwrap());
+    assert!(column_exists(&pre_altered, "master_messages", "next_actions_json").unwrap());
 
     // Simulate a v6 database that ALREADY had `team_messages.attachments_json` added manually:
-    // migration v6 -> v8 must succeed idempotently without failing on duplicate column.
+    // migration v6 -> v9 must succeed idempotently without failing on duplicate column.
     let pre_v7 = Connection::open_in_memory().unwrap();
     let up_to_v6: Vec<Migration> = all_migrations()
         .iter()
@@ -315,11 +317,12 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v7 = run_migrations(&pre_v7).unwrap();
     assert_eq!(upgraded_v7.from_version, 6);
     assert_eq!(upgraded_v7.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v7.applied_versions, vec![7, 8]);
+    assert_eq!(upgraded_v7.applied_versions, vec![7, 8, 9]);
     assert!(column_exists(&pre_v7, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_v7, "master_messages", "client_message_id").unwrap());
+    assert!(column_exists(&pre_v7, "master_messages", "ui_cards_json").unwrap());
 
-    // Simulate a v7 database upgrading to v8 (idempotent when client_message_id already exists)
+    // Simulate a v7 database upgrading to v9 (idempotent when client_message_id already exists)
     let pre_v8 = Connection::open_in_memory().unwrap();
     let up_to_v7: Vec<Migration> = all_migrations()
         .iter()
@@ -335,8 +338,78 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v8 = run_migrations(&pre_v8).unwrap();
     assert_eq!(upgraded_v8.from_version, 7);
     assert_eq!(upgraded_v8.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v8.applied_versions, vec![8]);
+    assert_eq!(upgraded_v8.applied_versions, vec![8, 9]);
     assert!(column_exists(&pre_v8, "master_messages", "client_message_id").unwrap());
+    assert!(column_exists(&pre_v8, "master_messages", "ui_cards_json").unwrap());
+    assert!(column_exists(&pre_v8, "master_messages", "next_actions_json").unwrap());
+
+    // Simulate a v8 database with legacy XML directive tags + UTF-8 Chinese text + backticked mention:
+    // migration v8 -> v9 must losslessly backfill `ui_cards_json` / `next_actions_json` and clean `content`.
+    let pre_v9 = Connection::open_in_memory().unwrap();
+    let up_to_v8: Vec<Migration> = all_migrations()
+        .iter()
+        .copied()
+        .filter(|m| m.version <= 8)
+        .collect();
+    run_migration_list(&pre_v9, &up_to_v8).unwrap();
+    assert_eq!(current_schema_version(&pre_v9).unwrap(), 8);
+    assert!(!column_exists(&pre_v9, "master_messages", "ui_cards_json").unwrap());
+
+    pre_v9
+        .execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, created_at)
+             VALUES (?1, 'assistant', ?2, '[]', '[]', 100)",
+            rusqlite::params![
+                "legacy-assistant",
+                "禁止在 `<next_actions>` 中引导新建 worktree，完成后会自动回调汇报。\n<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>\n<next_actions>[{\"label\":\"查看进展\",\"prompt\":\"查看当前进展\",\"send\":true}]</next_actions>"
+            ],
+        )
+        .unwrap();
+    pre_v9
+        .execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, created_at)
+             VALUES (?1, 'user', ?2, '[]', '[]', 101)",
+            rusqlite::params![
+                "legacy-user",
+                "请不要改我贴的 <ui_cards>[{\"type\":\"tasks\"}]</ui_cards>"
+            ],
+        )
+        .unwrap();
+
+    let upgraded_v9 = run_migrations(&pre_v9).unwrap();
+    assert_eq!(upgraded_v9.from_version, 8);
+    assert_eq!(upgraded_v9.to_version, LATEST_SCHEMA_VERSION);
+    assert_eq!(upgraded_v9.applied_versions, vec![9]);
+
+    let (a_content, a_cards_json, a_actions_json): (String, String, String) = pre_v9
+        .query_row(
+            "SELECT content, ui_cards_json, next_actions_json FROM master_messages WHERE id = 'legacy-assistant'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        a_content,
+        "禁止在 `<next_actions>` 中引导新建 worktree，完成后会自动回调汇报。"
+    );
+    let a_cards: Vec<serde_json::Value> = serde_json::from_str(&a_cards_json).unwrap();
+    let a_actions: Vec<agent_teams_core::directives::NextActionChip> =
+        serde_json::from_str(&a_actions_json).unwrap();
+    assert_eq!(a_cards.len(), 1);
+    assert_eq!(a_cards[0]["type"], "tasks");
+    assert_eq!(a_actions.len(), 1);
+    assert_eq!(a_actions[0].label, "查看进展");
+
+    let (u_content, u_cards_json, u_actions_json): (String, String, String) = pre_v9
+        .query_row(
+            "SELECT content, ui_cards_json, next_actions_json FROM master_messages WHERE id = 'legacy-user'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert!(u_content.contains("<ui_cards>"));
+    assert_eq!(u_cards_json, "[]");
+    assert_eq!(u_actions_json, "[]");
 
     // Atomic rollback test: a failing next migration must leave both table and user_version untouched
     fn failing_next(conn: &Connection) -> anyhow::Result<()> {

@@ -7,7 +7,6 @@ import { ReposWidget } from "./ReposWidget";
 import {
   getWidgetLifecycle,
   type NextActionChip,
-  type ParsedMessageDirectives,
   type UiCardSpec,
   type WidgetLifecycle,
 } from "./widgetDirectives";
@@ -15,7 +14,6 @@ import type { WidgetContext, WidgetRenderer } from "./widgetTypes";
 
 export type {
   NextActionChip,
-  ParsedMessageDirectives,
   UiCardSpec,
   WidgetContext,
   WidgetLifecycle,

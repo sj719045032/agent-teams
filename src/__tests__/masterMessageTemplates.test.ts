@@ -4,10 +4,7 @@ import {
   parseUserMessageContent,
   tokenizeUserMessageBody,
 } from "../components/composer/mentionHelpers";
-import {
-  isRegisteredWidgetType,
-  parseMessageDirectives,
-} from "../components/widgets/widgetDirectives";
+import { isRegisteredWidgetType } from "../components/widgets/widgetDirectives";
 import {
   classifySystemReportTone,
   parseCompactionDividerContent,
@@ -140,22 +137,6 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
     expect(plainSegs.every((s) => s.kind === "text")).toBe(true);
   });
 
-  it("strips fenced <ui_cards> and <next_actions> blocks cleanly without leaking empty fences", () => {
-    const raw = [
-      "已完成检查。",
-      "```json",
-      '<ui_cards>[{"type":"projects"}]</ui_cards>',
-      "```",
-      "```",
-      '<next_actions>[{"label":"继续","prompt":"继续执行","send":true}]</next_actions>',
-      "```",
-    ].join("\n");
-    const parsed = parseMessageDirectives(raw);
-    expect(parsed.cleanText).toBe("已完成检查。");
-    expect(parsed.cards).toEqual([{ type: "projects" }]);
-    expect(parsed.actions).toHaveLength(1);
-  });
-
   it("classifies compaction dividers cleanly for both zh-CN and en-US messages", () => {
     const tpl = resolveMasterMessageTemplate({
       msg: {
@@ -230,15 +211,15 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
     expect(dispatchTpl.kind).toBe("assistant_dispatch");
     expect(dispatchTpl.dispatchScope).toBe("team");
 
-    // Legacy unregistered <ui_cards> (e.g. removed `settings`) must NOT collapse prose into emptiness
+    // Legacy unregistered structured uiCards (e.g. removed `settings`) must NOT collapse prose into emptiness
     expect(isRegisteredWidgetType("tasks")).toBe(true);
     expect(isRegisteredWidgetType("settings")).toBe(false);
     const legacyCardTpl = resolveMasterMessageTemplate({
       msg: {
         role: "assistant",
-        content:
-          "当前设置如下：\n- 总控模型：default\n- 工作模式：auto\n<ui_cards>[{\"type\":\"settings\"}]</ui_cards>",
+        content: "当前设置如下：\n- 总控模型：default\n- 工作模式：auto",
         relatedTaskIds: [],
+        uiCards: [{ type: "settings" }],
       },
       relatedTeams: [],
       relatedTasks: [],

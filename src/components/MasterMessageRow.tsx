@@ -34,7 +34,6 @@ import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
 import { TeamSummaryRow } from "./TeamSummaryRow";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
-import { parseMessageDirectives } from "./widgets/widgetDirectives";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
 import { MentionChip } from "./composer/MentionChip";
 import { SkillIcon } from "./composer/SkillIcon";
@@ -863,10 +862,7 @@ export const MasterLiveSection = React.memo<{
                   : "rounded-tl-sm border-indigo-400/25 bg-[#131724]"
               }`}
             >
-              <MarkdownBlock
-                content={parseMessageDirectives(stream.text).cleanText}
-                isStreaming
-              />
+              <MarkdownBlock content={stream.text} isStreaming />
             </div>
             <div className="mt-1 h-[22px]" />
           </div>

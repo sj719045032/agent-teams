@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 8;
+pub const LATEST_SCHEMA_VERSION: u32 = 9;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -149,6 +149,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "master_message_client_id",
         up: migrate_v8_master_message_client_id,
+    },
+    Migration {
+        version: 9,
+        name: "structured_master_directives",
+        up: migrate_v9_structured_master_directives,
     },
 ];
 
@@ -596,6 +601,58 @@ fn migrate_v8_master_message_client_id(conn: &Connection) -> Result<()> {
             WHERE client_message_id IS NOT NULL AND TRIM(client_message_id) != '';
         ",
     )?;
+    Ok(())
+}
+
+fn migrate_v9_structured_master_directives(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "master_messages",
+        "ui_cards_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "master_messages",
+        "next_actions_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+
+    // One-time lossless backfill: move any legacy `<ui_cards>` / `<next_actions>` XML tags
+    // out of persisted `content` into the first-class structured columns.
+    let mut rows_to_migrate: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, content
+             FROM master_messages
+             WHERE role != 'user'
+               AND ui_cards_json = '[]'
+               AND next_actions_json = '[]'
+               AND (LOWER(content) LIKE '%<ui_cards>%' OR LOWER(content) LIKE '%<next_actions>%')",
+        )?;
+        let iter = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for item in iter {
+            rows_to_migrate.push(item?);
+        }
+    }
+
+    for (id, raw_content) in rows_to_migrate {
+        let extracted = crate::directives::extract_master_directives(&raw_content);
+        if extracted.clean_text != raw_content
+            || !extracted.ui_cards.is_empty()
+            || !extracted.next_actions.is_empty()
+        {
+            let cards_json = serde_json::to_string(&extracted.ui_cards)?;
+            let actions_json = serde_json::to_string(&extracted.next_actions)?;
+            conn.execute(
+                "UPDATE master_messages
+                 SET content = ?1, ui_cards_json = ?2, next_actions_json = ?3
+                 WHERE id = ?4",
+                params![extracted.clean_text, cards_json, actions_json, id],
+            )?;
+        }
+    }
+
     Ok(())
 }
 

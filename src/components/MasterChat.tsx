@@ -30,7 +30,6 @@ import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import {
   computeLatestSingletonOwners,
-  parseMessageDirectives,
   type NextActionChip,
 } from "./widgets/widgetDirectives";
 import type { WidgetContext } from "./widgets/WidgetRegistry";
@@ -194,7 +193,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       if (messages.length === 0) return [];
       const last = messages[messages.length - 1];
       if (last.role === "user") return [];
-      const { actions } = parseMessageDirectives(last.content);
+      const actions = last.nextActions ?? [];
       if (actions.length > 0) {
         return actions.map((a) => ({
           ...a,

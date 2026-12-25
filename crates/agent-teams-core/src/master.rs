@@ -929,7 +929,7 @@ impl PersistentMasterAcp {
                     orch.emit_master_stream(MasterStreamEvent {
                         active: true,
                         role: stream_role.to_string(),
-                        text: response_text.clone(),
+                        text: crate::directives::strip_streaming_directive_tail(&response_text),
                     });
                 }
                 if let Some(err) = val.get("error") {
@@ -1028,7 +1028,7 @@ impl PersistentMasterAcp {
                                         orch.emit_master_stream(MasterStreamEvent {
                                             active: true,
                                             role: stream_role.to_string(),
-                                            text: response_text.clone(),
+                                            text: crate::directives::strip_streaming_directive_tail(&response_text),
                                         });
                                     }
                                 }
@@ -1447,7 +1447,7 @@ async fn run_provider_master_attempt(
                                 orch.emit_master_stream(MasterStreamEvent {
                                     active: true,
                                     role: stream_role.to_string(),
-                                    text: accumulated.clone(),
+                                    text: crate::directives::strip_streaming_directive_tail(&accumulated),
                                 });
                             }
                         }
@@ -1548,7 +1548,7 @@ async fn run_provider_master_attempt(
             orch.emit_master_stream(MasterStreamEvent {
                 active: true,
                 role: stream_role.to_string(),
-                text: best_text.clone(),
+                text: crate::directives::strip_streaming_directive_tail(&best_text),
             });
         }
         return Ok(PromptOutcome { text: best_text });
@@ -1697,107 +1697,26 @@ async fn run_provider_master_turn(
     }
 }
 
-fn scan_inline_code_ranges(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut ranges = Vec::new();
-    let mut i = 0;
-    while i < len {
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < len && bytes[i] == b'`' {
-                i += 1;
-            }
-            let tick_len = i - start;
-            let mut j = i;
-            let mut closed = None;
-            while j < len {
-                if bytes[j] == b'\n' {
-                    let mut p = j + 1;
-                    while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r') {
-                        p += 1;
-                    }
-                    if p < len && bytes[p] == b'\n' {
-                        break;
-                    }
-                    j += 1;
-                    continue;
-                }
-                if bytes[j] == b'`' {
-                    let run_start = j;
-                    while j < len && bytes[j] == b'`' {
-                        j += 1;
-                    }
-                    if j - run_start == tick_len {
-                        closed = Some(j);
-                        break;
-                    }
-                    continue;
-                }
-                j += 1;
-            }
-            if let Some(end) = closed {
-                ranges.push((start, end));
-                i = end;
-            }
-            continue;
-        }
-        i += 1;
+fn strip_compacted_summary_tag(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let open = "<compacted_session_summary>";
+    let close = "</compacted_session_summary>";
+    let Some(start) = lower.find(open) else {
+        return raw.to_string();
+    };
+    let body_start = start + open.len();
+    if let Some(rel_end) = lower[body_start..].find(close) {
+        let mut out = raw.to_string();
+        out.replace_range(start..body_start + rel_end + close.len(), "");
+        out
+    } else {
+        raw[..start].to_string()
     }
-    ranges
-}
-
-fn strip_tagged_blocks(raw: &str, tag: &str) -> String {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let is_json_directive = matches!(tag, "ui_cards" | "next_actions");
-    let mut out = raw.to_string();
-    let mut search_from = 0usize;
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let Some(rel_start) = lower[search_from..].find(&open) else {
-            break;
-        };
-        let start = search_from + rel_start;
-        let code_ranges = scan_inline_code_ranges(&out);
-        if code_ranges.iter().any(|&(s, e)| start >= s && start < e) {
-            search_from = start + open.len();
-            continue;
-        }
-        let body_start = start + open.len();
-        if let Some(rel_end) = lower[body_start..].find(&close) {
-            let body = out[body_start..body_start + rel_end].trim();
-            if is_json_directive
-                && !body.is_empty()
-                && !body.starts_with('[')
-                && !body.starts_with('{')
-            {
-                search_from = body_start;
-                continue;
-            }
-            let end = body_start + rel_end + close.len();
-            out.replace_range(start..end, "");
-            search_from = start;
-        } else {
-            let tail = out[body_start..].trim_start();
-            if !is_json_directive
-                || tail.is_empty()
-                || tail.starts_with('[')
-                || tail.starts_with('{')
-            {
-                out.truncate(start);
-                break;
-            }
-            search_from = body_start;
-        }
-    }
-    out
 }
 
 fn clean_message_for_digest(raw: &str) -> String {
-    let mut cleaned = strip_tagged_blocks(raw, "ui_cards");
-    cleaned = strip_tagged_blocks(&cleaned, "next_actions");
-    cleaned = strip_tagged_blocks(&cleaned, "compacted_session_summary");
+    let extracted = crate::directives::extract_master_directives(raw);
+    let cleaned = strip_compacted_summary_tag(&extracted.clean_text);
     cleaned
         .lines()
         .map(str::trim)
@@ -1837,9 +1756,8 @@ pub(crate) fn slice_uncompacted_messages(
 /// Sanitizes a raw LLM compaction response: strips forbidden UI/protocol tags & code fences,
 /// keeps crisp bullet lines, and caps at `max_chars` (UTF-8 char-safe).
 pub(crate) fn sanitize_compacted_summary(raw: &str, max_chars: usize) -> String {
-    let mut cleaned = strip_tagged_blocks(raw, "ui_cards");
-    cleaned = strip_tagged_blocks(&cleaned, "next_actions");
-    cleaned = strip_tagged_blocks(&cleaned, "compacted_session_summary");
+    let extracted = crate::directives::extract_master_directives(raw);
+    let cleaned = strip_compacted_summary_tag(&extracted.clean_text);
     let lines: Vec<String> = cleaned
         .lines()
         .map(str::trim)
@@ -2582,6 +2500,8 @@ mod tests {
             content: content.to_string(),
             related_task_ids: vec![],
             attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at,
         }
     }
@@ -2673,15 +2593,12 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_tagged_blocks_preserves_inline_code_and_prose_mentions() {
+    fn test_clean_message_for_digest_preserves_inline_code_and_prose_mentions() {
         let raw = "禁止在 `<next_actions>` 中引导新建 worktree。\n<next_actions>[{\"label\":\"继续\",\"prompt\":\"续跑\"}]</next_actions>";
-        let stripped = strip_tagged_blocks(raw, "next_actions");
-        assert_eq!(
-            stripped.trim(),
-            "禁止在 `<next_actions>` 中引导新建 worktree。"
-        );
+        let cleaned = clean_message_for_digest(raw);
+        assert_eq!(cleaned, "禁止在 `<next_actions>` 中引导新建 worktree。");
 
         let prose_only = "禁止在 <next_actions> 中引导新建 worktree。";
-        assert_eq!(strip_tagged_blocks(prose_only, "next_actions"), prose_only);
+        assert_eq!(clean_message_for_digest(prose_only), prose_only);
     }
 }

@@ -182,6 +182,10 @@ pub struct MasterMessage {
     pub related_task_ids: Vec<String>,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub ui_cards: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub next_actions: Vec<crate::directives::NextActionChip>,
     pub created_at: i64,
 }
 

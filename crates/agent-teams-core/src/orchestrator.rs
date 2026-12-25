@@ -824,6 +824,8 @@ impl Orchestrator {
             content: display_text.clone(),
             related_task_ids: vec![],
             attachments: resolved_attachments.clone(),
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at: Utc::now().timestamp_millis(),
         };
 
@@ -907,7 +909,7 @@ impl Orchestrator {
             let tasks = self.db.list_tasks(false).unwrap_or_default();
             let teams = self.db.list_teams(50).unwrap_or_default();
             let pending_approvals = self.list_pending_approvals();
-            let fast_reply = build_fast_status_reply(
+            let fast = build_fast_status_reply(
                 locale,
                 &projects,
                 &tasks,
@@ -917,9 +919,11 @@ impl Orchestrator {
             let assistant_msg = MasterMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "assistant".to_string(),
-                content: fast_reply,
+                content: fast.clean_text,
                 related_task_ids: vec![],
                 attachments: vec![],
+                ui_cards: fast.ui_cards,
+                next_actions: fast.next_actions,
                 created_at: Utc::now().timestamp_millis(),
             };
             self.db.append_master_message(&assistant_msg)?;
@@ -970,13 +974,17 @@ impl Orchestrator {
 
         let touched_task_ids = self.take_turn_touched_tasks();
         let turn_cards = self.take_turn_ui_cards();
-        let final_reply_text = merge_turn_ui_cards(&reply_text, turn_cards);
+        let extracted = crate::directives::extract_master_directives(&reply_text);
+        let ui_cards =
+            crate::directives::merge_structured_ui_cards(extracted.ui_cards, turn_cards);
         let assistant_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "assistant".to_string(),
-            content: final_reply_text,
+            content: extracted.clean_text,
             related_task_ids: touched_task_ids,
             attachments: vec![],
+            ui_cards,
+            next_actions: extracted.next_actions,
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&assistant_msg)?;
@@ -1092,6 +1100,8 @@ impl Orchestrator {
             content: format!("{}\n\n{}", header, summary),
             related_task_ids: vec![],
             attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&divider_msg)?;
@@ -1742,12 +1752,15 @@ impl Orchestrator {
                     .join("\n"),
             };
 
+            let extracted = crate::directives::extract_master_directives(&summary);
             let msg = MasterMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "system_event".to_string(),
-                content: summary,
+                content: extracted.clean_text,
                 related_task_ids: related_ids,
                 attachments: vec![],
+                ui_cards: extracted.ui_cards,
+                next_actions: extracted.next_actions,
                 created_at: Utc::now().timestamp_millis(),
             };
             let _ = self.db.upsert_or_append_system_event(&msg);
@@ -1879,74 +1892,6 @@ pub(crate) fn record_ui_card_into(cards: &mut Vec<serde_json::Value>, card: serd
     cards.push(card);
 }
 
-fn extract_existing_ui_card_types(text: &str) -> HashSet<String> {
-    let mut existing = HashSet::new();
-    let lower = text.to_ascii_lowercase();
-    let open_tag = "<ui_cards>";
-    let close_tag = "</ui_cards>";
-    let mut search_from = 0usize;
-
-    while let Some(rel_start) = lower[search_from..].find(open_tag) {
-        let content_start = search_from + rel_start + open_tag.len();
-        let Some(rel_end) = lower[content_start..].find(close_tag) else {
-            break;
-        };
-        let content_end = content_start + rel_end;
-        let json_slice = text[content_start..content_end].trim();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) {
-            if let Some(arr) = parsed.as_array() {
-                for item in arr {
-                    if let Some(t) = item.get("type").and_then(|v| v.as_str()) {
-                        let trimmed = t.trim();
-                        if !trimmed.is_empty() {
-                            existing.insert(trimmed.to_string());
-                        }
-                    }
-                }
-            } else if let Some(t) = parsed.get("type").and_then(|v| v.as_str()) {
-                let trimmed = t.trim();
-                if !trimmed.is_empty() {
-                    existing.insert(trimmed.to_string());
-                }
-            }
-        }
-        search_from = content_end + close_tag.len();
-    }
-    existing
-}
-
-/// Safely merges backend-recorded structured UI cards into the master assistant's reply text
-/// as `\n<ui_cards>[...]</ui_cards>`, skipping any card type that the LLM already included
-/// in its own `<ui_cards>` block.
-pub fn merge_turn_ui_cards(reply_text: &str, auto_cards: Vec<serde_json::Value>) -> String {
-    if auto_cards.is_empty() {
-        return reply_text.to_string();
-    }
-    let existing_types = extract_existing_ui_card_types(reply_text);
-    let filtered: Vec<serde_json::Value> = auto_cards
-        .into_iter()
-        .filter(|card| {
-            card.get("type")
-                .and_then(|v| v.as_str())
-                .map(|t| !t.trim().is_empty() && !existing_types.contains(t.trim()))
-                .unwrap_or(false)
-        })
-        .collect();
-
-    if filtered.is_empty() {
-        return reply_text.to_string();
-    }
-
-    match serde_json::to_string(&filtered) {
-        Ok(json_str) => format!(
-            "{}\n<ui_cards>{}</ui_cards>",
-            reply_text.trim_end(),
-            json_str
-        ),
-        Err(_) => reply_text.to_string(),
-    }
-}
-
 fn strip_leading_status_tag(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
@@ -1999,15 +1944,15 @@ pub(crate) fn is_pure_status_fast_path(
     false
 }
 
-/// Builds the localized zero-LLM `/status` response with accurate standalone task / team /
-/// project counts, `<ui_cards>`, and natural-language `<next_actions>` (zero UUIDs).
+/// Builds the localized zero-LLM `/status` response with clean text, structured `ui_cards`,
+/// and natural-language `next_actions` (zero UUIDs, zero XML string encoding).
 pub(crate) fn build_fast_status_reply(
     locale: i18n::Locale,
     projects: &[Project],
     tasks: &[Task],
     teams: &[Team],
     pending_approvals_count: usize,
-) -> String {
+) -> crate::directives::ExtractedMasterDirectives {
     let projects_count = projects.len();
     let standalone: Vec<&Task> = tasks
         .iter()
@@ -2118,140 +2063,101 @@ pub(crate) fn build_fast_status_reply(
         }
     };
 
-    let mut actions: Vec<serde_json::Value> = Vec::new();
+    let mut actions: Vec<crate::directives::NextActionChip> = Vec::new();
     match locale {
         i18n::Locale::ZhCn => {
             if done_count > 0 || completed_teams_count > 0 {
-                actions.push(serde_json::json!({
-                    "label": "归档并清理工作区",
-                    "prompt": "[/clean] 归档已完成任务，并检查可安全清理的临时工作区与已结束协作小队",
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "归档并清理工作区".to_string(),
+                    prompt: "[/clean] 归档已完成任务，并检查可安全清理的临时工作区与已结束协作小队"
+                        .to_string(),
+                    send: true,
+                });
             }
             if let Some(err_task) = error_tasks.first() {
-                actions.push(serde_json::json!({
-                    "label": "排查报错任务",
-                    "prompt": format!("查看项目 {} 中《{}》的报错详情并给出修复建议", err_task.project_name, err_task.title),
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "排查报错任务".to_string(),
+                    prompt: format!(
+                        "查看项目 {} 中《{}》的报错详情并给出修复建议",
+                        err_task.project_name, err_task.title
+                    ),
+                    send: true,
+                });
             }
             if projects_count == 0 {
-                actions.push(serde_json::json!({
-                    "label": "扫描本地仓库",
-                    "prompt": "帮我扫描本地代码仓库目录：~/",
-                    "send": false
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "扫描本地仓库".to_string(),
+                    prompt: "帮我扫描本地代码仓库目录：~/".to_string(),
+                    send: false,
+                });
             } else {
-                actions.push(serde_json::json!({
-                    "label": "查看已接入项目",
-                    "prompt": "查看所有已接入的项目列表",
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "查看已接入项目".to_string(),
+                    prompt: "查看所有已接入的项目列表".to_string(),
+                    send: true,
+                });
             }
             if actions.len() < 3 {
-                actions.push(serde_json::json!({
-                    "label": "派发新任务",
-                    "prompt": "帮我在项目中处理一个新任务：",
-                    "send": false
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "派发新任务".to_string(),
+                    prompt: "帮我在项目中处理一个新任务：".to_string(),
+                    send: false,
+                });
             }
         }
         i18n::Locale::EnUs => {
             if done_count > 0 || completed_teams_count > 0 {
-                actions.push(serde_json::json!({
-                    "label": "Archive & Clean",
-                    "prompt": "[/clean] Archive completed tasks and list cleanable worktrees and finished teams",
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "Archive & Clean".to_string(),
+                    prompt: "[/clean] Archive completed tasks and list cleanable worktrees and finished teams".to_string(),
+                    send: true,
+                });
             }
             if let Some(err_task) = error_tasks.first() {
-                actions.push(serde_json::json!({
-                    "label": "Inspect Failed Task",
-                    "prompt": format!("Inspect why \"{}\" in {} failed and suggest a fix", err_task.title, err_task.project_name),
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "Inspect Failed Task".to_string(),
+                    prompt: format!(
+                        "Inspect why \"{}\" in {} failed and suggest a fix",
+                        err_task.title, err_task.project_name
+                    ),
+                    send: true,
+                });
             }
             if projects_count == 0 {
-                actions.push(serde_json::json!({
-                    "label": "Scan Local Repos",
-                    "prompt": "Scan my local code repositories under ~/",
-                    "send": false
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "Scan Local Repos".to_string(),
+                    prompt: "Scan my local code repositories under ~/".to_string(),
+                    send: false,
+                });
             } else {
-                actions.push(serde_json::json!({
-                    "label": "Show Projects",
-                    "prompt": "Show all connected projects",
-                    "send": true
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "Show Projects".to_string(),
+                    prompt: "Show all connected projects".to_string(),
+                    send: true,
+                });
             }
             if actions.len() < 3 {
-                actions.push(serde_json::json!({
-                    "label": "Dispatch New Task",
-                    "prompt": "Start a new task in a project: ",
-                    "send": false
-                }));
+                actions.push(crate::directives::NextActionChip {
+                    label: "Dispatch New Task".to_string(),
+                    prompt: "Start a new task in a project: ".to_string(),
+                    send: false,
+                });
             }
         }
     }
     actions.truncate(3);
 
-    let actions_json = serde_json::to_string(&actions).unwrap_or_else(|_| "[]".to_string());
-    format!(
-        "{}\n<ui_cards>[{{\"type\":\"tasks\",\"filter\":\"active\"}}]</ui_cards>\n<next_actions>{}</next_actions>",
-        summary, actions_json
-    )
+    crate::directives::ExtractedMasterDirectives {
+        clean_text: summary,
+        ui_cards: vec![serde_json::json!({ "type": "tasks", "filter": "active" })],
+        next_actions: actions,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn test_merge_turn_ui_cards_appends_when_absent() {
-        let out = merge_turn_ui_cards(
-            "已打开最新 Diff。",
-            vec![json!({ "type": "diff", "projectName": "demo" })],
-        );
-        assert_eq!(
-            out,
-            "已打开最新 Diff。\n<ui_cards>[{\"projectName\":\"demo\",\"type\":\"diff\"}]</ui_cards>"
-        );
-    }
-
-    #[test]
-    fn test_merge_turn_ui_cards_skips_duplicate_types_from_llm() {
-        let reply = "当前配置如下：\n<ui_cards>[{\"type\":\"settings\"}]</ui_cards>";
-        let out = merge_turn_ui_cards(
-            reply,
-            vec![
-                json!({ "type": "settings" }),
-                json!({ "type": "diff", "projectName": "demo" }),
-            ],
-        );
-        assert!(out.starts_with(reply));
-        assert!(out.ends_with("\n<ui_cards>[{\"projectName\":\"demo\",\"type\":\"diff\"}]</ui_cards>"));
-    }
-
-    #[test]
-    fn test_merge_turn_ui_cards_all_duplicated_returns_original() {
-        let reply = "任务状态：\n<UI_CARDS>[{\"type\":\"tasks\",\"filter\":\"active\"}]</UI_CARDS>";
-        let out = merge_turn_ui_cards(reply, vec![json!({ "type": "tasks" })]);
-        assert_eq!(out, reply);
-    }
-
-    #[test]
-    fn test_merge_turn_ui_cards_handles_malformed_existing_json() {
-        let reply = "内容\n<ui_cards>{broken json</ui_cards>";
-        let out = merge_turn_ui_cards(reply, vec![json!({ "type": "projects" })]);
-        assert!(out.ends_with("\n<ui_cards>[{\"type\":\"projects\"}]</ui_cards>"));
-    }
-
-    #[test]
-    fn test_merge_turn_ui_cards_empty_auto_cards() {
-        let reply = "纯文本回复";
-        assert_eq!(merge_turn_ui_cards(reply, vec![]), reply);
-    }
 
     #[test]
     fn test_record_ui_card_into_merges_multiple_repos_cards_without_losing_items() {
@@ -2456,23 +2362,31 @@ mod tests {
         ];
 
         let zh = build_fast_status_reply(i18n::Locale::ZhCn, &projects, &tasks, &teams, 1);
-        assert!(zh.contains("1 个项目"));
-        assert!(zh.contains("3 个独立任务"));
-        assert!(zh.contains("1 个协作小队"));
-        assert!(zh.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
-        assert!(zh.contains("<next_actions>"));
-        assert!(!zh.contains(proj_uuid));
-        assert!(!zh.contains(task_uuid));
-        assert!(!zh.contains(team_uuid));
+        assert!(zh.clean_text.contains("1 个项目"));
+        assert!(zh.clean_text.contains("3 个独立任务"));
+        assert!(zh.clean_text.contains("1 个协作小队"));
+        assert!(!zh.clean_text.contains("<ui_cards>"));
+        assert!(!zh.clean_text.contains("<next_actions>"));
+        assert_eq!(zh.ui_cards, vec![json!({"type": "tasks", "filter": "active"})]);
+        assert!(!zh.next_actions.is_empty());
+        assert!(!zh.clean_text.contains(proj_uuid));
+        assert!(!zh.clean_text.contains(task_uuid));
+        assert!(!zh.clean_text.contains(team_uuid));
+        for act in &zh.next_actions {
+            assert!(!act.prompt.contains(proj_uuid));
+            assert!(!act.prompt.contains(task_uuid));
+            assert!(!act.prompt.contains(team_uuid));
+        }
 
         let en = build_fast_status_reply(i18n::Locale::EnUs, &projects, &tasks, &teams, 0);
-        assert!(en.contains("1 project"));
-        assert!(en.contains("3 standalone tasks"));
-        assert!(en.contains("1 active team"));
-        assert!(en.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
-        assert!(!en.contains(proj_uuid));
-        assert!(!en.contains(task_uuid));
-        assert!(!en.contains(team_uuid));
+        assert!(en.clean_text.contains("1 project"));
+        assert!(en.clean_text.contains("3 standalone tasks"));
+        assert!(en.clean_text.contains("1 active team"));
+        assert_eq!(en.ui_cards, vec![json!({"type": "tasks", "filter": "active"})]);
+        assert!(!en.next_actions.is_empty());
+        assert!(!en.clean_text.contains(proj_uuid));
+        assert!(!en.clean_text.contains(task_uuid));
+        assert!(!en.clean_text.contains(team_uuid));
     }
 
     #[tokio::test]
@@ -2503,13 +2417,20 @@ mod tests {
             .expect("pure /status should succeed without LLM");
 
         assert_eq!(reply.role, "assistant");
-        assert!(reply.content.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
-        assert!(reply.content.contains("<next_actions>"));
+        assert!(!reply.content.contains("<ui_cards>"));
+        assert!(!reply.content.contains("<next_actions>"));
+        assert_eq!(
+            reply.ui_cards,
+            vec![json!({"type": "tasks", "filter": "active"})]
+        );
+        assert!(!reply.next_actions.is_empty());
 
         let persisted = db.list_master_messages(10).unwrap();
         assert_eq!(persisted.len(), 2);
         assert_eq!(persisted[0].role, "user");
         assert_eq!(persisted[1].id, reply.id);
+        assert_eq!(persisted[1].ui_cards, reply.ui_cards);
+        assert_eq!(persisted[1].next_actions, reply.next_actions);
 
         let emitted = host.0.lock().unwrap().clone();
         assert!(emitted.iter().any(|e| e == "master-messages-updated"));
@@ -2549,6 +2470,8 @@ mod tests {
             content: "帮我优化 Master 调度延迟".to_string(),
             related_task_ids: vec![],
             attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at: 1000,
         })
         .unwrap();
@@ -2558,6 +2481,8 @@ mod tests {
             content: "已切换默认快模型并精简规则文件。".to_string(),
             related_task_ids: vec![],
             attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at: 2000,
         })
         .unwrap();
@@ -2720,6 +2645,8 @@ mod tests {
             content: default_status_display,
             related_task_ids: vec![],
             attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
             created_at: Utc::now().timestamp_millis() - 30_000,
         })
         .unwrap();

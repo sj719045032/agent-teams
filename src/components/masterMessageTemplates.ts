@@ -2,7 +2,6 @@ import type { MasterMessage, Task, TeamDetail } from "../types";
 import { isCompactionDividerMessage } from "./composer/longSessionHintHelpers";
 import {
   isRegisteredWidgetType,
-  parseMessageDirectives,
   type UiCardSpec,
 } from "./widgets/widgetDirectives";
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
@@ -114,12 +113,13 @@ export function classifySystemReportTone(
  * into a first-class presentation template with filtered renderable widgets.
  */
 export function resolveMasterMessageTemplate(params: {
-  msg: Pick<MasterMessage, "role" | "content" | "relatedTaskIds">;
+  msg: Pick<MasterMessage, "role" | "content" | "relatedTaskIds" | "uiCards">;
   relatedTeams: ReadonlyArray<TeamDetail>;
   relatedTasks: ReadonlyArray<Task>;
 }): ResolvedMasterMessageTemplate {
   const { msg, relatedTeams, relatedTasks } = params;
-  const { cleanText, cards: rawCards } = parseMessageDirectives(msg.content);
+  const cleanText = msg.content;
+  const rawCards = msg.uiCards ?? [];
 
   // Filter out unregistered/legacy card types (e.g. removed `settings`/`diff`/`git_log`)
   // BEFORE checking whether prose should collapse, preventing empty collapsed bubbles.

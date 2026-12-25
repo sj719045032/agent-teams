@@ -7,6 +7,7 @@ pub mod attachments;
 pub mod dag;
 pub mod db;
 pub mod diagnostics;
+pub mod directives;
 pub mod git;
 pub mod guardrails;
 pub mod host;

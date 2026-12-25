@@ -103,12 +103,25 @@ export interface TaskEvent {
   createdAt: number;
 }
 
+export interface NextActionChip {
+  label: string;
+  prompt: string;
+  send: boolean;
+}
+
+export interface UiCardSpec {
+  type: string;
+  [key: string]: unknown;
+}
+
 export interface MasterMessage {
   id: string;
   role: "user" | "assistant" | "system_event";
   content: string;
   relatedTaskIds: string[];
   attachments?: Attachment[];
+  uiCards?: UiCardSpec[];
+  nextActions?: NextActionChip[];
   createdAt: number;
 }
 
