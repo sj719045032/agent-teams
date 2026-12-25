@@ -119,10 +119,6 @@ function AppWorkspace({
 
   const inspectedTaskIdRef = useRef<string | null>(null);
   const taskEventsReqSeqRef = useRef(0);
-  useEffect(() => {
-    inspectedTaskIdRef.current = inspectedTask?.id ?? null;
-    taskEventsReqSeqRef.current += 1;
-  }, [inspectedTask?.id]);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -282,6 +278,17 @@ function AppWorkspace({
       // ignore
     }
   }, []);
+
+  useEffect(() => {
+    const nextTaskId = inspectedTask?.id ?? null;
+    inspectedTaskIdRef.current = nextTaskId;
+    if (!nextTaskId) {
+      taskEventsReqSeqRef.current += 1;
+      setInspectedTaskEvents([]);
+      return;
+    }
+    void loadTaskEvents(nextTaskId);
+  }, [inspectedTask?.id, loadTaskEvents]);
 
   const handleBridgeTaskEvent = useCallback((ev: TaskEvent) => {
     if (inspectedTaskIdRef.current !== ev.taskId) return;
@@ -722,6 +729,10 @@ function AppWorkspace({
           showToast("success", tRef.current("approval.toastAllowedOnce"));
         } else if (decision === "answer") {
           showToast("success", tRef.current("approval.toastAnswered"));
+        } else if (decision === "upgrade_in_place") {
+          showToast("success", tRef.current("approval.toastUpgradedInPlace"));
+        } else if (decision === "upgrade_worktree") {
+          showToast("success", tRef.current("approval.toastUpgradedWorktree"));
         } else {
           showToast("info", tRef.current("approval.toastDenied"));
         }
@@ -745,6 +756,10 @@ function AppWorkspace({
       if (live) {
         if (live.interactionType === "question") {
           showToast("info", tRef.current("approval.questionBannerTitle"));
+          return;
+        }
+        if (live.interactionType === "elevation") {
+          showToast("info", tRef.current("approval.elevationBannerTitle"));
           return;
         }
         await handleResolveApproval(live.approvalId, "allow_once");
@@ -1209,6 +1224,9 @@ function AppWorkspace({
                 : inspectedTask?.returnTeamId
                 ? () => handleOpenTeamBoard(inspectedTask.returnTeamId!)
                 : undefined
+            }
+            onSwitchToTask={(nextId, tab) =>
+              handleInspectTask(nextId, tab, inspectedTask?.returnTeamId)
             }
             onRefreshEvents={loadTaskEvents}
             onStopTask={handleStopTask}

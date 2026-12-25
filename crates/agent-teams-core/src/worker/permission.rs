@@ -801,6 +801,27 @@ impl PermissionPolicy {
         }
     }
 
+    /// Resolves the writable target mode when the user explicitly upgrades a read-only `plan` task.
+    /// Honors an explicit writable mode if given; otherwise inherits `user_default_raw` if writable,
+    /// falling back to `AcceptEdits` when the global default is itself `Plan`.
+    pub fn resolve_writable_upgrade_mode(
+        explicit_raw: Option<&str>,
+        user_default_raw: &str,
+    ) -> PermissionMode {
+        if let Some(raw) = explicit_raw.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed = PermissionMode::parse(raw);
+            if parsed != PermissionMode::Plan {
+                return parsed;
+            }
+        }
+        let default_mode = PermissionMode::parse(user_default_raw);
+        if default_mode != PermissionMode::Plan {
+            default_mode
+        } else {
+            PermissionMode::AcceptEdits
+        }
+    }
+
     /// Single centralized policy decision point across all CLI engines (`agy`, `claude`, `codex`):
     ///
     /// Strict matrix:
@@ -1256,6 +1277,36 @@ mod tests {
         assert_eq!(
             PermissionPolicy::evaluate(PermissionMode::Turbo, &ask, None),
             PolicyAction::PromptUser
+        );
+    }
+
+    #[test]
+    fn test_resolve_writable_upgrade_mode_respects_defaults_and_falls_back_from_plan() {
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(None, "turbo"),
+            PermissionMode::Turbo
+        );
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(None, "auto"),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(None, "accept-edits"),
+            PermissionMode::AcceptEdits
+        );
+        // When global default is itself read-only Plan, upgrading must fall back to AcceptEdits
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(None, "plan"),
+            PermissionMode::AcceptEdits
+        );
+        // Explicit writable override wins; explicit "plan" falls back to default/AcceptEdits
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(Some("auto"), "plan"),
+            PermissionMode::Auto
+        );
+        assert_eq!(
+            PermissionPolicy::resolve_writable_upgrade_mode(Some("plan"), "turbo"),
+            PermissionMode::Turbo
         );
     }
 }

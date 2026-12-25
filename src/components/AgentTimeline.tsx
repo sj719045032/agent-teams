@@ -313,6 +313,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
 
     const items = useMemo<TimelineItem[]>(() => {
       const result: TimelineItem[] = [];
+      let hasDispatchEvent = false;
 
       for (const ev of events) {
         if (ev.eventType === "team_handoff") {
@@ -337,6 +338,9 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         }
 
         if (ev.eventType === "dispatch" || ev.eventType === "followup") {
+          if (ev.eventType === "dispatch") {
+            hasDispatchEvent = true;
+          }
           const cleaned = ev.content
             .replace(/^派发任务到 [^\n]+\n指令：/, "")
             .replace(/^追问\/批复：/, "")
@@ -422,7 +426,9 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           ev.eventType === "init" ||
           ev.eventType === "stopped" ||
           ev.eventType === "merge" ||
-          ev.eventType === "cleanup"
+          ev.eventType === "cleanup" ||
+          ev.eventType === "mode_upgrade" ||
+          ev.eventType === "provider_switch"
         ) {
           result.push({
             kind: "milestone",
@@ -459,8 +465,8 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         }
       }
 
-      if (result.length === 0 && task.prompt) {
-        result.push({
+      if (!hasDispatchEvent && task.prompt.trim()) {
+        result.unshift({
           kind: "user",
           id: "initial-prompt",
           text: task.prompt,

@@ -331,6 +331,24 @@ export const zhCN = {
     imageOnlyFallback: "请查看附带的图片并结合上下文继续处理。",
     switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",
     handoffContinue: "用 {provider} 接力",
+    planUpgrade: {
+      modePlan: "Plan 只读",
+      modeWritable: "可写执行 · {mode}",
+      modeWorktree: "转独立 Worktree",
+      planHint: "当前为只读模式，仅排查不改文件",
+      inPlaceHint: "复用原热会话原地修改，零冷启动",
+      worktreeHint: "新建隔离分支并无缝携带排查结论",
+      inPlacePlaceholder:
+        "输入修复要求，或直接点「原地修复」按刚才排查方案执行…",
+      worktreePlaceholder:
+        "输入修复要求，或直接点「转 Worktree」在新隔离分支中修复…",
+      sendInPlace: "原地修复",
+      sendWorktree: "转 Worktree",
+      defaultInPlacePrompt: "请按刚才的排查结论直接修复代码，并运行相关验证。",
+      defaultWorktreePrompt:
+        "请基于上述只读排查结论，在独立 Worktree 分支中完成代码修复并运行验证。",
+      worktreePromotedToast: "已创建独立 Worktree 修复任务《{title}》",
+    },
     changes: {
       filesCount: "{count} 个改动文件",
       notGitRepo: "当前工作目录不是 Git 仓库。",
@@ -777,6 +795,7 @@ export const zhCN = {
   approval: {
     bannerTitle: "等待权限审批",
     questionBannerTitle: "需要确认选项",
+    elevationBannerTitle: "确认升级为可写模式",
     queueCount: "+{count} 条排队",
     prevItem: "上一条待处理",
     nextItem: "下一条待处理",
@@ -786,6 +805,8 @@ export const zhCN = {
     kindPermissions: "权限申请",
     kindTool: "工具调用",
     kindQuestion: "选项确认",
+    kindElevation: "只读转可写",
+    elevationInstructionLabel: "确认后将执行",
     modePlan: "Plan 只读",
     modePlanHint: "此任务以 Plan 只读模式运行（严禁修改文件），执行 Shell 命令需你确认",
     modeAcceptEdits: "Accept-Edits",
@@ -795,12 +816,16 @@ export const zhCN = {
     otherPlaceholder: "输入自定义回复...",
     allowOnce: "允许本次",
     allowTask: "本任务全部允许",
+    allowInPlace: "允许并原地修复",
+    allowWorktree: "允许并转 Worktree",
     submitAnswer: "提交选择",
     cancelQuestion: "取消",
     deny: "拒绝",
     toastAllowedOnce: "已允许本次操作，任务继续执行",
     toastAllowedTask: "已放行本任务后续审批，任务继续执行",
     toastAnswered: "已提交你的选择，任务继续执行",
+    toastUpgradedInPlace: "已批准并原地升级为可写模式，任务开始修复",
+    toastUpgradedWorktree: "已批准并在独立 Worktree 分支中启动修复任务",
     toastDenied: "已拒绝该操作，等待子 Agent 调整",
   },
 

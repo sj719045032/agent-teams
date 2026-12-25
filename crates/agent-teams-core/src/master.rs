@@ -113,6 +113,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-St
 3. **控制面与编排面隔离（仅 UI 控权）**：
    - 权限 `plan < accept-edits < auto < turbo` 仅由 UI 控制。**严禁传 `mode`**，不可改全局权限或代点审批。
    - `dispatch_task` 默认不传 `read_only`；仅用户明确要求只读调研/出方案/不改文件时传 `"read_only":true`。
+   - 用户要求直接在已有只读排查任务（`mode:"plan"`）上修改代码/修复时，**禁重开冷启动任务或硬改 mode**，调 `request_task_elevation` 弹出轻量确认卡，引导用户点「允许并原地修复」或「允许并转 Worktree」拍板。
    - 挂起审批/选项（`pending_approvals`）或改全局权限，简短引导用户点输入框上方卡片或下方「工作」面板。
 4. **MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
    - **项目**：
@@ -133,6 +134,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-St
      - `create_team`: `{"title","goal","max_handoff_rounds"?:8,"members":[{"member_name","project","prompt","provider"?,"read_only"?,"share_workdir_with"?,"start_immediately"?:true}]}`
      - `get_team_detail` / `disband_team`: `{"team_id"}` | `post_team_message`: `{"team_id","content":"@成员 ...","mentions"?:[...]}`
      - `send_to_task`: `{"task_id","message","model"?,"provider"?,"attachment_ids"?:[...]}`（支持跨 CLI 交接）
+     - `request_task_elevation`: `{"task_id","message","attachment_ids"?:[...]}`（请求用户确认将只读排查任务升级为可写，弹出确认卡供选择原地修复或转 Worktree）
      - `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `archive_task` / `unarchive_task` / `delete_task`: `{"task_id"}`
      - `cleanup_task_worktree`: `{"task_id","delete_branch":true}` | `archive_completed_tasks`: `{"project"?}`
    - **本地工具**：`open_in_ide` / `open_in_terminal`: `{"target":"<task_id|项目名>"}`

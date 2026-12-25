@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { AgentTimeline, parseToolEvent } from "../components/AgentTimeline";
+import { resolveLatestTaskOutput } from "../components/TaskArtifactDrawer";
 import { NativeSwarmPanel } from "../components/NativeSwarmPanel";
 import type { NativeMultiAgentSnapshot, Task, TaskEvent } from "../types";
 
@@ -182,6 +183,139 @@ describe("AgentTimeline parseToolEvent severity classification", () => {
     expect(html).toContain("子 Agent @db_audit 已回报结果");
     expect(html).not.toContain("[subagent_report:db_audit]");
     expect(html).not.toContain("SECRET_RAW_REPORT_BODY_SHOULD_NOT_LEAK");
+  });
+
+  it("prepends task.prompt when events lack a dispatch event and avoids duplicating when dispatch exists", () => {
+    const task = makeTask({
+      prompt: "Investigate race condition in drawer",
+      status: "done",
+    });
+
+    const eventsWithoutDispatch: TaskEvent[] = [
+      {
+        id: 10,
+        taskId: task.id,
+        eventType: "init",
+        stepIndex: null,
+        stepType: null,
+        content: "会话已建立 (conv-1)",
+        createdAt: 1_700_000_001_000,
+      },
+      makeToolEvent(11, "[tool:read_file DONE] src/App.tsx"),
+      {
+        id: 12,
+        taskId: task.id,
+        eventType: "done",
+        stepIndex: null,
+        stepType: "agent_response",
+        content: "Root cause fixed.",
+        createdAt: 1_700_000_003_000,
+      },
+    ];
+
+    const htmlMissingDispatch = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task,
+          events: eventsWithoutDispatch,
+        }),
+      })
+    );
+    expect(htmlMissingDispatch).toContain("Investigate race condition in drawer");
+    expect(
+      htmlMissingDispatch.indexOf("Investigate race condition in drawer")
+    ).toBeLessThan(htmlMissingDispatch.indexOf("会话已建立 (conv-1)"));
+
+    const eventsWithDispatch: TaskEvent[] = [
+      {
+        id: 9,
+        taskId: task.id,
+        eventType: "dispatch",
+        stepIndex: null,
+        stepType: "user_input",
+        content: "派发任务到 agent-teams\n指令：Investigate race condition in drawer",
+        createdAt: 1_700_000_000_000,
+      },
+      ...eventsWithoutDispatch,
+    ];
+
+    const htmlWithDispatch = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task,
+          events: eventsWithDispatch,
+        }),
+      })
+    );
+    const occurrences = htmlWithDispatch.split(
+      "Investigate race condition in drawer"
+    ).length - 1;
+    expect(occurrences).toBe(1);
+  });
+});
+
+describe("resolveLatestTaskOutput", () => {
+  it("prioritizes liveStreamText over persisted events and finalSummary", () => {
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: "task-1",
+        eventType: "done",
+        stepIndex: null,
+        stepType: "agent_response",
+        content: "Previous turn output",
+        createdAt: 1_700_000_001_000,
+      },
+    ];
+    expect(
+      resolveLatestTaskOutput("Streaming chunk...", "Previous summary", events)
+    ).toBe("Streaming chunk...");
+  });
+
+  it("prefers latest complete done / agent_response event to self-heal truncated finalSummary", () => {
+    const truncated = "A".repeat(1800);
+    const fullOutput = "A".repeat(1800) + "\n\n## Final Conclusion\nAll checks passed.";
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: "task-1",
+        eventType: "done",
+        stepIndex: null,
+        stepType: "agent_response",
+        content: "Earlier turn output",
+        createdAt: 1_700_000_001_000,
+      },
+      {
+        id: 2,
+        taskId: "task-1",
+        eventType: "done",
+        stepIndex: null,
+        stepType: "agent_response",
+        content: fullOutput,
+        createdAt: 1_700_000_002_000,
+      },
+    ];
+    expect(resolveLatestTaskOutput("", truncated, events)).toBe(fullOutput);
+  });
+
+  it("ignores legacy assistant eventType and falls back to finalSummary when no done/agent_response exists", () => {
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: "task-1",
+        eventType: "assistant",
+        stepIndex: null,
+        stepType: null,
+        content: "Dead assistant event",
+        createdAt: 1_700_000_001_000,
+      },
+    ];
+    expect(resolveLatestTaskOutput("", "Persisted summary", events)).toBe(
+      "Persisted summary"
+    );
+    expect(resolveLatestTaskOutput("", null, events)).toBe("");
   });
 });
 

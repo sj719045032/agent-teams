@@ -62,9 +62,12 @@ pub struct PendingApproval {
     pub tool_name: String,
     /// Action category: `command` | `file_edit` | `permissions` | `tool` | `question`.
     pub kind: String,
-    /// Interaction mode: `"approval"` or `"question"`.
+    /// Interaction mode: `"approval"`, `"question"`, or `"elevation"`.
     #[serde(default = "default_interaction_type")]
     pub interaction_type: String,
+    /// Target writable mode when `interaction_type == "elevation"` (`accept-edits` | `auto` | `turbo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<String>,
     /// Short human-readable headline (e.g. command, file target, or question summary).
     pub title: String,
     /// Detailed preview (command line, file path, or question context).
@@ -87,6 +90,10 @@ pub enum ApprovalDecision {
     Answer {
         answers: HashMap<String, Vec<String>>,
     },
+    /// Approve upgrading a read-only `plan` task in place (reusing the hot CLI session).
+    UpgradeInPlace,
+    /// Approve promoting a read-only `plan` task to a new isolated Git Worktree with handoff context.
+    UpgradeWorktree,
     /// Reject/cancel this prompt and let the agent adjust or stop.
     Deny { reason: Option<String> },
 }
@@ -105,6 +112,8 @@ impl ApprovalDecision {
             "answer" | "submit" | "select" => Ok(Self::Answer {
                 answers: answers.unwrap_or_default(),
             }),
+            "upgrade_in_place" | "allow_in_place" => Ok(Self::UpgradeInPlace),
+            "upgrade_worktree" | "allow_worktree" => Ok(Self::UpgradeWorktree),
             "deny" | "decline" | "reject" | "cancel" => Ok(Self::Deny {
                 reason: reason.filter(|s| !s.trim().is_empty()),
             }),
@@ -113,7 +122,14 @@ impl ApprovalDecision {
     }
 
     pub fn is_allowed(&self) -> bool {
-        matches!(self, Self::AllowOnce | Self::AllowTask | Self::Answer { .. })
+        matches!(
+            self,
+            Self::AllowOnce
+                | Self::AllowTask
+                | Self::Answer { .. }
+                | Self::UpgradeInPlace
+                | Self::UpgradeWorktree
+        )
     }
 
     pub fn is_allow_task(&self) -> bool {
@@ -121,9 +137,23 @@ impl ApprovalDecision {
     }
 }
 
+/// Structured payload attached to an `"elevation"` confirmation card (Plan → Writable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElevationRequest {
+    pub task_id: String,
+    pub target_mode: String,
+    pub instruction: String,
+    pub attachment_ids: Vec<String>,
+}
+
+enum ApprovalChannel {
+    Worker(oneshot::Sender<ApprovalDecision>),
+    Elevation(ElevationRequest),
+}
+
 struct ApprovalEntry {
     info: PendingApproval,
-    tx: oneshot::Sender<ApprovalDecision>,
+    channel: ApprovalChannel,
 }
 
 /// Thread-safe registry of in-flight live approval & question prompts across all running workers.
@@ -195,6 +225,60 @@ impl ApprovalBroker {
         )
     }
 
+    /// Registers a non-blocking Plan → Writable elevation confirmation card.
+    /// Replaces any existing pending elevation card for the same `task_id` to prevent duplicates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_elevation(
+        &self,
+        task_id: String,
+        project_name: String,
+        task_title: String,
+        provider: String,
+        title: String,
+        request: ElevationRequest,
+    ) -> (PendingApproval, Vec<PendingApproval>) {
+        let approval_id = Uuid::new_v4().to_string();
+        let info = PendingApproval {
+            approval_id: approval_id.clone(),
+            task_id: task_id.clone(),
+            project_name,
+            task_title,
+            provider,
+            task_mode: "plan".to_string(),
+            tool_name: "plan_to_writable".to_string(),
+            kind: "elevation".to_string(),
+            interaction_type: "elevation".to_string(),
+            target_mode: Some(request.target_mode.clone()),
+            title,
+            detail: request.instruction.clone(),
+            questions: Vec::new(),
+            created_at: Utc::now().timestamp_millis(),
+        };
+
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| {
+                entry.info.task_id == task_id && entry.info.interaction_type == "elevation"
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut replaced = Vec::with_capacity(stale_ids.len());
+        for stale_id in stale_ids {
+            if let Some(old) = guard.remove(&stale_id) {
+                replaced.push(old.info);
+            }
+        }
+        guard.insert(
+            approval_id,
+            ApprovalEntry {
+                info: info.clone(),
+                channel: ApprovalChannel::Elevation(request),
+            },
+        );
+        (info, replaced)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn register_inner(
         &self,
@@ -221,6 +305,7 @@ impl ApprovalBroker {
             tool_name,
             kind,
             interaction_type,
+            target_mode: None,
             title,
             detail,
             questions,
@@ -234,7 +319,7 @@ impl ApprovalBroker {
                 approval_id,
                 ApprovalEntry {
                     info: info.clone(),
-                    tx,
+                    channel: ApprovalChannel::Worker(tx),
                 },
             );
         (info, rx)
@@ -246,6 +331,17 @@ impl ApprovalBroker {
         approval_id: &str,
         decision: ApprovalDecision,
     ) -> Result<PendingApproval> {
+        let (info, _) = self.resolve_with_elevation(approval_id, decision)?;
+        Ok(info)
+    }
+
+    /// Resolves a pending interaction by ID, returning any attached `ElevationRequest`
+    /// for control-plane execution in `Orchestrator::resolve_approval`.
+    pub fn resolve_with_elevation(
+        &self,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(PendingApproval, Option<ElevationRequest>)> {
         let entry = self
             .pending
             .lock()
@@ -253,8 +349,13 @@ impl ApprovalBroker {
             .remove(approval_id)
             .ok_or_else(|| anyhow!("交互请求不存在或已处理: {}", approval_id))?;
         let info = entry.info;
-        let _ = entry.tx.send(decision);
-        Ok(info)
+        match entry.channel {
+            ApprovalChannel::Worker(tx) => {
+                let _ = tx.send(decision);
+                Ok((info, None))
+            }
+            ApprovalChannel::Elevation(req) => Ok((info, Some(req))),
+        }
     }
 
     /// Removes and rejects any pending interactions belonging to `task_id` (e.g. on stop/crash/finish).
@@ -268,9 +369,11 @@ impl ApprovalBroker {
         let mut removed = Vec::with_capacity(ids.len());
         for id in ids {
             if let Some(entry) = guard.remove(&id) {
-                let _ = entry.tx.send(ApprovalDecision::Deny {
-                    reason: Some("任务已终止或取消".to_string()),
-                });
+                if let ApprovalChannel::Worker(tx) = entry.channel {
+                    let _ = tx.send(ApprovalDecision::Deny {
+                        reason: Some("任务已终止或取消".to_string()),
+                    });
+                }
                 removed.push(entry.info);
             }
         }
@@ -402,6 +505,65 @@ mod tests {
                 reason: Some("不安全".into())
             }
         );
+        assert_eq!(
+            ApprovalDecision::from_action("upgrade_in_place", None, None).unwrap(),
+            ApprovalDecision::UpgradeInPlace
+        );
+        assert_eq!(
+            ApprovalDecision::from_action("upgrade_worktree", None, None).unwrap(),
+            ApprovalDecision::UpgradeWorktree
+        );
+        assert!(ApprovalDecision::UpgradeInPlace.is_allowed());
+        assert!(ApprovalDecision::UpgradeWorktree.is_allowed());
         assert!(ApprovalDecision::from_action("bogus", None, None).is_err());
+    }
+
+    #[test]
+    fn test_approval_broker_elevation_register_dedup_and_resolve() {
+        let broker = ApprovalBroker::new();
+        let (first, replaced1) = broker.register_elevation(
+            "task-plan-1".into(),
+            "demo".into(),
+            "Investigate bug".into(),
+            "agy".into(),
+            "Upgrade to auto".into(),
+            ElevationRequest {
+                task_id: "task-plan-1".into(),
+                target_mode: "auto".into(),
+                instruction: "Fix bug v1".into(),
+                attachment_ids: vec![],
+            },
+        );
+        assert!(replaced1.is_empty());
+        assert_eq!(first.interaction_type, "elevation");
+        assert_eq!(first.kind, "elevation");
+        assert_eq!(first.target_mode.as_deref(), Some("auto"));
+
+        // Registering another elevation on the same task replaces the stale one
+        let (second, replaced2) = broker.register_elevation(
+            "task-plan-1".into(),
+            "demo".into(),
+            "Investigate bug".into(),
+            "agy".into(),
+            "Upgrade to auto".into(),
+            ElevationRequest {
+                task_id: "task-plan-1".into(),
+                target_mode: "auto".into(),
+                instruction: "Fix bug v2".into(),
+                attachment_ids: vec!["att-1".into()],
+            },
+        );
+        assert_eq!(replaced2.len(), 1);
+        assert_eq!(replaced2[0].approval_id, first.approval_id);
+        assert_eq!(broker.list_pending().len(), 1);
+
+        let (resolved_info, elev_opt) = broker
+            .resolve_with_elevation(&second.approval_id, ApprovalDecision::UpgradeWorktree)
+            .unwrap();
+        assert_eq!(resolved_info.approval_id, second.approval_id);
+        let elev = elev_opt.expect("elevation payload should be returned");
+        assert_eq!(elev.instruction, "Fix bug v2");
+        assert_eq!(elev.attachment_ids, vec!["att-1".to_string()]);
+        assert!(broker.list_pending().is_empty());
     }
 }

@@ -257,7 +257,9 @@ impl Orchestrator {
         let decision = ApprovalDecision::from_action(action, reason, answers)?;
         let allowed = decision.is_allowed();
         let allow_task = decision.is_allow_task();
-        let info = self.approvals.resolve(approval_id, decision)?;
+        let (info, elevation_opt) = self
+            .approvals
+            .resolve_with_elevation(approval_id, decision.clone())?;
         self.emit_event(
             "approval-resolved",
             serde_json::json!({
@@ -267,6 +269,34 @@ impl Orchestrator {
                 "allowTask": allow_task,
             }),
         );
+
+        if let Some(elev) = elevation_opt {
+            match decision {
+                ApprovalDecision::UpgradeInPlace
+                | ApprovalDecision::AllowOnce
+                | ApprovalDecision::AllowTask => {
+                    self.send_to_task(
+                        &elev.task_id,
+                        elev.instruction,
+                        Some(elev.target_mode),
+                        None,
+                        None,
+                        false,
+                        elev.attachment_ids,
+                    )?;
+                }
+                ApprovalDecision::UpgradeWorktree => {
+                    self.promote_task_to_worktree(
+                        &elev.task_id,
+                        Some(elev.instruction),
+                        Some(elev.target_mode),
+                        elev.attachment_ids,
+                    )?;
+                }
+                ApprovalDecision::Deny { .. } | ApprovalDecision::Answer { .. } => {}
+            }
+        }
+
         Ok(info)
     }
 
@@ -1101,13 +1131,15 @@ impl Orchestrator {
                         .filter(|s| !s.is_empty())
                         .map(|m| format!(" · 模型: {}", m))
                         .unwrap_or_default();
-                    let _ = self.db.append_task_event(
+                    if let Ok(ev) = self.db.append_task_event(
                         &task_id,
                         "init",
                         None,
                         None,
                         &format!("会话已建立 ({}){}", conversation_id, model_note),
-                    );
+                    ) {
+                        self.emit_event("task-event", ev);
+                    }
                     self.emit_task_updated(&task_id);
                 }
                 WorkerEvent::Preview {
@@ -1340,7 +1372,8 @@ impl Orchestrator {
                         );
                     }
 
-                    let short_summary: String = response.trim().chars().take(1800).collect();
+                    let full_summary = response.trim();
+                    let callback_summary: String = full_summary.chars().take(1800).collect();
 
                     let (new_status, step_text, waiting_reason, cb_kind) =
                         if !denied_actions.is_empty() {
@@ -1362,7 +1395,7 @@ impl Orchestrator {
                             &["running", "waiting_input", "queued"],
                             new_status,
                             Some(step_text),
-                            Some(&short_summary),
+                            Some(full_summary),
                             None,
                             waiting_reason.as_deref(),
                         )
@@ -1458,7 +1491,7 @@ impl Orchestrator {
                                     t.diff_additions,
                                     t.diff_deletions,
                                     waiting_reason.unwrap_or_else(|| "无".to_string()),
-                                    short_summary
+                                    callback_summary
                                 ),
                             },
                         ));
@@ -1568,9 +1601,12 @@ impl Orchestrator {
                         )
                         .unwrap_or(false);
                     if status_updated {
-                        let _ = self
+                        if let Ok(ev) = self
                             .db
-                            .append_task_event(&task_id, "stopped", None, None, "进程已中止");
+                            .append_task_event(&task_id, "stopped", None, None, "进程已中止")
+                        {
+                            self.emit_event("task-event", ev);
+                        }
                     }
                     // Release worker run slot ONLY AFTER DB status & event writes complete.
                     self.workers.finish_run(&task_id, run_id);
@@ -2702,6 +2738,152 @@ mod tests {
         assert_eq!(after_recovery.len(), 2);
         assert_eq!(after_recovery[0].id, "interrupted-user-1");
         assert_eq!(after_recovery[1].id, recovered_reply.id);
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_worker_events_preserve_full_summary_and_broadcast_init_and_stopped() {
+        struct RecordingHost(Mutex<Vec<(String, serde_json::Value)>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-worker-events-summary-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+
+        let project = Project {
+            id: "proj-summary".to_string(),
+            name: "demo".to_string(),
+            path: std::env::temp_dir().to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let make_running_task = |id: &str| Task {
+            id: id.to_string(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: format!("Task {}", id),
+            prompt: "Run checks".to_string(),
+            status: "running".to_string(),
+            mode: "plan".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: project.path.clone(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        db.insert_task(&make_running_task("task-full-done")).unwrap();
+        db.insert_task(&make_running_task("task-stopped")).unwrap();
+
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let run1 = orch.workers.start_new_run("task-full-done".to_string(), tx1);
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let run2 = orch.workers.start_new_run("task-stopped".to_string(), tx2);
+
+        let long_body = "结论段落".repeat(650); // 2600 chars (> 1800)
+        assert_eq!(long_body.chars().count(), 2600);
+        let raw_response = format!("  \n{}\n  ", long_body);
+
+        orch.worker_event_tx
+            .send(WorkerEvent::Init {
+                task_id: "task-full-done".to_string(),
+                run_id: run1,
+                conversation_id: "conv-1".to_string(),
+                model: Some("gemini-4-neon-high".to_string()),
+            })
+            .unwrap();
+        orch.worker_event_tx
+            .send(WorkerEvent::Done {
+                task_id: "task-full-done".to_string(),
+                run_id: run1,
+                response: raw_response,
+                total_tokens: Some(1234),
+                denied_actions: vec![],
+            })
+            .unwrap();
+        orch.worker_event_tx
+            .send(WorkerEvent::Stopped {
+                task_id: "task-stopped".to_string(),
+                run_id: run2,
+            })
+            .unwrap();
+
+        for _ in 0..80 {
+            if !orch.workers.is_current_run("task-full-done", run1)
+                && !orch.workers.is_current_run("task-stopped", run2)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let done_task = db.get_task("task-full-done").unwrap().unwrap();
+        assert_eq!(done_task.status, "done");
+        assert_eq!(done_task.final_summary.as_deref(), Some(long_body.as_str()));
+
+        let stopped_task = db.get_task("task-stopped").unwrap().unwrap();
+        assert_eq!(stopped_task.status, "stopped");
+
+        let emitted = host.0.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|(e, p)| {
+                e == "task-event"
+                    && p["taskId"] == "task-full-done"
+                    && p["eventType"] == "init"
+            }),
+            "WorkerEvent::Init must broadcast task-event"
+        );
+        assert!(
+            emitted.iter().any(|(e, p)| {
+                e == "task-event"
+                    && p["taskId"] == "task-full-done"
+                    && p["eventType"] == "done"
+            }),
+            "WorkerEvent::Done must broadcast task-event"
+        );
+        assert!(
+            emitted.iter().any(|(e, p)| {
+                e == "task-event"
+                    && p["taskId"] == "task-stopped"
+                    && p["eventType"] == "stopped"
+            }),
+            "WorkerEvent::Stopped must broadcast task-event"
+        );
 
         let _ = std::fs::remove_file(&db_path);
     }
