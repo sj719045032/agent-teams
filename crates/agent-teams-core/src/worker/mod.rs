@@ -1,4 +1,3 @@
-pub mod agy;
 pub mod agy_provider;
 pub mod approval;
 pub mod claude_provider;
@@ -7,7 +6,6 @@ pub mod interactive;
 pub mod permission;
 pub mod provider;
 pub mod registry;
-pub mod runner;
 
 use crate::worker::approval::PendingApproval;
 use std::collections::HashMap;
@@ -219,6 +217,20 @@ impl WorkerPool {
             }
         }
     }
+}
+
+/// Detects CLI errors indicating that a persisted session/rollout cannot be resumed
+/// (e.g. Codex empty rollout `.jsonl` after an interrupted first run, or deleted Claude session).
+pub(crate) fn is_broken_session_resume_error(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("thread/resume")
+        || (lower.contains("rollout") && lower.contains("is empty"))
+        || lower.contains("failed to read session metadata")
+        || lower.contains("session not found")
+        || lower.contains("no conversation found")
+        || lower.contains("conversation not found")
+        || lower.contains("invalid session")
+        || lower.contains("cannot resume")
 }
 
 pub fn enriched_path_env() -> String {

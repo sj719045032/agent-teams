@@ -1,0 +1,236 @@
+//! Coalesced background completion reporting (`ReportBatchTracker`) for parallel tasks
+//! dispatched in the same Master orchestrator turn.
+
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub struct SystemCallbackEvent {
+    pub task_id: String,
+    pub project_name: String,
+    pub task_title: String,
+    pub kind: String, // done | error | waiting_input | stalled | team_completed | team_paused
+    pub detail: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum CallbackSignal {
+    Event(SystemCallbackEvent),
+    CheckBatches,
+}
+
+#[derive(Debug, Clone)]
+struct ReportBatch {
+    id: u64,
+    task_ids: Vec<String>,
+    stashed: HashMap<String, SystemCallbackEvent>,
+    sealed: bool,
+}
+
+/// Coalesces completion reports for tasks dispatched together in the same Master turn:
+/// - While sibling tasks in the same batch are still running/queued/waiting, normal
+///   `done` events are stashed (inline dispatch rows still update live in place).
+/// - Once every task in the batch reaches a terminal state, all stashed events flush
+///   together as ONE single consolidated Master summary.
+/// - Urgent events (`error`, `stalled`) always flush immediately without waiting.
+#[derive(Debug, Default)]
+pub(crate) struct ReportBatchTracker {
+    next_batch_id: u64,
+    open_batch_id: Option<u64>,
+    batches: HashMap<u64, ReportBatch>,
+    task_to_batch: HashMap<String, u64>,
+}
+
+impl ReportBatchTracker {
+    pub fn begin_turn_batch(&mut self) -> u64 {
+        if let Some(prev_id) = self.open_batch_id.take() {
+            if let Some(b) = self.batches.get_mut(&prev_id) {
+                b.sealed = true;
+            }
+        }
+        self.next_batch_id += 1;
+        let id = self.next_batch_id;
+        self.batches.insert(
+            id,
+            ReportBatch {
+                id,
+                task_ids: Vec::new(),
+                stashed: HashMap::new(),
+                sealed: false,
+            },
+        );
+        self.open_batch_id = Some(id);
+        id
+    }
+
+    pub fn record_dispatched_task(&mut self, task_id: &str) {
+        if task_id.trim().is_empty() {
+            return;
+        }
+        let Some(batch_id) = self.open_batch_id else {
+            return;
+        };
+        if let Some(batch) = self.batches.get_mut(&batch_id) {
+            if !batch.task_ids.iter().any(|x| x == task_id) {
+                batch.task_ids.push(task_id.to_string());
+            }
+            self.task_to_batch.insert(task_id.to_string(), batch_id);
+        }
+    }
+
+    pub fn seal_turn_batch(&mut self) {
+        if let Some(batch_id) = self.open_batch_id.take() {
+            if let Some(batch) = self.batches.get_mut(&batch_id) {
+                if batch.task_ids.is_empty() {
+                    self.batches.remove(&batch_id);
+                } else {
+                    batch.sealed = true;
+                }
+            }
+        }
+    }
+
+    fn is_task_still_active(status: Option<&str>) -> bool {
+        matches!(status, Some("running" | "queued" | "waiting_input"))
+    }
+
+    fn is_batch_ready(batch: &ReportBatch, live_statuses: &HashMap<String, String>) -> bool {
+        if !batch.sealed {
+            return false;
+        }
+        batch.task_ids.iter().all(|tid| {
+            batch.stashed.contains_key(tid)
+                || !Self::is_task_still_active(live_statuses.get(tid).map(|s| s.as_str()))
+        })
+    }
+
+    fn remove_and_drain_batch(&mut self, batch_id: u64) -> Vec<SystemCallbackEvent> {
+        let Some(mut batch) = self.batches.remove(&batch_id) else {
+            return Vec::new();
+        };
+        for tid in &batch.task_ids {
+            if self.task_to_batch.get(tid) == Some(&batch_id) {
+                self.task_to_batch.remove(tid);
+            }
+        }
+        let mut out = Vec::new();
+        for tid in &batch.task_ids {
+            if let Some(ev) = batch.stashed.remove(tid) {
+                out.push(ev);
+            }
+        }
+        out.extend(batch.stashed.into_values());
+        out
+    }
+
+    pub fn ingest(
+        &mut self,
+        event: SystemCallbackEvent,
+        live_statuses: &HashMap<String, String>,
+    ) -> Vec<SystemCallbackEvent> {
+        let is_urgent = matches!(event.kind.as_str(), "error" | "stalled");
+        let batch_id_opt = self.task_to_batch.get(&event.task_id).copied();
+
+        let Some(batch_id) = batch_id_opt else {
+            return vec![event];
+        };
+
+        if is_urgent {
+            if let Some(batch) = self.batches.get_mut(&batch_id) {
+                batch.stashed.insert(event.task_id.clone(), event.clone());
+                if Self::is_batch_ready(batch, live_statuses) {
+                    return self.remove_and_drain_batch(batch_id);
+                }
+                batch.stashed.remove(&event.task_id);
+            }
+            return vec![event];
+        }
+
+        if let Some(batch) = self.batches.get_mut(&batch_id) {
+            batch.stashed.insert(event.task_id.clone(), event);
+            if Self::is_batch_ready(batch, live_statuses) {
+                return self.remove_and_drain_batch(batch_id);
+            }
+            return Vec::new();
+        }
+
+        vec![event]
+    }
+
+    pub fn drain_ready_batches(
+        &mut self,
+        live_statuses: &HashMap<String, String>,
+    ) -> Vec<Vec<SystemCallbackEvent>> {
+        let mut ready_ids: Vec<u64> = self
+            .batches
+            .values()
+            .filter(|b| Self::is_batch_ready(b, live_statuses))
+            .map(|b| b.id)
+            .collect();
+        ready_ids.sort_unstable();
+
+        let mut flushed = Vec::new();
+        for id in ready_ids {
+            let events = self.remove_and_drain_batch(id);
+            if !events.is_empty() {
+                flushed.push(events);
+            }
+        }
+        flushed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_report_batch_tracker_coalesces_parallel_done_and_flushes_urgent_immediately() {
+        let mut tracker = ReportBatchTracker::default();
+        tracker.begin_turn_batch();
+        tracker.record_dispatched_task("t1");
+        tracker.record_dispatched_task("t2");
+        tracker.seal_turn_batch();
+
+        let mk_ev = |id: &str, kind: &str| SystemCallbackEvent {
+            task_id: id.to_string(),
+            project_name: "demo".to_string(),
+            task_title: format!("Task {}", id),
+            kind: kind.to_string(),
+            detail: "ok".to_string(),
+        };
+
+        let mut statuses = HashMap::new();
+        statuses.insert("t1".to_string(), "done".to_string());
+        statuses.insert("t2".to_string(), "running".to_string());
+        assert!(tracker.ingest(mk_ev("t1", "done"), &statuses).is_empty());
+
+        statuses.insert("t2".to_string(), "done".to_string());
+        let flushed = tracker.ingest(mk_ev("t2", "done"), &statuses);
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed[0].task_id, "t1");
+        assert_eq!(flushed[1].task_id, "t2");
+
+        tracker.begin_turn_batch();
+        tracker.record_dispatched_task("t3");
+        tracker.record_dispatched_task("t4");
+        tracker.record_dispatched_task("t5");
+        tracker.seal_turn_batch();
+
+        let mut st2 = HashMap::new();
+        st2.insert("t3".to_string(), "done".to_string());
+        st2.insert("t4".to_string(), "running".to_string());
+        st2.insert("t5".to_string(), "running".to_string());
+        assert!(tracker.ingest(mk_ev("t3", "done"), &st2).is_empty());
+
+        st2.insert("t4".to_string(), "error".to_string());
+        let urgent = tracker.ingest(mk_ev("t4", "error"), &st2);
+        assert_eq!(urgent.len(), 1);
+        assert_eq!(urgent[0].task_id, "t4");
+
+        st2.insert("t5".to_string(), "stopped".to_string());
+        let drained = tracker.drain_ready_batches(&st2);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].len(), 1);
+        assert_eq!(drained[0][0].task_id, "t3");
+    }
+}

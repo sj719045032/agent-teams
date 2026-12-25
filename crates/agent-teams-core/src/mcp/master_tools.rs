@@ -1,353 +1,14 @@
+//! Master Orchestration Plane (`/mcp/{token}`).
+//! Expresses high-level business intent (`read_only`, `native_team`, `create_team`),
+//! never exposes control-plane permission elevation or approval resolution.
+
 use crate::i18n;
 use crate::models::{
     normalize_provider_id, CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput,
 };
 use crate::orchestrator::Orchestrator;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
-use axum::routing::post;
-use axum::{Json, Router};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::net::TcpListener;
-use uuid::Uuid;
-
-#[derive(Clone)]
-struct McpAppState {
-    orch: Arc<Orchestrator>,
-    secret: String,
-}
-
-pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String> {
-    let secret = Uuid::new_v4().to_string();
-    let state = McpAppState {
-        orch,
-        secret: secret.clone(),
-    };
-
-    let app = Router::new()
-        .route("/mcp/{token}", post(handle_mcp_post))
-        .route(
-            "/mcp/team/{token}/{team_id}/{task_id}",
-            post(handle_team_mcp_post),
-        )
-        .with_state(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    let url = format!("http://127.0.0.1:{}/mcp/{}", port, secret);
-
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    Ok(url)
-}
-
-async fn handle_mcp_post(
-    State(state): State<McpAppState>,
-    Path(token): Path<String>,
-    Json(req): Json<Value>,
-) -> Response {
-    if token != state.secret {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-
-    if method == "notifications/initialized" || id.is_none() {
-        return StatusCode::ACCEPTED.into_response();
-    }
-
-    let req_id = id.unwrap_or(Value::Null);
-
-    let result_val = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": {
-                "tools": {}
-            },
-            "serverInfo": {
-                "name": "agent-teams-orchestrator",
-                "version": "0.2.0"
-            }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or(json!({}));
-            let tool_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let orch = Arc::clone(&state.orch);
-            let exec_res =
-                tokio::task::spawn_blocking(move || execute_tool(&orch, &tool_name, &args)).await;
-            match exec_res {
-                Ok(Ok(text)) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
-                Ok(Err(err)) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("错误: {}", err) }],
-                    "isError": true
-                })),
-                Err(join_err) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
-                    "isError": true
-                })),
-            }
-        }
-        other => Err(format!("Unsupported method: {}", other)),
-    };
-
-    let body = match result_val {
-        Ok(res) => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": res
-        }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-                "code": -32601,
-                "message": msg
-            }
-        }),
-    };
-
-    (StatusCode::OK, Json(body)).into_response()
-}
-
-/// Strictly isolated Worker-only MCP endpoint (`/mcp/team/{token}/{team_id}/{task_id}`).
-/// Exposes ONLY the 3 team collaboration tools (`team_roster`, `team_read`, `team_post`)
-/// and NEVER exposes control-plane tools (`dispatch_task`, `update_settings`, `delete_project`, etc.).
-async fn handle_team_mcp_post(
-    State(state): State<McpAppState>,
-    Path((token, team_id, task_id)): Path<(String, String, String)>,
-    Json(req): Json<Value>,
-) -> Response {
-    if token != state.secret {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
-    }
-
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
-    if method == "notifications/initialized" || id.is_none() {
-        return StatusCode::ACCEPTED.into_response();
-    }
-    let req_id = id.unwrap_or(Value::Null);
-
-    let result_val = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": "2025-03-26",
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "agent-teams-board",
-                "version": "0.1.0"
-            }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": team_worker_tool_definitions() })),
-        "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or(json!({}));
-            let tool_name = params
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let orch = Arc::clone(&state.orch);
-            let tid = team_id.clone();
-            let worker_tid = task_id.clone();
-            let exec_res = tokio::task::spawn_blocking(move || {
-                execute_team_worker_tool(&orch, &tid, &worker_tid, &tool_name, &args)
-            })
-            .await;
-            match exec_res {
-                Ok(Ok(text)) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
-                Ok(Err(err)) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("错误: {}", err) }],
-                    "isError": true
-                })),
-                Err(join_err) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
-                    "isError": true
-                })),
-            }
-        }
-        other => Err(format!("Unsupported method: {}", other)),
-    };
-
-    let body = match result_val {
-        Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
-        Err(msg) => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": { "code": -32601, "message": msg }
-        }),
-    };
-
-    (StatusCode::OK, Json(body)).into_response()
-}
-
-fn team_worker_tool_definitions() -> Value {
-    json!([
-        {
-            "name": "team_roster",
-            "description": "查看当前协作小队的目标、剩余自动互唤轮次以及所有成员的角色名、引擎、仓库路径、工作目录和最新状态。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {}
-            }
-        },
-        {
-            "name": "team_read",
-            "description": "读取协作小队共享留言板消息（默认增量读取上次之后的未读消息）。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "since_seq": { "type": "integer", "description": "可选：只读取该序号之后的消息；传 0 读取全部历史" },
-                    "limit": { "type": "integer", "description": "最多返回条数（默认 40）" }
-                }
-            }
-        },
-        {
-            "name": "team_post",
-            "description": "在协作小队共享留言板发言。使用 @成员名 点名队友时，系统会自动唤醒休眠中的队友继续处理。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "content": { "type": "string", "description": "清晰简洁的协作消息，可在正文里用 @成员名 或 @all 提及队友" },
-                    "mentions": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "可选：显式指定要唤醒的成员名列表"
-                    },
-                    "include_diff": { "type": "boolean", "description": "可选：设为 true 自动附带当前工作区的改动文件清单与精简 Diff 供审阅" }
-                },
-                "required": ["content"]
-            }
-        }
-    ])
-}
-
-fn execute_team_worker_tool(
-    orch: &Arc<Orchestrator>,
-    team_id: &str,
-    worker_task_id: &str,
-    tool_name: &str,
-    args: &Value,
-) -> anyhow::Result<String> {
-    let task = orch
-        .db
-        .get_task(worker_task_id)?
-        .ok_or_else(|| anyhow::anyhow!("未找到当前成员任务"))?;
-    if task.team_id.as_deref() != Some(team_id) {
-        return Err(anyhow::anyhow!("无权访问该协作小队"));
-    }
-    let sender_name = if task.member_name.trim().is_empty() {
-        task.id.chars().take(8).collect::<String>()
-    } else {
-        task.member_name.clone()
-    };
-
-    match tool_name {
-        "team_roster" => {
-            let detail = orch.get_team_detail(team_id)?;
-            let members: Vec<Value> = detail
-                .members
-                .iter()
-                .map(|m| {
-                    json!({
-                        "member_name": m.member_name,
-                        "is_self": m.id == worker_task_id,
-                        "project": m.project_name,
-                        "provider": m.provider,
-                        "mode": m.mode,
-                        "status": m.status,
-                        "workdir": m.workdir,
-                        "branch": m.branch_name,
-                        "latest_step": m.latest_step_text,
-                        "diff": format!("{} files (+{} -{})", m.diff_files_count, m.diff_additions, m.diff_deletions)
-                    })
-                })
-                .collect();
-            Ok(serde_json::to_string_pretty(&json!({
-                "team_id": detail.team.id,
-                "title": detail.team.title,
-                "goal": detail.team.goal,
-                "status": detail.team.status,
-                "handoff_rounds_used": detail.team.handoff_rounds_used,
-                "max_handoff_rounds": detail.team.max_handoff_rounds,
-                "members": members
-            }))?)
-        }
-        "team_read" => {
-            let since_seq = match args.get("since_seq").and_then(|v| v.as_i64()) {
-                Some(0) => None,
-                Some(n) => Some(n),
-                None => {
-                    let cur = orch
-                        .db
-                        .get_task_last_read_team_seq(worker_task_id)
-                        .unwrap_or(0);
-                    if cur > 0 { Some(cur) } else { None }
-                }
-            };
-            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(40);
-            let msgs = orch.db.list_team_messages(team_id, since_seq, limit)?;
-            if let Some(max_seq) = msgs.iter().map(|m| m.seq).max() {
-                let _ = orch
-                    .db
-                    .update_task_last_read_team_seq(worker_task_id, max_seq);
-            }
-            Ok(serde_json::to_string_pretty(&msgs)?)
-        }
-        "team_post" => {
-            let content = args
-                .get("content")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 content"))?;
-            let mentions: Vec<String> = args
-                .get("mentions")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let include_diff = args
-                .get("include_diff")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let posted = orch.post_team_message(
-                team_id,
-                Some(worker_task_id),
-                &sender_name,
-                &mentions,
-                content,
-                include_diff,
-            )?;
-            Ok(serde_json::to_string_pretty(&json!({
-                "seq": posted.seq,
-                "sender": posted.sender_name,
-                "mentions": posted.mentions,
-                "message": "已发布到团队留言板，被 @提及的休眠队友将自动唤醒"
-            }))?)
-        }
-        other => Err(anyhow::anyhow!("未知团队协作工具: {}", other)),
-    }
-}
 
 fn team_master_tool_definitions() -> Vec<Value> {
     vec![
@@ -428,7 +89,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
     ]
 }
 
-fn tool_definitions() -> Value {
+pub(crate) fn tool_definitions() -> Value {
     let mut tools = match json!([
         {
             "name": "scan_local_repos",
@@ -810,7 +471,7 @@ fn parse_attachment_ids(args: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::Result<String> {
+pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::Result<String> {
     match name {
         "scan_local_repos" => {
             let root = args.get("root").and_then(|v| v.as_str());
@@ -998,12 +659,12 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             let saved = orch.update_settings(settings)?;
             if prev_master_provider != normalize_provider_id(&saved.master_provider) {
                 let orch_clone = Arc::clone(orch);
-                tauri::async_runtime::spawn(async move {
+                orch.runtime.spawn(async move {
                     crate::master::drop_warm_master(&orch_clone).await;
                 });
             } else if let Some(new_master_model) = master_model_changed {
                 let orch_clone = Arc::clone(orch);
-                tauri::async_runtime::spawn(async move {
+                orch.runtime.spawn(async move {
                     crate::master::sync_master_model(&orch_clone, &new_master_model).await;
                 });
             }

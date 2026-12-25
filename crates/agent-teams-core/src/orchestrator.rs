@@ -1,6 +1,7 @@
 use crate::attachments;
 use crate::db::Database;
 use crate::git;
+use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::master::{
@@ -9,6 +10,8 @@ use crate::master::{
 };
 use crate::models::{MasterMessage, ModelInfo, UiActionEvent};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
+use crate::services::report_batch::ReportBatchTracker;
+pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
 use crate::worker::approval::{ApprovalBroker, ApprovalDecision, PendingApproval};
 use crate::worker::registry::ProviderRegistry;
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
@@ -17,8 +20,6 @@ use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
-use tauri_plugin_notification::NotificationExt;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use uuid::Uuid;
 
@@ -38,7 +39,8 @@ pub struct Orchestrator {
     pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
     pub provider_registry: Arc<ProviderRegistry>,
-    pub app: AppHandle,
+    pub host: Arc<dyn HostBridge>,
+    pub runtime: tokio::runtime::Handle,
     pub worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
     pub system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
     pub master_lock: Arc<AsyncMutex<()>>,
@@ -57,187 +59,12 @@ pub struct Orchestrator {
     pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
 }
 
-#[derive(Debug, Clone)]
-pub struct SystemCallbackEvent {
-    pub task_id: String,
-    pub project_name: String,
-    pub task_title: String,
-    pub kind: String, // done | error | waiting_input | stalled
-    pub detail: String,
-}
-
-#[derive(Debug, Clone)]
-pub enum CallbackSignal {
-    Event(SystemCallbackEvent),
-    CheckBatches,
-}
-
-#[derive(Debug, Clone)]
-struct ReportBatch {
-    id: u64,
-    task_ids: Vec<String>,
-    stashed: HashMap<String, SystemCallbackEvent>,
-    sealed: bool,
-}
-
-/// Coalesces completion reports for tasks dispatched together in the same Master turn:
-/// - While sibling tasks in the same batch are still running/queued/waiting, normal
-///   `done` events are stashed (inline dispatch rows still update live in place).
-/// - Once every task in the batch reaches a terminal state, all stashed events flush
-///   together as ONE single consolidated Master summary.
-/// - Urgent events (`error`, `stalled`) always flush immediately without waiting.
-#[derive(Debug, Default)]
-pub(crate) struct ReportBatchTracker {
-    next_batch_id: u64,
-    open_batch_id: Option<u64>,
-    batches: HashMap<u64, ReportBatch>,
-    task_to_batch: HashMap<String, u64>,
-}
-
-impl ReportBatchTracker {
-    pub fn begin_turn_batch(&mut self) -> u64 {
-        // Seal any previously left-open batch defensively
-        if let Some(prev_id) = self.open_batch_id.take() {
-            if let Some(b) = self.batches.get_mut(&prev_id) {
-                b.sealed = true;
-            }
-        }
-        self.next_batch_id += 1;
-        let id = self.next_batch_id;
-        self.batches.insert(
-            id,
-            ReportBatch {
-                id,
-                task_ids: Vec::new(),
-                stashed: HashMap::new(),
-                sealed: false,
-            },
-        );
-        self.open_batch_id = Some(id);
-        id
-    }
-
-    pub fn record_dispatched_task(&mut self, task_id: &str) {
-        if task_id.trim().is_empty() {
-            return;
-        }
-        let Some(batch_id) = self.open_batch_id else {
-            return;
-        };
-        if let Some(batch) = self.batches.get_mut(&batch_id) {
-            if !batch.task_ids.iter().any(|x| x == task_id) {
-                batch.task_ids.push(task_id.to_string());
-            }
-            self.task_to_batch.insert(task_id.to_string(), batch_id);
-        }
-    }
-
-    pub fn seal_turn_batch(&mut self) {
-        if let Some(batch_id) = self.open_batch_id.take() {
-            if let Some(batch) = self.batches.get_mut(&batch_id) {
-                if batch.task_ids.is_empty() {
-                    self.batches.remove(&batch_id);
-                } else {
-                    batch.sealed = true;
-                }
-            }
-        }
-    }
-
-    fn is_task_still_active(status: Option<&str>) -> bool {
-        matches!(status, Some("running" | "queued" | "waiting_input"))
-    }
-
-    fn is_batch_ready(batch: &ReportBatch, live_statuses: &HashMap<String, String>) -> bool {
-        if !batch.sealed {
-            return false;
-        }
-        batch.task_ids.iter().all(|tid| {
-            batch.stashed.contains_key(tid)
-                || !Self::is_task_still_active(live_statuses.get(tid).map(|s| s.as_str()))
-        })
-    }
-
-    fn remove_and_drain_batch(&mut self, batch_id: u64) -> Vec<SystemCallbackEvent> {
-        let Some(mut batch) = self.batches.remove(&batch_id) else {
-            return Vec::new();
-        };
-        for tid in &batch.task_ids {
-            if self.task_to_batch.get(tid) == Some(&batch_id) {
-                self.task_to_batch.remove(tid);
-            }
-        }
-        let mut out = Vec::new();
-        for tid in &batch.task_ids {
-            if let Some(ev) = batch.stashed.remove(tid) {
-                out.push(ev);
-            }
-        }
-        // Any remaining stashed events (defensive)
-        out.extend(batch.stashed.into_values());
-        out
-    }
-
-    pub fn ingest(
-        &mut self,
-        event: SystemCallbackEvent,
-        live_statuses: &HashMap<String, String>,
-    ) -> Vec<SystemCallbackEvent> {
-        let is_urgent = matches!(event.kind.as_str(), "error" | "stalled");
-        let batch_id_opt = self.task_to_batch.get(&event.task_id).copied();
-
-        let Some(batch_id) = batch_id_opt else {
-            return vec![event];
-        };
-
-        if is_urgent {
-            if let Some(batch) = self.batches.get_mut(&batch_id) {
-                batch.stashed.insert(event.task_id.clone(), event.clone());
-                if Self::is_batch_ready(batch, live_statuses) {
-                    return self.remove_and_drain_batch(batch_id);
-                }
-                // Remove urgent task from stashed so it isn't reported twice when siblings finish
-                batch.stashed.remove(&event.task_id);
-            }
-            return vec![event];
-        }
-
-        if let Some(batch) = self.batches.get_mut(&batch_id) {
-            batch.stashed.insert(event.task_id.clone(), event);
-            if Self::is_batch_ready(batch, live_statuses) {
-                return self.remove_and_drain_batch(batch_id);
-            }
-            return Vec::new();
-        }
-
-        vec![event]
-    }
-
-    pub fn drain_ready_batches(
-        &mut self,
-        live_statuses: &HashMap<String, String>,
-    ) -> Vec<Vec<SystemCallbackEvent>> {
-        let mut ready_ids: Vec<u64> = self
-            .batches
-            .values()
-            .filter(|b| Self::is_batch_ready(b, live_statuses))
-            .map(|b| b.id)
-            .collect();
-        ready_ids.sort_unstable();
-
-        let mut flushed = Vec::new();
-        for id in ready_ids {
-            let events = self.remove_and_drain_batch(id);
-            if !events.is_empty() {
-                flushed.push(events);
-            }
-        }
-        flushed
-    }
-}
-
 impl Orchestrator {
-    pub fn new(db: Arc<Database>, app: AppHandle) -> Arc<Self> {
+    pub fn new(
+        db: Arc<Database>,
+        host: Arc<dyn HostBridge>,
+        runtime: tokio::runtime::Handle,
+    ) -> Arc<Self> {
         let (worker_event_tx, worker_event_rx) = mpsc::unbounded_channel();
         let (system_callback_tx, system_callback_rx) = mpsc::unbounded_channel();
 
@@ -267,7 +94,8 @@ impl Orchestrator {
             approvals: Arc::new(ApprovalBroker::new()),
             scheduler,
             provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
-            app,
+            host,
+            runtime: runtime.clone(),
             worker_event_tx,
             system_callback_tx,
             master_lock: Arc::new(AsyncMutex::new(())),
@@ -288,14 +116,14 @@ impl Orchestrator {
 
         {
             let orch_clone = Arc::clone(&orch);
-            tauri::async_runtime::spawn(async move {
+            runtime.spawn(async move {
                 orch_clone.run_worker_event_loop(worker_event_rx).await;
             });
         }
 
         {
             let orch_clone = Arc::clone(&orch);
-            tauri::async_runtime::spawn(async move {
+            runtime.spawn(async move {
                 orch_clone
                     .run_system_callback_loop(system_callback_rx)
                     .await;
@@ -304,7 +132,7 @@ impl Orchestrator {
 
         {
             let orch_clone = Arc::clone(&orch);
-            tauri::async_runtime::spawn(async move {
+            runtime.spawn(async move {
                 orch_clone.run_stall_watchdog().await;
             });
         }
@@ -312,7 +140,7 @@ impl Orchestrator {
         // 3. Background safe orphan worktree GC scan (min_age_secs = 3600)
         {
             let orch_clone = Arc::clone(&orch);
-            tauri::async_runtime::spawn(async move {
+            runtime.spawn(async move {
                 let res =
                     tokio::task::spawn_blocking(move || orch_clone.run_worktree_gc(false, 3600))
                         .await;
@@ -357,7 +185,7 @@ impl Orchestrator {
         let allowed = decision.is_allowed();
         let allow_task = decision.is_allow_task();
         let info = self.approvals.resolve(approval_id, decision)?;
-        let _ = self.app.emit(
+        self.emit_event(
             "approval-resolved",
             serde_json::json!({
                 "approvalId": info.approval_id,
@@ -371,7 +199,7 @@ impl Orchestrator {
 
     pub(crate) fn cancel_task_approvals(&self, task_id: &str) {
         for removed in self.approvals.cancel_for_task(task_id) {
-            let _ = self.app.emit(
+            self.emit_event(
                 "approval-resolved",
                 serde_json::json!({
                     "approvalId": removed.approval_id,
@@ -408,26 +236,26 @@ impl Orchestrator {
 
     pub fn emit_tasks_changed(&self) {
         if let Ok(tasks) = self.db.list_tasks(true) {
-            let _ = self.app.emit("tasks-updated", tasks);
+            self.emit_event("tasks-updated", tasks);
         }
     }
 
     /// Lightweight incremental update for a single task (avoids full-table reload + full-board churn).
     pub fn emit_task_updated(&self, task_id: &str) {
         if let Ok(Some(task)) = self.db.get_task(task_id) {
-            let _ = self.app.emit("task-updated", task);
+            self.emit_event("task-updated", task);
         }
     }
 
     pub fn emit_projects_changed(&self) {
         if let Ok(projects) = self.db.list_projects() {
-            let _ = self.app.emit("projects-updated", projects);
+            self.emit_event("projects-updated", projects);
         }
     }
 
     pub fn emit_master_messages_changed(&self) {
         if let Ok(msgs) = self.db.list_master_messages(200) {
-            let _ = self.app.emit("master-messages-updated", msgs);
+            self.emit_event("master-messages-updated", msgs);
         }
     }
 
@@ -495,7 +323,7 @@ impl Orchestrator {
     }
 
     pub fn emit_ui_action(&self, kind: &str, payload: serde_json::Value) {
-        let _ = self.app.emit(
+        self.emit_event(
             "ui-action",
             UiActionEvent {
                 kind: kind.to_string(),
@@ -506,17 +334,21 @@ impl Orchestrator {
 
     pub fn emit_health_changed(&self) {
         let status = self.check_health();
-        let _ = self.app.emit("health-updated", status);
+        self.emit_event("health-updated", status);
     }
 
     pub fn emit_master_busy(&self, busy: bool, status_text: &str) {
-        let _ = self.app.emit(
+        self.emit_event(
             "master-busy",
             MasterBusyEvent {
                 busy,
                 status_text: status_text.to_string(),
             },
         );
+    }
+
+    pub fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
+        emit_serialized(self.host.as_ref(), event, &payload);
     }
 
     pub(crate) fn send_native_notification(&self, title: &str, body: &str) {
@@ -528,13 +360,7 @@ impl Orchestrator {
         if !enabled {
             return;
         }
-        let _ = self
-            .app
-            .notification()
-            .builder()
-            .title(title)
-            .body(body)
-            .show();
+        self.host.notify(title, body);
     }
 
     // ---------- Lifecycle & Shutdown ----------
@@ -560,7 +386,7 @@ impl Orchestrator {
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
             kill_process_group(pid);
-            let _ = self.app.emit(
+            self.emit_event(
                 "master-stream",
                 MasterStreamEvent {
                     active: false,
@@ -568,7 +394,7 @@ impl Orchestrator {
                     text: String::new(),
                 },
             );
-            let _ = self.app.emit(
+            self.emit_event(
                 "master-trace",
                 MasterTraceEvent {
                     active: false,
@@ -668,7 +494,7 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .seal_turn_batch();
         self.notify_callback_batches_changed();
-        let _ = self.app.emit(
+        self.emit_event(
             "master-stream",
             MasterStreamEvent {
                 active: false,
@@ -676,7 +502,7 @@ impl Orchestrator {
                 text: String::new(),
             },
         );
-        let _ = self.app.emit(
+        self.emit_event(
             "master-trace",
             MasterTraceEvent {
                 active: false,
@@ -766,7 +592,7 @@ impl Orchestrator {
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
-                    let _ = self.app.emit(
+                    self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
                             task_id,
@@ -801,7 +627,7 @@ impl Orchestrator {
                         Some(&step_type),
                         &raw_content,
                     ) {
-                        let _ = self.app.emit("task-event", ev);
+                        self.emit_event("task-event", ev);
                     }
                     self.emit_task_updated(&task_id);
                 }
@@ -840,9 +666,9 @@ impl Orchestrator {
                             approval.detail
                         ),
                     ) {
-                        let _ = self.app.emit("task-event", ev);
+                        self.emit_event("task-event", ev);
                     }
-                    let _ = self.app.emit("approval-requested", &approval);
+                    self.emit_event("approval-requested", &approval);
                     self.emit_task_updated(&approval.task_id);
                     if is_question {
                         self.send_native_notification(
@@ -882,7 +708,7 @@ impl Orchestrator {
                         None,
                         None,
                     );
-                    let _ = self.app.emit(
+                    self.emit_event(
                         "approval-resolved",
                         serde_json::json!({
                             "approvalId": approval_id,
@@ -973,10 +799,10 @@ impl Orchestrator {
                             &response
                         },
                     ) {
-                        let _ = self.app.emit("task-event", ev);
+                        self.emit_event("task-event", ev);
                     }
                     // Clear stream AFTER persisting done event to prevent UI collapse flash
-                    let _ = self.app.emit(
+                    self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
                             task_id: task_id.clone(),
@@ -1064,7 +890,7 @@ impl Orchestrator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
-                    let _ = self.app.emit(
+                    self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
                             task_id: task_id.clone(),
@@ -1084,7 +910,7 @@ impl Orchestrator {
                         self.db
                             .append_task_event(&task_id, "error", None, None, &message)
                     {
-                        let _ = self.app.emit("task-event", ev);
+                        self.emit_event("task-event", ev);
                     }
                     self.emit_tasks_changed();
 
@@ -1132,7 +958,7 @@ impl Orchestrator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
-                    let _ = self.app.emit(
+                    self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
                             task_id: task_id.clone(),
@@ -1282,7 +1108,7 @@ impl Orchestrator {
             };
             let _ = self.db.upsert_or_append_system_event(&msg);
             self.emit_master_messages_changed();
-            let _ = self.app.emit(
+            self.emit_event(
                 "master-stream",
                 MasterStreamEvent {
                     active: false,
@@ -1290,7 +1116,7 @@ impl Orchestrator {
                     text: String::new(),
                 },
             );
-            let _ = self.app.emit(
+            self.emit_event(
                 "master-trace",
                 MasterTraceEvent {
                     active: false,
@@ -1298,90 +1124,6 @@ impl Orchestrator {
                 },
             );
             self.emit_master_busy(false, "");
-        }
-    }
-
-    async fn run_stall_watchdog(self: Arc<Self>) {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-        loop {
-            interval.tick().await;
-            let timeout_mins = self
-                .db
-                .load_settings()
-                .map(|s| s.stall_timeout_minutes)
-                .unwrap_or(8)
-                .max(1);
-            let threshold_ms = timeout_mins * 60 * 1000;
-            let now = Utc::now().timestamp_millis();
-
-            if let Ok(tasks) = self.db.list_tasks(false) {
-                let mut to_notify = Vec::new();
-                {
-                    let mut notified = self
-                        .stalled_notified
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    let active_ids: HashSet<String> = tasks
-                        .iter()
-                        .filter(|t| t.status == "running")
-                        .map(|t| t.id.clone())
-                        .collect();
-                    notified.retain(|id| active_ids.contains(id));
-
-                    for t in tasks {
-                        if t.status == "running" && !notified.contains(&t.id) {
-                            let is_swarm_wait = t.latest_step_text.contains("等待团队")
-                                || t.latest_step_text.contains("Swarm")
-                                || t.latest_step_text.contains("swarm_wait");
-                            let effective_threshold = if is_swarm_wait {
-                                threshold_ms.saturating_mul(3)
-                            } else {
-                                threshold_ms
-                            };
-                            if now - t.last_activity_at >= effective_threshold {
-                                notified.insert(t.id.clone());
-                                to_notify.push(t);
-                            }
-                        }
-                    }
-                }
-
-                for t in to_notify {
-                    let mins = (now - t.last_activity_at) / 60_000;
-                    let detail = format!(
-                        "该任务已连续 {} 分钟没有新步骤输出（最后状态：{}），可能卡在长命令或外部依赖上。",
-                        mins, t.latest_step_text
-                    );
-                    let loc = i18n::normalize_locale(
-                        &self
-                            .db
-                            .load_settings()
-                            .map(|s| s.language)
-                            .unwrap_or_default(),
-                    );
-                    let stall_detail = match loc {
-                        i18n::Locale::ZhCn => format!("已 {} 分钟无新进展", mins),
-                        i18n::Locale::EnUs => format!("No output for {}m", mins),
-                    };
-                    let notif = i18n::notification_text_with_detail(
-                        "stalled",
-                        &t.project_name,
-                        &t.title,
-                        Some(&stall_detail),
-                        loc,
-                    );
-                    self.send_native_notification(&notif.title, &notif.body);
-                    let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                        SystemCallbackEvent {
-                            task_id: t.id,
-                            project_name: t.project_name,
-                            task_title: t.title,
-                            kind: "stalled".to_string(),
-                            detail,
-                        },
-                    ));
-                }
-            }
         }
     }
 }
@@ -1666,61 +1408,5 @@ mod tests {
         assert_eq!(repos[1]["already_registered"], true);
         assert_eq!(repos[2]["path"], "/Users/dev/dir-b/beta");
         assert_eq!(repos[3]["path"], "/Users/dev/dir-a/gamma");
-    }
-
-    #[test]
-    fn test_report_batch_tracker_coalesces_parallel_done_and_flushes_urgent_immediately() {
-        let mut tracker = ReportBatchTracker::default();
-        tracker.begin_turn_batch();
-        tracker.record_dispatched_task("t1");
-        tracker.record_dispatched_task("t2");
-        tracker.seal_turn_batch();
-
-        let mk_ev = |id: &str, kind: &str| SystemCallbackEvent {
-            task_id: id.to_string(),
-            project_name: "demo".to_string(),
-            task_title: format!("Task {}", id),
-            kind: kind.to_string(),
-            detail: "ok".to_string(),
-        };
-
-        // t1 finishes while t2 is still running -> stashed, no spam!
-        let mut statuses = HashMap::new();
-        statuses.insert("t1".to_string(), "done".to_string());
-        statuses.insert("t2".to_string(), "running".to_string());
-        assert!(tracker.ingest(mk_ev("t1", "done"), &statuses).is_empty());
-
-        // t2 finishes -> both t1 & t2 flush together in ONE consolidated batch in dispatch order!
-        statuses.insert("t2".to_string(), "done".to_string());
-        let flushed = tracker.ingest(mk_ev("t2", "done"), &statuses);
-        assert_eq!(flushed.len(), 2);
-        assert_eq!(flushed[0].task_id, "t1");
-        assert_eq!(flushed[1].task_id, "t2");
-
-        // Second batch: t3 done, t4 errors while t5 still running -> t4 flushes immediately,
-        // then when t5 stops manually, drain_ready_batches flushes stashed t3.
-        tracker.begin_turn_batch();
-        tracker.record_dispatched_task("t3");
-        tracker.record_dispatched_task("t4");
-        tracker.record_dispatched_task("t5");
-        tracker.seal_turn_batch();
-
-        let mut st2 = HashMap::new();
-        st2.insert("t3".to_string(), "done".to_string());
-        st2.insert("t4".to_string(), "running".to_string());
-        st2.insert("t5".to_string(), "running".to_string());
-        assert!(tracker.ingest(mk_ev("t3", "done"), &st2).is_empty());
-
-        st2.insert("t4".to_string(), "error".to_string());
-        let urgent = tracker.ingest(mk_ev("t4", "error"), &st2);
-        assert_eq!(urgent.len(), 1);
-        assert_eq!(urgent[0].task_id, "t4");
-
-        // User stops t5 -> batch now has no active siblings -> drain_ready_batches flushes t3
-        st2.insert("t5".to_string(), "stopped".to_string());
-        let drained = tracker.drain_ready_batches(&st2);
-        assert_eq!(drained.len(), 1);
-        assert_eq!(drained[0].len(), 1);
-        assert_eq!(drained[0][0].task_id, "t3");
     }
 }

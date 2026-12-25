@@ -1,35 +1,37 @@
-mod attachments;
-pub mod dag;
-mod db;
-pub mod diagnostics;
-mod git;
-pub mod guardrails;
-pub mod i18n;
-mod logging;
-mod master;
-mod mcp_server;
-pub mod migrations;
-mod models;
-mod orchestrator;
-pub mod recovery;
-pub mod scheduler;
-pub mod services;
-mod worker;
-
-use db::Database;
-use diagnostics::DiagnosticExportResult;
-use migrations::{MasterSession, TelemetrySummary};
-use models::{
-    data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
-    MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task, TaskEvent,
+use agent_teams_core::db::Database;
+use agent_teams_core::diagnostics::DiagnosticExportResult;
+use agent_teams_core::host::HostBridge;
+use agent_teams_core::logging;
+use agent_teams_core::master;
+use agent_teams_core::mcp;
+use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
+use agent_teams_core::models::{
+    self, data_dir, AppSettings, Attachment, DiffResult, DispatchTaskInput, HealthStatus,
+    MasterMessage, MergeResult, ModelInfo, Project, ProjectDiffResponse, ProjectGitLog, Task,
+    TaskEvent,
 };
-use orchestrator::Orchestrator;
-use recovery::WorktreeGcReport;
-use scheduler::SchedulerSnapshot;
+use agent_teams_core::orchestrator::Orchestrator;
+use agent_teams_core::recovery::WorktreeGcReport;
+use agent_teams_core::scheduler::SchedulerSnapshot;
+use agent_teams_core::worker::approval;
+use agent_teams_core::worker::provider::ProviderBinaryStatus;
 use serde::Serialize;
 use std::sync::Arc;
-use tauri::{Manager, RunEvent, State};
-use worker::provider::ProviderBinaryStatus;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
+use tauri_plugin_notification::NotificationExt;
+
+/// Thin Tauri v2 adapter implementing `agent_teams_core::host::HostBridge`.
+struct TauriHostBridge(AppHandle);
+
+impl HostBridge for TauriHostBridge {
+    fn emit_event(&self, event: &str, payload: serde_json::Value) {
+        let _ = self.0.emit(event, payload);
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        let _ = self.0.notification().builder().title(title).body(body).show();
+    }
+}
 
 struct AppState {
     orch: Arc<Orchestrator>,
@@ -123,7 +125,7 @@ fn send_to_task(
 #[tauri::command]
 fn list_pending_approvals(
     state: State<'_, AppState>,
-) -> Vec<worker::approval::PendingApproval> {
+) -> Vec<approval::PendingApproval> {
     state.orch.list_pending_approvals()
 }
 
@@ -134,7 +136,7 @@ fn resolve_task_approval(
     decision: String,
     reason: Option<String>,
     answers: Option<std::collections::HashMap<String, Vec<String>>>,
-) -> Result<worker::approval::PendingApproval, String> {
+) -> Result<approval::PendingApproval, String> {
     state
         .orch
         .resolve_approval(&approval_id, &decision, reason, answers)
@@ -607,11 +609,18 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(move |app| {
             let handle = app.handle().clone();
-            let orch = Orchestrator::new(Arc::clone(&db), handle);
+            let rt_handle = match tauri::async_runtime::handle() {
+                tauri::async_runtime::RuntimeHandle::Tokio(h) => h,
+            };
+            let orch = Orchestrator::new(
+                Arc::clone(&db),
+                Arc::new(TauriHostBridge(handle)),
+                rt_handle,
+            );
 
             let orch_for_mcp = Arc::clone(&orch);
             tauri::async_runtime::spawn(async move {
-                match mcp_server::start_mcp_server(Arc::clone(&orch_for_mcp)).await {
+                match mcp::start_mcp_server(Arc::clone(&orch_for_mcp)).await {
                     Ok(url) => {
                         orch_for_mcp.set_mcp_url(url.clone());
                         logging::info("mcp", "内置 MCP Server 已启动");
@@ -702,7 +711,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::orchestrator::parse_ide_command;
+    use agent_teams_core::orchestrator::parse_ide_command;
 
     #[test]
     fn test_parse_ide_command_blocks_shell_injection() {

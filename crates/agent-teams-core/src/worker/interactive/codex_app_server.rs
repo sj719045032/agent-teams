@@ -1,0 +1,890 @@
+//! OpenAI Codex (`codex app-server --stdio`) JSON-RPC 2.0 interactive bidirectional worker runner.
+
+use super::{
+    await_live_approval, await_live_question, write_json_line, InteractiveWorkerRequest,
+    RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+};
+use crate::logging;
+use crate::worker::approval::{
+    ApprovalBroker, ApprovalDecision, InteractionQuestion, QuestionOption,
+};
+use crate::worker::permission::{PermissionPolicy, ToolDescriptor};
+use crate::worker::provider::{
+    append_image_attachment_instructions, default_provider_env, split_model_and_effort,
+    truncate_hint,
+};
+use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) fn parse_codex_user_input_request(
+    params: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let raw_questions = params.get("questions").and_then(|v| v.as_array())?;
+    let mut questions = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let q_text = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if q_text.is_empty() {
+            continue;
+        }
+        let id = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("q{}", idx));
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let is_other = item
+            .get("isOther")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let is_secret = item
+            .get("isSecret")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        let label = opt
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        questions.push(InteractionQuestion {
+            id,
+            header,
+            question: q_text,
+            allow_other: is_other || options.is_empty(),
+            options,
+            multi_select: false,
+            is_secret,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    let title = truncate_hint(&questions[0].question, 96);
+    let detail = questions
+        .iter()
+        .map(|q| {
+            if q.header.is_empty() {
+                q.question.clone()
+            } else {
+                format!("[{}] {}", q.header, q.question)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((title, detail, questions))
+}
+
+/// Builds a Codex `app-server` JSON-RPC response for `item/tool/requestUserInput`.
+pub(crate) fn build_codex_user_input_response(
+    rpc_id: &Value,
+    questions: &[InteractionQuestion],
+    decision: &ApprovalDecision,
+) -> Value {
+    let mut answers_obj = serde_json::Map::new();
+    if let ApprovalDecision::Answer { answers } = decision {
+        for q in questions {
+            let vals: Vec<Value> = answers
+                .get(&q.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            answers_obj.insert(q.id.clone(), json!({ "answers": vals }));
+        }
+    }
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "answers": Value::Object(answers_obj)
+        }
+    })
+}
+
+/// Extracts `(tool_name, kind, title, detail)` from Claude Code `control_request` (`can_use_tool`).
+
+pub(crate) fn parse_codex_approval_request(
+    method: &str,
+    params: &Value,
+) -> (String, String, String, String) {
+    match method {
+        "item/commandExecution/requestApproval" | "execCommandApproval" => {
+            let cmd = params
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    params
+                        .get("command")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                })
+                .unwrap_or_default();
+            let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let cwd = params.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
+            let title = if !cmd.is_empty() {
+                truncate_hint(&cmd, 96)
+            } else {
+                "执行终端命令".to_string()
+            };
+            let mut detail = cmd;
+            if !cwd.is_empty() {
+                detail = format!("{} (cwd: {})", detail, cwd);
+            }
+            if !reason.is_empty() {
+                detail = format!("{}\n{}", detail, reason);
+            }
+            (
+                "command_execution".to_string(),
+                "command".to_string(),
+                title,
+                detail,
+            )
+        }
+        "item/fileChange/requestApproval" | "applyPatchApproval" => {
+            let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let root = params
+                .get("grantRoot")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let title = if !root.is_empty() {
+                format!("修改文件: {}", truncate_hint(root, 72))
+            } else if !reason.is_empty() {
+                truncate_hint(reason, 96)
+            } else {
+                "修改项目文件".to_string()
+            };
+            let detail = if !reason.is_empty() && !root.is_empty() {
+                format!("{}\n目标目录: {}", reason, root)
+            } else if !reason.is_empty() {
+                reason.to_string()
+            } else if !root.is_empty() {
+                root.to_string()
+            } else {
+                serde_json::to_string_pretty(params)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(500)
+                    .collect()
+            };
+            (
+                "file_change".to_string(),
+                "file_edit".to_string(),
+                title,
+                detail,
+            )
+        }
+        _ => {
+            let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let title = if !reason.is_empty() {
+                truncate_hint(reason, 96)
+            } else {
+                format!("权限申请 ({})", method)
+            };
+            let detail = serde_json::to_string_pretty(params)
+                .unwrap_or_default()
+                .chars()
+                .take(600)
+                .collect();
+            (
+                method.to_string(),
+                "permissions".to_string(),
+                title,
+                detail,
+            )
+        }
+    }
+}
+
+/// Builds a Codex `app-server` JSON-RPC response for an approval server request.
+pub(crate) fn build_codex_approval_response(
+    rpc_id: &Value,
+    method: &str,
+    params: &Value,
+    decision: &ApprovalDecision,
+) -> Value {
+    if method == "item/permissions/requestApproval" {
+        let result = match decision {
+            ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => json!({
+                "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                "scope": "turn"
+            }),
+            ApprovalDecision::AllowTask => json!({
+                "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
+                "scope": "session"
+            }),
+            ApprovalDecision::Deny { .. } => json!({
+                "permissions": {}
+            }),
+        };
+        return json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": result
+        });
+    }
+
+    let decision_str = match decision {
+        ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => "accept",
+        ApprovalDecision::AllowTask => "acceptForSession",
+        ApprovalDecision::Deny { .. } => "decline",
+    };
+
+    json!({
+        "jsonrpc": "2.0",
+        "id": rpc_id,
+        "result": {
+            "decision": decision_str
+        }
+    })
+}
+
+
+pub(super) async fn run_codex_app_server_worker(
+    req: InteractiveWorkerRequest,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    workers: Arc<WorkerPool>,
+    approvals: Arc<ApprovalBroker>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let mut cmd = Command::new(&req.binary_path);
+    cmd.current_dir(&req.workdir);
+    if req.native_team {
+        cmd.args(["-c", "features.multi_agent_v2=true"]);
+    }
+    if let Some(url) = req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(toml_str) = serde_json::to_string(url) {
+            cmd.arg("-c")
+                .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str));
+        }
+    }
+    cmd.args(["app-server", "--stdio"])
+        .envs(default_provider_env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: format!("无法启动 codex app-server ({}): {}", req.binary_path, e),
+            });
+            return;
+        }
+    };
+
+    let pid = child.id().unwrap_or(0);
+    if pid > 0 {
+        workers.set_pid(&req.task_id, req.run_id, pid);
+    }
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            kill_process_group(pid);
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: "无法获取 codex app-server stdin 管道".into(),
+            });
+            return;
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_process_group(pid);
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: "无法获取 codex app-server stdout 管道".into(),
+            });
+            return;
+        }
+    };
+    let stderr = child.stderr.take();
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut r = BufReader::new(se).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if !line.trim().is_empty() {
+                    logging::warn("worker-codex-appserver-stderr", &line);
+                    if buf.len() < 4000 {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut next_id: u64 = 1;
+
+    async fn codex_rpc(
+        stdin: &mut ChildStdin,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        next_id: &mut u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let id = *next_id;
+        *next_id += 1;
+        write_json_line(
+            stdin,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await?;
+        let fut = async {
+            while let Some(line) = lines.next_line().await? {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(id) && val.get("method").is_none()
+                    {
+                        if let Some(err) = val.get("error") {
+                            return Err(anyhow!("codex {} 失败: {}", method, err));
+                        }
+                        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+            }
+            Err(anyhow!("codex app-server 在 {} 期间意外退出", method))
+        };
+        tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut)
+            .await
+            .map_err(|_| anyhow!("codex {} 响应超时", method))?
+    }
+
+    // 1. initialize
+    if let Err(e) = codex_rpc(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        "initialize",
+        json!({ "clientInfo": { "name": "agent-teams", "version": "0.2.0" } }),
+    )
+    .await
+    {
+        kill_process_group(pid);
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: e.to_string(),
+        });
+        return;
+    }
+
+    let (approval_policy, sandbox_mode, reviewer) = PermissionPolicy::codex_app_server_policy(req.mode);
+    let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
+
+    // 2. thread/resume or thread/start
+    let mut thread_id = String::new();
+    if let Some(ref saved_tid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        let mut resume_params = json!({
+            "threadId": saved_tid,
+            "cwd": req.workdir,
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": reviewer,
+            "sandbox": sandbox_mode
+        });
+        if !base_model.is_empty() {
+            resume_params["model"] = json!(base_model);
+        }
+        if let Ok(res) = codex_rpc(
+            &mut stdin,
+            &mut lines,
+            &mut next_id,
+            "thread/resume",
+            resume_params,
+        )
+        .await
+        {
+            thread_id = res
+                .get("thread")
+                .and_then(|t| t.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(saved_tid)
+                .to_string();
+        }
+    }
+
+    if thread_id.is_empty() {
+        let mut start_params = json!({
+            "cwd": req.workdir,
+            "approvalPolicy": approval_policy,
+            "approvalsReviewer": reviewer,
+            "sandbox": sandbox_mode
+        });
+        if !base_model.is_empty() {
+            start_params["model"] = json!(base_model);
+        }
+        match codex_rpc(
+            &mut stdin,
+            &mut lines,
+            &mut next_id,
+            "thread/start",
+            start_params,
+        )
+        .await
+        {
+            Ok(res) => {
+                if let Some(tid) = res
+                    .get("thread")
+                    .and_then(|t| t.get("id"))
+                    .or_else(|| res.get("threadId"))
+                    .and_then(|v| v.as_str())
+                {
+                    thread_id = tid.to_string();
+                } else {
+                    kill_process_group(pid);
+                    let _ = event_tx.send(WorkerEvent::Error {
+                        task_id: req.task_id,
+                        run_id: req.run_id,
+                        message: "codex thread/start 未返回 threadId".into(),
+                    });
+                    return;
+                }
+            }
+            Err(e) => {
+                kill_process_group(pid);
+                let _ = event_tx.send(WorkerEvent::Error {
+                    task_id: req.task_id,
+                    run_id: req.run_id,
+                    message: e.to_string(),
+                });
+                return;
+            }
+        }
+    }
+
+    let _ = event_tx.send(WorkerEvent::Init {
+        task_id: req.task_id.clone(),
+        run_id: req.run_id,
+        conversation_id: thread_id.clone(),
+        model: if base_model.is_empty() {
+            None
+        } else {
+            Some(base_model.to_string())
+        },
+    });
+
+    // 3. turn/start
+    let codex_base_prompt = if req.native_team {
+        format!(
+            "{}\n\n[Codex multi_agent_v2 原生多 Agent 模式已启用：请将独立子模块并行委派给子 Agent 协同完成，并在收尾时统一验证与汇总]",
+            req.prompt
+        )
+    } else {
+        req.prompt.clone()
+    };
+    let effective_prompt =
+        append_image_attachment_instructions(&codex_base_prompt, &req.attachment_paths, "read_file");
+    let mut turn_params = json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": effective_prompt }]
+    });
+    if let Some(eff) = reasoning_effort {
+        turn_params["effort"] = json!(eff);
+    }
+    if let Err(e) = codex_rpc(&mut stdin, &mut lines, &mut next_id, "turn/start", turn_params).await {
+        kill_process_group(pid);
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: e.to_string(),
+        });
+        return;
+    }
+
+    let mut accumulated_response = String::new();
+    let mut last_tokens: Option<i64> = None;
+    let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut allow_all_for_run = false;
+    let mut cancelled = false;
+    let mut saw_terminal = false;
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                break;
+            }
+            line_res = lines.next_line() => {
+                let Ok(Some(line)) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                let has_id = val.get("id").is_some();
+
+                // Server-initiated RPC request (structured questions + approvals!)
+                if has_id && !method.is_empty() {
+                    let rpc_id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let params = val.get("params").cloned().unwrap_or(Value::Null);
+                    if method == "item/tool/requestUserInput" {
+                        if let Some((title, detail, questions)) =
+                            parse_codex_user_input_request(&params)
+                        {
+                            let Some(decision) = await_live_question(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut cancel_rx,
+                                "requestUserInput".to_string(),
+                                title,
+                                detail,
+                                questions.clone(),
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            let resp = build_codex_user_input_response(
+                                &rpc_id,
+                                &questions,
+                                &decision,
+                            );
+                            if let Err(e) = write_json_line(&mut stdin, &resp).await {
+                                logging::warn(
+                                    "worker-codex-appserver",
+                                    &format!("回写选项确认响应失败: {}", e),
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+
+                    let is_approval = matches!(
+                        method,
+                        "item/commandExecution/requestApproval"
+                            | "item/fileChange/requestApproval"
+                            | "item/permissions/requestApproval"
+                            | "applyPatchApproval"
+                            | "execCommandApproval"
+                    );
+                    if is_approval {
+                        let decision = if !req.mode.uses_interactive_approval(false) {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            let (tool_name, kind, title, detail) =
+                                parse_codex_approval_request(method, &params);
+                            let desc = ToolDescriptor::normalize(
+                                &tool_name,
+                                &format!("{} {}", title, detail),
+                            );
+                            if !PermissionPolicy::requires_interactive_approval(req.mode, &desc) {
+                                ApprovalDecision::AllowOnce
+                            } else {
+                                let Some(d) = await_live_approval(
+                                    &req,
+                                    &approvals,
+                                    &event_tx,
+                                    &mut allow_all_for_run,
+                                    &mut cancel_rx,
+                                    desc.canonical_name,
+                                    kind,
+                                    title,
+                                    detail,
+                                )
+                                .await
+                                else {
+                                    cancelled = true;
+                                    break;
+                                };
+                                d
+                            }
+                        };
+                        let resp =
+                            build_codex_approval_response(&rpc_id, method, &params, &decision);
+                        if let Err(e) = write_json_line(&mut stdin, &resp).await {
+                            logging::warn(
+                                "worker-codex-appserver",
+                                &format!("回写审批响应失败: {}", e),
+                            );
+                            break;
+                        }
+                    } else {
+                        // Safe non-blocking rejection for unsupported server requests so app-server never stalls
+                        let _ = write_json_line(
+                            &mut stdin,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": rpc_id,
+                                "error": { "code": -32601, "message": format!("Unsupported request: {}", method) }
+                            }),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
+
+                // Server notifications
+                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                match method {
+                    "item/agentMessage/delta" => {
+                        let delta = params.get("delta").and_then(|v| v.as_str()).unwrap_or("");
+                        if !delta.is_empty() {
+                            accumulated_response.push_str(delta);
+                            if last_stream_emit.elapsed() >= STREAM_THROTTLE {
+                                last_stream_emit = Instant::now();
+                                let _ = event_tx.send(WorkerEvent::Stream {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    active: true,
+                                    text: accumulated_response.clone(),
+                                });
+                            }
+                        }
+                    }
+                    "item/started" | "item/completed" => {
+                        let Some(item) = params.get("item") else {
+                            continue;
+                        };
+                        let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match item_type {
+                            "agentMessage" | "agent_message" => {
+                                if method == "item/completed" {
+                                    if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
+                                        if accumulated_response.trim().is_empty() {
+                                            accumulated_response = txt.to_string();
+                                        }
+                                    }
+                                }
+                            }
+                            "commandExecution" | "command_execution" => {
+                                let cmd_str = item
+                                    .get("command")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let status = item
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(if method == "item/completed" { "completed" } else { "running" });
+                                let is_err = status == "failed" || status == "declined";
+                                let summary = if cmd_str.is_empty() {
+                                    format!("执行命令 ({})", status)
+                                } else if is_err {
+                                    format!("⚠ 执行命令 失败: {}", truncate_hint(cmd_str, 64))
+                                } else {
+                                    format!("执行命令: {}", truncate_hint(cmd_str, 64))
+                                };
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: summary,
+                                    raw_content: format!("[tool:command_execution {}] {}", status, cmd_str),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                            "fileChange" | "file_change" => {
+                                let status = item
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(if method == "item/completed" { "completed" } else { "running" });
+                                let summary = format!("修改代码 ({})", status);
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: summary,
+                                    raw_content: format!("[tool:file_change {}]", status),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    "thread/tokenUsage/updated" => {
+                        if let Some(tot) = params
+                            .get("tokenUsage")
+                            .and_then(|u| u.get("total"))
+                            .and_then(|t| t.get("totalTokens"))
+                            .and_then(|v| v.as_i64())
+                        {
+                            last_tokens = Some(tot);
+                        }
+                    }
+                    "turn/completed" => {
+                        saw_terminal = true;
+                        let _ = event_tx.send(WorkerEvent::Stream {
+                            task_id: req.task_id.clone(),
+                            run_id: req.run_id,
+                            active: false,
+                            text: String::new(),
+                        });
+                        let turn = params.get("turn").unwrap_or(&params);
+                        let status = turn
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("completed");
+                        if status == "failed" {
+                            let err_msg = turn
+                                .get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("codex 任务执行失败")
+                                .to_string();
+                            let _ = event_tx.send(WorkerEvent::Error {
+                                task_id: req.task_id.clone(),
+                                run_id: req.run_id,
+                                message: err_msg,
+                            });
+                        } else {
+                            // Extract final text from turn.items if streaming deltas were empty
+                            if accumulated_response.trim().is_empty() {
+                                if let Some(items) = turn.get("items").and_then(|v| v.as_array()) {
+                                    for it in items.iter().rev() {
+                                        if it.get("type").and_then(|v| v.as_str())
+                                            == Some("agentMessage")
+                                        {
+                                            if let Some(txt) =
+                                                it.get("text").and_then(|v| v.as_str())
+                                            {
+                                                if !txt.trim().is_empty() {
+                                                    accumulated_response = txt.to_string();
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let final_resp = if accumulated_response.trim().is_empty() {
+                                "任务已执行结束。".to_string()
+                            } else {
+                                accumulated_response.clone()
+                            };
+                            let _ = event_tx.send(WorkerEvent::Done {
+                                task_id: req.task_id.clone(),
+                                run_id: req.run_id,
+                                response: final_resp,
+                                total_tokens: last_tokens,
+                                denied_actions: vec![],
+                            });
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    approvals.cancel_for_task(&req.task_id);
+    kill_process_group(pid);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    if cancelled {
+        let _ = event_tx.send(WorkerEvent::Stream {
+            task_id: req.task_id.clone(),
+            run_id: req.run_id,
+            active: false,
+            text: String::new(),
+        });
+        let _ = event_tx.send(WorkerEvent::Stopped {
+            task_id: req.task_id,
+            run_id: req.run_id,
+        });
+    } else if !saw_terminal {
+        let detail = stderr_text.trim();
+        let msg = if detail.is_empty() {
+            "codex app-server 进程意外退出".to_string()
+        } else {
+            format!(
+                "codex app-server 进程意外退出: {}",
+                truncate_hint(detail, 300)
+            )
+        };
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: msg,
+        });
+    }
+}
+

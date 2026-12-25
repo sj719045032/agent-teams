@@ -9,7 +9,6 @@ use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tauri::Emitter;
 
 impl Orchestrator {
     pub fn check_health(&self) -> HealthStatus {
@@ -69,7 +68,7 @@ impl Orchestrator {
             self.db.update_all_projects_default_mode(&normalized)?;
             self.emit_projects_changed();
         }
-        let _ = self.app.emit("settings-updated", settings.clone());
+        self.emit_event("settings-updated", settings.clone());
         Ok(settings)
     }
 
@@ -78,7 +77,7 @@ impl Orchestrator {
         settings.master_model = model.trim().to_string();
         self.db.save_settings(&settings)?;
         master::sync_master_model(self, &settings.master_model).await;
-        let _ = self.app.emit("settings-updated", settings.clone());
+        self.emit_event("settings-updated", settings.clone());
         Ok(settings)
     }
 
@@ -223,7 +222,7 @@ impl Orchestrator {
             self.emit_health_changed();
         }
 
-        let _ = self.app.emit("settings-updated", settings.clone());
+        self.emit_event("settings-updated", settings.clone());
         Ok(settings)
     }
 }

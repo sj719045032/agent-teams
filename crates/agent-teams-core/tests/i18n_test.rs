@@ -1,4 +1,4 @@
-use agent_teams_lib::i18n::{
+use agent_teams_core::i18n::{
     master_busy_text, master_language_instruction, master_tool_title, normalize_locale,
     notification_text, notification_text_with_detail, status_label, Locale,
 };

@@ -70,5 +70,5 @@ pnpm exec tsc --noEmit
 pnpm test
 node src/i18n/verify.ts
 pnpm build
-cd src-tauri && RUSTFLAGS="-D warnings" cargo test
+RUSTFLAGS="-D warnings" cargo test --workspace
 ```

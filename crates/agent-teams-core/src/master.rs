@@ -4,7 +4,7 @@ use crate::logging;
 use crate::models::{data_dir, normalize_provider_id, Attachment};
 use crate::orchestrator::Orchestrator;
 use crate::worker::provider::{NormalizedStreamEvent, ProviderRunRequest};
-use crate::worker::runner::is_broken_session_resume_error;
+use crate::worker::is_broken_session_resume_error;
 use crate::worker::{enriched_path_env, kill_process_group};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,6 @@ use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tauri::Emitter;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -590,7 +589,7 @@ impl PersistentMasterAcp {
         let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
 
         let clear_live_events = || {
-            let _ = orch.app.emit(
+            orch.emit_event(
                 "master-stream",
                 MasterStreamEvent {
                     active: false,
@@ -598,7 +597,7 @@ impl PersistentMasterAcp {
                     text: String::new(),
                 },
             );
-            let _ = orch.app.emit(
+            orch.emit_event(
                 "master-trace",
                 MasterTraceEvent {
                     active: false,
@@ -648,7 +647,7 @@ impl PersistentMasterAcp {
             if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 // Flush final streamed text smoothly (frontend clears stream when saved message arrives)
                 if !response_text.trim().is_empty() {
-                    let _ = orch.app.emit(
+                    orch.emit_event(
                         "master-stream",
                         MasterStreamEvent {
                             active: true,
@@ -715,7 +714,7 @@ impl PersistentMasterAcp {
                                         }
                                     }
                                     if changed {
-                                        let _ = orch.app.emit(
+                                        orch.emit_event(
                                             "master-trace",
                                             MasterTraceEvent {
                                                 active: true,
@@ -726,7 +725,7 @@ impl PersistentMasterAcp {
                                     response_text.push_str(delta);
                                     if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                         last_stream_emit = Instant::now();
-                                        let _ = orch.app.emit(
+                                        orch.emit_event(
                                             "master-stream",
                                             MasterStreamEvent {
                                                 active: true,
@@ -773,7 +772,7 @@ impl PersistentMasterAcp {
                                     status: "running".to_string(),
                                 });
                             }
-                            let _ = orch.app.emit(
+                            orch.emit_event(
                                 "master-trace",
                                 MasterTraceEvent {
                                     active: true,
@@ -803,7 +802,7 @@ impl PersistentMasterAcp {
                                 };
                                 if let Some(step) = target {
                                     step.status = new_status.to_string();
-                                    let _ = orch.app.emit(
+                                    orch.emit_event(
                                         "master-trace",
                                         MasterTraceEvent {
                                             active: true,
@@ -1062,7 +1061,7 @@ async fn run_provider_master_attempt(
     let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
 
     let clear_live_events = || {
-        let _ = orch.app.emit(
+        orch.emit_event(
             "master-stream",
             MasterStreamEvent {
                 active: false,
@@ -1070,7 +1069,7 @@ async fn run_provider_master_attempt(
                 text: String::new(),
             },
         );
-        let _ = orch.app.emit(
+        orch.emit_event(
             "master-trace",
             MasterTraceEvent {
                 active: false,
@@ -1146,7 +1145,7 @@ async fn run_provider_master_attempt(
                             }
                             if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                 last_stream_emit = Instant::now();
-                                let _ = orch.app.emit(
+                                orch.emit_event(
                                     "master-stream",
                                     MasterStreamEvent {
                                         active: true,
@@ -1189,7 +1188,7 @@ async fn run_provider_master_attempt(
                             if step_status == "running" {
                                 orch.emit_master_busy(true, &format!("{}...", title));
                             }
-                            let _ = orch.app.emit(
+                            orch.emit_event(
                                 "master-trace",
                                 MasterTraceEvent {
                                     active: true,
@@ -1250,7 +1249,7 @@ async fn run_provider_master_attempt(
         .unwrap_or(accumulated);
 
     if !best_text.trim().is_empty() {
-        let _ = orch.app.emit(
+        orch.emit_event(
             "master-stream",
             MasterStreamEvent {
                 active: true,

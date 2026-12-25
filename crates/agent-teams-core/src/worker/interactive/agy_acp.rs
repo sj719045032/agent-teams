@@ -1,0 +1,1004 @@
+//! Antigravity (`agy acp`) JSON-RPC 2.0 interactive bidirectional worker runner.
+
+use super::{
+    await_live_approval, await_live_question, prepare_agy_acp_prompt, write_json_line,
+    InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+};
+use crate::attachments;
+use crate::logging;
+use crate::worker::approval::{
+    ApprovalBroker, ApprovalDecision, InteractionQuestion, QuestionOption,
+};
+use crate::worker::permission::{PermissionMode, PermissionPolicy, ToolDescriptor};
+use crate::worker::provider::{
+    append_image_attachment_instructions, localize_tool_label, split_model_and_effort,
+    truncate_hint,
+};
+use crate::worker::{enriched_path_env, kill_process_group, WorkerEvent, WorkerPool};
+use anyhow::{anyhow, Result};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStdin, Command};
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, String, String) {
+    let tc = params.get("toolCall").unwrap_or(params);
+    let tool_name = tc
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tool")
+        .to_string();
+    let raw_kind = tc.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+    let kind = match raw_kind {
+        "execute" | "command" => "command",
+        "edit" | "write" => "file_edit",
+        _ => match tool_name.as_str() {
+            "run_command" | "Bash" | "command_execution" => "command",
+            "edit_file" | "write_file" | "write_to_file" | "replace_file_content" => "file_edit",
+            _ => "tool",
+        },
+    }
+    .to_string();
+
+    let input = tc.get("rawInput").or_else(|| tc.get("args"));
+    let cmd_str = input
+        .and_then(|i| {
+            i.get("CommandLine")
+                .or_else(|| i.get("command"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+    let path_str = input
+        .and_then(|i| {
+            i.get("Path")
+                .or_else(|| i.get("AbsolutePath"))
+                .or_else(|| i.get("TargetFile"))
+                .or_else(|| i.get("file_path"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or("");
+
+    let explicit_title = tc.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let title = if !explicit_title.is_empty() {
+        truncate_hint(explicit_title, 96)
+    } else if !cmd_str.is_empty() {
+        truncate_hint(cmd_str, 96)
+    } else if !path_str.is_empty() {
+        truncate_hint(path_str, 96)
+    } else {
+        localize_tool_label(&tool_name).to_string()
+    };
+
+    let detail = if !cmd_str.is_empty() {
+        cmd_str.to_string()
+    } else if !path_str.is_empty() {
+        path_str.to_string()
+    } else if let Some(inp) = input {
+        serde_json::to_string_pretty(inp)
+            .unwrap_or_default()
+            .chars()
+            .take(600)
+            .collect()
+    } else {
+        title.clone()
+    };
+
+    (tool_name, kind, title, detail)
+}
+
+/// Parses native `agy acp` `ask_question` tool updates (`sessionUpdate == "tool_call_update"`,
+/// `name == "ask_question"`, `status == "pending"`).
+pub(crate) fn parse_acp_ask_question_tool_update(
+    update: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let name = update.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "ask_question" || status != "pending" {
+        return None;
+    }
+
+    let raw_questions = update
+        .get("args")
+        .or_else(|| update.get("rawInput"))
+        .and_then(|a| a.get("questions"))
+        .and_then(|q| q.as_array())?;
+
+    let mut questions = Vec::new();
+    for (idx, item) in raw_questions.iter().enumerate() {
+        let q_text = item
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if q_text.is_empty() {
+            continue;
+        }
+        let header = item
+            .get("header")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let multi_select = item
+            .get("is_multi_select")
+            .or_else(|| item.get("multiSelect"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let options: Vec<QuestionOption> = item
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|opt| {
+                        if let Some(s) = opt.as_str() {
+                            let trimmed = s.trim();
+                            if trimmed.is_empty() {
+                                return None;
+                            }
+                            return Some(QuestionOption {
+                                id: trimmed.to_string(),
+                                label: trimmed.to_string(),
+                                description: String::new(),
+                            });
+                        }
+                        let label = opt
+                            .get("label")
+                            .or_else(|| opt.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let description = opt
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        Some(QuestionOption {
+                            id: label.clone(),
+                            label,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        questions.push(InteractionQuestion {
+            id: format!("q{}", idx),
+            header,
+            question: q_text,
+            options,
+            multi_select,
+            allow_other: true,
+            is_secret: false,
+        });
+    }
+
+    if questions.is_empty() {
+        return None;
+    }
+
+    let title = truncate_hint(&questions[0].question, 96);
+    let detail = questions
+        .iter()
+        .map(|q| q.question.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some((title, detail, questions))
+}
+
+/// Formats the user's answer for a follow-up `agy acp` `session/prompt` reply to `ask_question`.
+pub(crate) fn format_acp_question_reply(
+    questions: &[InteractionQuestion],
+    decision: &ApprovalDecision,
+) -> String {
+    match decision {
+        ApprovalDecision::Answer { answers } => {
+            if questions.len() == 1 {
+                let joined = answers
+                    .get(&questions[0].id)
+                    .map(|list| {
+                        list.iter()
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                if !joined.is_empty() {
+                    return joined;
+                }
+            }
+            let lines: Vec<String> = questions
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, q)| {
+                    let vals = answers.get(&q.id)?;
+                    let joined = vals
+                        .iter()
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if joined.is_empty() {
+                        None
+                    } else {
+                        Some(format!("{}. {}: {}", idx + 1, q.question, joined))
+                    }
+                })
+                .collect();
+            if lines.is_empty() {
+                "请按推荐选项继续。".to_string()
+            } else {
+                lines.join("\n")
+            }
+        }
+        ApprovalDecision::Deny { reason } => reason
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("我取消了本次选择，请停止修改或直接给出简要建议。")
+            .to_string(),
+        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => "继续。".to_string(),
+    }
+}
+
+/// Detects whether an ACP `session/request_permission` payload actually presents
+/// custom selectable user options (non-standard option kinds) rather than standard allow/deny.
+pub(crate) fn parse_acp_custom_question(
+    params: &Value,
+) -> Option<(String, String, Vec<InteractionQuestion>)> {
+    let options = params.get("options").and_then(|v| v.as_array())?;
+    let is_standard_kind = |k: &str| {
+        matches!(
+            k,
+            "allow_once" | "allow_always" | "reject_once" | "reject_always"
+        )
+    };
+    let has_custom = options.iter().any(|opt| {
+        let k = opt.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        !is_standard_kind(k)
+    });
+    if !has_custom || options.is_empty() {
+        return None;
+    }
+
+    let (_, _, title, detail) = parse_acp_permission_request(params);
+    let parsed_opts: Vec<QuestionOption> = options
+        .iter()
+        .filter_map(|opt| {
+            let id = opt.get("optionId").and_then(|v| v.as_str())?.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let label = opt
+                .get("name")
+                .or_else(|| opt.get("label"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(id)
+                .to_string();
+            let description = opt
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Some(QuestionOption {
+                id: id.to_string(),
+                label,
+                description,
+            })
+        })
+        .collect();
+    if parsed_opts.is_empty() {
+        return None;
+    }
+
+    let q = InteractionQuestion {
+        id: "acp_option".to_string(),
+        header: "选项确认".to_string(),
+        question: if title.is_empty() {
+            "请选择一个选项".to_string()
+        } else {
+            title.clone()
+        },
+        options: parsed_opts,
+        multi_select: false,
+        allow_other: false,
+        is_secret: false,
+    };
+    Some((title, detail, vec![q]))
+}
+
+/// Selects the best ACP `optionId` from `params.options` matching `decision`.
+pub(crate) fn pick_acp_option_id(params: &Value, decision: &ApprovalDecision) -> String {
+    let options = params
+        .get("options")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let find_by_kind = |wanted: &[&str]| -> Option<String> {
+        for w in wanted {
+            for opt in &options {
+                let k = opt.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                if k == *w {
+                    if let Some(id) = opt.get("optionId").and_then(|v| v.as_str()) {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    match decision {
+        ApprovalDecision::AllowOnce => {
+            find_by_kind(&["allow_once", "allow_always"]).unwrap_or_else(|| "allow".to_string())
+        }
+        ApprovalDecision::AllowTask => {
+            find_by_kind(&["allow_always", "allow_once"]).unwrap_or_else(|| "allow".to_string())
+        }
+        ApprovalDecision::Answer { answers } => answers
+            .values()
+            .flat_map(|v| v.iter())
+            .find(|s| !s.trim().is_empty())
+            .cloned()
+            .or_else(|| find_by_kind(&["allow_once", "allow_always"]))
+            .unwrap_or_else(|| "allow".to_string()),
+        ApprovalDecision::Deny { .. } => {
+            find_by_kind(&["reject_once", "reject_always"]).unwrap_or_else(|| "deny".to_string())
+        }
+    }
+}
+
+/// Parses Claude Code `AskUserQuestion` inside a `can_use_tool` `control_request`.
+
+fn resolve_agy_acp_worker_model(raw: &str) -> String {
+    let (base, effort) = split_model_and_effort(raw);
+    match (base, effort) {
+        ("", None) => String::new(),
+        ("", Some(eff)) => {
+            let mapped = if eff == "max" { "xhigh" } else { eff };
+            format!("gemini-4-hydrogen-{}", mapped)
+        }
+        (m, _) => m.to_string(),
+    }
+}
+
+// ============================================================================
+// 1. AGY ACP Interactive Runner
+// ============================================================================
+
+pub(super) async fn run_agy_acp_worker(
+    req: InteractiveWorkerRequest,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    workers: Arc<WorkerPool>,
+    approvals: Arc<ApprovalBroker>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let mut cmd = Command::new(&req.binary_path);
+    cmd.current_dir(&req.workdir)
+        .env("PATH", enriched_path_env())
+        .arg("acp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if req.mode == PermissionMode::Turbo {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+
+    let mut added_dirs: HashSet<String> = HashSet::new();
+    if !req.attachment_paths.is_empty() {
+        let att_dir = attachments::attachments_dir().to_string_lossy().to_string();
+        let _ = std::fs::create_dir_all(&att_dir);
+        if added_dirs.insert(att_dir.clone()) {
+            cmd.arg("--add-dir").arg(att_dir);
+        }
+    }
+    for dir in &req.extra_dirs {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && added_dirs.insert(trimmed.to_string()) {
+            cmd.arg("--add-dir").arg(trimmed);
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        cmd.process_group(0);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: format!("无法启动 agy acp 进程 ({}): {}", req.binary_path, e),
+            });
+            return;
+        }
+    };
+
+    let pid = child.id().unwrap_or(0);
+    if pid > 0 {
+        workers.set_pid(&req.task_id, req.run_id, pid);
+    }
+
+    let mut stdin = match child.stdin.take() {
+        Some(s) => s,
+        None => {
+            kill_process_group(pid);
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: "无法获取 agy acp stdin 管道".into(),
+            });
+            return;
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            kill_process_group(pid);
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: "无法获取 agy acp stdout 管道".into(),
+            });
+            return;
+        }
+    };
+    let stderr = child.stderr.take();
+    let stderr_handle = tokio::spawn(async move {
+        let mut buf = String::new();
+        if let Some(se) = stderr {
+            let mut r = BufReader::new(se).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                if !line.trim().is_empty() {
+                    logging::warn("worker-acp-stderr", &line);
+                    if buf.len() < 4000 {
+                        buf.push_str(&line);
+                        buf.push('\n');
+                    }
+                }
+            }
+        }
+        buf
+    });
+
+    let mut lines = BufReader::new(stdout).lines();
+    let mut next_id: u64 = 1;
+
+    // Helper closure for simple handshake RPCs
+    async fn acp_rpc(
+        stdin: &mut ChildStdin,
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        next_id: &mut u64,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let id = *next_id;
+        *next_id += 1;
+        write_json_line(
+            stdin,
+            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await?;
+        let fut = async {
+            while let Some(line) = lines.next_line().await? {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                        if let Some(err) = val.get("error") {
+                            return Err(anyhow!("ACP {} 失败: {}", method, err));
+                        }
+                        return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+            }
+            Err(anyhow!("ACP 进程在 {} 期间意外退出", method))
+        };
+        tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut)
+            .await
+            .map_err(|_| anyhow!("ACP {} 响应超时", method))?
+    }
+
+    // 1. initialize
+    if let Err(e) = acp_rpc(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        "initialize",
+        json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+    )
+    .await
+    {
+        kill_process_group(pid);
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: e.to_string(),
+        });
+        return;
+    }
+
+    // 2. session/load or session/new
+    let acp_mcp_servers = match req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => json!([{
+            "type": "http",
+            "name": "agent-teams-board",
+            "url": url,
+            "headers": []
+        }]),
+        None => json!([]),
+    };
+    let mut session_id = String::new();
+    if let Some(ref saved_sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if acp_rpc(
+            &mut stdin,
+            &mut lines,
+            &mut next_id,
+            "session/load",
+            json!({ "sessionId": saved_sid, "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
+        )
+        .await
+        .is_ok()
+        {
+            session_id = (*saved_sid).to_string();
+        }
+    }
+    if session_id.is_empty() {
+        match acp_rpc(
+            &mut stdin,
+            &mut lines,
+            &mut next_id,
+            "session/new",
+            json!({ "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
+        )
+        .await
+        {
+            Ok(res) => {
+                if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
+                    session_id = sid.to_string();
+                } else {
+                    kill_process_group(pid);
+                    let _ = event_tx.send(WorkerEvent::Error {
+                        task_id: req.task_id,
+                        run_id: req.run_id,
+                        message: "agy acp session/new 未返回 sessionId".into(),
+                    });
+                    return;
+                }
+            }
+            Err(e) => {
+                kill_process_group(pid);
+                let _ = event_tx.send(WorkerEvent::Error {
+                    task_id: req.task_id,
+                    run_id: req.run_id,
+                    message: e.to_string(),
+                });
+                return;
+            }
+        }
+    }
+
+    // 3. session/set_mode & optional session/set_model
+    let mode_id = PermissionPolicy::agy_acp_mode_id(req.mode);
+    let _ = acp_rpc(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        "session/set_mode",
+        json!({ "sessionId": session_id, "modeId": mode_id }),
+    )
+    .await;
+
+    let resolved_model = resolve_agy_acp_worker_model(&req.model);
+    if !resolved_model.is_empty() {
+        let _ = acp_rpc(
+            &mut stdin,
+            &mut lines,
+            &mut next_id,
+            "session/set_model",
+            json!({ "sessionId": session_id, "modelId": resolved_model }),
+        )
+        .await;
+    }
+
+    let _ = event_tx.send(WorkerEvent::Init {
+        task_id: req.task_id.clone(),
+        run_id: req.run_id,
+        conversation_id: session_id.clone(),
+        model: if resolved_model.is_empty() {
+            None
+        } else {
+            Some(resolved_model)
+        },
+    });
+
+    // 4. session/prompt
+    let base_prompt = prepare_agy_acp_prompt(&req.prompt, req.native_team);
+    let effective_prompt =
+        append_image_attachment_instructions(&base_prompt, &req.attachment_paths, "read_file");
+    let mut prompt_rpc_id = next_id;
+    next_id += 1;
+    if let Err(e) = write_json_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": prompt_rpc_id,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_id,
+                "prompt": [{ "type": "text", "text": effective_prompt }]
+            }
+        }),
+    )
+    .await
+    {
+        kill_process_group(pid);
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: format!("发送 agy acp prompt 失败: {}", e),
+        });
+        return;
+    }
+
+    let mut accumulated_response = String::new();
+    let mut last_tokens: Option<i64> = None;
+    let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut allow_all_for_run = false;
+    let mut cancelled = false;
+    let mut emitted_terminal = false;
+    let mut reported_tools: HashSet<String> = HashSet::new();
+    let mut handled_question_calls: HashSet<String> = HashSet::new();
+
+    loop {
+        tokio::select! {
+            _ = &mut cancel_rx => {
+                cancelled = true;
+                break;
+            }
+            line_res = lines.next_line() => {
+                let Ok(Some(line)) = line_res else {
+                    break;
+                };
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                // Check prompt completion RPC response
+                if val.get("id").and_then(|v| v.as_u64()) == Some(prompt_rpc_id) {
+                    emitted_terminal = true;
+                    let _ = event_tx.send(WorkerEvent::Stream {
+                        task_id: req.task_id.clone(),
+                        run_id: req.run_id,
+                        active: false,
+                        text: String::new(),
+                    });
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| err.to_string());
+                        let _ = event_tx.send(WorkerEvent::Error {
+                            task_id: req.task_id.clone(),
+                            run_id: req.run_id,
+                            message: msg,
+                        });
+                    } else {
+                        if let Some(usage) = val.get("result").and_then(|r| r.get("usage")) {
+                            if let Some(tot) = usage.get("totalTokens").and_then(|v| v.as_i64()) {
+                                last_tokens = Some(tot);
+                            }
+                        }
+                        let response = if accumulated_response.trim().is_empty() {
+                            "任务已执行结束。".to_string()
+                        } else {
+                            accumulated_response.clone()
+                        };
+                        let _ = event_tx.send(WorkerEvent::Done {
+                            task_id: req.task_id.clone(),
+                            run_id: req.run_id,
+                            response,
+                            total_tokens: last_tokens,
+                            denied_actions: vec![],
+                        });
+                    }
+                    break;
+                }
+
+                let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "session/request_permission" {
+                    let rpc_id = val.get("id").cloned().unwrap_or(Value::Null);
+                    let params = val.get("params").cloned().unwrap_or(Value::Null);
+
+                    let decision = if let Some((title, detail, questions)) =
+                        parse_acp_custom_question(&params)
+                    {
+                        let Some(d) = await_live_question(
+                            &req,
+                            &approvals,
+                            &event_tx,
+                            &mut cancel_rx,
+                            "ask_question".to_string(),
+                            title,
+                            detail,
+                            questions,
+                        )
+                        .await
+                        else {
+                            cancelled = true;
+                            break;
+                        };
+                        d
+                    } else if !req.mode.uses_interactive_approval(false) {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        let (tool_name, kind, title, detail) =
+                            parse_acp_permission_request(&params);
+                        let desc =
+                            ToolDescriptor::normalize(&tool_name, &format!("{} {}", title, detail));
+                        if !PermissionPolicy::requires_interactive_approval(req.mode, &desc) {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            let Some(d) = await_live_approval(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut allow_all_for_run,
+                                &mut cancel_rx,
+                                desc.canonical_name,
+                                kind,
+                                title,
+                                detail,
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            d
+                        }
+                    };
+
+                    let option_id = pick_acp_option_id(&params, &decision);
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "result": {
+                            "outcome": {
+                                "outcome": "selected",
+                                "optionId": option_id
+                            }
+                        }
+                    });
+                    if let Err(e) = write_json_line(&mut stdin, &resp).await {
+                        logging::warn("worker-acp", &format!("回写权限审批响应失败: {}", e));
+                        break;
+                    }
+                    continue;
+                }
+
+                if method == "session/update" {
+                    let Some(update) = val.get("params").and_then(|p| p.get("update")) else {
+                        continue;
+                    };
+                    let kind = update
+                        .get("sessionUpdate")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match kind {
+                        "agent_message_chunk" => {
+                            let text = update
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if !text.is_empty() {
+                                accumulated_response.push_str(text);
+                                if last_stream_emit.elapsed() >= STREAM_THROTTLE {
+                                    last_stream_emit = Instant::now();
+                                    let _ = event_tx.send(WorkerEvent::Stream {
+                                        task_id: req.task_id.clone(),
+                                        run_id: req.run_id,
+                                        active: true,
+                                        text: accumulated_response.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        "tool_call" | "tool_call_update" => {
+                            let status = update
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let call_id = update
+                                .get("toolCallId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let name = update
+                                .get("name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("tool");
+                            let title = update
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+
+                            // Native `agy acp` interactive `ask_question` flow:
+                            // `agy` pauses the active `session/prompt` when `ask_question` transitions
+                            // to `status == "pending"`, and resumes seamlessly when we send a
+                            // follow-up `session/prompt` containing the user's chosen option(s).
+                            if let Some((q_title, q_detail, questions)) =
+                                parse_acp_ask_question_tool_update(update)
+                            {
+                                let dedup_key = if call_id.is_empty() {
+                                    format!("ask_question:{}", q_title)
+                                } else {
+                                    call_id.clone()
+                                };
+                                if handled_question_calls.insert(dedup_key) {
+                                    let Some(decision) = await_live_question(
+                                        &req,
+                                        &approvals,
+                                        &event_tx,
+                                        &mut cancel_rx,
+                                        "ask_question".to_string(),
+                                        q_title,
+                                        q_detail,
+                                        questions.clone(),
+                                    )
+                                    .await
+                                    else {
+                                        cancelled = true;
+                                        break;
+                                    };
+
+                                    let reply_text =
+                                        format_acp_question_reply(&questions, &decision);
+                                    prompt_rpc_id = next_id;
+                                    next_id += 1;
+                                    accumulated_response.clear();
+                                    if let Err(e) = write_json_line(
+                                        &mut stdin,
+                                        &json!({
+                                            "jsonrpc": "2.0",
+                                            "id": prompt_rpc_id,
+                                            "method": "session/prompt",
+                                            "params": {
+                                                "sessionId": session_id,
+                                                "prompt": [{ "type": "text", "text": reply_text }]
+                                            }
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        logging::warn(
+                                            "worker-acp",
+                                            &format!("回写 agy ask_question 选择失败: {}", e),
+                                        );
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                            let is_terminal = matches!(
+                                status,
+                                "completed" | "done" | "success" | "failed" | "error"
+                            );
+                            let dedup_key = format!("{}:{}", call_id, status);
+                            if (kind == "tool_call" || is_terminal)
+                                && reported_tools.insert(dedup_key)
+                            {
+                                let desc = ToolDescriptor::normalize(name, title);
+                                let summary = if desc.canonical_name != name {
+                                    if matches!(status, "failed" | "error") {
+                                        format!("⚠ {} 失败", desc.display_label)
+                                    } else {
+                                        desc.display_label.clone()
+                                    }
+                                } else if title.is_empty() {
+                                    format!("{} ({})", desc.display_label, status)
+                                } else if matches!(status, "failed" | "error") {
+                                    format!(
+                                        "⚠ {} 失败: {}",
+                                        desc.display_label,
+                                        truncate_hint(title, 64)
+                                    )
+                                } else {
+                                    format!(
+                                        "{}: {}",
+                                        desc.display_label,
+                                        truncate_hint(title, 64)
+                                    )
+                                };
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: summary,
+                                    raw_content: format!("[tool:{} {}] {}", name, status, title),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                        }
+                        "usage_update" => {
+                            if let Some(tot) = update
+                                .get("_meta")
+                                .and_then(|m| m.get("antigravity"))
+                                .and_then(|a| a.get("turnUsage"))
+                                .and_then(|u| u.get("totalTokens"))
+                                .and_then(|v| v.as_i64())
+                            {
+                                last_tokens = Some(tot);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    approvals.cancel_for_task(&req.task_id);
+    kill_process_group(pid);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    let stderr_text = stderr_handle.await.unwrap_or_default();
+
+    if cancelled {
+        let _ = event_tx.send(WorkerEvent::Stream {
+            task_id: req.task_id.clone(),
+            run_id: req.run_id,
+            active: false,
+            text: String::new(),
+        });
+        let _ = event_tx.send(WorkerEvent::Stopped {
+            task_id: req.task_id,
+            run_id: req.run_id,
+        });
+    } else if !emitted_terminal {
+        let detail = stderr_text.trim();
+        let msg = if detail.is_empty() {
+            "agy acp 进程意外退出".to_string()
+        } else {
+            format!("agy acp 进程意外退出: {}", truncate_hint(detail, 300))
+        };
+        let _ = event_tx.send(WorkerEvent::Error {
+            task_id: req.task_id,
+            run_id: req.run_id,
+            message: msg,
+        });
+    }
+}
+
+// ============================================================================
+// 2. Claude Code Bidirectional stream-json Interactive Runner
+// ============================================================================
+

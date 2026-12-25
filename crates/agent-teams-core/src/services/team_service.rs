@@ -7,7 +7,6 @@ use crate::orchestrator::{CallbackSignal, Orchestrator, SystemCallbackEvent};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use tauri::Emitter;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_HANDOFF_ROUNDS: i64 = 8;
@@ -131,7 +130,7 @@ pub fn derive_team_mcp_url(master_mcp_url: &str, team_id: &str, task_id: &str) -
 impl Orchestrator {
     pub fn emit_teams_changed(&self) {
         if let Ok(details) = self.list_team_details() {
-            let _ = self.app.emit("teams-updated", details);
+            self.emit_event("teams-updated", details);
         }
     }
 
@@ -933,5 +932,104 @@ mod tests {
             Some("http://127.0.0.1:54321/mcp/team/sec-uuid/team-1/task-2")
         );
         assert_eq!(derive_team_mcp_url("", "team-1", "task-2"), None);
+    }
+
+    #[tokio::test]
+    async fn test_headless_orchestrator_reconciles_team_lifecycle_without_tauri() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingHost(Arc<Mutex<Vec<String>>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(event.to_string());
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("agent-teams-test-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost(Arc::clone(&events))),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&crate::models::Project {
+            id: "p1".into(),
+            name: "demo".into(),
+            path: "/tmp".into(),
+            description: String::new(),
+            default_mode: "accept-edits".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        let team = Team {
+            id: "team-lifecycle-1".into(),
+            title: "核查小队".into(),
+            goal: "核查脚本".into(),
+            status: "active".into(),
+            max_handoff_rounds: 4,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_team(&team).unwrap();
+
+        let mk_member = |id: &str, name: &str, status: &str| Task {
+            id: id.into(),
+            project_id: "p1".into(),
+            project_name: "demo".into(),
+            title: "核查脚本".into(),
+            prompt: "check".into(),
+            status: status.into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: "/tmp".into(),
+            branch_name: None,
+            base_branch: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: Some("ok".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-lifecycle-1".into()),
+            member_name: name.into(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&mk_member("m1", "reader-agy", "done")).unwrap();
+        db.insert_task(&mk_member("m2", "reviewer-claude", "standby")).unwrap();
+
+        orch.reconcile_team_lifecycle("team-lifecycle-1");
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "completed"
+        );
+        assert!(events.lock().unwrap().iter().any(|e| e == "teams-updated"));
+
+        // Reactivate & verify error member converges to `paused`
+        db.update_team_status("team-lifecycle-1", "active").unwrap();
+        db.update_task_status("m2", "error", None, None, Some("boom"), None)
+            .unwrap();
+        orch.reconcile_team_lifecycle("team-lifecycle-1");
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "paused"
+        );
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

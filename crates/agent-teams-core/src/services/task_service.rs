@@ -7,17 +7,14 @@ use crate::migrations::TelemetryRun;
 use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput, Task, TaskEvent};
 use crate::orchestrator::{Orchestrator, QueuedLaunchSpec};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
-use crate::worker::agy::{run_agy_worker, AgyRunOptions};
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
 use crate::worker::permission::{PermissionMode, PermissionPolicy};
-use crate::worker::provider::{select_program_binary, AgentCliKind, ProviderRunRequest};
-use crate::worker::runner::run_provider_worker;
+use crate::worker::provider::{select_program_binary, AgentCliKind};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use tauri::Emitter;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -62,7 +59,7 @@ impl Orchestrator {
                 Some(&next_prov),
                 &format!("已切换工作 CLI 引擎：{} -> {}（下次续跑将自动交接上下文）", prev_prov, next_prov),
             ) {
-                let _ = self.app.emit("task-event", ev);
+                self.emit_event("task-event", ev);
             }
             self.emit_tasks_changed();
         }
@@ -819,7 +816,7 @@ impl Orchestrator {
                     Some(&next_prov),
                     &format!("切换工作 CLI 引擎：{} -> {}", prev_prov, next_prov),
                 ) {
-                    let _ = self.app.emit("task-event", ev);
+                    self.emit_event("task-event", ev);
                 }
             }
         }
@@ -884,7 +881,7 @@ impl Orchestrator {
             &format!("追问/批复：{}", base_msg),
             &resolved_attachments,
         ) {
-            let _ = self.app.emit("task-event", ev);
+            self.emit_event("task-event", ev);
         }
 
         let refreshed = self
@@ -946,7 +943,7 @@ impl Orchestrator {
             Some("team_board"),
             &clean_board_markdown,
         ) {
-            let _ = self.app.emit("task-event", ev);
+            self.emit_event("task-event", ev);
         }
 
         let refreshed = self
@@ -1049,7 +1046,7 @@ impl Orchestrator {
                 Some(&format!("{}->{}", prev_prov, target_prov)),
                 &clean_event,
             ) {
-                let _ = self.app.emit("task-event", ev);
+                self.emit_event("task-event", ev);
             }
         } else {
             let clean_event = user_note
@@ -1062,7 +1059,7 @@ impl Orchestrator {
                 Some("user_input"),
                 &format!("续跑：{}", clean_event),
             ) {
-                let _ = self.app.emit("task-event", ev);
+                self.emit_event("task-event", ev);
             }
         }
 
@@ -1190,130 +1187,68 @@ impl Orchestrator {
             perm_mode
         };
 
-        // Built-in providers (`agy`, `claude`, `codex`) always run via native
-        // bidirectional protocols (`agy acp`, `claude stream-json`, `codex app-server`)
-        // so BOTH live permission approvals (non-Turbo modes) AND live structured
-        // option questions (all modes including Turbo) pause in real time and
-        // surface directly to the user UI.
-        if !matches!(provider_kind, AgentCliKind::Custom(_)) {
-            let binary_path = if provider_kind == AgentCliKind::Agy {
-                custom_paths
-                    .get("agy")
-                    .cloned()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(settings.agy_path)
-            } else {
-                let provider = self
-                    .provider_registry
-                    .resolve_provider(Some(&provider_id), &custom_paths)
-                    .ok_or_else(|| anyhow!("找不到已注册的 CLI Provider: {}", provider_id))?;
-                let override_path = custom_paths
-                    .get(provider.id())
-                    .map(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty());
-                select_program_binary(
-                    override_path,
-                    &provider.default_binary_candidates(),
-                    provider.id(),
-                )
-            };
-
-            let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
-                (
-                    self.team_mcp_url_for_task(tid, &task.id),
-                    self.build_team_peer_extra_dirs(tid, &task.id, &task.workdir),
-                )
-            } else {
-                (None, vec![])
-            };
-
-            let interactive_req = InteractiveWorkerRequest {
-                task_id: task.id.clone(),
-                run_id,
-                project_name: task.project_name.clone(),
-                task_title: task.title.clone(),
-                provider_id: provider_id.clone(),
-                binary_path,
-                workdir: task.workdir.clone(),
-                prompt,
-                mode: effective_perm_mode,
-                model: effective_model,
-                session_id: task.agy_conversation_id.clone(),
-                attachment_paths,
-                extra_dirs: team_extra_dirs,
-                mcp_url: team_mcp_url,
-                native_team,
-            };
-            let approvals = Arc::clone(&self.approvals);
-            tauri::async_runtime::spawn(async move {
-                run_interactive_worker(interactive_req, tx, workers, approvals, cancel_rx).await;
-            });
-            return Ok(());
+        // All workers run uniformly via native bidirectional protocols
+        // (`agy acp`, `claude stream-json`, `codex app-server`) so live approvals
+        // and structured interactive questions work identically across engines.
+        if matches!(provider_kind, AgentCliKind::Custom(_)) {
+            return Err(anyhow!(
+                "暂不支持自定义非交互 CLI Provider「{}」，请使用内置交互引擎（agy / claude / codex）",
+                provider_id
+            ));
         }
 
-        if provider_kind == AgentCliKind::Agy {
-            let agy_bin = custom_paths
+        let binary_path = if provider_kind == AgentCliKind::Agy {
+            custom_paths
                 .get("agy")
                 .cloned()
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or(settings.agy_path);
-            let opts = AgyRunOptions {
-                agy_path: agy_bin,
-                task_id: task.id.clone(),
-                run_id,
-                workdir: task.workdir.clone(),
-                prompt,
-                mode: task.mode.clone(),
-                model: effective_model,
-                conversation_id: task.agy_conversation_id.clone(),
-                skip_permissions: force_skip_permissions || task.mode == "turbo",
-                attachment_paths,
-            };
-            tauri::async_runtime::spawn(async move {
-                run_agy_worker(opts, workers, tx, cancel_rx).await;
-            });
+                .unwrap_or(settings.agy_path)
         } else {
             let provider = self
                 .provider_registry
                 .resolve_provider(Some(&provider_id), &custom_paths)
                 .ok_or_else(|| anyhow!("找不到已注册的 CLI Provider: {}", provider_id))?;
-            let binary_override = custom_paths
+            let override_path = custom_paths
                 .get(provider.id())
-                .cloned()
+                .map(|s| s.as_str())
                 .filter(|s| !s.trim().is_empty());
-            let fresh_retry_prompt = if task.agy_conversation_id.is_some() {
-                if prompt.contains(&task.prompt) {
-                    Some(prompt.clone())
-                } else {
-                    let orig: String = task.prompt.chars().take(1200).collect();
-                    Some(format!(
-                        "<TASK_CONTEXT>\n任务标题：{}\n原始目标：{}\n</TASK_CONTEXT>\n\n{}",
-                        task.title, orig, prompt
-                    ))
-                }
-            } else {
-                None
-            };
-            let req = ProviderRunRequest {
-                task_id: task.id.clone(),
-                run_id,
-                workdir: task.workdir.clone(),
-                prompt,
-                mode: task.mode.clone(),
-                model: effective_model,
-                session_id: task.agy_conversation_id.clone(),
-                fresh_retry_prompt,
-                skip_permissions: force_skip_permissions || task.mode == "turbo",
-                attachment_paths,
-                mcp_url: None,
-                extra_dirs: vec![],
-                binary_override,
-            };
-            let tid = task.id.clone();
-            tauri::async_runtime::spawn(async move {
-                run_provider_worker(provider, req, tid, run_id, workers, tx, cancel_rx).await;
-            });
-        }
+            select_program_binary(
+                override_path,
+                &provider.default_binary_candidates(),
+                provider.id(),
+            )
+        };
+
+        let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
+            (
+                self.team_mcp_url_for_task(tid, &task.id),
+                self.build_team_peer_extra_dirs(tid, &task.id, &task.workdir),
+            )
+        } else {
+            (None, vec![])
+        };
+
+        let interactive_req = InteractiveWorkerRequest {
+            task_id: task.id.clone(),
+            run_id,
+            project_name: task.project_name.clone(),
+            task_title: task.title.clone(),
+            provider_id: provider_id.clone(),
+            binary_path,
+            workdir: task.workdir.clone(),
+            prompt,
+            mode: effective_perm_mode,
+            model: effective_model,
+            session_id: task.agy_conversation_id.clone(),
+            attachment_paths,
+            extra_dirs: team_extra_dirs,
+            mcp_url: team_mcp_url,
+            native_team,
+        };
+        let approvals = Arc::clone(&self.approvals);
+        self.runtime.spawn(async move {
+            run_interactive_worker(interactive_req, tx, workers, approvals, cancel_rx).await;
+        });
         Ok(())
     }
 

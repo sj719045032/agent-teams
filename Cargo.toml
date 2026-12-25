@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/agent-teams-core", "src-tauri"]
+resolver = "2"

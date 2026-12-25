@@ -1,13 +1,13 @@
-use agent_teams_lib::guardrails::{
+use agent_teams_core::guardrails::{
     ensure_audit_table, evaluate_command, list_audit_entries, record_audit_entry, AuditEntry,
     CustomGuardrailRule, GuardrailDecision, GuardrailMode, GuardrailPolicy, GuardrailSeverity,
     InMemoryAuditLog,
 };
-use agent_teams_lib::recovery::{
+use agent_teams_core::recovery::{
     reconcile_interrupted_tasks, scan_and_gc_orphan_worktrees, WorktreeSkipReason,
     INTERRUPTED_STEP_TEXT, RECOVERY_EVENT_TYPE,
 };
-use agent_teams_lib::scheduler::{
+use agent_teams_core::scheduler::{
     ScheduleDecision, SchedulerConfig, TaskPriority, TaskScheduler, DEFAULT_MAX_GLOBAL_CONCURRENT,
     DEFAULT_MAX_PER_PROJECT_CONCURRENT, MAX_CONCURRENCY, MIN_CONCURRENCY,
 };
