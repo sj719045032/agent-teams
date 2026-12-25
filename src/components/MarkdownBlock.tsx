@@ -4,6 +4,7 @@ import ReactMarkdown, {
   type Components,
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import { api } from "../lib/api";
 import { hljs } from "../lib/hljs";
 import { appStoreActions } from "../store/appStore";
@@ -116,7 +117,7 @@ const FastCodeBlock: React.FC<{
   );
 });
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly];
 
 function buildMarkdownComponents(
   isStreaming: boolean,
