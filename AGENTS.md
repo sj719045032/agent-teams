@@ -54,6 +54,11 @@
   - MCP 路由与工具按安全平面物理分模块（`mcp/{mod,master_tools,team_tools}.rs`）。
   - React 前端遵循严格二分法：后端同步领域状态统一收口到 `src/store/appStore.ts` + `src/hooks/useBackendBridge.ts`，纯界面瞬态留在组件内；单文件超过 ~600 行时按视觉岛屿拆分独立组件，保持 Vite Fast Refresh 兼容。
 
+### 1.9 声明式注册表与单一共享组件（拒绝分支硬编码与双份视图漂移）
+- **工具结果与 UI 呈现解耦**：后端 MCP 工具统一返回结构化 `ToolExecResult { text, intent: Query | Mutation, ui_cards, ui_actions, ... }`，由分发层按 `Query / Mutation` 契约统一决定卡片附着与副作用，禁止在各个工具分支里散落硬编码 `orch.record_turn_*`。
+- **同类配置/视图只保留一份组件真相源**：弹窗（如 `SettingsModal`）与行内交互卡片（如 `SettingsWidget`）必须复用同一套共享子组件（如 `EngineModelPairSection`，通过 `density` 区分紧凑/完整密度），禁止维护两份手写拷贝导致后续字段漂移。
+- **插件式 Widget 注册表**：每种交互卡片独立成文件放在 `src/components/widgets/`，在薄注册表 `WidgetRegistry.tsx` 中声明式注册；新增卡片只需「新建 1 个文件 + 注册 1 行」，不改动已有卡片逻辑。
+
 ---
 
 ## 2. 安全与数据红线

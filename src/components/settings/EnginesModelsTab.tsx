@@ -2,13 +2,8 @@ import React, { useMemo } from "react";
 import { Check, Compass, Cpu, FileEdit, RefreshCw, Shield, Zap } from "lucide-react";
 import type { AppSettings, ModelInfo, ProviderBinaryStatus } from "../../types";
 import { useI18n } from "../../i18n";
-import {
-  getProviderActiveButtonStyle,
-  getProviderDescriptor,
-  normalizeProviderId,
-  resolveProviderStatuses,
-} from "../../providers";
-import { ModelEffortPicker } from "../ModelEffortPicker";
+import { normalizeProviderId } from "../../providers";
+import { EngineModelPairSection } from "./EngineModelPairSection";
 import { ProviderCardGrid } from "./ProviderCardGrid";
 
 interface EnginesModelsTabProps {
@@ -35,11 +30,8 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
   onRefreshModels,
 }) => {
   const { t } = useI18n();
-  const statuses = resolveProviderStatuses(providers);
   const activeMasterProvider = normalizeProviderId(form.masterProvider);
   const activeWorkerProvider = normalizeProviderId(form.defaultWorkerProvider);
-  const masterDescriptor = getProviderDescriptor(activeMasterProvider);
-  const workerDescriptor = getProviderDescriptor(activeWorkerProvider);
 
   const modeCards = useMemo(
     () => [
@@ -130,111 +122,24 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
           </button>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-          {/* Master Engine + Model Card */}
-          <div className="p-3 rounded-xl bg-[#0a0d14] border border-white/[0.07] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[12px] font-medium text-slate-200">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${masterDescriptor.dotClassName}`}
-                />
-                {t("settings.models.masterLabel")}
-              </span>
-              <span className="text-[10px] text-slate-400">
-                {activeMasterProvider === "agy"
-                  ? t("settings.provider.acpFastHint")
-                  : t("settings.provider.cliResumeHint")}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
-              {statuses.map((p) => {
-                const active = activeMasterProvider === p.providerId;
-                return (
-                  <button
-                    key={p.providerId}
-                    type="button"
-                    onClick={() => selectMasterProvider(p.providerId)}
-                    className={`inline-flex items-center justify-center gap-1 py-1 rounded-md text-[11px] font-mono font-medium border transition-colors cursor-pointer ${
-                      active
-                        ? getProviderActiveButtonStyle(p.providerId)
-                        : "text-slate-400 hover:text-slate-200 border-transparent"
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        p.installed ? "bg-emerald-400" : "bg-slate-600"
-                      }`}
-                    />
-                    <span>{p.providerId}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <ModelEffortPicker
-              providerId={activeMasterProvider}
-              models={masterModels}
-              value={form.masterModel}
-              onChange={(val) =>
-                onPatchForm((prev) => ({ ...prev, masterModel: val }))
-              }
-              defaultModelLabel={t("settings.models.masterDefault")}
-            />
-          </div>
-
-          {/* Worker Engine + Model Card */}
-          <div className="p-3 rounded-xl bg-[#0a0d14] border border-white/[0.07] space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-1.5 text-[12px] font-medium text-slate-200">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${workerDescriptor.dotClassName}`}
-                />
-                {t("settings.models.workerLabel")}
-              </span>
-              <span
-                className={`text-[10px] font-mono px-1.5 py-0.2 rounded border ${workerDescriptor.badgeClassName}`}
-              >
-                {activeWorkerProvider}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
-              {statuses.map((p) => {
-                const active = activeWorkerProvider === p.providerId;
-                return (
-                  <button
-                    key={p.providerId}
-                    type="button"
-                    onClick={() => selectWorkerProvider(p.providerId)}
-                    className={`inline-flex items-center justify-center gap-1 py-1 rounded-md text-[11px] font-mono font-medium border transition-colors cursor-pointer ${
-                      active
-                        ? getProviderActiveButtonStyle(p.providerId)
-                        : "text-slate-400 hover:text-slate-200 border-transparent"
-                    }`}
-                  >
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        p.installed ? "bg-emerald-400" : "bg-slate-600"
-                      }`}
-                    />
-                    <span>{p.providerId}</span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <ModelEffortPicker
-              providerId={activeWorkerProvider}
-              models={workerModels}
-              value={form.workerModel}
-              onChange={(val) =>
-                onPatchForm((prev) => ({ ...prev, workerModel: val }))
-              }
-              defaultModelLabel={t("settings.models.workerDefault")}
-            />
-          </div>
-        </div>
+        <EngineModelPairSection
+          providers={providers}
+          masterProvider={activeMasterProvider}
+          masterModel={form.masterModel}
+          masterModels={masterModels}
+          workerProvider={activeWorkerProvider}
+          workerModel={form.workerModel}
+          workerModels={workerModels}
+          density="full"
+          onSelectMasterProvider={selectMasterProvider}
+          onChangeMasterModel={(val) =>
+            onPatchForm((prev) => ({ ...prev, masterModel: val }))
+          }
+          onSelectWorkerProvider={selectWorkerProvider}
+          onChangeWorkerModel={(val) =>
+            onPatchForm((prev) => ({ ...prev, workerModel: val }))
+          }
+        />
       </section>
 
       {/* Permission Mode Cards */}

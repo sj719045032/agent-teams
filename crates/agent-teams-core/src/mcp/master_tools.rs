@@ -3,6 +3,7 @@
 //! never exposes control-plane permission elevation or approval resolution.
 
 use crate::i18n;
+use crate::mcp::result::ToolExecResult;
 use crate::models::{
     normalize_provider_id, CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput,
 };
@@ -471,7 +472,20 @@ fn parse_attachment_ids(args: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::Result<String> {
+pub(crate) fn execute_tool(
+    orch: &Arc<Orchestrator>,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let result = execute_tool_structured(orch, name, args)?;
+    Ok(result.apply_to(orch))
+}
+
+fn execute_tool_structured(
+    orch: &Arc<Orchestrator>,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<ToolExecResult> {
     match name {
         "scan_local_repos" => {
             let root = args.get("root").and_then(|v| v.as_str());
@@ -480,12 +494,12 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2) as usize;
             let repos = orch.scan_local_repos(root, max_depth)?;
-            orch.record_turn_ui_card(json!({
+            let card = json!({
                 "type": "repos",
                 "root": root.unwrap_or("~"),
                 "repos": repos
-            }));
-            Ok(serde_json::to_string_pretty(&repos)?)
+            });
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&repos)?).with_card(card))
         }
         "list_projects" => {
             let projects = orch.db.list_projects()?;
@@ -506,8 +520,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     obj
                 })
                 .collect();
-            orch.record_turn_ui_card(json!({ "type": "projects" }));
-            Ok(serde_json::to_string_pretty(&list)?)
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&list)?)
+                .with_card(json!({ "type": "projects" })))
         }
         "register_project" => {
             let name = args
@@ -548,7 +562,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
             if !p.description.trim().is_empty() {
                 out["note"] = json!(p.description);
             }
-            Ok(serde_json::to_string_pretty(&out)?)
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&out)?))
         }
         "update_project" => {
             let proj_key = args
@@ -587,7 +601,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
             if !updated.description.trim().is_empty() {
                 out["note"] = json!(updated.description);
             }
-            Ok(serde_json::to_string_pretty(&out)?)
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&out)?))
         }
         "delete_project" => {
             let proj_key = args
@@ -599,16 +613,19 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .find_project_by_name_or_id(proj_key)?
                 .ok_or_else(|| anyhow::anyhow!("找不到项目: {}", proj_key))?;
             orch.delete_project(&existing.id)?;
-            Ok(format!("已移除项目「{}」({})。", existing.name, existing.path))
+            Ok(ToolExecResult::mutation(format!(
+                "已移除项目「{}」({})。",
+                existing.name, existing.path
+            )))
         }
         "get_settings" => {
             let settings = orch.db.load_settings()?;
             let health = orch.check_health();
-            orch.record_turn_ui_card(json!({ "type": "settings" }));
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "settings": settings,
                 "health": health
             }))?)
+            .with_card(json!({ "type": "settings" })))
         }
         "update_settings" => {
             let mut settings = orch.db.load_settings()?;
@@ -689,28 +706,26 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     crate::master::sync_master_model(&orch_clone, &new_master_model).await;
                 });
             }
-            // Deliberately do NOT auto-attach the full settings UI card on targeted mutations
-            // (e.g. switching language or timeout); `get_settings` renders the full interactive card.
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "updated_fields": changed_fields,
                 "settings": saved
-            }))?)
+            }))?))
         }
         "get_telemetry_summary" => {
             let since_ms = args.get("since_ms").and_then(|v| v.as_i64());
             let summary = orch.get_telemetry_summary(since_ms)?;
-            Ok(serde_json::to_string_pretty(&summary)?)
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&summary)?))
         }
         "export_diagnostics" => {
             let result = orch.export_diagnostics()?;
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "markdown_path": result.markdown_path,
                 "json_path": result.json_path,
                 "schema_version": result.bundle.database.schema_version,
                 "total_runs": result.bundle.telemetry.total_runs,
                 "total_tokens": result.bundle.telemetry.total_tokens,
                 "recent_logs_count": result.bundle.recent_logs.len()
-            }))?)
+            }))?))
         }
         "list_available_models" => {
             let force = args
@@ -719,7 +734,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .unwrap_or(false);
             let provider = args.get("provider").and_then(|v| v.as_str());
             let models = orch.list_models_for_provider(provider, force);
-            Ok(serde_json::to_string_pretty(&models)?)
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&models)?))
         }
         "dispatch_task" => {
             let project = args
@@ -800,8 +815,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 extra_dirs: vec![],
                 start_immediately: true,
             })?;
-            orch.record_turn_dispatched_task(&task.id);
-            Ok(serde_json::to_string_pretty(&json!({
+            let task_id = task.id.clone();
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
                 "title": task.title,
@@ -812,6 +827,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 "workdir": task.workdir,
                 "mode": task.mode
             }))?)
+            .with_dispatched_task(task_id))
         }
         "create_team" => {
             let title = args
@@ -904,10 +920,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 max_handoff_rounds,
                 members,
             })?;
-            for m in &detail.members {
-                orch.record_turn_dispatched_task(&m.id);
-            }
-            Ok(serde_json::to_string_pretty(&json!({
+            let mut res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "team_id": detail.team.id,
                 "title": detail.team.title,
                 "status": detail.team.status,
@@ -922,7 +935,11 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     "workdir": m.workdir,
                     "isolation_type": m.isolation_type
                 })).collect::<Vec<_>>()
-            }))?)
+            }))?);
+            for m in &detail.members {
+                res = res.with_dispatched_task(&m.id);
+            }
+            Ok(res)
         }
         "get_team_detail" => {
             let team_id = args
@@ -930,7 +947,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
             let detail = orch.get_team_detail(team_id)?;
-            Ok(serde_json::to_string_pretty(&detail)?)
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&detail)?))
         }
         "post_team_message" => {
             let team_id = args
@@ -951,7 +968,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 })
                 .unwrap_or_default();
             let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false)?;
-            Ok(serde_json::to_string_pretty(&msg)?)
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?))
         }
         "disband_team" => {
             let team_id = args
@@ -959,7 +976,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
             let team = orch.disband_team(team_id)?;
-            Ok(serde_json::to_string_pretty(&team)?)
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?))
         }
         "list_tasks" => {
             let include_archived = args
@@ -1012,8 +1029,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
             if let Some(pf) = project_filter {
                 task_card["project"] = json!(pf);
             }
-            orch.record_turn_ui_card(task_card);
-            Ok(serde_json::to_string_pretty(&filtered)?)
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&filtered)?)
+                .with_card(task_card))
         }
         "get_task_detail" => {
             let raw_id = args
@@ -1021,7 +1038,6 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
-            orch.record_turn_touched_task(&task_id);
             let task = orch
                 .db
                 .get_task(&task_id)?
@@ -1037,7 +1053,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     )
                 })
                 .collect();
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
                 "title": task.title,
@@ -1053,6 +1069,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 "final_summary": task.final_summary,
                 "recent_steps": recent_steps
             }))?)
+            .with_touched_task(task_id))
         }
         "send_to_task" => {
             let raw_id = args
@@ -1083,8 +1100,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 false,
                 attachment_ids,
             )?;
-            orch.record_turn_dispatched_task(&task.id);
-            Ok(serde_json::to_string_pretty(&json!({
+            let dispatched_id = task.id.clone();
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
                 "title": task.title,
@@ -1093,6 +1110,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 "provider": task.provider,
                 "message": "已向子 Agent 发送指令并恢复执行"
             }))?)
+            .with_dispatched_task(dispatched_id))
         }
         "get_task_diff" => {
             let raw_id = args
@@ -1100,7 +1118,6 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
-            orch.record_turn_touched_task(&task_id);
             let diff = orch.get_task_diff(&task_id)?;
             let task_opt = orch.db.get_task(&task_id).ok().flatten();
             let files_preview: Vec<Value> = diff
@@ -1116,7 +1133,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     })
                 })
                 .collect();
-            orch.record_turn_ui_card(json!({
+            let diff_card = json!({
                 "type": "diff",
                 "taskId": task_id,
                 "taskTitle": task_opt.as_ref().map(|t| t.title.clone()),
@@ -1130,15 +1147,17 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 "additions": diff.total_additions,
                 "deletions": diff.total_deletions,
                 "files": files_preview
-            }));
+            });
             let preview_diff: String = diff.raw_diff.chars().take(6000).collect();
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "branch": diff.branch,
                 "files": diff.files,
                 "total_additions": diff.total_additions,
                 "total_deletions": diff.total_deletions,
                 "diff_preview": preview_diff
             }))?)
+            .with_touched_task(task_id)
+            .with_card(diff_card))
         }
         "open_diff_view" => {
             let target = args
@@ -1157,7 +1176,6 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .filter(|s| !s.is_empty());
 
             if let Ok(tid) = resolve_task_id(orch, target) {
-                orch.record_turn_touched_task(&tid);
                 let task = orch
                     .db
                     .get_task(&tid)?
@@ -1195,7 +1213,6 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     obj.insert("taskId".to_string(), json!(task.id));
                     obj.insert("taskTitle".to_string(), json!(task.title));
                 }
-                orch.emit_ui_action("open_diff", payload);
 
                 let files_preview: Vec<Value> = diff
                     .files
@@ -1210,7 +1227,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                         })
                     })
                     .collect();
-                orch.record_turn_ui_card(json!({
+                let diff_card = json!({
                     "type": "diff",
                     "taskId": task.id,
                     "taskTitle": task.title,
@@ -1226,10 +1243,10 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     "additions": diff.total_additions,
                     "deletions": diff.total_deletions,
                     "files": files_preview
-                }));
+                });
 
                 let preview_diff: String = diff.raw_diff.chars().take(4000).collect();
-                Ok(serde_json::to_string_pretty(&json!({
+                Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                     "opened": true,
                     "task_id": task.id,
                     "project": task.project_name,
@@ -1243,9 +1260,12 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     "files": files_preview,
                     "diff_preview": preview_diff
                 }))?)
+                .with_touched_task(tid)
+                .with_ui_action("open_diff", payload)
+                .with_card(diff_card))
             } else if let Some(proj) = orch.db.find_project_by_name_or_id(target)? {
                 let resp = orch.get_project_diff(&proj.id, scope, commit_ref)?;
-                orch.emit_ui_action("open_diff", serde_json::to_value(&resp)?);
+                let action_payload = serde_json::to_value(&resp)?;
 
                 let files_preview: Vec<Value> = resp
                     .diff
@@ -1261,7 +1281,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                         })
                     })
                     .collect();
-                orch.record_turn_ui_card(json!({
+                let diff_card = json!({
                     "type": "diff",
                     "projectId": resp.project_id,
                     "projectName": resp.project_name,
@@ -1275,10 +1295,10 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     "additions": resp.diff.total_additions,
                     "deletions": resp.diff.total_deletions,
                     "files": files_preview
-                }));
+                });
 
                 let preview_diff: String = resp.diff.raw_diff.chars().take(4000).collect();
-                Ok(serde_json::to_string_pretty(&json!({
+                Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                     "opened": true,
                     "project_id": resp.project_id,
                     "project": resp.project_name,
@@ -1293,6 +1313,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     "files": files_preview,
                     "diff_preview": preview_diff
                 }))?)
+                .with_ui_action("open_diff", action_payload)
+                .with_card(diff_card))
             } else {
                 Err(anyhow::anyhow!("找不到匹配的项目或任务: {}", target))
             }
@@ -1307,7 +1329,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_u64())
                 .unwrap_or(8) as usize;
             let log = orch.get_project_git_log(project_key, limit)?;
-            orch.record_turn_ui_card(json!({
+            let card = json!({
                 "type": "git_log",
                 "projectId": log.project_id,
                 "projectName": log.project_name,
@@ -1316,8 +1338,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 "isGitRepo": log.is_git_repo,
                 "dirtyFilesCount": log.dirty_files_count,
                 "commits": log.commits
-            }));
-            Ok(serde_json::to_string_pretty(&log)?)
+            });
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&log)?).with_card(card))
         }
         "stop_task" => {
             let raw_id = args
@@ -1326,8 +1348,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.stop_task(&task_id)?;
-            orch.record_turn_touched_task(&task_id);
-            Ok(format!("任务 {} 已停止。", task_id))
+            Ok(ToolExecResult::mutation(format!("任务 {} 已停止。", task_id))
+                .with_touched_task(task_id))
         }
         "merge_task_worktree" => {
             let raw_id = args
@@ -1336,8 +1358,8 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             let res = orch.merge_task_worktree(&task_id)?;
-            orch.record_turn_touched_task(&task_id);
-            Ok(serde_json::to_string_pretty(&res)?)
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&res)?)
+                .with_touched_task(task_id))
         }
         "cleanup_task_worktree" => {
             let raw_id = args
@@ -1350,7 +1372,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
             let msg = orch.cleanup_task_worktree(&task_id, del_br)?;
-            Ok(msg)
+            Ok(ToolExecResult::mutation(msg))
         }
         "archive_task" => {
             let raw_id = args
@@ -1359,7 +1381,7 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.archive_task(&task_id)?;
-            Ok(format!("任务 {} 已归档。", task_id))
+            Ok(ToolExecResult::mutation(format!("任务 {} 已归档。", task_id)))
         }
         "unarchive_task" => {
             let raw_id = args
@@ -1368,7 +1390,10 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.unarchive_task(&task_id)?;
-            Ok(format!("任务 {} 已取消归档。", task_id))
+            Ok(ToolExecResult::mutation(format!(
+                "任务 {} 已取消归档。",
+                task_id
+            )))
         }
         "archive_completed_tasks" => {
             let project_filter = args.get("project").and_then(|v| v.as_str());
@@ -1387,10 +1412,10 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     archived_ids.push(t.id);
                 }
             }
-            Ok(serde_json::to_string_pretty(&json!({
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "archived_count": archived_ids.len(),
                 "task_ids": archived_ids
-            }))?)
+            }))?))
         }
         "delete_task" => {
             let raw_id = args
@@ -1399,7 +1424,10 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
             let task_id = resolve_task_id(orch, raw_id)?;
             orch.delete_task(&task_id)?;
-            Ok(format!("已永久删除任务 {}。", task_id))
+            Ok(ToolExecResult::mutation(format!(
+                "已永久删除任务 {}。",
+                task_id
+            )))
         }
         "open_in_ide" | "open_in_terminal" => {
             let target = args
@@ -1407,8 +1435,9 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 target"))?
                 .trim();
+            let mut touched_tid: Option<String> = None;
             let resolved_path = if let Ok(tid) = resolve_task_id(orch, target) {
-                orch.record_turn_touched_task(&tid);
+                touched_tid = Some(tid.clone());
                 orch.db
                     .get_task(&tid)?
                     .ok_or_else(|| anyhow::anyhow!("找不到任务"))?
@@ -1418,13 +1447,18 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
             } else {
                 return Err(anyhow::anyhow!("找不到匹配的任务或项目: {}", target));
             };
-            if name == "open_in_ide" {
+            let msg = if name == "open_in_ide" {
                 orch.open_path_in_ide(&resolved_path)?;
-                Ok(format!("已在外部 IDE 中打开：{}", resolved_path))
+                format!("已在外部 IDE 中打开：{}", resolved_path)
             } else {
                 orch.open_path_in_terminal(&resolved_path)?;
-                Ok(format!("已在系统终端中打开：{}", resolved_path))
+                format!("已在系统终端中打开：{}", resolved_path)
+            };
+            let mut res = ToolExecResult::mutation(msg);
+            if let Some(tid) = touched_tid {
+                res = res.with_touched_task(tid);
             }
+            Ok(res)
         }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }

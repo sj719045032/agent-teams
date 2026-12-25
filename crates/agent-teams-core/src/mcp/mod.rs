@@ -3,6 +3,7 @@
 //! - Collaboration Plane (`/mcp/team/{token}/{team_id}/{task_id}`) -> `team_tools`
 
 pub mod master_tools;
+pub mod result;
 pub mod team_tools;
 
 use crate::orchestrator::Orchestrator;
