@@ -6,7 +6,9 @@ import {
   Eye,
   FileDiff,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Power,
   Send,
   Users,
@@ -41,6 +43,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   const { t, formatRelativeTime } = useI18n();
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [expandedArtifacts, setExpandedArtifacts] = useState<
     Record<number, boolean>
   >({});
@@ -118,8 +121,10 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     >
       <aside
         onClick={(e) => e.stopPropagation()}
-        style={{ width: "min(760px, 60vw)" }}
-        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)] flex flex-col"
+        style={{
+          width: expanded ? "min(1180px, 92vw)" : "min(760px, 60vw)",
+        }}
+        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)] flex flex-col transition-[width] duration-200"
       >
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
@@ -165,6 +170,22 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 </button>
               </ConfirmPopover>
             )}
+            <button
+              type="button"
+              onClick={() => setExpanded((v) => !v)}
+              title={
+                expanded
+                  ? t("artifactDrawer.restoreWidth")
+                  : t("artifactDrawer.expandWidth")
+              }
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+            >
+              {expanded ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
             <button
               type="button"
               onClick={onClose}
@@ -375,7 +396,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                         </span>
                       </div>
 
-                      <div className="text-[12.5px] text-slate-200">
+                      <div className="text-[12.5px] text-slate-200 overflow-x-auto">
                         <MarkdownBlock content={msg.content} />
                       </div>
 

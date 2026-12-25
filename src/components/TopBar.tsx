@@ -126,13 +126,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       };
     }, [openMenu]);
 
-    const activeTasks = useMemo(
-      () => tasks.filter((t) => t.status !== "archived"),
+    // Standalone tasks only — team members belong exclusively under the "小队" capsule
+    const standaloneTasks = useMemo(
+      () => tasks.filter((t) => !t.teamId),
       [tasks]
     );
+    const activeTasks = useMemo(
+      () => standaloneTasks.filter((t) => t.status !== "archived"),
+      [standaloneTasks]
+    );
     const archivedTasks = useMemo(
-      () => tasks.filter((t) => t.status === "archived"),
-      [tasks]
+      () => standaloneTasks.filter((t) => t.status === "archived"),
+      [standaloneTasks]
     );
     const doneTasks = useMemo(
       () => activeTasks.filter((t) => t.status === "done"),

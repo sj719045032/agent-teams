@@ -978,6 +978,7 @@ function AppWorkspace({
     let running = 0;
     let attention = 0;
     for (const t of tasks) {
+      if (t.teamId) continue;
       if (t.status === "running" || t.status === "queued") running++;
       else if (t.status === "waiting_input" || t.status === "error") attention++;
     }
