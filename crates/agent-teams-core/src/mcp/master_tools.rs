@@ -494,8 +494,7 @@ fn execute_tool_structured(
                     obj
                 })
                 .collect();
-            Ok(ToolExecResult::query(serde_json::to_string_pretty(&list)?)
-                .with_card(json!({ "type": "projects" })))
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&list)?))
         }
         "register_project" => {
             let name = args
@@ -1048,19 +1047,11 @@ fn execute_tool_structured(
                 })
                 .collect();
 
-            let mut task_card = json!({
-                "type": "tasks",
-                "filter": status_filter.unwrap_or(if include_archived { "all" } else { "active" })
-            });
-            if let Some(pf) = project_filter {
-                task_card["project"] = json!(pf);
-            }
             let payload = json!({
                 "standalone_tasks": filtered,
                 "teams": teams,
             });
-            Ok(ToolExecResult::query(serde_json::to_string_pretty(&payload)?)
-                .with_card(task_card))
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&payload)?))
         }
         "get_task_detail" => {
             let raw_id = args
@@ -1377,5 +1368,42 @@ mod tests {
         assert!(names.contains(&"get_task_diff"));
         assert!(names.contains(&"dispatch_task"));
         assert!(names.contains(&"create_team"));
+    }
+
+    #[tokio::test]
+    async fn test_data_read_tools_do_not_implicitly_attach_ui_cards() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("agent-teams-cards-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let tasks_res =
+            execute_tool_structured(&orch, "list_tasks", &json!({ "include_archived": true }))
+                .unwrap();
+        assert!(
+            tasks_res.effective_ui_cards().is_empty(),
+            "list_tasks is a pure data read and must not implicitly pop a tasks UI card"
+        );
+
+        let projects_res = execute_tool_structured(&orch, "list_projects", &json!({})).unwrap();
+        assert!(
+            projects_res.effective_ui_cards().is_empty(),
+            "list_projects is a pure data read and must not implicitly pop a projects UI card"
+        );
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

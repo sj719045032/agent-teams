@@ -1,7 +1,9 @@
 //! Declarative MCP tool execution result & centralized UI side-effect policy.
 //!
-//! Enforces CQRS UI separation in a single place (`ToolExecResult::apply_to`):
-//! - `ToolIntent::Query`: deterministically attaches declared interactive UI cards (`<ui_cards>`).
+//! Enforces strict separation between data reads and UI presentation (`ToolExecResult::apply_to`):
+//! - `ToolIntent::Query`: pure data-reading tools (`list_tasks`, `list_projects`, `get_settings`)
+//!   return plain data without implicit UI cards; only explicitly interactive discovery queries
+//!   (such as `scan_local_repos`) declare an attached card.
 //! - `ToolIntent::Mutation`: never dumps full-form UI cards onto the chat stream; only emits
 //!   explicit UI actions, task-touch markers, or dispatched-task tracking rows.
 
