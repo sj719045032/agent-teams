@@ -5,10 +5,11 @@ import {
   CheckCircle2,
   Clock,
   CornerDownLeft,
+  ExternalLink,
   Eye,
   FileDiff,
   GitBranch,
-  GitMerge,
+  GitPullRequest,
   PauseCircle,
   Play,
   ShieldCheck,
@@ -17,6 +18,8 @@ import {
   XCircle,
 } from "lucide-react";
 import type { Task } from "../types";
+import { api } from "../lib/api";
+import { useI18n } from "../i18n";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 
@@ -28,7 +31,7 @@ interface InlineTaskCardProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge: (taskId: string) => void;
+  onQuickMerge?: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
 }
@@ -42,10 +45,10 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     onStopTask,
     onResumeTask,
     onQuickApprove,
-    onQuickMerge,
     onArchiveTask,
     onQuoteTaskToMaster,
   }) => {
+    const { t } = useI18n();
     const isRunning = task.status === "running" || task.status === "queued";
     const isStandby = task.status === "standby";
     const isWaiting = task.status === "waiting_input";
@@ -209,6 +212,22 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               )
             )}
 
+            {task.prUrl && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void api.openExternalUrl(task.prUrl!);
+                }}
+                title={t("artifactDrawer.pr.openInBrowser")}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/32 border border-indigo-400/35 transition-colors cursor-pointer shrink-0"
+              >
+                <GitPullRequest className="w-3 h-3" />
+                <span>PR</span>
+                <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+              </button>
+            )}
+
             {isDone && (
               <button
                 onClick={() => onInspectTask(task.id, "summary")}
@@ -225,17 +244,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 transition-colors cursor-pointer"
               >
                 <FileDiff className="w-3 h-3" />
-                看 Diff
-              </button>
-            )}
-
-            {isDone && task.isolationType === "worktree" && hasDiff && (
-              <button
-                onClick={() => onQuickMerge(task.id)}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/30 transition-colors cursor-pointer"
-              >
-                <GitMerge className="w-3 h-3" />
-                合回主分支
+                {t("common.actions.viewDiff")}
               </button>
             )}
 

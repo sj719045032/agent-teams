@@ -314,6 +314,7 @@ export interface TranslationDict {
       creating: string;
       popoverTitle: string;
       branchRoute: string;
+      targetBranchLabel: string;
       titleLabel: string;
       titlePlaceholder: string;
       draftLabel: string;
@@ -323,6 +324,19 @@ export interface TranslationDict {
       fallbackBadge: string;
       openInBrowser: string;
       copyUrl: string;
+      viewPr: string;
+      prMerged: string;
+      cleanAndArchive: string;
+      updatePrBtn: string;
+      updatePrTitle: string;
+      updatePrPlaceholder: string;
+      updatePrConfirm: string;
+    };
+    git: {
+      mergeIntoBranch: string;
+      moreActions: string;
+      localMergeLabel: string;
+      localMergeWarn: string;
     };
     timeline: {
       userInstruction: string;

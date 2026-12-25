@@ -16,6 +16,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Network,
   PanelRight,
   PauseCircle,
@@ -40,6 +41,7 @@ import type {
   ProviderBinaryStatus,
   Task,
   TaskEvent,
+  TaskGitContext,
 } from "../types";
 import { api } from "../lib/api";
 import { useAppStore } from "../store/appStore";
@@ -49,7 +51,7 @@ import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
 import { TaskChangesPanel } from "./TaskChangesPanel";
-import { CreatePrPopover } from "./CreatePrPopover";
+import { CreatePrPopover, UpdatePrPopover } from "./CreatePrPopover";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
@@ -131,7 +133,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     useState<NativeMultiAgentSnapshot | null>(null);
   const [swarmLoading, setSwarmLoading] = useState(false);
   const [creatingPr, setCreatingPr] = useState(false);
+  const [updatingPr, setUpdatingPr] = useState(false);
   const [prResult, setPrResult] = useState<CreatePrResult | null>(null);
+  const [gitCtx, setGitCtx] = useState<TaskGitContext | null>(null);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [merging, setMerging] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
@@ -144,7 +149,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
   const swarmReqSeqRef = useRef(0);
+  const gitCtxReqSeqRef = useRef(0);
   const prevTaskIdRef = useRef(task.id);
 
   useEffect(() => {
@@ -176,16 +183,56 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     [task.id]
   );
 
+  const loadGitContext = useCallback(async () => {
+    const reqSeq = ++gitCtxReqSeqRef.current;
+    try {
+      const ctx = await api.getTaskGitContext(task.id);
+      if (reqSeq !== gitCtxReqSeqRef.current) return;
+      setGitCtx(ctx);
+    } catch {
+      if (reqSeq !== gitCtxReqSeqRef.current) return;
+      setGitCtx(null);
+    }
+  }, [task.id]);
+
   useEffect(() => {
     if (prevTaskIdRef.current !== task.id) {
       prevTaskIdRef.current = task.id;
       setNativeSwarm(null);
       setPrResult(null);
+      setGitCtx(null);
+      setMoreMenuOpen(false);
       setFeedback(null);
       setFollowupInput("");
     }
     void loadNativeSwarm(false);
   }, [task.id, events.length, loadNativeSwarm]);
+
+  useEffect(() => {
+    void loadGitContext();
+  }, [loadGitContext, task.status, task.prUrl]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (moreMenuRef.current?.contains(target)) return;
+      if (target?.closest?.('[data-confirm-popover="true"]')) return;
+      setMoreMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+    };
+  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -239,8 +286,17 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     setTab(next);
   };
 
+  const effectiveBaseBranch =
+    task.baseBranch || gitCtx?.defaultBaseBranch || "HEAD";
+  const hasRemote = gitCtx ? gitCtx.hasRemote : true;
+  const activePrUrl =
+    prResult && !prResult.usedFallbackUrl
+      ? prResult.prUrl
+      : task.prUrl || null;
+  const isPrMerged = gitCtx?.prState === "merged";
+
   const hasFeatureBranch = Boolean(
-    task.branchName && task.branchName !== task.baseBranch
+    task.branchName && task.branchName !== effectiveBaseBranch
   );
   const hasAnyChanges = hasDiff || (diff?.files?.length ?? 0) > 0;
   const canCreatePr =
@@ -251,11 +307,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const canMerge =
     task.isolationType === "worktree" && !isRunning && hasAnyChanges;
   const canDirectPush =
+    hasRemote &&
     !isRunning &&
     !isStandby &&
     !canCreatePr &&
     task.isolationType === "direct";
-  const pushTargetBranch = task.branchName || task.baseBranch || "main";
+  const pushTargetBranch = task.branchName || effectiveBaseBranch;
 
   const handleDirectPush = async () => {
     setPushing(true);
@@ -263,6 +320,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     try {
       const res = await api.pushTaskBranch(task.id);
       setFeedback({ type: "ok", text: res.message });
+      void loadGitContext();
     } catch (e) {
       setFeedback({ type: "err", text: String(e) });
     } finally {
@@ -270,23 +328,47 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     }
   };
 
-  const handleCreatePr = async (options: { title: string; draft: boolean }) => {
+  const handleCreatePr = async (options: {
+    title: string;
+    draft: boolean;
+    baseBranch: string;
+  }) => {
     setCreatingPr(true);
     setFeedback(null);
     try {
       const res = await api.createTaskPr(task.id, {
         title: options.title,
         draft: options.draft,
+        baseBranch:
+          options.baseBranch && options.baseBranch !== "HEAD"
+            ? options.baseBranch
+            : undefined,
       });
       setPrResult(res);
       if (res.prUrl) {
         api.openExternalUrl(res.prUrl).catch(() => {});
       }
       void loadDiff();
+      void loadGitContext();
     } catch (e) {
       setFeedback({ type: "err", text: String(e) });
     } finally {
       setCreatingPr(false);
+    }
+  };
+
+  const handleUpdatePr = async (commitMessage?: string) => {
+    setUpdatingPr(true);
+    setFeedback(null);
+    try {
+      const res = await api.updateTaskPr(task.id, commitMessage);
+      setFeedback({ type: "ok", text: res.message });
+      void loadDiff();
+      void loadGitContext();
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    } finally {
+      setUpdatingPr(false);
     }
   };
 
@@ -296,6 +378,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     try {
       await onQuickMerge(task.id);
       void loadDiff();
+      void loadGitContext();
     } finally {
       setMerging(false);
     }
@@ -326,6 +409,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     try {
       const msg = await api.cleanupTaskWorktree(task.id, true);
       setFeedback({ type: "ok", text: msg });
+      void loadDiff();
+      void loadGitContext();
     } catch (e) {
       setFeedback({ type: "err", text: String(e) });
     } finally {
@@ -447,10 +532,81 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )
             )}
 
-            {canCreatePr && task.branchName && (
+            {hasRemote && activePrUrl ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void api.openExternalUrl(activePrUrl)}
+                  title={t("artifactDrawer.pr.openInBrowser")}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 shadow-[0_2px_10px_rgba(99,102,241,0.3)] transition-colors cursor-pointer"
+                >
+                  <GitPullRequest className="w-3.5 h-3.5" />
+                  <span>{t("artifactDrawer.pr.viewPr")}</span>
+                  <ExternalLink className="w-3 h-3 opacity-85" />
+                </button>
+
+                {isPrMerged ? (
+                  <>
+                    <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-emerald-200 bg-emerald-500/15 border border-emerald-400/30 select-none">
+                      <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                      {t("artifactDrawer.pr.prMerged")}
+                    </span>
+                    {task.isolationType === "worktree" &&
+                      !isRunning &&
+                      !isArchived && (
+                        <ConfirmPopover
+                          title={t("common.confirm.cleanupWorktreeTitle")}
+                          description={t("common.confirm.cleanupWorktreeDesc")}
+                          okText={t("common.confirm.cleanupWorktreeOk")}
+                          cancelText={t("common.actions.cancel")}
+                          danger
+                          disabled={cleaning}
+                          onConfirm={handleCleanupWorktree}
+                        >
+                          <button
+                            type="button"
+                            disabled={cleaning}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-100 bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-40 transition-colors cursor-pointer"
+                          >
+                            {cleaning ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Archive className="w-3.5 h-3.5" />
+                            )}
+                            {t("artifactDrawer.pr.cleanAndArchive")}
+                          </button>
+                        </ConfirmPopover>
+                      )}
+                  </>
+                ) : (
+                  !isRunning &&
+                  !isArchived && (
+                    <UpdatePrPopover
+                      branchName={task.branchName}
+                      submitting={updatingPr}
+                      onConfirm={handleUpdatePr}
+                    >
+                      <button
+                        type="button"
+                        disabled={updatingPr}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-white/[0.05] hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+                      >
+                        {updatingPr ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Upload className="w-3.5 h-3.5" />
+                        )}
+                        {t("artifactDrawer.pr.updatePrBtn")}
+                      </button>
+                    </UpdatePrPopover>
+                  )
+                )}
+              </>
+            ) : hasRemote && canCreatePr && task.branchName ? (
               <CreatePrPopover
                 branchName={task.branchName}
-                baseBranch={task.baseBranch || "main"}
+                baseBranch={effectiveBaseBranch}
+                targetBranches={gitCtx?.targetBranches}
                 defaultTitle={task.title}
                 submitting={creatingPr}
                 onConfirm={handleCreatePr}
@@ -467,22 +623,31 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   {t("artifactDrawer.pr.createBtn")}
                 </button>
               </CreatePrPopover>
-            )}
-
-            {canMerge && (
-              <button
+            ) : !hasRemote && canMerge ? (
+              <ConfirmPopover
+                title={t("artifactDrawer.git.mergeIntoBranch", {
+                  branch: effectiveBaseBranch,
+                })}
+                okText={t("common.actions.confirm")}
+                cancelText={t("common.actions.cancel")}
                 disabled={merging}
-                onClick={() => void handleMerge()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-200 bg-white/[0.05] hover:bg-emerald-500/20 border border-emerald-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+                onConfirm={handleMerge}
               >
-                {merging ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <GitMerge className="w-3.5 h-3.5" />
-                )}
-                {t("common.actions.mergeToMain")}
-              </button>
-            )}
+                <button
+                  disabled={merging}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 shadow-[0_2px_10px_rgba(16,185,129,0.28)] transition-colors cursor-pointer"
+                >
+                  {merging ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <GitMerge className="w-3.5 h-3.5" />
+                  )}
+                  {t("artifactDrawer.git.mergeIntoBranch", {
+                    branch: effectiveBaseBranch,
+                  })}
+                </button>
+              </ConfirmPopover>
+            ) : null}
 
             {canDirectPush && (
               <ConfirmPopover
@@ -523,6 +688,59 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             >
               <Terminal className="w-3.5 h-3.5" />
             </button>
+            {hasRemote && canMerge && !isPrMerged && (
+              <div ref={moreMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setMoreMenuOpen((v) => !v)}
+                  title={t("artifactDrawer.git.moreActions")}
+                  aria-label={t("artifactDrawer.git.moreActions")}
+                  className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                    moreMenuOpen
+                      ? "text-white bg-white/[0.12]"
+                      : "text-slate-400 hover:text-white hover:bg-white/[0.08]"
+                  }`}
+                >
+                  <MoreHorizontal className="w-3.5 h-3.5" />
+                </button>
+                {moreMenuOpen && (
+                  <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[196px] rounded-xl bg-[#151a2a] border border-white/[0.12] shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-1">
+                    <ConfirmPopover
+                      title={t("artifactDrawer.git.localMergeLabel", {
+                        branch: effectiveBaseBranch,
+                      })}
+                      description={t("artifactDrawer.git.localMergeWarn", {
+                        branch: effectiveBaseBranch,
+                      })}
+                      okText={t("common.actions.confirm")}
+                      cancelText={t("common.actions.cancel")}
+                      disabled={merging}
+                      onConfirm={async () => {
+                        setMoreMenuOpen(false);
+                        await handleMerge();
+                      }}
+                    >
+                      <button
+                        type="button"
+                        disabled={merging}
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-200 hover:text-emerald-200 hover:bg-white/[0.08] disabled:opacity-40 transition-colors cursor-pointer text-left"
+                      >
+                        {merging ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
+                        ) : (
+                          <GitMerge className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                        )}
+                        <span className="truncate">
+                          {t("artifactDrawer.git.localMergeLabel", {
+                            branch: effectiveBaseBranch,
+                          })}
+                        </span>
+                      </button>
+                    </ConfirmPopover>
+                  </div>
+                )}
+              </div>
+            )}
             {onTogglePin && (
               <button
                 type="button"
@@ -732,7 +950,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           <div className="flex items-center gap-2 text-[11px] text-slate-500">
             {tab === "diff" ? (
               <button
-                onClick={() => void loadDiff()}
+                onClick={() => {
+                  void loadDiff();
+                  void loadGitContext();
+                }}
                 disabled={diffLoading}
                 className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200 cursor-pointer"
               >

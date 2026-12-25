@@ -28,6 +28,7 @@ import type {
   SkillDef,
   Task,
   TaskEvent,
+  TaskGitContext,
   TaskStreamEvent,
   Team,
   TeamDetail,
@@ -174,14 +175,27 @@ export const api = {
     invoke<DiffResult>("get_task_diff", { taskId }),
   createTaskPr: (
     taskId: string,
-    options?: { title?: string; body?: string; draft?: boolean }
+    options?: {
+      title?: string;
+      body?: string;
+      draft?: boolean;
+      baseBranch?: string;
+    }
   ) =>
     invoke<CreatePrResult>("create_task_pr", {
       taskId,
       title: options?.title ?? null,
       body: options?.body ?? null,
       draft: options?.draft ?? false,
+      baseBranch: options?.baseBranch ?? null,
     }),
+  updateTaskPr: (taskId: string, commitMessage?: string) =>
+    invoke<PushBranchResult>("update_task_pr", {
+      taskId,
+      commitMessage: commitMessage ?? null,
+    }),
+  getTaskGitContext: (taskId: string) =>
+    invoke<TaskGitContext>("get_task_git_context", { taskId }),
   pushTaskBranch: (taskId: string) =>
     invoke<PushBranchResult>("push_task_branch", { taskId }),
   openExternalUrl: (url: string) =>
