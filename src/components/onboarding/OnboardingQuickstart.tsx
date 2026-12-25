@@ -16,26 +16,29 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldCheck,
   Sparkles,
   Users,
   X,
-  Zap,
 } from "lucide-react";
 import type {
   AppSettings,
   HealthStatus,
   MasterMessage,
   Project,
+  ProviderBinaryStatus,
   Task,
   WorkerMode,
 } from "../../types";
 import type { OnboardingProgress } from "./onboardingState";
 import { useAppStore } from "../../store/appStore";
+import { useI18n } from "../../i18n";
 
 export interface OnboardingQuickstartProps {
   projects: Project[];
   tasks: Task[];
   health: HealthStatus | null;
+  providers?: ProviderBinaryStatus[];
   messages: MasterMessage[];
   settings: AppSettings;
   progress: OnboardingProgress;
@@ -64,14 +67,12 @@ interface PromptTemplate {
   requiresProject: boolean;
 }
 
-const SCAN_REPOS_PROMPT =
-  "请扫描以下目录中的 Git 仓库并列出可接入项目：~/";
-
 export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
   React.memo(
     ({
       projects,
       health,
+      providers = [],
       settings,
       progress,
       collapsed = false,
@@ -87,6 +88,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       onMarkFirstCommandSent,
       className = "",
     }) => {
+      const { t } = useI18n();
       const storeMasterBusy = useAppStore((s) => s.masterBusy);
       const busy = busyProp ?? storeMasterBusy;
       const [pickingFolder, setPickingFolder] = useState(false);
@@ -94,57 +96,76 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
 
       const hasProject = projects.length > 0;
       const primaryProject = projects[0] ?? null;
-      const currentMode: WorkerMode = settings.defaultWorkerMode || "turbo";
-      const isTurbo = currentMode === "turbo";
+      const currentMode: WorkerMode = settings.defaultWorkerMode || "auto";
       const isAuto = currentMode === "auto";
+      const isAcceptEdits = currentMode === "accept-edits";
+
+      const installedProviders = useMemo(
+        () => providers.filter((p) => p.installed),
+        [providers]
+      );
+      const detectingCli = providers.length === 0 && health === null;
+      const anyCliReady =
+        installedProviders.length > 0 || Boolean(health?.agyFound);
+      const readyCount =
+        installedProviders.length > 0
+          ? installedProviders.length
+          : health?.agyFound
+          ? 1
+          : 0;
 
       const templates = useMemo<PromptTemplate[]>(() => {
-        const targetLabel = primaryProject ? `@${primaryProject.name}` : "@你的项目";
+        const projectName = primaryProject?.name ?? "";
         return [
           {
             id: "audit",
-            badge: "只读零风险",
-            badgeClass:
-              "bg-sky-500/15 text-sky-300 border-sky-400/25",
+            badge: t("onboarding.quickstart.tplAuditBadge"),
+            badgeClass: "bg-sky-500/15 text-sky-300 border-sky-400/25",
             icon: <Search className="w-3.5 h-3.5 text-sky-400" />,
-            title: "🔍 盘点项目结构与待优化点",
+            title: t("onboarding.quickstart.tplAuditTitle"),
             subtitle: primaryProject
-              ? `只读分析 ${targetLabel} 架构与优化清单，不改代码`
-              : `示例：分析 ${targetLabel} 核心架构（先完成第 1 步）`,
+              ? t("onboarding.quickstart.tplAuditSubWithProject", {
+                  project: projectName,
+                })
+              : t("onboarding.quickstart.tplAuditSubNoProject"),
             prompt: primaryProject
-              ? `帮我盘点 @${primaryProject.name} 的核心项目结构与当前最值得处理的待优化点（只读分析出方案，严禁修改任何代码）。`
+              ? t("onboarding.quickstart.tplAuditPrompt", {
+                  project: projectName,
+                })
               : "",
             requiresProject: true,
           },
           {
             id: "team",
-            badge: "/team 小队协作",
-            badgeClass:
-              "bg-indigo-500/15 text-indigo-300 border-indigo-400/25",
+            badge: t("onboarding.quickstart.tplTeamBadge"),
+            badgeClass: "bg-indigo-500/15 text-indigo-300 border-indigo-400/25",
             icon: <Users className="w-3.5 h-3.5 text-indigo-400" />,
-            title: "🤝 拉起开发 + 异构审查小队",
+            title: t("onboarding.quickstart.tplTeamTitle"),
             subtitle: primaryProject
-              ? `用 /team 在 ${targetLabel} 组建写-审小队，完成后一键提 PR`
-              : `示例：组建跨引擎协作小队（先完成第 1 步）`,
+              ? t("onboarding.quickstart.tplTeamSubWithProject", {
+                  project: projectName,
+                })
+              : t("onboarding.quickstart.tplTeamSubNoProject"),
             prompt: primaryProject
-              ? `[/team] @${primaryProject.name} 组建开发 + 异构只读审查小队，先盘点最值得优化的 1 个模块并给出落地计划。`
+              ? t("onboarding.quickstart.tplTeamPrompt", {
+                  project: projectName,
+                })
               : "",
             requiresProject: true,
           },
           {
             id: "status",
-            badge: "/status 巡检",
+            badge: t("onboarding.quickstart.tplStatusBadge"),
             badgeClass:
               "bg-emerald-500/15 text-emerald-300 border-emerald-400/25",
             icon: <LayoutList className="w-3.5 h-3.5 text-emerald-400" />,
-            title: "📋 全局状态与核心技能速览",
-            subtitle: "一键了解 5 个核心 / 技能、@ 提及与并发任务态势",
-            prompt:
-              "[/status] 巡检当前工作台状态，并简要介绍 /team、/swarm、/audit、/status、/clean 5 个核心技能的用法。",
+            title: t("onboarding.quickstart.tplStatusTitle"),
+            subtitle: t("onboarding.quickstart.tplStatusSub"),
+            prompt: t("onboarding.quickstart.tplStatusPrompt"),
             requiresProject: false,
           },
         ];
-      }, [primaryProject]);
+      }, [primaryProject, t]);
 
       const handleTriggerSend = async (prompt: string) => {
         if (!prompt || busy) return;
@@ -162,7 +183,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
         }
       };
 
-      const handleSwitchMode = async (mode: "turbo" | "auto") => {
+      const handleSwitchMode = async (mode: "auto" | "accept-edits") => {
         if (switchingMode || currentMode === mode) return;
         setSwitchingMode(true);
         try {
@@ -173,12 +194,12 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       };
 
       const nextStepHint = !progress.steps.project.completed
-        ? "下一步：接入第一个本地项目"
+        ? t("onboarding.quickstart.nextHintProject")
         : !progress.steps.environment.completed
-        ? "下一步：确认 agy CLI 环境就绪"
+        ? t("onboarding.quickstart.nextHintEnv")
         : !progress.steps.firstCommand.completed
-        ? "下一步：点击模板发出首条指挥"
-        : "全部就绪，随时用总控并发派活";
+        ? t("onboarding.quickstart.nextHintCommand")
+        : t("onboarding.quickstart.nextHintReady");
 
       const renderStepBadge = (
         stepNum: 1 | 2 | 3,
@@ -215,7 +236,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
 
       return (
         <section
-          aria-label="新手指引：3 步极速上手"
+          aria-label={t("onboarding.quickstart.ariaLabel")}
           className={`rounded-2xl border border-indigo-400/22 bg-gradient-to-b from-[#151a2a]/92 via-[#121625]/92 to-[#0f1320]/95 backdrop-blur-md shadow-[0_14px_44px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden transition-all ${className}`}
         >
           {/* Header Bar */}
@@ -228,7 +249,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <h2 className="text-[13.5px] font-semibold text-white tracking-tight">
-                    3 步极速上手 Agent Teams
+                    {t("onboarding.quickstart.title")}
                   </h2>
                   <span
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium tabular-nums border ${
@@ -240,13 +261,16 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     {progress.allCompleted && (
                       <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                     )}
-                    {progress.completedCount}/{progress.totalSteps} 已完成
+                    {t("onboarding.quickstart.completedBadge", {
+                      completed: progress.completedCount,
+                      total: progress.totalSteps,
+                    })}
                   </span>
                 </div>
                 <p className="text-[11.5px] text-slate-400 truncate mt-0.5">
                   {collapsed
                     ? nextStepHint
-                    : "单画布总控工作台：接项目、派并发、验收提 PR 一句话搞定"}
+                    : t("onboarding.quickstart.subtitle")}
                 </p>
               </div>
             </div>
@@ -258,24 +282,28 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                 className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30 transition-colors cursor-pointer"
               >
                 <Compass className="w-3.5 h-3.5 text-indigo-300" />
-                30 秒功能导览
+                {t("onboarding.quickstart.tourBtn")}
               </button>
 
               {onToggleCollapse && (
                 <button
                   type="button"
                   onClick={onToggleCollapse}
-                  title={collapsed ? "展开新手指引" : "折叠新手指引"}
+                  title={
+                    collapsed
+                      ? t("onboarding.quickstart.expandTitle")
+                      : t("onboarding.quickstart.collapseTitle")
+                  }
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
                 >
                   {collapsed ? (
                     <>
-                      <span>展开</span>
+                      <span>{t("onboarding.quickstart.expandBtn")}</span>
                       <ChevronDown className="w-3.5 h-3.5" />
                     </>
                   ) : (
                     <>
-                      <span>收起</span>
+                      <span>{t("onboarding.quickstart.collapseBtn")}</span>
                       <ChevronUp className="w-3.5 h-3.5" />
                     </>
                   )}
@@ -288,7 +316,9 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                 className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
               >
                 <span>
-                  {progress.allCompleted ? "完成并关闭" : "暂不需要，直接开始"}
+                  {progress.allCompleted
+                    ? t("onboarding.quickstart.doneCloseBtn")
+                    : t("onboarding.quickstart.dismissBtn")}
                 </span>
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -326,20 +356,24 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     <div className="min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="text-[12.5px] font-medium text-slate-100">
-                          接入第一个本地项目
+                          {t("onboarding.quickstart.step1Title")}
                         </span>
                         {hasProject && (
                           <span className="inline-flex items-center gap-1 text-[10.5px] px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-400/25">
                             <FolderGit2 className="w-3 h-3" />
-                            已接入 {projects.length} 个
-                            {primaryProject ? `（@${primaryProject.name}）` : ""}
+                            {t("onboarding.quickstart.step1ConnectedCount", {
+                              count: projects.length,
+                            })}
+                            {primaryProject ? ` (@${primaryProject.name})` : ""}
                           </span>
                         )}
                       </div>
                       <p className="text-[11.5px] text-slate-400 mt-0.5">
-                        接入代码目录后，就能用{" "}
-                        <span className="font-mono text-indigo-300">@项目名</span>{" "}
-                        并发派发子 Agent 任务。
+                        {t("onboarding.quickstart.step1DescPrefix")}
+                        <span className="font-mono text-indigo-300">
+                          {t("onboarding.quickstart.step1DescToken")}
+                        </span>
+                        {t("onboarding.quickstart.step1DescSuffix")}
                       </p>
                     </div>
                   </div>
@@ -349,7 +383,9 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => onFillPrompt(SCAN_REPOS_PROMPT)}
+                    onClick={() =>
+                      onFillPrompt(t("onboarding.quickstart.scanReposPrompt"))
+                    }
                     className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium transition-all cursor-pointer disabled:opacity-45 ${
                       hasProject
                         ? "text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/30"
@@ -357,7 +393,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     }`}
                   >
                     <Sparkles className="w-3.5 h-3.5" />
-                    AI 扫描本地仓库
+                    {t("onboarding.quickstart.scanReposBtn")}
                   </button>
 
                   <button
@@ -371,22 +407,22 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     ) : (
                       <FolderPlus className="w-3.5 h-3.5 text-indigo-400" />
                     )}
-                    选择本地文件夹
+                    {t("onboarding.quickstart.pickFolderBtn")}
                   </button>
 
                   <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] text-slate-400 bg-white/[0.03] border border-dashed border-white/[0.12]">
                     <FolderInput className="w-3 h-3 text-indigo-300/80 shrink-0" />
-                    支持直接从 Finder 拖入项目文件夹到窗口
+                    {t("onboarding.quickstart.dragDropHint")}
                   </span>
                 </div>
               </div>
 
-              {/* Step 2: CLI Health & Execution Mode */}
+              {/* Step 2: Multi-CLI Engine Detection & Default Permission Mode */}
               <div
                 className={`rounded-xl p-3 border transition-colors ${
                   progress.steps.environment.completed
                     ? "bg-emerald-500/[0.04] border-emerald-400/20"
-                    : health && !health.agyFound
+                    : !detectingCli && !anyCliReady
                     ? "bg-amber-500/[0.06] border-amber-400/30"
                     : progress.activeStep === 2
                     ? "bg-indigo-500/[0.06] border-indigo-400/30"
@@ -398,46 +434,60 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     {renderStepBadge(
                       2,
                       progress.steps.environment.completed,
-                      Boolean(health && !health.agyFound)
+                      !detectingCli && !anyCliReady
                     )}
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 flex-wrap">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="text-[12.5px] font-medium text-slate-100">
-                          确认 CLI 与执行模式就绪
+                          {t("onboarding.quickstart.step2Title")}
                         </span>
 
-                        {/* Live agy CLI Health Lamp */}
-                        {health === null ? (
+                        {detectingCli ? (
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-white/[0.05] text-slate-400 border border-white/[0.08]">
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                            检测 agy CLI…
+                            {t("onboarding.quickstart.detectingCli")}
                           </span>
-                        ) : health.agyFound ? (
-                          <span
-                            title={health.agyPath}
-                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/30"
-                          >
+                        ) : providers.length > 0 ? (
+                          <div className="inline-flex items-center gap-1 flex-wrap">
+                            {providers.map((p) => (
+                              <span
+                                key={p.providerId}
+                                title={p.resolvedPath || p.displayName}
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] border ${
+                                  p.installed
+                                    ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                                    : "bg-white/[0.03] text-slate-500 border-white/[0.07]"
+                                }`}
+                              >
+                                <span
+                                  className={`w-1.5 h-1.5 rounded-full ${
+                                    p.installed
+                                      ? "bg-emerald-400"
+                                      : "bg-slate-600"
+                                  }`}
+                                />
+                                {p.displayName}
+                              </span>
+                            ))}
+                          </div>
+                        ) : anyCliReady ? (
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-emerald-500/15 text-emerald-300 border border-emerald-400/30">
                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                            agy CLI 就绪
+                            {t("onboarding.quickstart.cliReadyCount", {
+                              count: readyCount,
+                            })}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-amber-500/15 text-amber-200 border border-amber-400/35">
                             <span className="w-1.5 h-1.5 rounded-full bg-amber-400 status-pulse" />
-                            未找到 agy CLI
+                            {t("onboarding.quickstart.cliNotFound")}
                           </span>
                         )}
                       </div>
 
-                      {health && !health.agyFound ? (
+                      {!detectingCli && !anyCliReady ? (
                         <div className="mt-1.5 flex items-center gap-2 flex-wrap text-[11.5px] text-amber-200/90">
-                          <span>
-                            请先安装 <code className="font-mono text-amber-100">agy</code>{" "}
-                            或在全局设置中填写可执行路径（当前：
-                            <code className="font-mono text-amber-100">
-                              {settings.agyPath || "agy"}
-                            </code>
-                            ）。
-                          </span>
+                          <span>{t("onboarding.quickstart.cliMissingHint")}</span>
                           {onOpenSettings && (
                             <button
                               type="button"
@@ -445,55 +495,57 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 text-[11px] font-medium cursor-pointer"
                             >
                               <Settings className="w-3 h-3" />
-                              去设置路径
+                              {t("onboarding.quickstart.openSettingsBtn")}
                             </button>
                           )}
                         </div>
                       ) : (
                         <p className="text-[11.5px] text-slate-400 mt-0.5">
-                          {isTurbo
-                            ? "推荐 Turbo 全自动：子 Agent 改文件与跑测试不卡权限弹窗，真正放手并发。"
-                            : isAuto
-                            ? "当前为 Auto 标准模式：遇到敏感命令会暂停等你确认；想全自动不中断可一键切到 Turbo。"
-                            : `当前为 ${currentMode} 模式；日常并发推荐一键切到 Turbo 全自动，改文件跑测试不卡权限弹窗。`}
+                          {isAuto
+                            ? t("onboarding.quickstart.modeAutoDesc")
+                            : isAcceptEdits
+                            ? t("onboarding.quickstart.modeAcceptEditsDesc")
+                            : t("onboarding.quickstart.modeOtherDesc", {
+                                mode: currentMode,
+                              })}
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {/* 1-Click Turbo / Auto Mode Switch */}
+                  {/* 1-Click Auto / Accept-Edits Mode Switch */}
                   <div className="pl-7 sm:pl-0 flex items-center gap-1 p-0.5 rounded-xl bg-[#0a0d14] border border-white/[0.08] shrink-0 self-start">
-                    <button
-                      type="button"
-                      disabled={switchingMode}
-                      onClick={() => void handleSwitchMode("turbo")}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                        isTurbo
-                          ? "bg-amber-500/22 text-amber-200 border border-amber-400/35 shadow-[0_0_12px_rgba(245,158,11,0.16)]"
-                          : "text-slate-400 hover:text-slate-200 border border-transparent"
-                      }`}
-                    >
-                      <Zap className="w-3 h-3 text-amber-400" />
-                      Turbo 全自动
-                    </button>
                     <button
                       type="button"
                       disabled={switchingMode}
                       onClick={() => void handleSwitchMode("auto")}
                       className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
                         isAuto
-                          ? "bg-indigo-500/22 text-indigo-200 border border-indigo-400/35"
+                          ? "bg-indigo-500/22 text-indigo-200 border border-indigo-400/35 shadow-[0_0_12px_rgba(99,102,241,0.16)]"
                           : "text-slate-400 hover:text-slate-200 border border-transparent"
                       }`}
                     >
-                      <Shield className="w-3 h-3 text-indigo-300" />
-                      Auto 标准
+                      <ShieldCheck className="w-3 h-3 text-indigo-300" />
+                      {t("onboarding.quickstart.modeAutoBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={switchingMode}
+                      onClick={() => void handleSwitchMode("accept-edits")}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                        isAcceptEdits
+                          ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/35"
+                          : "text-slate-400 hover:text-slate-200 border border-transparent"
+                      }`}
+                    >
+                      <Shield className="w-3 h-3 text-emerald-300" />
+                      {t("onboarding.quickstart.modeAcceptEditsBtn")}
                     </button>
                   </div>
                 </div>
               </div>
 
-              {/* Step 3: Send First Command (Ready-to-Use Templates) */}
+              {/* Step 3: Send First Command (Ready-to-Use Skill Templates) */}
               <div
                 className={`rounded-xl p-3 border transition-colors ${
                   progress.steps.firstCommand.completed
@@ -508,16 +560,18 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
                       <span className="text-[12.5px] font-medium text-slate-100">
-                        向总控发出第一条指挥
+                        {t("onboarding.quickstart.step3Title")}
                       </span>
                       <span className="text-[11px] text-slate-500">
-                        点击直接派发 · 点右侧铅笔填入微调
+                        {t("onboarding.quickstart.step3ActionHint")}
                       </span>
                     </div>
                     <p className="text-[11.5px] text-slate-400 mt-0.5">
-                      {hasProject
-                        ? `已自动带入 @${primaryProject?.name}，点一下即可跑通 Agent Teams 完整闭环：`
-                        : "接入项目后自动带入真实项目名；现在也可以先点击第 3 张卡片探索工作台能力："}
+                      {hasProject && primaryProject
+                        ? t("onboarding.quickstart.step3DescWithProject", {
+                            project: primaryProject.name,
+                          })
+                        : t("onboarding.quickstart.step3DescNoProject")}
                     </p>
                   </div>
                 </div>
@@ -540,8 +594,10 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                           onClick={() => void handleTriggerSend(tpl.prompt)}
                           title={
                             locked
-                              ? "请先完成第 1 步接入本地项目"
-                              : `点击立即发送：${tpl.prompt}`
+                              ? t("onboarding.quickstart.tplLockedTitle")
+                              : t("onboarding.quickstart.tplSendTitle", {
+                                  prompt: tpl.prompt,
+                                })
                           }
                           className="w-full text-left p-2.5 pb-2 cursor-pointer disabled:cursor-not-allowed"
                         >
@@ -554,7 +610,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                             </span>
                             {locked ? (
                               <span className="text-[10px] text-slate-500">
-                                需先接入项目
+                                {t("onboarding.quickstart.tplLockedHint")}
                               </span>
                             ) : (
                               <ArrowUpRight className="w-3.5 h-3.5 text-slate-500 group-hover:text-indigo-300 transition-colors" />
@@ -577,11 +633,11 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                                 e.stopPropagation();
                                 onFillPrompt(tpl.prompt);
                               }}
-                              title="填入输入框继续编辑"
+                              title={t("onboarding.quickstart.tplFillTitle")}
                               className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-40"
                             >
                               <PenLine className="w-2.5 h-2.5" />
-                              填入编辑
+                              {t("onboarding.quickstart.tplFillBtn")}
                             </button>
                           </div>
                         )}
@@ -598,30 +654,30 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-indigo-300">
                       @
                     </kbd>
-                    <span>指定项目或任务</span>
+                    <span>{t("onboarding.quickstart.cheatMention")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-indigo-300">
                       /
                     </kbd>
-                    <span>展开能力菜单</span>
+                    <span>{t("onboarding.quickstart.cheatSkills")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-slate-300">
                       ⌘K
                     </kbd>
-                    <span>聚焦输入</span>
+                    <span>{t("onboarding.quickstart.cheatFocus")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
                     <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-slate-300">
                       ⌘M
                     </kbd>
-                    <span>迷你置顶浮窗</span>
+                    <span>{t("onboarding.quickstart.cheatCompact")}</span>
                   </span>
                 </div>
 
                 <span className="text-[10.5px] text-slate-500">
-                  随时可通过顶栏 <span className="font-mono text-slate-300">?</span> 重新打开指引
+                  {t("onboarding.quickstart.reopenHint")}
                 </span>
               </div>
             </div>

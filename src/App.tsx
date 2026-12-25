@@ -115,6 +115,7 @@ function AppWorkspace({
     projects,
     tasks,
     health,
+    providers,
     messages,
     settings,
   });
@@ -787,6 +788,7 @@ function AppWorkspace({
       projects={projects}
       tasks={tasks}
       health={health}
+      providers={providers}
       messages={messages}
       settings={settings}
       progress={onboarding.progress}

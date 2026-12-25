@@ -7,6 +7,7 @@ import type {
   TelemetrySummary,
 } from "../types";
 import { api } from "../lib/api";
+import { useAppUpdater } from "../lib/appUpdater";
 import { useI18n } from "../i18n";
 import { normalizeProviderId, useProviderModels } from "../providers";
 import { EnginesModelsTab } from "./settings/EnginesModelsTab";
@@ -49,6 +50,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToast,
 }) => {
   const { t } = useI18n();
+  const updater = useAppUpdater();
+  const hasUpdateAttention =
+    updater.status === "available" || updater.status === "ready";
   const [activeTab, setActiveTab] = useState<SettingsTab>("engines");
   const [form, setForm] = useState<AppSettings>({
     ...settings,
@@ -186,6 +190,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <h3 className="text-[15px] font-semibold text-white">
                 {t("settings.title")}
               </h3>
+              <span className="px-1.5 py-0.5 rounded-md bg-white/[0.06] border border-white/[0.08] font-mono text-[10.5px] text-slate-300">
+                v{updater.currentVersion}
+              </span>
             </div>
             <p className="text-[11.5px] text-slate-400 mt-0.5 truncate">
               {t("settings.syncBanner")}
@@ -242,6 +249,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <Icon className="w-3.5 h-3.5" />
                   <span>{tab.label}</span>
+                  {tab.id === "diagnostics" && hasUpdateAttention && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        updater.status === "ready"
+                          ? "bg-emerald-400"
+                          : "bg-indigo-400"
+                      }`}
+                    />
+                  )}
                 </button>
               );
             })}

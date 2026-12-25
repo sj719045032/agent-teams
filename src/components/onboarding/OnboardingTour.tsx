@@ -23,14 +23,11 @@ import {
   ONBOARDING_TARGETS,
   type OnboardingTargetId,
 } from "./onboardingState";
+import { useI18n } from "../../i18n";
 
 export interface OnboardingTourStep {
-  id: string;
+  id: "tasks" | "projects" | "composer" | "canvas";
   target: OnboardingTargetId;
-  tag: string;
-  title: string;
-  description: string;
-  tip: string;
   preferredPlacement: "bottom" | "top" | "inside-bottom";
 }
 
@@ -38,41 +35,21 @@ export const ONBOARDING_TOUR_STEPS: OnboardingTourStep[] = [
   {
     id: "tasks",
     target: ONBOARDING_TARGETS.TOPBAR_TASKS,
-    tag: "全局态势雷达",
-    title: "顶部任务态势胶囊",
-    description:
-      "随时展开查看所有并发子 Agent 的实时进度、运行耗时与待处理事项，一键放行权限、看改动文件、提 PR / 合入分支或批量归档。",
-    tip: "当子 Agent 需要你拍板或报错时，这里会自动亮起琥珀色提醒。",
     preferredPlacement: "bottom",
   },
   {
     id: "projects",
     target: ONBOARDING_TARGETS.TOPBAR_PROJECTS,
-    tag: "多项目工作区",
-    title: "项目列表胶囊",
-    description:
-      "集中管理已接入的本地仓库：点击项目即可带入 @ 指挥，支持一键用 IDE 打开或通过 AI 扫描快速接入新项目。",
-    tip: "也可以直接从 Finder 把代码文件夹拖进窗口自动接入。",
     preferredPlacement: "bottom",
   },
   {
     id: "composer",
     target: ONBOARDING_TARGETS.COMPOSER_INPUT,
-    tag: "唯一总控入口",
-    title: "万能总控输入栏",
-    description:
-      "派活、查进度、调模型与改配置全在这里一句话搞定。输入 @ 指定项目或任务，输入 / 探索全部指令，还支持直接粘贴截图或拖入文件夹。",
-    tip: "按 ⌘K 随时快速聚焦输入栏，Enter 发送、Shift+Enter 换行。",
     preferredPlacement: "top",
   },
   {
     id: "canvas",
     target: ONBOARDING_TARGETS.CHAT_CANVAS,
-    tag: "交互式交付流",
-    title: "对话流与交互卡片",
-    description:
-      "子 Agent 完成后会自动在这里回调汇报，附带可交互的任务卡片与「下一步」建议胶囊；点击卡片即可直达改动文件清单、一键创建 PR 与完整输出。",
-    tip: "写代码想省空间？按 ⌘M 一键切换为迷你置顶浮窗。",
     preferredPlacement: "inside-bottom",
   },
 ];
@@ -117,6 +94,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
   onClose,
   onComplete,
 }) => {
+  const { t } = useI18n();
   const [internalStep, setInternalStep] = useState(0);
 
   // Reset to step 0 whenever reopened in uncontrolled mode
@@ -146,6 +124,39 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
   );
 
   const step = ONBOARDING_TOUR_STEPS[currentIndex];
+  const stepCopy = useMemo(() => {
+    switch (step.id) {
+      case "tasks":
+        return {
+          tag: t("onboarding.tour.steps.tasks.tag"),
+          title: t("onboarding.tour.steps.tasks.title"),
+          description: t("onboarding.tour.steps.tasks.description"),
+          tip: t("onboarding.tour.steps.tasks.tip"),
+        };
+      case "projects":
+        return {
+          tag: t("onboarding.tour.steps.projects.tag"),
+          title: t("onboarding.tour.steps.projects.title"),
+          description: t("onboarding.tour.steps.projects.description"),
+          tip: t("onboarding.tour.steps.projects.tip"),
+        };
+      case "composer":
+        return {
+          tag: t("onboarding.tour.steps.composer.tag"),
+          title: t("onboarding.tour.steps.composer.title"),
+          description: t("onboarding.tour.steps.composer.description"),
+          tip: t("onboarding.tour.steps.composer.tip"),
+        };
+      case "canvas":
+        return {
+          tag: t("onboarding.tour.steps.canvas.tag"),
+          title: t("onboarding.tour.steps.canvas.title"),
+          description: t("onboarding.tour.steps.canvas.description"),
+          tip: t("onboarding.tour.steps.canvas.tip"),
+        };
+    }
+  }, [step.id, t]);
+
   const isFirst = currentIndex === 0;
   const isLast = currentIndex === ONBOARDING_TOUR_STEPS.length - 1;
 
@@ -306,7 +317,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
         Math.max(VIEWPORT_MARGIN, viewport.height - height - VIEWPORT_MARGIN)
       );
 
-    // Large region (e.g. main chat canvas): float nicely inside the lower-center of the region
+    // Large region (e.g. main chat canvas): float nicely inside the center of the region
     const isLargeTarget =
       step.preferredPlacement === "inside-bottom" ||
       targetRect.height > viewport.height * 0.55;
@@ -343,7 +354,6 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
       }
     }
 
-    // Align horizontally to target left for small topbar items, or center for wide composer
     const preferredLeft =
       targetRect.width > width * 1.15
         ? targetRect.left + targetRect.width / 2 - width / 2
@@ -364,7 +374,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`功能导览：${step.title}`}
+      aria-label={t("onboarding.tour.ariaLabel", { title: stepCopy.title })}
       className="fixed inset-0 z-[70]"
     >
       {/* Clickable backdrop layer (dismisses on click outside) */}
@@ -410,13 +420,13 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 {currentIndex + 1} / {ONBOARDING_TOUR_STEPS.length}
               </span>
               <span className="text-indigo-400/70">·</span>
-              <span>{step.tag}</span>
+              <span>{stepCopy.tag}</span>
             </div>
 
             <button
               type="button"
               onClick={onClose}
-              title="关闭导览 (Esc)"
+              title={t("onboarding.tour.closeTitle")}
               className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
@@ -430,10 +440,10 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
             </div>
             <div className="min-w-0">
               <h3 className="text-[14px] font-semibold text-white leading-snug">
-                {step.title}
+                {stepCopy.title}
               </h3>
               <p className="text-[12.5px] text-slate-300/95 leading-relaxed mt-1">
-                {step.description}
+                {stepCopy.description}
               </p>
             </div>
           </div>
@@ -441,28 +451,36 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
           {/* Practical Tip Box */}
           <div className="mt-3 px-3 py-2 rounded-xl bg-indigo-500/[0.07] border border-indigo-400/18 flex items-start gap-2 text-[11.5px] text-indigo-200/90 leading-relaxed">
             <Lightbulb className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-            <span>{step.tip}</span>
+            <span>{stepCopy.tip}</span>
           </div>
 
           {!targetRect && (
             <p className="mt-2 text-[10.5px] text-slate-500">
-              当前视图暂未展示该区域（例如迷你模式），已切换为居中卡片说明。
+              {t("onboarding.tour.fallbackHint")}
             </p>
           )}
 
           {/* Footer: Step Dots + Navigation Buttons */}
           <div className="mt-4 pt-3 border-t border-white/[0.07] flex items-center justify-between gap-2">
             {/* Step Dots */}
-            <div className="flex items-center gap-1.5" role="tablist" aria-label="导览步骤">
+            <div
+              className="flex items-center gap-1.5"
+              role="tablist"
+              aria-label={t("onboarding.tour.stepListAria")}
+            >
               {ONBOARDING_TOUR_STEPS.map((s, idx) => {
                 const active = idx === currentIndex;
+                const dotTitle = t(`onboarding.tour.steps.${s.id}.title` as const);
                 return (
                   <button
                     key={s.id}
                     type="button"
                     role="tab"
                     aria-selected={active}
-                    aria-label={`第 ${idx + 1} 步：${s.title}`}
+                    aria-label={t("onboarding.tour.stepAria", {
+                      index: idx + 1,
+                      title: dotTitle,
+                    })}
                     onClick={() => setIndex(idx)}
                     className={`h-1.5 rounded-full transition-all cursor-pointer ${
                       active
@@ -483,7 +501,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 onClick={onClose}
                 className="px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors cursor-pointer"
               >
-                跳过
+                {t("onboarding.tour.skipBtn")}
               </button>
 
               {!isFirst && (
@@ -493,7 +511,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                   className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] transition-colors cursor-pointer"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
-                  上一步
+                  {t("onboarding.tour.prevBtn")}
                 </button>
               )}
 
@@ -505,11 +523,11 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 {isLast ? (
                   <>
                     <CheckCircle2 className="w-3.5 h-3.5" />
-                    完成导览
+                    {t("onboarding.tour.completeBtn")}
                   </>
                 ) : (
                   <>
-                    下一步
+                    {t("onboarding.tour.nextBtn")}
                     <ChevronRight className="w-3.5 h-3.5" />
                   </>
                 )}
@@ -518,7 +536,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
           </div>
 
           <div className="mt-2 flex items-center justify-end text-[10px] font-mono text-slate-500">
-            ← → 切换 · Esc 关闭
+            {t("onboarding.tour.keyboardHint")}
           </div>
         </div>
       </div>

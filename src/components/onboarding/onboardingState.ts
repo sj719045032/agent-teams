@@ -4,6 +4,7 @@ import type {
   HealthStatus,
   MasterMessage,
   Project,
+  ProviderBinaryStatus,
   Task,
 } from "../../types";
 
@@ -43,6 +44,7 @@ export interface OnboardingLiveContext {
   projects: Project[];
   tasks: Task[];
   health: HealthStatus | null;
+  providers?: ProviderBinaryStatus[];
   messages: MasterMessage[];
   settings?: Pick<AppSettings, "defaultWorkerMode">;
 }
@@ -160,8 +162,10 @@ export function computeOnboardingProgress(
   persisted: OnboardingPersistedState
 ): OnboardingProgress {
   const hasProject = ctx.projects.length > 0;
-  const healthPending = ctx.health === null;
-  const cliReady = Boolean(ctx.health?.agyFound);
+  const providers = ctx.providers ?? [];
+  const healthPending = ctx.health === null && providers.length === 0;
+  const anyProviderInstalled = providers.some((p) => p.installed);
+  const cliReady = anyProviderInstalled || Boolean(ctx.health?.agyFound);
   const hasUserMessage = ctx.messages.some((m) => m.role === "user");
   const hasActiveOrPastTask = ctx.tasks.length > 0;
   const firstCommandDone =
@@ -194,7 +198,7 @@ export function computeOnboardingProgress(
     ? 2
     : 3;
 
-  const isTurboMode = (ctx.settings?.defaultWorkerMode ?? "turbo") === "turbo";
+  const isTurboMode = (ctx.settings?.defaultWorkerMode ?? "auto") === "turbo";
 
   return {
     steps: { project, environment, firstCommand },
@@ -280,17 +284,25 @@ export function useOnboarding(
 
   const progress = useMemo(
     () => computeOnboardingProgress(ctx, state),
-    [ctx.projects, ctx.tasks, ctx.health, ctx.messages, ctx.settings?.defaultWorkerMode, state]
+    [
+      ctx.projects,
+      ctx.tasks,
+      ctx.health,
+      ctx.providers,
+      ctx.messages,
+      ctx.settings?.defaultWorkerMode,
+      state,
+    ]
   );
 
   // Existing veteran users (never interacted with onboarding yet, already have projects + messages + healthy CLI)
-  // are not interrupted by the quickstart card unless they explicitly reopen via `?` or `/guide`.
+  // are not interrupted by the quickstart card unless they explicitly reopen via `?`.
   const isVeteranImplicitSkip =
     !state.explicitlyOpened &&
     state.updatedAt === 0 &&
     ctx.projects.length > 0 &&
     ctx.messages.length > 0 &&
-    Boolean(ctx.health?.agyFound);
+    progress.steps.environment.completed;
 
   const shouldShowQuickstart = !state.dismissed && !isVeteranImplicitSkip;
 
