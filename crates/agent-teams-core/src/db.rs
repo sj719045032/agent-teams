@@ -1185,6 +1185,9 @@ impl Database {
         if let Some(v) = self.get_setting("notifications_enabled")? {
             s.notifications_enabled = v != "false";
         }
+        if let Some(v) = self.get_setting("auto_resume_interrupted")? {
+            s.auto_resume_interrupted = v == "true";
+        }
         if let Some(v) = self.get_setting("ide_command")? {
             if !v.is_empty() {
                 s.ide_command = v;
@@ -1247,6 +1250,10 @@ impl Database {
         self.set_setting(
             "notifications_enabled",
             if s.notifications_enabled { "true" } else { "false" },
+        )?;
+        self.set_setting(
+            "auto_resume_interrupted",
+            if s.auto_resume_interrupted { "true" } else { "false" },
         )?;
         self.set_setting("ide_command", &s.ide_command)?;
         self.set_setting("agy_path", &s.agy_path)?;

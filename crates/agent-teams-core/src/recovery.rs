@@ -18,7 +18,11 @@ pub const RECOVERY_EVENT_TYPE: &str = "recovery";
 pub struct RecoveryReport {
     pub recovered_task_ids: Vec<String>,
     #[serde(default)]
+    pub recovered_standalone_task_ids: Vec<String>,
+    #[serde(default)]
     pub recovered_team_ids: Vec<String>,
+    #[serde(default)]
+    pub recovered_paused_team_ids: Vec<String>,
     pub skipped_active_task_ids: Vec<String>,
     pub recovered_from_running: usize,
     pub recovered_from_queued: usize,
@@ -39,7 +43,27 @@ pub fn reconcile_interrupted_tasks(
 ) -> Result<RecoveryReport> {
     let now = Utc::now().timestamp_millis();
 
-    let candidates: Vec<(String, String)> = {
+    let has_team_id_col: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('tasks') WHERE name = 'team_id')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    let candidates: Vec<(String, String, Option<String>)> = if has_team_id_col {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, status, team_id
+                 FROM tasks
+                 WHERE status IN ('running', 'queued')
+                 ORDER BY created_at ASC, id ASC",
+            )
+            .context("Failed to query interrupted task candidates")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
         let mut stmt = conn
             .prepare(
                 "SELECT id, status
@@ -48,22 +72,23 @@ pub fn reconcile_interrupted_tasks(
                  ORDER BY created_at ASC, id ASC",
             )
             .context("Failed to query interrupted task candidates")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, None)))?;
         rows.collect::<std::result::Result<Vec<_>, _>>()?
     };
 
-    let mut to_recover: Vec<(String, String)> = Vec::new();
+    let mut to_recover: Vec<(String, String, Option<String>)> = Vec::new();
     let mut skipped_active_task_ids: Vec<String> = Vec::new();
 
-    for (task_id, prev_status) in candidates {
+    for (task_id, prev_status, team_id) in candidates {
         if active_task_ids.contains(&task_id) {
             skipped_active_task_ids.push(task_id);
         } else {
-            to_recover.push((task_id, prev_status));
+            to_recover.push((task_id, prev_status, team_id));
         }
     }
 
     let mut recovered_task_ids = Vec::with_capacity(to_recover.len());
+    let mut recovered_standalone_task_ids = Vec::new();
     let mut recovered_from_running = 0usize;
     let mut recovered_from_queued = 0usize;
 
@@ -88,7 +113,7 @@ pub fn reconcile_interrupted_tasks(
                  ) VALUES (?1, ?2, NULL, ?3, ?4, '[]', ?5)",
             )?;
 
-            for (task_id, prev_status) in &to_recover {
+            for (task_id, prev_status, team_id) in &to_recover {
                 let updated = update_stmt.execute(params![INTERRUPTED_STEP_TEXT, now, task_id])?;
                 if updated == 0 {
                     continue;
@@ -112,6 +137,14 @@ pub fn reconcile_interrupted_tasks(
                     now
                 ])?;
                 recovered_task_ids.push(task_id.clone());
+                if team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+                {
+                    recovered_standalone_task_ids.push(task_id.clone());
+                }
             }
             Ok(())
         })();
@@ -135,6 +168,7 @@ pub fn reconcile_interrupted_tasks(
     // - All members `done | archived` -> `completed`
     // - Otherwise (e.g. `stopped` / `error` / un-woken `standby`) -> `paused`
     let mut recovered_team_ids: Vec<String> = Vec::new();
+    let mut recovered_paused_team_ids: Vec<String> = Vec::new();
     let has_teams_table: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'teams')",
@@ -187,6 +221,9 @@ pub fn reconcile_interrupted_tasks(
                 let changed = update_team_stmt.execute(params![next_status, now, team_id])?;
                 if changed > 0 {
                     recovered_team_ids.push(team_id.clone());
+                    if next_status == "paused" {
+                        recovered_paused_team_ids.push(team_id.clone());
+                    }
                 }
             }
             Ok(())
@@ -228,7 +265,9 @@ pub fn reconcile_interrupted_tasks(
 
     Ok(RecoveryReport {
         recovered_task_ids,
+        recovered_standalone_task_ids,
         recovered_team_ids,
+        recovered_paused_team_ids,
         skipped_active_task_ids,
         recovered_from_running,
         recovered_from_queued,

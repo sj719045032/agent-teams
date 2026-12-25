@@ -25,6 +25,24 @@ use uuid::Uuid;
 
 pub use crate::services::project_service::parse_ide_command;
 
+/// Interrupted tasks & teams detected at application startup that can be resumed in one click
+/// (or automatically when `AppSettings::auto_resume_interrupted` is enabled).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupRecoveryState {
+    pub standalone_task_ids: Vec<String>,
+    pub team_ids: Vec<String>,
+}
+
+/// Summary returned after resuming interrupted tasks & teams from startup recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeInterruptedResult {
+    pub resumed_tasks: usize,
+    pub resumed_teams: usize,
+    pub failed: usize,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedLaunchSpec {
     pub prompt: String,
@@ -58,6 +76,7 @@ pub struct Orchestrator {
     report_batches: Mutex<ReportBatchTracker>,
     pub(crate) task_started_at: Mutex<HashMap<String, i64>>,
     pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
+    startup_recovery: Mutex<Option<StartupRecoveryState>>,
 }
 
 impl Orchestrator {
@@ -69,15 +88,26 @@ impl Orchestrator {
         let (worker_event_tx, worker_event_rx) = mpsc::unbounded_channel();
         let (system_callback_tx, system_callback_rx) = mpsc::unbounded_channel();
 
-        // 1. Crash recovery: converge any leftover running/queued tasks from an unexpected exit
-        match db.reconcile_interrupted_tasks(&HashSet::new()) {
+        // 1. Crash recovery: converge any leftover running/queued tasks & active teams from an unexpected exit
+        let initial_recovery = match db.reconcile_interrupted_tasks(&HashSet::new()) {
             Ok(report) => {
                 logging::info("recovery", &report.summary);
+                if report.recovered_standalone_task_ids.is_empty()
+                    && report.recovered_paused_team_ids.is_empty()
+                {
+                    None
+                } else {
+                    Some(StartupRecoveryState {
+                        standalone_task_ids: report.recovered_standalone_task_ids,
+                        team_ids: report.recovered_paused_team_ids,
+                    })
+                }
             }
             Err(e) => {
                 logging::warn("recovery", &format!("启动任务崩溃恢复巡检失败: {}", e));
+                None
             }
-        }
+        };
 
         // 2. Initialize concurrency scheduler from persisted settings
         let max_workers = db
@@ -114,6 +144,7 @@ impl Orchestrator {
             report_batches: Mutex::new(ReportBatchTracker::default()),
             task_started_at: Mutex::new(HashMap::new()),
             queued_launches: Mutex::new(HashMap::new()),
+            startup_recovery: Mutex::new(initial_recovery),
         });
 
         {
@@ -227,6 +258,167 @@ impl Orchestrator {
     pub fn set_mcp_url(&self, url: String) {
         let mut guard = self.mcp_url.lock().unwrap_or_else(|e| e.into_inner());
         *guard = url;
+    }
+
+    /// Returns any pending interrupted standalone tasks & paused teams from startup recovery.
+    pub fn get_startup_recovery(&self) -> Option<StartupRecoveryState> {
+        let guard = self
+            .startup_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_ref()?;
+        let standalone_task_ids: Vec<String> = state
+            .standalone_task_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_task(id)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.status == "stopped")
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let team_ids: Vec<String> = state
+            .team_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_team(id)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.status == "paused")
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        if standalone_task_ids.is_empty() && team_ids.is_empty() {
+            None
+        } else {
+            Some(StartupRecoveryState {
+                standalone_task_ids,
+                team_ids,
+            })
+        }
+    }
+
+    pub fn dismiss_startup_recovery(&self) {
+        if let Ok(mut guard) = self.startup_recovery.lock() {
+            *guard = None;
+        }
+        self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+    }
+
+    /// Resumes all startup-interrupted standalone tasks AND paused teams atomically.
+    pub fn resume_interrupted_work(&self) -> Result<ResumeInterruptedResult> {
+        let pending = {
+            let mut guard = self
+                .startup_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        let Some(state) = pending else {
+            self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+            return Ok(ResumeInterruptedResult::default());
+        };
+
+        let mut result = ResumeInterruptedResult::default();
+        for task_id in &state.standalone_task_ids {
+            let still_stopped = self
+                .db
+                .get_task(task_id)
+                .ok()
+                .flatten()
+                .map(|t| t.status == "stopped")
+                .unwrap_or(false);
+            if !still_stopped {
+                continue;
+            }
+            match self.send_to_task(
+                task_id,
+                "上次运行因应用重启被中断，请从断点继续完成原任务。".to_string(),
+                None,
+                None,
+                None,
+                false,
+                vec![],
+            ) {
+                Ok(_) => result.resumed_tasks += 1,
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断任务 {} 失败: {}", task_id, e),
+                    );
+                    result.failed += 1;
+                }
+            }
+        }
+
+        for team_id in &state.team_ids {
+            let still_paused = self
+                .db
+                .get_team(team_id)
+                .ok()
+                .flatten()
+                .map(|t| t.status == "paused")
+                .unwrap_or(false);
+            if !still_paused {
+                continue;
+            }
+            match self.resume_team(team_id) {
+                Ok(_) => result.resumed_teams += 1,
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断小队 {} 失败: {}", team_id, e),
+                    );
+                    result.failed += 1;
+                }
+            }
+        }
+
+        self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+        self.emit_tasks_changed();
+        self.emit_teams_changed();
+        Ok(result)
+    }
+
+    /// Triggered once right after the embedded MCP server finishes binding:
+    /// if `AppSettings::auto_resume_interrupted` is enabled, automatically resumes all
+    /// interrupted standalone tasks & teams from the prior session.
+    pub fn maybe_auto_resume_interrupted(&self) {
+        let auto_resume = self
+            .db
+            .load_settings()
+            .map(|s| s.auto_resume_interrupted)
+            .unwrap_or(false);
+        if !auto_resume {
+            if let Some(pending) = self.get_startup_recovery() {
+                self.emit_event("startup-recovery-changed", Some(pending));
+            }
+            return;
+        }
+        if self.get_startup_recovery().is_none() {
+            return;
+        }
+        match self.resume_interrupted_work() {
+            Ok(res) if res.resumed_tasks > 0 || res.resumed_teams > 0 => {
+                logging::info(
+                    "recovery",
+                    &format!(
+                        "启动自动恢复完成：续跑 {} 个独立任务、{} 个协作小队（失败 {}）",
+                        res.resumed_tasks, res.resumed_teams, res.failed
+                    ),
+                );
+                self.emit_event("startup-recovery-auto-resumed", res);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                logging::warn("recovery", &format!("启动自动恢复中断任务失败: {}", e));
+            }
+        }
     }
 
     pub fn get_mcp_url(&self) -> String {

@@ -865,10 +865,18 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
     db.insert_task(&mk_member("m-done-2", "team-all-done", "reviewer", "done"))
         .unwrap();
 
+    // Standalone running task -> must appear in recovered_standalone_task_ids
+    let mut solo_run = mk_member("solo-run", "unused", "", "running");
+    solo_run.team_id = None;
+    db.insert_task(&solo_run).unwrap();
+
     let report = db.reconcile_interrupted_tasks(&HashSet::new()).unwrap();
-    assert_eq!(report.recovered_task_ids, vec!["m-run"]);
+    assert_eq!(report.recovered_task_ids, vec!["m-run", "solo-run"]);
+    assert_eq!(report.recovered_standalone_task_ids, vec!["solo-run"]);
     assert_eq!(report.recovered_team_ids.len(), 2);
+    assert_eq!(report.recovered_paused_team_ids, vec!["team-interrupted"]);
     assert_eq!(db.get_task("m-run").unwrap().unwrap().status, "stopped");
+    assert_eq!(db.get_task("solo-run").unwrap().unwrap().status, "stopped");
     assert_eq!(
         db.get_team("team-interrupted").unwrap().unwrap().status,
         "paused"
@@ -881,7 +889,9 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
     // Re-running is completely idempotent
     let second = db.reconcile_interrupted_tasks(&HashSet::new()).unwrap();
     assert!(second.recovered_task_ids.is_empty());
+    assert!(second.recovered_standalone_task_ids.is_empty());
     assert!(second.recovered_team_ids.is_empty());
+    assert!(second.recovered_paused_team_ids.is_empty());
 
     drop(db);
     let _ = std::fs::remove_file(&db_path);

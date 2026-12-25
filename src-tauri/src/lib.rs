@@ -192,6 +192,28 @@ fn resume_team(state: State<'_, AppState>, team_id: String) -> Result<models::Te
 }
 
 #[tauri::command]
+fn get_startup_recovery(
+    state: State<'_, AppState>,
+) -> Option<agent_teams_core::orchestrator::StartupRecoveryState> {
+    state.orch.get_startup_recovery()
+}
+
+#[tauri::command]
+fn resume_interrupted_work(
+    state: State<'_, AppState>,
+) -> Result<agent_teams_core::orchestrator::ResumeInterruptedResult, String> {
+    state
+        .orch
+        .resume_interrupted_work()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn dismiss_startup_recovery(state: State<'_, AppState>) {
+    state.orch.dismiss_startup_recovery();
+}
+
+#[tauri::command]
 fn resume_task(
     state: State<'_, AppState>,
     task_id: String,
@@ -830,6 +852,7 @@ pub fn run() {
                         logging::info("mcp", "内置 MCP Server 已启动");
                         let _ = master::prepare_master_workspace(&url);
                         orch_for_mcp.emit_health_changed();
+                        orch_for_mcp.maybe_auto_resume_interrupted();
                         let orch_for_prov = Arc::clone(&orch_for_mcp);
                         tauri::async_runtime::spawn(async move {
                             let _ = tokio::task::spawn_blocking(move || orch_for_prov.detect_providers()).await;
@@ -865,6 +888,9 @@ pub fn run() {
             post_team_message,
             disband_team,
             resume_team,
+            get_startup_recovery,
+            resume_interrupted_work,
+            dismiss_startup_recovery,
             update_task_mode,
             update_task_model,
             update_task_provider,

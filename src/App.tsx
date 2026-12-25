@@ -4,6 +4,7 @@ import { appUpdater } from "./lib/appUpdater";
 import type {
   AppSettings,
   ApprovalDecisionAction,
+  StartupRecoveryState,
   Task,
   TaskEvent,
   UiActionEvent,
@@ -25,7 +26,7 @@ import {
 } from "./components/onboarding";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
-import { AlertTriangle, X } from "lucide-react";
+import { AlertTriangle, Play, RotateCw, X } from "lucide-react";
 
 const LazyTaskArtifactDrawer = lazy(() =>
   import("./components/TaskArtifactDrawer").then((m) => ({
@@ -80,6 +81,9 @@ function AppWorkspace({
   } | null>(null);
   const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
   const [healthDismissed, setHealthDismissed] = useState(false);
+  const [startupRecovery, setStartupRecovery] =
+    useState<StartupRecoveryState | null>(null);
+  const [resumingInterrupted, setResumingInterrupted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
   const [drawerPinned, setDrawerPinned] = useState(false);
@@ -136,6 +140,82 @@ function AppWorkspace({
     }, 4200);
     return () => clearTimeout(timer);
   }, [toast?.id]);
+
+  // Check & subscribe to startup crash-recovery banner (both standalone tasks & teams)
+  useEffect(() => {
+    let active = true;
+    const unlisteners: Array<() => void> = [];
+
+    api
+      .getStartupRecovery()
+      .then((state) => {
+        if (active) setStartupRecovery(state);
+      })
+      .catch(() => {});
+
+    api
+      .onStartupRecoveryChanged((state) => {
+        if (active) setStartupRecovery(state);
+      })
+      .then((un) => {
+        if (active) unlisteners.push(un);
+        else un();
+      })
+      .catch(() => {});
+
+    api
+      .onStartupRecoveryAutoResumed((res) => {
+        if (!active) return;
+        const count = res.resumedTasks + res.resumedTeams;
+        if (count > 0) {
+          appStoreActions.pushToast({
+            type: "success",
+            text: tRef.current("common.recovery.autoResumedToast", { count }),
+          });
+        }
+      })
+      .then((un) => {
+        if (active) unlisteners.push(un);
+        else un();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisteners.forEach((u) => u());
+    };
+  }, []);
+
+  const handleResumeInterruptedWork = useCallback(async () => {
+    if (resumingInterrupted) return;
+    setResumingInterrupted(true);
+    try {
+      const res = await api.resumeInterruptedWork();
+      setStartupRecovery(null);
+      const count = res.resumedTasks + res.resumedTeams;
+      if (count > 0) {
+        const [refreshedTeams, refreshedTasks] = await Promise.all([
+          api.listTeams(),
+          api.listTasks(true),
+        ]);
+        appStoreActions.setTeams(refreshedTeams);
+        appStoreActions.setTasks(refreshedTasks);
+        showToast(
+          "success",
+          tRef.current("common.recovery.resumedToast", { count })
+        );
+      }
+    } catch (e) {
+      showToast("error", String(e));
+    } finally {
+      setResumingInterrupted(false);
+    }
+  }, [resumingInterrupted, showToast]);
+
+  const handleDismissStartupRecovery = useCallback(() => {
+    setStartupRecovery(null);
+    void api.dismissStartupRecovery().catch(() => {});
+  }, []);
 
   // Persist instant UI language switches to backend SQLite settings.
   useEffect(() => {
@@ -873,6 +953,55 @@ function AppWorkspace({
         onDeleteProject={handleDeleteProject}
         onPromptMaster={handlePromptMaster}
       />
+
+      {/* Startup Interrupted Work Recovery Banner (Standalone Tasks & Teams) */}
+      {startupRecovery &&
+        (startupRecovery.standaloneTaskIds.length > 0 ||
+          startupRecovery.teamIds.length > 0) && (
+          <div className="px-4 py-2 bg-emerald-500/10 border-b border-emerald-400/25 flex items-center justify-between gap-3 text-[12px] text-emerald-100 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <RotateCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                {startupRecovery.standaloneTaskIds.length > 0 &&
+                startupRecovery.teamIds.length > 0
+                  ? t("common.recovery.bannerTasksAndTeams", {
+                      tasks: startupRecovery.standaloneTaskIds.length,
+                      teams: startupRecovery.teamIds.length,
+                    })
+                  : startupRecovery.standaloneTaskIds.length > 0
+                  ? t("common.recovery.bannerTasksOnly", {
+                      tasks: startupRecovery.standaloneTaskIds.length,
+                    })
+                  : t("common.recovery.bannerTeamsOnly", {
+                      teams: startupRecovery.teamIds.length,
+                    })}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={resumingInterrupted}
+                onClick={() => void handleResumeInterruptedWork()}
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/35 text-[11.5px] font-medium text-emerald-100 disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                <Play className="w-2.5 h-2.5 fill-current" />
+                <span>
+                  {resumingInterrupted
+                    ? t("common.recovery.resumingBtn")
+                    : t("common.recovery.resumeAllBtn")}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={handleDismissStartupRecovery}
+                className="px-2 py-0.5 rounded hover:bg-white/[0.08] text-[11px] text-slate-300 cursor-pointer"
+                title={t("common.recovery.dismissBtn")}
+              >
+                {t("common.recovery.dismissBtn")}
+              </button>
+            </div>
+          </div>
+        )}
 
       {/* Health Diagnostic Warning Strip */}
       {health && health.warnings.length > 0 && !healthDismissed && (

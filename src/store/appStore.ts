@@ -68,6 +68,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   masterConversationId: null,
   stallTimeoutMinutes: 8,
   notificationsEnabled: true,
+  autoResumeInterrupted: false,
   ideCommand: "code",
   agyPath: "agy",
   defaultWorkerMode: "turbo",

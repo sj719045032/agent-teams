@@ -119,6 +119,16 @@ export interface TranslationDict {
       goToSettings: string;
       dismiss: string;
     };
+    recovery: {
+      bannerTasksAndTeams: string;
+      bannerTasksOnly: string;
+      bannerTeamsOnly: string;
+      resumeAllBtn: string;
+      resumingBtn: string;
+      dismissBtn: string;
+      resumedToast: string;
+      autoResumedToast: string;
+    };
     errorBoundary: {
       defaultTitle: string;
       defaultMessage: string;
@@ -502,6 +512,10 @@ export interface TranslationDict {
       effortTooltip: string;
     };
     notifications: {
+      label: string;
+      desc: string;
+    };
+    autoResume: {
       label: string;
       desc: string;
     };

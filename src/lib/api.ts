@@ -24,9 +24,11 @@ import type {
   Project,
   ProviderBinaryStatus,
   PushBranchResult,
+  ResumeInterruptedResult,
   ScaffoldSkillResult,
   SchedulerSnapshot,
   SkillDef,
+  StartupRecoveryState,
   Task,
   TaskEvent,
   TaskGitContext,
@@ -137,6 +139,11 @@ export const api = {
     invoke<Team>("disband_team", { teamId }),
   resumeTeam: (teamId: string) =>
     invoke<TeamDetail>("resume_team", { teamId }),
+  getStartupRecovery: () =>
+    invoke<StartupRecoveryState | null>("get_startup_recovery"),
+  resumeInterruptedWork: () =>
+    invoke<ResumeInterruptedResult>("resume_interrupted_work"),
+  dismissStartupRecovery: () => invoke<void>("dismiss_startup_recovery"),
   resumeTask: (
     taskId: string,
     options?: {
@@ -346,6 +353,18 @@ export const api = {
     cb: (evt: ApprovalResolvedEvent) => void
   ): Promise<UnlistenFn> =>
     listen<ApprovalResolvedEvent>("approval-resolved", (e) => cb(e.payload)),
+  onStartupRecoveryChanged: (
+    cb: (state: StartupRecoveryState | null) => void
+  ): Promise<UnlistenFn> =>
+    listen<StartupRecoveryState | null>("startup-recovery-changed", (e) =>
+      cb(e.payload)
+    ),
+  onStartupRecoveryAutoResumed: (
+    cb: (res: ResumeInterruptedResult) => void
+  ): Promise<UnlistenFn> =>
+    listen<ResumeInterruptedResult>("startup-recovery-auto-resumed", (e) =>
+      cb(e.payload)
+    ),
   onTeamsUpdated: (cb: (teams: TeamDetail[]) => void): Promise<UnlistenFn> =>
     listen<TeamDetail[]>("teams-updated", (e) => cb(e.payload)),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>

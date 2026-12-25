@@ -5,6 +5,7 @@ import {
   Code2,
   Globe,
   Layers,
+  RotateCw,
   Terminal,
 } from "lucide-react";
 import type { AppSettings } from "../../types";
@@ -142,6 +143,45 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
           />
         </div>
       </div>
+
+      {/* Auto-Resume Interrupted Work Toggle Switch */}
+      <button
+        type="button"
+        role="switch"
+        aria-checked={Boolean(form.autoResumeInterrupted)}
+        onClick={() =>
+          onPatchForm((prev) => ({
+            ...prev,
+            autoResumeInterrupted: !prev.autoResumeInterrupted,
+          }))
+        }
+        className="w-full text-left flex items-center justify-between gap-4 p-4 rounded-xl bg-white/[0.025] hover:bg-white/[0.04] border border-white/[0.07] transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <RotateCw className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div>
+            <p className="text-[13px] font-medium text-slate-100">
+              {t("settings.autoResume.label")}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+              {t("settings.autoResume.desc")}
+            </p>
+          </div>
+        </div>
+        <span
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+            form.autoResumeInterrupted ? "bg-emerald-500" : "bg-white/[0.12]"
+          }`}
+        >
+          <span
+            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+              form.autoResumeInterrupted
+                ? "translate-x-[18px]"
+                : "translate-x-[3px]"
+            }`}
+          />
+        </span>
+      </button>
 
       {/* Native Notifications Toggle Switch */}
       <button

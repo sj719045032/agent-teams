@@ -108,6 +108,16 @@ export const enUS = {
       goToSettings: "Settings",
       dismiss: "Dismiss",
     },
+    recovery: {
+      bannerTasksAndTeams: "{tasks} task(s) and {teams} team(s) were interrupted on last close",
+      bannerTasksOnly: "{tasks} task(s) were interrupted on last close",
+      bannerTeamsOnly: "{teams} team(s) were interrupted on last close",
+      resumeAllBtn: "Resume All",
+      resumingBtn: "Resuming...",
+      dismissBtn: "Dismiss",
+      resumedToast: "Resumed {count} interrupted item(s)",
+      autoResumedToast: "Auto-resumed {count} interrupted item(s) from previous session",
+    },
     errorBoundary: {
       defaultTitle: "Failed to render section",
       defaultMessage: "An unexpected rendering error occurred",
@@ -531,6 +541,10 @@ export const enUS = {
     notifications: {
       label: "Native Desktop Notifications",
       desc: "Notify when a task finishes, errors, awaits approval, or stalls",
+    },
+    autoResume: {
+      label: "Auto-Resume Interrupted Work on Startup",
+      desc: "Automatically resume tasks and teams interrupted by a restart or update (never restarts manually stopped tasks)",
     },
     stallTimeout: {
       label: "Stall Timeout Alert (minutes)",

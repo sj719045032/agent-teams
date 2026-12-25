@@ -116,6 +116,7 @@ export interface AppSettings {
   masterConversationId: string | null;
   stallTimeoutMinutes: number;
   notificationsEnabled: boolean;
+  autoResumeInterrupted?: boolean;
   ideCommand: string;
   agyPath: string;
   defaultWorkerMode: WorkerMode;
@@ -523,4 +524,15 @@ export interface SkillDef {
 export interface ScaffoldSkillResult {
   path: string;
   created: boolean;
+}
+
+export interface StartupRecoveryState {
+  standaloneTaskIds: string[];
+  teamIds: string[];
+}
+
+export interface ResumeInterruptedResult {
+  resumedTasks: number;
+  resumedTeams: number;
+  failed: number;
 }

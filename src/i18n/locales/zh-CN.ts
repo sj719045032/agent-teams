@@ -104,6 +104,16 @@ export const zhCN = {
       goToSettings: "前往设置",
       dismiss: "忽略",
     },
+    recovery: {
+      bannerTasksAndTeams: "上次关闭中断了 {tasks} 个独立任务与 {teams} 个协作小队",
+      bannerTasksOnly: "上次关闭中断了 {tasks} 个独立任务",
+      bannerTeamsOnly: "上次关闭中断了 {teams} 个协作小队",
+      resumeAllBtn: "一键全部续跑",
+      resumingBtn: "恢复中...",
+      dismissBtn: "忽略",
+      resumedToast: "已续跑 {count} 项中断工作",
+      autoResumedToast: "已自动续跑上次中断的 {count} 项工作",
+    },
     errorBoundary: {
       defaultTitle: "界面区域渲染出错",
       defaultMessage: "组件渲染出现异常",
@@ -522,6 +532,10 @@ export const zhCN = {
     notifications: {
       label: "系统原生通知",
       desc: "任务完成、报错、待拍板或超时卡住时弹出系统提醒",
+    },
+    autoResume: {
+      label: "重启后自动恢复中断任务",
+      desc: "应用重启或更新后，自动从断点续跑上次被中断的独立任务与协作小队（不会误触手动停止的任务）",
     },
     stallTimeout: {
       label: "静默超时提醒（分钟）",

@@ -189,6 +189,8 @@ pub struct AppSettings {
     pub master_conversation_id: Option<String>,
     pub stall_timeout_minutes: i64,
     pub notifications_enabled: bool,
+    #[serde(default)]
+    pub auto_resume_interrupted: bool,
     pub ide_command: String,
     pub agy_path: String,
     #[serde(default = "default_worker_mode_val")]
@@ -245,6 +247,7 @@ impl Default for AppSettings {
             master_conversation_id: None,
             stall_timeout_minutes: 8,
             notifications_enabled: true,
+            auto_resume_interrupted: false,
             ide_command: "code".to_string(),
             agy_path: resolve_default_agy_path(),
             default_worker_mode: default_worker_mode_val(),
