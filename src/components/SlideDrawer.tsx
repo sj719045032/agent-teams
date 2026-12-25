@@ -3,6 +3,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 interface SlideDrawerProps {
   /** CSS width expression, e.g. `min(760px, 60vw)` */
   width: string;
+  /** True when docked side-by-side with MasterChat on wide viewports (no backdrop, interactive left pane). */
+  pinned?: boolean;
   /** True when this drawer is stacked on top of another drawer (`z-50`). */
   stacked?: boolean;
   /** True when another drawer is currently stacked on top of this one (triggers depth shift). */
@@ -27,6 +29,7 @@ const EXIT_DURATION_MS = 190;
  */
 export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   width,
+  pinned = false,
   stacked = false,
   covered = false,
   isTopLayer,
@@ -77,6 +80,11 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
     if (!effectiveTopLayer) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // When docked side-by-side, don't hijack Escape while the user is typing in MasterChat
+      if (pinned) {
+        const tag = document.activeElement?.tagName;
+        if (tag === "TEXTAREA" || tag === "INPUT") return;
+      }
       e.preventDefault();
       if (onEscape) {
         onEscape(requestClose);
@@ -86,7 +94,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [effectiveTopLayer, onEscape, requestClose]);
+  }, [effectiveTopLayer, onEscape, requestClose, pinned]);
 
   const isVisible = entered && !closing;
 
@@ -98,16 +106,20 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
 
   return (
     <div
-      onClick={requestClose}
+      onClick={pinned ? undefined : requestClose}
       style={{
         transition: `background-color ${closing ? 180 : 240}ms ease-out`,
       }}
-      className={`fixed inset-0 flex justify-end ${stacked ? "z-50" : "z-40"} ${
-        isVisible
-          ? stacked
-            ? "bg-black/30"
-            : "bg-black/48"
-          : "bg-black/0"
+      className={`fixed flex justify-end ${stacked ? "z-50" : "z-40"} ${
+        pinned
+          ? "top-11 bottom-0 right-0 pointer-events-none"
+          : `inset-0 ${
+              isVisible
+                ? stacked
+                  ? "bg-black/30"
+                  : "bg-black/48"
+                : "bg-black/0"
+            }`
       }`}
     >
       <aside
@@ -120,9 +132,11 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
             ? "transform 190ms cubic-bezier(0.4, 0, 1, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out"
             : "transform 250ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out",
         }}
-        className={`h-full max-w-full bg-[#0d111b] border-l flex flex-col will-change-transform ${
+        className={`h-full max-w-full bg-[#0d111b] border-l flex flex-col will-change-transform pointer-events-auto ${
           stacked
             ? "border-indigo-400/25 shadow-[-28px_0_72px_rgba(0,0,0,0.85)]"
+            : pinned
+            ? "border-white/[0.09] shadow-[-12px_0_32px_rgba(0,0,0,0.4)]"
             : "border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
         }`}
       >

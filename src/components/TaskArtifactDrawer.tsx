@@ -14,6 +14,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  PanelRight,
   PauseCircle,
   Play,
   RefreshCw,
@@ -52,6 +53,8 @@ interface TaskArtifactDrawerProps {
   liveStreamText: string;
   initialTab?: ArtifactTab;
   stacked?: boolean;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   providers?: ProviderBinaryStatus[];
   onClose: () => void;
   onBackToTeam?: () => void;
@@ -74,6 +77,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   liveStreamText,
   initialTab,
   stacked = false,
+  pinned = false,
+  onTogglePin,
   providers = [],
   onClose,
   onBackToTeam,
@@ -194,12 +199,17 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   return (
     <SlideDrawer
       width={
-        expanded
+        pinned
+          ? stacked
+            ? "44vw"
+            : "46vw"
+          : expanded
           ? "min(1280px, 94vw)"
           : stacked
           ? "min(680px, 52vw)"
           : "min(720px, 56vw)"
       }
+      pinned={pinned}
       stacked={stacked}
       onClose={onClose}
       onEscape={(requestClose) => {
@@ -334,21 +344,41 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             >
               <Terminal className="w-3.5 h-3.5" />
             </button>
-            <button
-              onClick={() => setExpanded((v) => !v)}
-              title={
-                expanded
-                  ? t("artifactDrawer.restoreWidth")
-                  : t("artifactDrawer.expandWidth")
-              }
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-            >
-              {expanded ? (
-                <Minimize2 className="w-3.5 h-3.5" />
-              ) : (
-                <Maximize2 className="w-3.5 h-3.5" />
-              )}
-            </button>
+            {onTogglePin && (
+              <button
+                type="button"
+                onClick={onTogglePin}
+                title={
+                  pinned
+                    ? t("artifactDrawer.unpinSplit")
+                    : t("artifactDrawer.pinSplit")
+                }
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  pinned
+                    ? "bg-indigo-500/22 text-indigo-200 border border-indigo-400/35"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.08]"
+                }`}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {!pinned && (
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                title={
+                  expanded
+                    ? t("artifactDrawer.restoreWidth")
+                    : t("artifactDrawer.expandWidth")
+                }
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                {expanded ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
             <button
               onClick={requestClose}
               title={t("common.actions.closeEsc")}

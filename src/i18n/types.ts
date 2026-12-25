@@ -280,6 +280,8 @@ export interface TranslationDict {
     refreshDiff: string;
     copyFullText: string;
     expandWidth: string;
+    pinSplit: string;
+    unpinSplit: string;
     restoreWidth: string;
     openIdeTitle: string;
     openTerminalTitle: string;

@@ -306,6 +306,8 @@ export const zhCN = {
     refreshDiff: "刷新 Diff",
     copyFullText: "复制全文",
     expandWidth: "宽屏展开",
+    pinSplit: "并排分屏",
+    unpinSplit: "取消分屏（浮层模式）",
     restoreWidth: "恢复侧栏宽度",
     openIdeTitle: "在外部 IDE 中打开目录",
     openTerminalTitle: "在终端中打开目录",

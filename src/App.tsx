@@ -94,7 +94,20 @@ function AppWorkspace({
   const [healthDismissed, setHealthDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
+  const [drawerPinned, setDrawerPinned] = useState(false);
+  const [isWideViewport, setIsWideViewport] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1180 : false
+  );
   const toast = toasts.length > 0 ? toasts[toasts.length - 1] : null;
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1180px)");
+    const sync = () => setIsWideViewport(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
 
   const inspectedTaskIdRef = useRef<string | null>(null);
   useEffect(() => {
@@ -852,8 +865,22 @@ function AppWorkspace({
     ? tasks.find((t) => t.id === inspectedTask.id) ?? null
     : null;
 
+  const anyDrawerOpen =
+    teamBoardDrawer.open || Boolean(activeArtifactTask) || Boolean(directDiffTarget);
+  const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
+  const pinnedRightOffset =
+    effectiveDrawerPinned && anyDrawerOpen
+      ? directDiffTarget
+        ? "52vw"
+        : "46vw"
+      : undefined;
+  const toggleDrawerPin = useCallback(() => {
+    setDrawerPinned((cur) => !cur);
+  }, []);
+
   const nativeDropEnabled =
-    !activeArtifactTask && !directDiffTarget && !teamBoardDrawer.open && !settingsOpen;
+    (!activeArtifactTask && !directDiffTarget && !teamBoardDrawer.open && !settingsOpen) ||
+    (effectiveDrawerPinned && !settingsOpen);
 
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
@@ -980,8 +1007,14 @@ function AppWorkspace({
         </div>
       )}
 
-      {/* Single-Canvas Master Console */}
-      <main className="flex-1 min-h-0 overflow-hidden">
+      {/* Single-Canvas Master Console (smoothly yields right split when a drawer is pinned) */}
+      <main
+        className="flex-1 min-h-0 overflow-hidden"
+        style={{
+          paddingRight: pinnedRightOffset,
+          transition: "padding-right 250ms cubic-bezier(0.22, 1, 0.36, 1)",
+        }}
+      >
         <MasterChat
           messages={messages}
           tasks={tasks}
@@ -1045,6 +1078,8 @@ function AppWorkspace({
             teams={teams}
             activeTeamId={teamBoardDrawer.teamId}
             isTopLayer={!activeArtifactTask}
+            pinned={effectiveDrawerPinned}
+            onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onSelectTeam={(tid) =>
               setTeamBoardDrawer({ open: true, teamId: tid })
             }
@@ -1075,6 +1110,8 @@ function AppWorkspace({
             liveStreamText={taskStreams[activeArtifactTask.id] || ""}
             initialTab={inspectedTask?.tab}
             stacked={teamBoardDrawer.open}
+            pinned={effectiveDrawerPinned}
+            onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             providers={providers}
             onClose={() => setInspectedTask(null)}
             onBackToTeam={
@@ -1105,6 +1142,8 @@ function AppWorkspace({
           <LazyDirectDiffDrawer
             key={`${directDiffTarget.projectId}-${directDiffTarget.scope}-${directDiffTarget.commitRef ?? ""}`}
             target={directDiffTarget}
+            pinned={effectiveDrawerPinned}
+            onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onClose={() => setDirectDiffTarget(null)}
             onQuoteToMaster={handleQuoteTextToMaster}
           />

@@ -8,6 +8,7 @@ import {
   GitCommitHorizontal,
   History,
   Loader2,
+  PanelRight,
   RefreshCw,
   Terminal,
   X,
@@ -30,12 +31,16 @@ export interface DirectDiffTarget {
 
 interface DirectDiffDrawerProps {
   target: DirectDiffTarget;
+  pinned?: boolean;
+  onTogglePin?: () => void;
   onClose: () => void;
   onQuoteToMaster: (text: string) => void;
 }
 
 export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
   target,
+  pinned = false,
+  onTogglePin,
   onClose,
   onQuoteToMaster,
 }) => {
@@ -149,7 +154,8 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
 
   return (
     <SlideDrawer
-      width="min(1280px, 94vw)"
+      width={pinned ? "52vw" : "min(1280px, 94vw)"}
+      pinned={pinned}
       onClose={onClose}
       onEscape={(requestClose) => {
         if (commitPickerOpen) {
@@ -225,6 +231,24 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                   <Terminal className="w-3.5 h-3.5" />
                 </button>
               </>
+            )}
+            {onTogglePin && (
+              <button
+                type="button"
+                onClick={onTogglePin}
+                title={
+                  pinned
+                    ? t("artifactDrawer.unpinSplit")
+                    : t("artifactDrawer.pinSplit")
+                }
+                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                  pinned
+                    ? "bg-indigo-500/22 text-indigo-200 border border-indigo-400/35"
+                    : "text-slate-400 hover:text-white hover:bg-white/[0.08]"
+                }`}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+              </button>
             )}
             <button
               type="button"

@@ -277,7 +277,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           e.preventDefault();
           setDragOver(false);
         }}
-        className="flex flex-col h-full min-h-0 bg-[#0b0e15] relative"
+        className="flex flex-col h-full min-h-0 bg-[#0b0e15] bg-[radial-gradient(ellipse_70%_38%_at_50%_0%,rgba(99,102,241,0.048),transparent_72%)] relative"
       >
         {dragOver && (
           <div className="absolute inset-0 z-30 bg-indigo-950/88 border-2 border-dashed border-indigo-400/70 flex flex-col items-center justify-center pointer-events-none gap-2">
@@ -300,7 +300,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           data-onboarding-target={ONBOARDING_TARGETS.CHAT_CANVAS}
           className="flex-1 overflow-y-auto px-5 py-6 min-h-0 scroll-stable no-scroll-anchor"
         >
-          <div className="max-w-[880px] mx-auto w-full space-y-5">
+          <div className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full space-y-5">
             {onboardingSlot}
 
             {messages.length === 0 ? (

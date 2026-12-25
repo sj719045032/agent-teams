@@ -315,6 +315,8 @@ export const enUS = {
     refreshDiff: "Refresh Diff",
     copyFullText: "Copy all",
     expandWidth: "Expand drawer",
+    pinSplit: "Pin side-by-side",
+    unpinSplit: "Unpin (overlay mode)",
     restoreWidth: "Restore drawer width",
     openIdeTitle: "Open working directory in IDE",
     openTerminalTitle: "Open working directory in Terminal",

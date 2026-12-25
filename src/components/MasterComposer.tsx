@@ -556,7 +556,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     return (
       <div className="px-4 pt-2.5 pb-3.5 border-t border-white/[0.06] bg-[#0a0d14] shrink-0">
-        <div className="max-w-[880px] mx-auto w-full relative space-y-1.5">
+        <div className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full relative space-y-1.5">
           {/* Floating @ / Slash Palette */}
           {paletteItems.length > 0 && triggerMatch && (
             <div className="absolute bottom-full left-0 right-0 mb-2 z-20 rounded-xl bg-[#131826] border border-indigo-400/30 shadow-[0_14px_40px_rgba(0,0,0,0.65)] overflow-hidden">
