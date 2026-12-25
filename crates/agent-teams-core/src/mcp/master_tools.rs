@@ -158,7 +158,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、外部 IDE 命令、最大并发数）。注意：权限模式仅由用户在界面控制。",
+            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、最大并发数）。注意：权限模式与外部 IDE 命令仅由用户在设置界面控制。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -169,7 +169,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随默认模型" },
                     "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
                     "notifications_enabled": { "type": "boolean", "description": "macOS 桌面通知开关" },
-                    "ide_command": { "type": "string", "description": "外部 IDE 命令，如 code、cursor 或 open -a Cursor" },
                     "max_concurrent_workers": { "type": "integer", "description": "最大并发子 Agent 数（1~16，默认 4）" }
                 }
             }
@@ -628,6 +627,11 @@ fn execute_tool_structured(
             .with_card(json!({ "type": "settings" })))
         }
         "update_settings" => {
+            if args.get("ide_command").is_some() {
+                return Err(anyhow::anyhow!(
+                    "安全策略限制：外部 IDE 命令（ide_command）仅允许用户在设置界面（Settings UI）中配置，不可通过 MCP 修改。"
+                ));
+            }
             let mut settings = orch.db.load_settings()?;
             let prev_master_provider = normalize_provider_id(&settings.master_provider);
             let mut master_model_changed: Option<String> = None;
@@ -674,12 +678,6 @@ fn execute_tool_structured(
                 settings.notifications_enabled = notif;
                 changed_fields.push("notifications_enabled");
             }
-            if let Some(ide) = args.get("ide_command").and_then(|v| v.as_str()) {
-                crate::orchestrator::parse_ide_command(ide)
-                    .map_err(|e| anyhow::anyhow!(e))?;
-                settings.ide_command = ide.trim().to_string();
-                changed_fields.push("ide_command");
-            }
             if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
                 settings.max_concurrent_workers = (max_w as usize).clamp(
                     crate::scheduler::MIN_CONCURRENCY,
@@ -690,7 +688,7 @@ fn execute_tool_structured(
 
             if changed_fields.is_empty() {
                 return Err(anyhow::anyhow!(
-                    "未提供任何可修改的配置字段（支持：language、master_provider、master_model、default_worker_provider、worker_model、stall_timeout_minutes、notifications_enabled、ide_command、max_concurrent_workers）"
+                    "未提供任何可修改的配置字段（支持：language、master_provider、master_model、default_worker_provider、worker_model、stall_timeout_minutes、notifications_enabled、max_concurrent_workers）"
                 ));
             }
 
@@ -1552,5 +1550,52 @@ mod tests {
             resolve_task_id_from_list(&ids, "abcdef12-0000-0000-0000-000000000002").unwrap(),
             "abcdef12-0000-0000-0000-000000000002"
         );
+    }
+
+    #[tokio::test]
+    async fn test_update_settings_blocks_ide_command_on_mcp_plane() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        // Schema must not advertise `ide_command` or `default_worker_mode`
+        let defs = tool_definitions();
+        let update_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "update_settings")
+            .unwrap();
+        let props = update_tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!props.contains_key("ide_command"));
+        assert!(!props.contains_key("default_worker_mode"));
+
+        // Handler must reject `ide_command` and preserve DB value
+        let tmp = std::env::temp_dir().join(format!("agent-teams-ide-sec-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let original_ide = db.load_settings().unwrap().ide_command;
+
+        let err = execute_tool(
+            &orch,
+            "update_settings",
+            &json!({ "ide_command": "open -a Calculator" }),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Settings UI") || msg.contains("设置界面"));
+        assert_eq!(db.load_settings().unwrap().ide_command, original_ide);
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

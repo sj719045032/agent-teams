@@ -93,7 +93,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      - `delete_project`: `{ "project": "<ID或名称>" }`
    - **全局偏好与模型**（所有配置集中在全局，无项目级冗余配置）：
      - `get_settings`: `{}`（查看全部全局设置与健康状态）
-     - `update_settings`: `{ "language"?: "zh-CN|en-US", "default_worker_provider"?: "agy|codex|claude", "master_provider"?: "agy|codex|claude", "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "ide_command"? }`（权限模式仅限用户在 UI 修改）
+     - `update_settings`: `{ "language"?: "zh-CN|en-US", "default_worker_provider"?: "agy|codex|claude", "master_provider"?: "agy|codex|claude", "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "max_concurrent_workers"? }`（权限模式与外部 IDE 命令仅限用户在 UI 设置中修改）
      - `list_available_models`: `{ "force_refresh"?: false, "provider"?: "agy|codex|claude" }`
    - **子 Agent 任务编排与多 CLI 自由指派**：
      - `<LIVE_WORKSPACE_STATE>.installed_providers` 列出了本机已安装可用的工作 CLI 引擎（如 `agy`、`codex`、`claude`）。你可以**按任务自由指派任意已安装的 CLI**（例如同一轮并行用 `codex` 写单测、用 `claude` 做评审），只需在 `dispatch_task` 传入 `provider`；未指定时省略 `provider` 即可自动跟随用户当前选中的全局默认工作 CLI（`default_worker_provider`）。也可在 `send_to_task` 传入 `provider` 将已有任务无缝交接切换到另一个 CLI 继续执行。
