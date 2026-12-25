@@ -71,6 +71,8 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
         createPortal(
           <div
             ref={popRef}
+            data-confirm-popover="true"
+            onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             style={{ position: "fixed", top: pos.top, left: pos.left, width: 264 }}
             className="z-[9999] rounded-xl bg-[#161b2a] border border-white/[0.12] shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-3.5 text-slate-200"

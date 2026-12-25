@@ -121,9 +121,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     useEffect(() => {
       if (!openMenu) return;
       const onMouseDown = (e: MouseEvent) => {
+        const target = e.target as Element | null;
+        if (target?.closest?.("[data-confirm-popover='true']")) {
+          return;
+        }
         if (
           menuAreaRef.current &&
-          !menuAreaRef.current.contains(e.target as Node)
+          !menuAreaRef.current.contains(target as Node)
         ) {
           setOpenMenu(null);
         }

@@ -435,8 +435,14 @@ impl Orchestrator {
             String::new()
         };
 
-        // User intervention automatically resets the handoff fuse so the team can continue
-        if sender_name == "user" && team.status == "paused" {
+        // User or Master intervention with @mentions automatically resumes a
+        // settled (`completed` | `paused`) team back to `active` and resets
+        // the handoff fuse for the new round (AGENTS.md §1.2).
+        if (
+            matches!(sender_name, "user" | "master")
+            && matches!(team.status.as_str(), "paused" | "completed")
+            && !mentions.is_empty()
+        ) {
             let _ = self.db.reset_team_handoff_rounds(team_id);
         }
 
@@ -738,7 +744,7 @@ impl Orchestrator {
                         .mentions
                         .iter()
                         .any(|x| x.eq_ignore_ascii_case(&m.member_name));
-                matched && matches!(m.status.as_str(), "done" | "stopped" | "standby")
+                matched && matches!(m.status.as_str(), "done" | "stopped" | "standby" | "error")
             })
             .collect();
 
@@ -990,7 +996,7 @@ mod tests {
             status: status.into(),
             mode: "plan".into(),
             model: String::new(),
-            provider: "agy".into(),
+            provider: "test-noop".into(),
             isolation_type: "direct".into(),
             workdir: "/tmp".into(),
             branch_name: None,
@@ -1020,14 +1026,48 @@ mod tests {
         );
         assert!(events.lock().unwrap().iter().any(|e| e == "teams-updated"));
 
-        // Reactivate & verify error member converges to `paused`
-        db.update_team_status("team-lifecycle-1", "active").unwrap();
+        // Reactivate via user @mention from `completed` back to `active`
+        let resumed_msg = orch
+            .post_team_message(
+                "team-lifecycle-1",
+                None,
+                "user",
+                &[],
+                "@reader-agy 请再复核一次",
+                false,
+            )
+            .unwrap();
+        assert_eq!(resumed_msg.mentions, vec!["reader-agy".to_string()]);
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "active"
+        );
+
+        // Verify error member converges to `paused`, then Master @mention reactivates
+        db.update_task_status("m1", "done", None, None, None, None)
+            .unwrap();
         db.update_task_status("m2", "error", None, None, Some("boom"), None)
             .unwrap();
         orch.reconcile_team_lifecycle("team-lifecycle-1");
         assert_eq!(
             db.get_team("team-lifecycle-1").unwrap().unwrap().status,
             "paused"
+        );
+
+        let master_resume = orch
+            .post_team_message(
+                "team-lifecycle-1",
+                None,
+                "master",
+                &[],
+                "@reviewer-claude 重试核查",
+                false,
+            )
+            .unwrap();
+        assert_eq!(master_resume.mentions, vec!["reviewer-claude".to_string()]);
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "active"
         );
 
         let _ = std::fs::remove_file(tmp);
