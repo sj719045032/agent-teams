@@ -27,6 +27,13 @@ import {
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
 import { AlertTriangle, Play, RotateCw, X } from "lucide-react";
+import {
+  DEFAULT_SPLIT_WIDTH_VW,
+  SPLIT_WIDTH_CSS_VAR,
+  initSplitWidthCssVar,
+} from "./utils/splitPaneWidth";
+
+initSplitWidthCssVar();
 
 const LazyTaskArtifactDrawer = lazy(() =>
   import("./components/TaskArtifactDrawer").then((m) => ({
@@ -852,7 +859,9 @@ function AppWorkspace({
     teamBoardDrawer.open || Boolean(activeArtifactTask);
   const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
   const pinnedRightOffset =
-    effectiveDrawerPinned && anyDrawerOpen ? "46vw" : undefined;
+    effectiveDrawerPinned && anyDrawerOpen
+      ? `var(${SPLIT_WIDTH_CSS_VAR}, ${DEFAULT_SPLIT_WIDTH_VW}vw)`
+      : undefined;
   const toggleDrawerPin = useCallback(() => {
     setDrawerPinned((cur) => !cur);
   }, []);
@@ -1039,7 +1048,7 @@ function AppWorkspace({
 
       {/* Single-Canvas Master Console (smoothly yields right split when a drawer is pinned) */}
       <main
-        className="flex-1 min-h-0 overflow-hidden"
+        className="split-main-pane flex-1 min-h-0 overflow-hidden"
         style={{
           paddingRight: pinnedRightOffset,
           transition: "padding-right 250ms cubic-bezier(0.22, 1, 0.36, 1)",

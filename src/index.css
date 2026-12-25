@@ -129,3 +129,16 @@
 .ant-thought-chain-item-title {
   font-size: 13px !important;
 }
+
+/* Lock cursor, suppress selection flicker, and disable layout transitions during 60fps split-pane drag */
+[data-split-resizing="true"],
+[data-split-resizing="true"] * {
+  cursor: col-resize !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+}
+
+[data-split-resizing="true"] .split-main-pane,
+[data-split-resizing="true"] .split-drawer-panel {
+  transition: none !important;
+}
