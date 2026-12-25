@@ -14,7 +14,7 @@ use crate::worker::provider::{
     truncate_hint,
 };
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
-use anyhow::{anyhow, Result};
+use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -482,20 +482,33 @@ pub(super) async fn run_codex_app_server_worker(
     let mut lines = BufReader::new(stdout).lines();
     let mut next_id: u64 = 1;
 
+    enum RpcOutcome {
+        Ok(Value),
+        Err(anyhow::Error),
+        Cancelled,
+    }
+
+    // Cancellable handshake RPC helper: clicking Stop immediately aborts instead of waiting 30s.
     async fn codex_rpc(
         stdin: &mut ChildStdin,
         lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         next_id: &mut u64,
+        cancel_rx: &mut oneshot::Receiver<()>,
         method: &str,
         params: Value,
-    ) -> Result<Value> {
+    ) -> RpcOutcome {
         let id = *next_id;
         *next_id += 1;
-        write_json_line(
-            stdin,
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-        )
-        .await?;
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => return RpcOutcome::Cancelled,
+            res = write_json_line(stdin, &payload) => {
+                if let Err(e) = res {
+                    return RpcOutcome::Err(e);
+                }
+            }
+        }
         let fut = async {
             while let Some(line) = lines.next_line().await? {
                 let trimmed = line.trim();
@@ -514,28 +527,61 @@ pub(super) async fn run_codex_app_server_worker(
             }
             Err(anyhow!("codex app-server 在 {} 期间意外退出", method))
         };
-        tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut)
-            .await
-            .map_err(|_| anyhow!("codex {} 响应超时", method))?
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => RpcOutcome::Cancelled,
+            res = tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut) => match res {
+                Ok(Ok(val)) => RpcOutcome::Ok(val),
+                Ok(Err(e)) => RpcOutcome::Err(e),
+                Err(_) => RpcOutcome::Err(anyhow!("codex {} 响应超时", method)),
+            },
+        }
+    }
+
+    macro_rules! abort_handshake_cancelled {
+        () => {{
+            approvals.cancel_for_task(&req.task_id);
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = event_tx.send(WorkerEvent::Stream {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                active: false,
+                text: String::new(),
+            });
+            let _ = event_tx.send(WorkerEvent::Stopped {
+                task_id: req.task_id,
+                run_id: req.run_id,
+            });
+            return;
+        }};
     }
 
     // 1. initialize
-    if let Err(e) = codex_rpc(
+    match codex_rpc(
         &mut stdin,
         &mut lines,
         &mut next_id,
+        &mut cancel_rx,
         "initialize",
         json!({ "clientInfo": { "name": "agent-teams", "version": "0.2.0" } }),
     )
     .await
     {
-        kill_process_group(pid);
-        let _ = event_tx.send(WorkerEvent::Error {
-            task_id: req.task_id,
-            run_id: req.run_id,
-            message: e.to_string(),
-        });
-        return;
+        RpcOutcome::Ok(_) => {}
+        RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+        RpcOutcome::Err(e) => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: e.to_string(),
+            });
+            return;
+        }
     }
 
     let (approval_policy, sandbox_mode, reviewer) = PermissionPolicy::codex_app_server_policy(req.mode);
@@ -554,21 +600,26 @@ pub(super) async fn run_codex_app_server_worker(
         if !base_model.is_empty() {
             resume_params["model"] = json!(base_model);
         }
-        if let Ok(res) = codex_rpc(
+        match codex_rpc(
             &mut stdin,
             &mut lines,
             &mut next_id,
+            &mut cancel_rx,
             "thread/resume",
             resume_params,
         )
         .await
         {
-            thread_id = res
-                .get("thread")
-                .and_then(|t| t.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or(saved_tid)
-                .to_string();
+            RpcOutcome::Ok(res) => {
+                thread_id = res
+                    .get("thread")
+                    .and_then(|t| t.get("id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(saved_tid)
+                    .to_string();
+            }
+            RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+            RpcOutcome::Err(_) => {}
         }
     }
 
@@ -586,12 +637,13 @@ pub(super) async fn run_codex_app_server_worker(
             &mut stdin,
             &mut lines,
             &mut next_id,
+            &mut cancel_rx,
             "thread/start",
             start_params,
         )
         .await
         {
-            Ok(res) => {
+            RpcOutcome::Ok(res) => {
                 if let Some(tid) = res
                     .get("thread")
                     .and_then(|t| t.get("id"))
@@ -601,6 +653,8 @@ pub(super) async fn run_codex_app_server_worker(
                     thread_id = tid.to_string();
                 } else {
                     kill_process_group(pid);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                     let _ = event_tx.send(WorkerEvent::Error {
                         task_id: req.task_id,
                         run_id: req.run_id,
@@ -609,8 +663,11 @@ pub(super) async fn run_codex_app_server_worker(
                     return;
                 }
             }
-            Err(e) => {
+            RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+            RpcOutcome::Err(e) => {
                 kill_process_group(pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 let _ = event_tx.send(WorkerEvent::Error {
                     task_id: req.task_id,
                     run_id: req.run_id,
@@ -650,14 +707,29 @@ pub(super) async fn run_codex_app_server_worker(
     if let Some(eff) = reasoning_effort {
         turn_params["effort"] = json!(eff);
     }
-    if let Err(e) = codex_rpc(&mut stdin, &mut lines, &mut next_id, "turn/start", turn_params).await {
-        kill_process_group(pid);
-        let _ = event_tx.send(WorkerEvent::Error {
-            task_id: req.task_id,
-            run_id: req.run_id,
-            message: e.to_string(),
-        });
-        return;
+    match codex_rpc(
+        &mut stdin,
+        &mut lines,
+        &mut next_id,
+        &mut cancel_rx,
+        "turn/start",
+        turn_params,
+    )
+    .await
+    {
+        RpcOutcome::Ok(_) => {}
+        RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+        RpcOutcome::Err(e) => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: e.to_string(),
+            });
+            return;
+        }
     }
 
     let mut accumulated_response = String::new();
@@ -1165,6 +1237,76 @@ pub(super) async fn run_codex_app_server_worker(
             run_id: req.run_id,
             message: msg,
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod handshake_cancel_tests {
+    use super::*;
+    use crate::worker::permission::PermissionMode;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_codex_handshake_cancel_emits_stopped_immediately() {
+        let dir = std::env::temp_dir().join(format!("codex-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("hang-codex.sh");
+        std::fs::write(&stub, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-codex-cancel".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-codex-cancel".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "codex".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let start = Instant::now();
+        let handle = tokio::spawn(async move {
+            run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("codex handshake should cancel promptly, not block for 30s")
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let mut saw_stopped = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(ev, WorkerEvent::Stopped { task_id, .. } if task_id == "t-codex-cancel") {
+                saw_stopped = true;
+            }
+        }
+        assert!(saw_stopped, "expected WorkerEvent::Stopped on handshake cancel");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

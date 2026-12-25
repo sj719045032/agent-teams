@@ -445,14 +445,26 @@ impl Orchestrator {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task.id);
                     let step = format!("正在启动 {} 子 Agent...", provider);
-                    let _ = self.db.update_task_status(
-                        &task.id,
-                        "running",
-                        Some(&step),
-                        None,
-                        None,
-                        None,
-                    );
+                    let transitioned = self
+                        .db
+                        .update_task_status_if(
+                            &task.id,
+                            &["queued"],
+                            "running",
+                            Some(&step),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap_or(false);
+                    if !transitioned {
+                        let _ = self.scheduler.cancel(&task.id);
+                        if let Ok(Some(cur)) = self.db.get_task(&task.id) {
+                            task = cur;
+                        }
+                        self.emit_tasks_changed();
+                        return Ok(task);
+                    }
                     task.status = "running".to_string();
                     task.latest_step_text = step;
                     self.emit_tasks_changed();
@@ -465,38 +477,33 @@ impl Orchestrator {
                             spec.attachment_paths,
                             spec.native_team,
                         ) {
-                            let err_str = e.to_string();
-                            let _ = self.db.update_task_status(
-                                &task.id,
-                                "error",
-                                Some("启动子 Agent 失败"),
-                                None,
-                                Some(&err_str),
-                                None,
-                            );
-                            self.on_task_terminal_state(Some(&task), &task.id, "error", None, true);
-                            self.emit_tasks_changed();
+                            self.rollback_failed_worker_launch(&task, "启动子 Agent 失败", &e);
                             return Err(e);
                         }
+                    } else {
+                        let e = anyhow!("任务启动配置丢失，已中止调度");
+                        self.rollback_failed_worker_launch(&task, "启动子 Agent 失败", &e);
+                        return Err(e);
                     }
                 }
                 ScheduleDecision::Queued { position } => {
-                    // Guard against concurrent promotion between `enqueue` and this status update.
-                    if let Ok(Some(cur)) = self.db.get_task(&task.id) {
-                        if cur.status == "queued" {
-                            let step = format!("并发槽位已满，排队等待中（第 {} 位）...", position);
-                            let _ = self.db.update_task_status(
-                                &task.id,
-                                "queued",
-                                Some(&step),
-                                None,
-                                None,
-                                None,
-                            );
-                            task.latest_step_text = step;
-                        } else {
-                            task = cur;
-                        }
+                    let step = format!("并发槽位已满，排队等待中（第 {} 位）...", position);
+                    if self
+                        .db
+                        .update_task_status_if(
+                            &task.id,
+                            &["queued"],
+                            "queued",
+                            Some(&step),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap_or(false)
+                    {
+                        task.latest_step_text = step;
+                    } else if let Ok(Some(cur)) = self.db.get_task(&task.id) {
+                        task = cur;
                     }
                     self.emit_tasks_changed();
                 }
@@ -506,6 +513,25 @@ impl Orchestrator {
         }
 
         Ok(task)
+    }
+
+    fn rollback_failed_worker_launch(&self, task: &Task, step_text: &str, err: &anyhow::Error) {
+        let err_msg = err.to_string();
+        self.workers.detach_and_stop(&task.id);
+        let _ = self.db.update_task_status_if(
+            &task.id,
+            &["running", "queued"],
+            "error",
+            Some(step_text),
+            None,
+            Some(&err_msg),
+            None,
+        );
+        let _ = self
+            .db
+            .append_task_event(&task.id, "error", None, None, &err_msg);
+        self.on_task_terminal_state(Some(task), &task.id, "error", None, true);
+        self.emit_tasks_changed();
     }
 
     pub(crate) fn launch_promoted_task(&self, initial_task_id: &str) {
@@ -520,7 +546,21 @@ impl Orchestrator {
                 }
                 continue;
             };
-            if task.status != "queued" {
+
+            let step = format!("已获得并发槽位，正在启动 {} 子 Agent...", task.provider);
+            let transitioned = self
+                .db
+                .update_task_status_if(
+                    &task_id,
+                    &["queued"],
+                    "running",
+                    Some(&step),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap_or(false);
+            if !transitioned {
                 let cancel_res = self.scheduler.cancel(&task_id);
                 for next in cancel_res.promoted {
                     pending.push_back(next.task_id);
@@ -558,10 +598,6 @@ impl Orchestrator {
                     }
                 });
 
-            let step = format!("已获得并发槽位，正在启动 {} 子 Agent...", task.provider);
-            let _ = self
-                .db
-                .update_task_status(&task_id, "running", Some(&step), None, None, None);
             let _ = self
                 .db
                 .append_task_event(&task_id, "scheduled", None, Some("scheduler"), &step);
@@ -576,20 +612,7 @@ impl Orchestrator {
                 spec.attachment_paths,
                 spec.native_team,
             ) {
-                let err_msg = e.to_string();
-                let _ = self.db.update_task_status(
-                    &task_id,
-                    "error",
-                    Some("排队任务启动失败"),
-                    None,
-                    Some(&err_msg),
-                    None,
-                );
-                let _ = self
-                    .db
-                    .append_task_event(&task_id, "error", None, None, &err_msg);
-                self.on_task_terminal_state(Some(&refreshed), &task_id, "error", None, true);
-                self.emit_tasks_changed();
+                self.rollback_failed_worker_launch(&refreshed, "排队任务启动失败", &e);
             }
         }
     }
@@ -717,8 +740,9 @@ impl Orchestrator {
                 }
                 ScheduleDecision::Queued { position } => {
                     let step = format!("前置依赖已完成，排队等待槽位（第 {} 位）...", position);
-                    let _ = self.db.update_task_status(
+                    let _ = self.db.update_task_status_if(
                         &downstream_id,
+                        &["queued"],
                         "queued",
                         Some(&step),
                         None,
@@ -748,8 +772,9 @@ impl Orchestrator {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            let _ = self.db.update_task_status(
+            let _ = self.db.update_task_status_if(
                 &downstream_id,
+                &["queued"],
                 "queued",
                 Some(&note),
                 None,
@@ -895,13 +920,16 @@ impl Orchestrator {
             .iter()
             .map(|a| a.storage_path.clone())
             .collect();
-        self.spawn_worker_run(
+        if let Err(e) = self.spawn_worker_run(
             &refreshed,
             worker_prompt,
             force_skip_permissions,
             att_paths,
             false,
-        )?;
+        ) {
+            self.rollback_failed_worker_launch(&refreshed, "追问启动子 Agent 失败", &e);
+            return Err(e);
+        }
         Ok(refreshed)
     }
 
@@ -953,7 +981,12 @@ impl Orchestrator {
         self.scheduler
             .mark_running(&refreshed.id, &refreshed.project_id);
         self.emit_tasks_changed();
-        self.spawn_worker_run(&refreshed, cli_prompt_with_xml, false, vec![], false)?;
+        if let Err(e) =
+            self.spawn_worker_run(&refreshed, cli_prompt_with_xml, false, vec![], false)
+        {
+            self.rollback_failed_worker_launch(&refreshed, "小队交接唤醒失败", &e);
+            return Err(e);
+        }
         Ok(refreshed)
     }
 
@@ -1147,7 +1180,10 @@ impl Orchestrator {
         self.scheduler
             .mark_running(&refreshed.id, &refreshed.project_id);
         self.emit_tasks_changed();
-        self.spawn_worker_run(&refreshed, cli_prompt, false, vec![], false)?;
+        if let Err(e) = self.spawn_worker_run(&refreshed, cli_prompt, false, vec![], false) {
+            self.rollback_failed_worker_launch(&refreshed, "续跑启动子 Agent 失败", &e);
+            return Err(e);
+        }
         Ok(refreshed)
     }
 
@@ -1160,14 +1196,6 @@ impl Orchestrator {
         native_team: bool,
     ) -> Result<()> {
         let settings = self.db.load_settings().unwrap_or_default();
-        let (cancel_tx, cancel_rx) = oneshot::channel();
-        // Allocates a fresh run_id and cancels any older run cleanly without race clobbering
-        let run_id = self.workers.start_new_run(task.id.clone(), cancel_tx);
-        self.task_started_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task.id.clone(), Utc::now().timestamp_millis());
-
         let provider_id = normalize_provider_id(&task.provider);
         let effective_model = resolve_effective_worker_model(
             Some(&task.model),
@@ -1187,9 +1215,8 @@ impl Orchestrator {
             perm_mode
         };
 
-        // All workers run uniformly via native bidirectional protocols
-        // (`agy acp`, `claude stream-json`, `codex app-server`) so live approvals
-        // and structured interactive questions work identically across engines.
+        // Validate provider & binary BEFORE registering a new run in WorkerPool so a
+        // validation error never leaks a dangling RunningEntry or cancels an unrelated run.
         if matches!(provider_kind, AgentCliKind::Custom(_)) {
             return Err(anyhow!(
                 "暂不支持自定义非交互 CLI Provider「{}」，请使用内置交互引擎（agy / claude / codex）",
@@ -1218,6 +1245,14 @@ impl Orchestrator {
                 provider.id(),
             )
         };
+
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        // Allocates a fresh run_id and cancels any older run cleanly without race clobbering
+        let run_id = self.workers.start_new_run(task.id.clone(), cancel_tx);
+        self.task_started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task.id.clone(), Utc::now().timestamp_millis());
 
         let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
             (
@@ -1265,19 +1300,22 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
         if !stopped {
-            self.db.update_task_status(
+            let updated = self.db.update_task_status_if(
                 task_id,
+                &["running", "queued", "waiting_input"],
                 "stopped",
                 Some("已手动停止"),
                 None,
                 None,
                 None,
             )?;
-            let _ = self
-                .db
-                .append_task_event(task_id, "stopped", None, None, "任务已手动停止");
-            self.on_task_terminal_state(task_before.as_ref(), task_id, "stopped", None, true);
-            self.emit_tasks_changed();
+            if updated {
+                let _ = self
+                    .db
+                    .append_task_event(task_id, "stopped", None, None, "任务已手动停止");
+                self.on_task_terminal_state(task_before.as_ref(), task_id, "stopped", None, true);
+                self.emit_tasks_changed();
+            }
         }
         Ok(())
     }
@@ -1289,8 +1327,23 @@ impl Orchestrator {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
-        self.db
-            .update_task_status(task_id, "archived", None, None, None, None)?;
+        let _ = self.db.update_task_status_if(
+            task_id,
+            &[
+                "queued",
+                "running",
+                "standby",
+                "waiting_input",
+                "done",
+                "error",
+                "stopped",
+            ],
+            "archived",
+            None,
+            None,
+            None,
+            None,
+        )?;
         let cancel_res = self.scheduler.cancel(task_id);
         for promoted in cancel_res.promoted {
             self.launch_promoted_task(&promoted.task_id);
@@ -1315,33 +1368,78 @@ impl Orchestrator {
         } else {
             "stopped"
         };
-        self.db
-            .update_task_status(task_id, target_status, None, None, None, None)?;
+        let _ = self.db.update_task_status_if(
+            task_id,
+            &["archived"],
+            target_status,
+            None,
+            None,
+            None,
+            None,
+        )?;
         self.emit_tasks_changed();
         Ok(())
     }
 
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
+        let task_before = self.db.get_task(task_id).ok().flatten();
+        if let Some(ref task) = task_before {
+            if task.isolation_type == "worktree" {
+                let target_key = git::normalize_workdir_key(&task.workdir);
+                let peer_sharing = self
+                    .db
+                    .list_tasks_for_project(&task.project_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|other| {
+                        other.id != task.id
+                            && git::normalize_workdir_key(&other.workdir) == target_key
+                    });
+
+                if let Some(peer) = peer_sharing {
+                    // Preserve the worktree for remaining peer task(s) and transfer ownership
+                    if peer.isolation_type == "shared" {
+                        let _ = self.db.update_task_workdir_and_isolation(
+                            &peer.id,
+                            "worktree",
+                            &peer.workdir,
+                            peer.branch_name.as_deref(),
+                        );
+                    }
+                } else {
+                    if git::worktree_has_unmerged_changes(
+                        &task.workdir,
+                        task.base_branch.as_deref(),
+                    ) {
+                        let branch_hint = task.branch_name.as_deref().unwrap_or("worktree");
+                        return Err(anyhow!(
+                            "该任务的 Worktree ({}) 存在未合并或未提交的代码改动，请先合并或显式清理 Worktree 后再删除任务。",
+                            branch_hint
+                        ));
+                    }
+                    self.workers.detach_and_stop(task_id);
+                    self.queued_launches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(task_id);
+                    let git_lock = self.project_git_lock(&task.project_id);
+                    let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(Some(project)) = self.db.get_project(&task.project_id) {
+                        git::cleanup_worktree(
+                            &project.path,
+                            &task.workdir,
+                            task.branch_name.as_deref(),
+                            true,
+                        )?;
+                    }
+                }
+            }
+        }
         self.workers.detach_and_stop(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
-        let task_before = self.db.get_task(task_id).ok().flatten();
-        if let Some(ref task) = task_before {
-            if task.isolation_type == "worktree" {
-                let git_lock = self.project_git_lock(&task.project_id);
-                let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(Some(project)) = self.db.get_project(&task.project_id) {
-                    let _ = git::cleanup_worktree(
-                        &project.path,
-                        &task.workdir,
-                        task.branch_name.as_deref(),
-                        true,
-                    );
-                }
-            }
-        }
         self.cancel_task_approvals(task_id);
         self.db.delete_task(task_id)?;
         let was_active = task_before
@@ -1487,5 +1585,209 @@ mod tests {
         assert_eq!(updated.model, "");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_send_to_task_launch_failure_rolls_back_and_releases_scheduler_slot() {
+        use crate::host::HostBridge;
+        use crate::orchestrator::Orchestrator;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-rollback-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-rb".into(),
+            name: "rb".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-rb-1".into(),
+            project_id: "proj-rb".into(),
+            project_name: "rb".into(),
+            title: "Rollback test".into(),
+            prompt: "do work".into(),
+            status: "stopped".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "unsupported-custom-cli".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            agy_conversation_id: None,
+            latest_step_text: "stopped".into(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let err = orch.send_to_task(
+            "task-rb-1",
+            "continue".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        );
+        assert!(err.is_err(), "unsupported custom provider must fail to launch");
+
+        let after = db.get_task("task-rb-1").unwrap().unwrap();
+        assert_eq!(after.status, "error", "status must roll back from running to error");
+        assert!(
+            after.error_message.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            "error_message must be recorded on launch rollback"
+        );
+        assert_eq!(
+            orch.scheduler.snapshot().running_count,
+            0,
+            "scheduler slot must be released on launch failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_delete_task_blocks_on_dirty_worktree_and_preserves_files() {
+        use crate::git;
+        use crate::host::HostBridge;
+        use crate::orchestrator::Orchestrator;
+        use std::path::Path;
+        use std::process::Command;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = std::env::temp_dir().join(format!(
+            "agent-teams-delete-wt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let wt = git::prepare_workdir(
+            &repo_str,
+            "del-demo",
+            "99990000-dirty",
+            "dirty delete test",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let dirty_file = Path::new(&wt.workdir).join("unsaved.txt");
+        std::fs::write(&dirty_file, "important uncommitted work\n").unwrap();
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-del".into(),
+            name: "del-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-del-1".into(),
+            project_id: "proj-del".into(),
+            project_name: "del-demo".into(),
+            title: "Dirty worktree task".into(),
+            prompt: "work".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            final_summary: Some("ok".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let res = orch.delete_task("task-del-1");
+        assert!(res.is_err(), "delete_task must refuse when worktree has uncommitted changes");
+        assert!(dirty_file.exists(), "dirty worktree file must be preserved");
+        assert!(
+            db.get_task("task-del-1").unwrap().is_some(),
+            "task record must remain intact when deletion is blocked"
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }
