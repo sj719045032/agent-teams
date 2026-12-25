@@ -45,6 +45,7 @@ enum WorktreeReadyState {
 
 struct WorktreeEntry {
     spec: Option<PendingWorktreeSpec>,
+    preparing_task_id: Option<String>,
     preparing_run_id: Option<u64>,
     tx: watch::Sender<WorktreeReadyState>,
 }
@@ -73,6 +74,7 @@ fn register_planned_worktree(scope: usize, task_id: &str, spec: PendingWorktreeS
         (scope, task_id.to_string()),
         WorktreeEntry {
             spec: Some(spec),
+            preparing_task_id: None,
             preparing_run_id: None,
             tx,
         },
@@ -92,7 +94,7 @@ fn cleanup_task_worktree_tracking(scope: usize, task_id: &str) {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reg.worktrees.remove(&(scope, task_id.to_string())) {
-        let _ = entry.tx.send(WorktreeReadyState::Cancelled);
+        let _ = entry.tx.send_replace(WorktreeReadyState::Cancelled);
     }
     reg.shared_owners.remove(&(scope, task_id.to_string()));
 }
@@ -100,6 +102,7 @@ fn cleanup_task_worktree_tracking(scope: usize, task_id: &str) {
 fn mark_worktree_state_if_run(
     scope: usize,
     owner_task_id: &str,
+    launcher_task_id: &str,
     run_id: u64,
     next_state: WorktreeReadyState,
     clear_spec: bool,
@@ -108,14 +111,36 @@ fn mark_worktree_state_if_run(
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = reg.worktrees.get_mut(&(scope, owner_task_id.to_string())) {
-        if entry.preparing_run_id == Some(run_id) {
+        if entry.preparing_task_id.as_deref() == Some(launcher_task_id)
+            && entry.preparing_run_id == Some(run_id)
+        {
+            entry.preparing_task_id = None;
             entry.preparing_run_id = None;
             if clear_spec {
                 entry.spec = None;
             }
-            let _ = entry.tx.send(next_state);
+            let _ = entry.tx.send_replace(next_state);
         }
     }
+}
+
+fn try_reclaim_owner_spec_after_cancel(
+    scope: usize,
+    owner_task_id: &str,
+    run_id: u64,
+) -> Option<PendingWorktreeSpec> {
+    let mut reg = worktree_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let entry = reg.worktrees.get_mut(&(scope, owner_task_id.to_string()))?;
+    if matches!(&*entry.tx.borrow(), WorktreeReadyState::Preparing | WorktreeReadyState::Ready { .. }) {
+        return None;
+    }
+    let spec = entry.spec.clone()?;
+    entry.preparing_task_id = Some(owner_task_id.to_string());
+    entry.preparing_run_id = Some(run_id);
+    let _ = entry.tx.send_replace(WorktreeReadyState::Preparing);
+    Some(spec)
 }
 
 enum WorkerWorkspacePrep {
@@ -123,8 +148,9 @@ enum WorkerWorkspacePrep {
     MaterializeSelf {
         spec: PendingWorktreeSpec,
     },
-    WaitSharedOwner {
+    WaitWorktreeReady {
         owner_task_id: String,
+        target_isolation_type: &'static str,
         ready_rx: watch::Receiver<WorktreeReadyState>,
     },
     MaterializeSharedOwner {
@@ -1452,9 +1478,20 @@ impl Orchestrator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(entry) = reg.worktrees.get_mut(&(scope, task.id.clone())) {
+                    let cur_state = entry.tx.borrow().clone();
+                    if matches!(cur_state, WorktreeReadyState::Preparing)
+                        && entry.preparing_task_id.as_deref() != Some(task.id.as_str())
+                    {
+                        return WorkerWorkspacePrep::WaitWorktreeReady {
+                            owner_task_id: task.id.clone(),
+                            target_isolation_type: "worktree",
+                            ready_rx: entry.tx.subscribe(),
+                        };
+                    }
                     if let Some(spec) = entry.spec.clone() {
+                        entry.preparing_task_id = Some(task.id.clone());
                         entry.preparing_run_id = Some(run_id);
-                        let _ = entry.tx.send(WorktreeReadyState::Preparing);
+                        let _ = entry.tx.send_replace(WorktreeReadyState::Preparing);
                         return WorkerWorkspacePrep::MaterializeSelf { spec };
                     }
                     return WorkerWorkspacePrep::Immediate;
@@ -1470,6 +1507,7 @@ impl Orchestrator {
                         (scope, task.id.clone()),
                         WorktreeEntry {
                             spec: Some(spec.clone()),
+                            preparing_task_id: Some(task.id.clone()),
                             preparing_run_id: Some(run_id),
                             tx,
                         },
@@ -1492,8 +1530,9 @@ impl Orchestrator {
                     let cur_state = entry.tx.borrow().clone();
                     match cur_state {
                         WorktreeReadyState::Preparing => {
-                            return WorkerWorkspacePrep::WaitSharedOwner {
+                            return WorkerWorkspacePrep::WaitWorktreeReady {
                                 owner_task_id: owner_id,
+                                target_isolation_type: "shared",
                                 ready_rx: entry.tx.subscribe(),
                             };
                         }
@@ -1502,8 +1541,9 @@ impl Orchestrator {
                         }
                         WorktreeReadyState::Pending => {
                             if let Some(spec) = entry.spec.clone() {
+                                entry.preparing_task_id = Some(task.id.clone());
                                 entry.preparing_run_id = Some(run_id);
-                                let _ = entry.tx.send(WorktreeReadyState::Preparing);
+                                let _ = entry.tx.send_replace(WorktreeReadyState::Preparing);
                                 return WorkerWorkspacePrep::MaterializeSharedOwner {
                                     owner_task_id: owner_id,
                                     spec,
@@ -1556,6 +1596,7 @@ impl Orchestrator {
                             (scope, owner_id.clone()),
                             WorktreeEntry {
                                 spec: Some(spec.clone()),
+                                preparing_task_id: Some(task.id.clone()),
                                 preparing_run_id: Some(run_id),
                                 tx,
                             },
@@ -1744,14 +1785,20 @@ impl Orchestrator {
                         total_tokens: None,
                     });
                 }
-                WorkerWorkspacePrep::WaitSharedOwner {
+                WorkerWorkspacePrep::WaitWorktreeReady {
                     owner_task_id,
+                    target_isolation_type,
                     mut ready_rx,
                 } => {
+                    let wait_msg = if target_isolation_type == "worktree" {
+                        "等待隔离工作区 (Worktree) 就绪..."
+                    } else {
+                        "等待共享工作区 (Worktree) 就绪..."
+                    };
                     let _ = tx.send(WorkerEvent::Preview {
                         task_id: interactive_req.task_id.clone(),
                         run_id,
-                        summary_text: "等待共享工作区 (Worktree) 就绪...".to_string(),
+                        summary_text: wait_msg.to_string(),
                         total_tokens: None,
                     });
                     loop {
@@ -1761,11 +1808,10 @@ impl Orchestrator {
                                 workdir,
                                 branch_name,
                                 base_branch,
-                                ..
                             } => {
                                 let _ = db.update_task_workspace(
                                     &interactive_req.task_id,
-                                    "shared",
+                                    target_isolation_type,
                                     &workdir,
                                     branch_name.as_deref(),
                                     base_branch.as_deref(),
@@ -1790,10 +1836,15 @@ impl Orchestrator {
                                 break;
                             }
                             WorktreeReadyState::Failed(msg) => {
+                                let prefix = if target_isolation_type == "worktree" {
+                                    "准备隔离工作区失败"
+                                } else {
+                                    "共享工作区准备失败"
+                                };
                                 let _ = tx.send(WorkerEvent::Error {
                                     task_id: interactive_req.task_id,
                                     run_id,
-                                    message: format!("共享工作区准备失败: {}", msg),
+                                    message: format!("{}: {}", prefix, msg),
                                 });
                                 return;
                             }
@@ -1806,7 +1857,7 @@ impl Orchestrator {
                                 if let Some(owner) = owner_ready {
                                     let _ = db.update_task_workspace(
                                         &interactive_req.task_id,
-                                        "shared",
+                                        target_isolation_type,
                                         &owner.workdir,
                                         owner.branch_name.as_deref(),
                                         owner.base_branch.as_deref(),
@@ -1817,6 +1868,38 @@ impl Orchestrator {
                                     }
                                     interactive_req.workdir = owner.workdir;
                                     break;
+                                }
+                                // If the worktree owner itself was waiting on a peer whose prep got
+                                // cancelled, cleanly take over materialization instead of failing.
+                                if target_isolation_type == "worktree" {
+                                    if let Some(reclaimed_spec) =
+                                        try_reclaim_owner_spec_after_cancel(
+                                            scope,
+                                            &owner_task_id,
+                                            run_id,
+                                        )
+                                    {
+                                        let Some(ready_workdir) =
+                                            run_async_worktree_materialization(
+                                                scope,
+                                                owner_task_id.clone(),
+                                                interactive_req.task_id.clone(),
+                                                run_id,
+                                                reclaimed_spec,
+                                                Arc::clone(&db),
+                                                Arc::clone(&host),
+                                                Arc::clone(&git_lock),
+                                                Arc::clone(&workers),
+                                                &tx,
+                                                &mut cancel_rx,
+                                            )
+                                            .await
+                                        else {
+                                            return;
+                                        };
+                                        interactive_req.workdir = ready_workdir;
+                                        break;
+                                    }
                                 }
                                 let _ = tx.send(WorkerEvent::Error {
                                     task_id: interactive_req.task_id,
@@ -1845,7 +1928,7 @@ impl Orchestrator {
                                             if let Some(owner) = owner_ready {
                                                 let _ = db.update_task_workspace(
                                                     &interactive_req.task_id,
-                                                    "shared",
+                                                    target_isolation_type,
                                                     &owner.workdir,
                                                     owner.branch_name.as_deref(),
                                                     owner.base_branch.as_deref(),
@@ -1865,7 +1948,7 @@ impl Orchestrator {
                                             let _ = tx.send(WorkerEvent::Error {
                                                 task_id: interactive_req.task_id,
                                                 run_id,
-                                                message: "等待共享工作区时所属任务状态已关闭"
+                                                message: "等待工作区就绪时状态通道已关闭"
                                                     .to_string(),
                                             });
                                             return;
@@ -2089,6 +2172,7 @@ async fn run_async_worktree_materialization(
         mark_worktree_state_if_run(
             scope,
             &owner_task_id,
+            &launcher_task_id,
             run_id,
             WorktreeReadyState::Cancelled,
             false,
@@ -2174,6 +2258,7 @@ async fn run_async_worktree_materialization(
             mark_worktree_state_if_run(
                 scope,
                 &owner_task_id,
+                &launcher_task_id,
                 run_id,
                 WorktreeReadyState::Cancelled,
                 false,
@@ -2198,6 +2283,7 @@ async fn run_async_worktree_materialization(
                 mark_worktree_state_if_run(
                     scope,
                     &owner_task_id,
+                    &launcher_task_id,
                     run_id,
                     WorktreeReadyState::Cancelled,
                     false,
@@ -2211,6 +2297,7 @@ async fn run_async_worktree_materialization(
             mark_worktree_state_if_run(
                 scope,
                 &owner_task_id,
+                &launcher_task_id,
                 run_id,
                 WorktreeReadyState::Failed(msg.clone()),
                 false,
@@ -2227,6 +2314,7 @@ async fn run_async_worktree_materialization(
             mark_worktree_state_if_run(
                 scope,
                 &owner_task_id,
+                &launcher_task_id,
                 run_id,
                 WorktreeReadyState::Failed(msg.clone()),
                 false,
@@ -2247,6 +2335,7 @@ async fn run_async_worktree_materialization(
         mark_worktree_state_if_run(
             scope,
             &owner_task_id,
+            &launcher_task_id,
             run_id,
             WorktreeReadyState::Cancelled,
             false,
@@ -2305,6 +2394,7 @@ async fn run_async_worktree_materialization(
     mark_worktree_state_if_run(
         scope,
         &owner_task_id,
+        &launcher_task_id,
         run_id,
         WorktreeReadyState::Ready {
             workdir: prepared.workdir.clone(),
@@ -3237,6 +3327,166 @@ done
             "unstarted worktree must be cleaned up when cancelled during prep"
         );
 
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_owner_woken_while_shared_peer_materializing_waits_and_keeps_worktree_isolation() {
+        use crate::git;
+        use crate::host::HostBridge;
+        use crate::models::{AppSettings, DispatchTaskInput};
+        use crate::orchestrator::Orchestrator;
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = init_temp_git_repo("agent-teams-owner-wait");
+        let aux_dir =
+            std::env::temp_dir().join(format!("agent-teams-owner-wait-aux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let log_file = aux_dir.join("cli.log");
+        let init_count_file = aux_dir.join("init_count.log");
+        let stub = write_mock_agy_acp_script(&aux_dir, &log_file);
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let mut settings = AppSettings::default();
+        settings.agy_path = stub.to_string_lossy().to_string();
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-owner-wait".into(),
+            name: "owner-wait-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some(format!(
+                "echo run >> '{}' && sleep 0.4 && echo ok > init_done.txt",
+                init_count_file.to_string_lossy()
+            )),
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        // 1. Dispatch owner A in standby (`Pending`, not yet materialized)
+        let owner = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-owner-wait".into(),
+                title: "Standby owner".into(),
+                prompt: "own worktree".into(),
+                isolation: Some("worktree".into()),
+                mode: Some("turbo".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: false,
+            })
+            .unwrap();
+
+        // 2. Dispatch shared peer B immediately -> B claims MaterializeSharedOwner & starts init_script
+        let peer = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-owner-wait".into(),
+                title: "Eager shared peer".into(),
+                prompt: "share owner worktree".into(),
+                isolation: None,
+                mode: Some("plan".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: Some(owner.id.clone()),
+                extra_dirs: vec![],
+                start_immediately: true,
+            })
+            .unwrap();
+
+        // Wait briefly so B is mid-init_script, then wake owner A!
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        orch.send_to_task(&owner.id, "start now".into(), None, None, None, false, vec![])
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let a = db.get_task(&owner.id).unwrap().unwrap();
+            let b = db.get_task(&peer.id).unwrap().unwrap();
+            if a.status == "done" && b.status == "done" {
+                break;
+            }
+            assert_ne!(a.status, "error", "owner failed: {:?}", a.error_message);
+            assert_ne!(b.status, "error", "peer failed: {:?}", b.error_message);
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        let owner_after = db.get_task(&owner.id).unwrap().unwrap();
+        let peer_after = db.get_task(&peer.id).unwrap().unwrap();
+        assert_eq!(owner_after.status, "done");
+        assert_eq!(peer_after.status, "done");
+        assert_eq!(
+            owner_after.isolation_type, "worktree",
+            "owner must keep isolation_type == worktree after waiting on peer materialization"
+        );
+        assert_eq!(peer_after.isolation_type, "shared");
+        assert_eq!(owner_after.workdir, peer_after.workdir);
+        assert!(Path::new(&owner_after.workdir).join("init_done.txt").exists());
+
+        // Verify init_script ran strictly ONCE (no concurrent duplicate materialization!)
+        let init_runs = std::fs::read_to_string(&init_count_file)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .count();
+        assert_eq!(
+            init_runs, 1,
+            "init_script must execute exactly once when owner wakes during peer materialization"
+        );
+
+        let expected_pwd = std::fs::canonicalize(&owner_after.workdir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let cli_lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(cli_lines.len(), 2);
+        for line in &cli_lines {
+            assert_eq!(line, &format!("{}|yes", expected_pwd));
+        }
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &owner_after.workdir,
+            owner_after.branch_name.as_deref(),
+            true,
+        );
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&aux_dir);
     }

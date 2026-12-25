@@ -7,6 +7,7 @@ use crate::orchestrator::{CallbackSignal, Orchestrator, SystemCallbackEvent};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_HANDOFF_ROUNDS: i64 = 8;
@@ -161,15 +162,31 @@ impl Orchestrator {
             return Vec::new();
         };
         let mut seen = HashSet::new();
-        seen.insert(self_workdir.trim().to_string());
+        let self_trimmed = self_workdir.trim();
+        if !self_trimmed.is_empty() {
+            seen.insert(git::normalize_workdir_key(self_trimmed));
+        }
         let mut dirs = Vec::new();
         for m in members {
             if m.id == self_task_id {
                 continue;
             }
             let wd = m.workdir.trim();
-            if !wd.is_empty() && seen.insert(wd.to_string()) {
-                dirs.push(wd.to_string());
+            let resolved = if !wd.is_empty() && Path::new(wd).exists() {
+                Some(wd.to_string())
+            } else {
+                self.db
+                    .get_project(&m.project_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.path.trim().to_string())
+                    .filter(|p| !p.is_empty() && Path::new(p).exists())
+            };
+            if let Some(dir) = resolved {
+                let key = git::normalize_workdir_key(&dir);
+                if !key.is_empty() && seen.insert(key) {
+                    dirs.push(dir);
+                }
             }
         }
         dirs
@@ -2076,5 +2093,138 @@ done
         );
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[tokio::test]
+    async fn test_build_team_peer_extra_dirs_falls_back_to_project_path_for_unmaterialized_worktree()
+    {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::Project;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let base = std::env::temp_dir().join(format!("agent-teams-extra-dirs-{}", Uuid::new_v4()));
+        let proj_a_dir = base.join("repo-a");
+        let proj_b_dir = base.join("repo-b");
+        let existing_wt_c = base.join("wt-c");
+        let nonexistent_wt_a = base.join("planned-wt-a-not-created-yet");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+        std::fs::create_dir_all(&existing_wt_c).unwrap();
+
+        let db = Arc::new(Database::open(base.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+
+        let proj_a_str = proj_a_dir.to_string_lossy().to_string();
+        let proj_b_str = proj_b_dir.to_string_lossy().to_string();
+        let wt_c_str = existing_wt_c.to_string_lossy().to_string();
+        let missing_wt_a_str = nonexistent_wt_a.to_string_lossy().to_string();
+
+        db.upsert_project(&Project {
+            id: "pa".into(),
+            name: "repo-a".into(),
+            path: proj_a_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        db.upsert_project(&Project {
+            id: "pb".into(),
+            name: "repo-b".into(),
+            path: proj_b_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_team(&Team {
+            id: "team-extra".into(),
+            title: "Extra Dirs Team".into(),
+            goal: "Verify fallback".into(),
+            status: "active".into(),
+            max_handoff_rounds: 4,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let mk = |id: &str, pid: &str, name: &str, wd: &str| Task {
+            id: id.into(),
+            project_id: pid.into(),
+            project_name: pid.into(),
+            title: name.into(),
+            prompt: "work".into(),
+            status: "standby".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "claude".into(),
+            isolation_type: "worktree".into(),
+            workdir: wd.into(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-extra".into()),
+            member_name: name.into(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.insert_task(&mk("ta", "pa", "peer-a", &missing_wt_a_str))
+            .unwrap();
+        db.insert_task(&mk("tb", "pb", "self-b", &proj_b_str))
+            .unwrap();
+        db.insert_task(&mk("tc", "pa", "peer-c", &wt_c_str))
+            .unwrap();
+
+        let extra = orch.build_team_peer_extra_dirs("team-extra", "tb", &proj_b_str);
+        assert!(
+            !extra.contains(&missing_wt_a_str),
+            "must never pass nonexistent planned worktree path to --add-dir: {:?}",
+            extra
+        );
+        assert!(
+            extra.contains(&proj_a_str),
+            "must fall back to existing project.path for unmaterialized peer worktree: {:?}",
+            extra
+        );
+        assert!(
+            extra.contains(&wt_c_str),
+            "must keep existing materialized peer worktree path: {:?}",
+            extra
+        );
+        assert!(
+            !extra.contains(&proj_b_str),
+            "must exclude self_workdir: {:?}",
+            extra
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
