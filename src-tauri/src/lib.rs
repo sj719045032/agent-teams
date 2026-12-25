@@ -8,7 +8,7 @@ use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
     self, data_dir, AppSettings, Attachment, CreatePrResult, DiffResult, DispatchTaskInput,
     HealthStatus, MasterMessage, MergeResult, ModelInfo, Project, PushBranchResult, Task,
-    TaskEvent,
+    TaskEvent, TaskGitContext,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -335,15 +335,49 @@ async fn create_task_pr(
     title: Option<String>,
     body: Option<String>,
     draft: Option<bool>,
+    base_branch: Option<String>,
 ) -> Result<CreatePrResult, String> {
     let orch = Arc::clone(&state.orch);
     let is_draft = draft.unwrap_or(false);
     tokio::task::spawn_blocking(move || {
-        orch.create_task_pr(&task_id, title.as_deref(), body.as_deref(), is_draft)
+        orch.create_task_pr(
+            &task_id,
+            title.as_deref(),
+            body.as_deref(),
+            is_draft,
+            base_branch.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_task_pr(
+    state: State<'_, AppState>,
+    task_id: String,
+    commit_message: Option<String>,
+) -> Result<PushBranchResult, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || {
+        orch.update_task_pr(&task_id, commit_message.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_task_git_context(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<TaskGitContext, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_task_git_context(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 /// Pure URL validator strictly allowing only safe `http://` and `https://` external URLs.
@@ -767,6 +801,8 @@ pub fn run() {
             delete_task,
             get_task_diff,
             create_task_pr,
+            update_task_pr,
+            get_task_git_context,
             push_task_branch,
             open_external_url,
             merge_task_worktree,

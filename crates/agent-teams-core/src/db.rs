@@ -172,6 +172,7 @@ impl Database {
             updated_at: row.get(24)?,
             team_id: row.get(25).unwrap_or(None),
             member_name: row.get(26).unwrap_or_default(),
+            pr_url: row.get(27).unwrap_or(None),
         })
     }
 
@@ -183,13 +184,13 @@ impl Database {
                 workdir, branch_name, base_branch, agy_conversation_id,
                 latest_step_text, final_summary, error_message, waiting_reason,
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
-                last_activity_at, created_at, updated_at, team_id, member_name
+                last_activity_at, created_at, updated_at, team_id, member_name, pr_url
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26
+                ?22, ?23, ?24, ?25, ?26, ?27
             )",
             params![
                 t.id,
@@ -218,6 +219,7 @@ impl Database {
                 t.updated_at,
                 t.team_id,
                 t.member_name,
+                t.pr_url,
             ],
         )?;
         Ok(())
@@ -230,7 +232,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
@@ -239,7 +241,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.status != 'archived'
@@ -257,7 +259,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
@@ -272,7 +274,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.project_id = ?1",
@@ -288,7 +290,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.team_id = ?1
@@ -724,6 +726,17 @@ impl Database {
         conn.execute(
             "UPDATE tasks SET isolation_type = ?1, workdir = ?2, branch_name = ?3, updated_at = ?4 WHERE id = ?5",
             params![isolation_type, workdir, branch_name, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_pr_url(&self, task_id: &str, pr_url: Option<&str>) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let normalized = pr_url.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE tasks SET pr_url = ?1, updated_at = ?2 WHERE id = ?3",
+            params![normalized, now, task_id],
         )?;
         Ok(())
     }
@@ -1358,6 +1371,7 @@ mod tests {
             workdir: dir.to_string_lossy().to_string(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             final_summary: None,
@@ -1422,6 +1436,7 @@ mod tests {
             workdir: dir.to_string_lossy().to_string(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             final_summary: None,
@@ -1555,6 +1570,7 @@ mod tests {
             workdir: dir.to_string_lossy().to_string(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "working".to_string(),
             final_summary: None,
@@ -1610,6 +1626,78 @@ mod tests {
         assert!(!db
             .update_task_status_if("nonexistent", &["running"], "done", None, None, None, None)
             .unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_task_pr_url_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-pr-url-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let proj = Project {
+            id: "proj-pr".to_string(),
+            name: "pr-demo".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let task = Task {
+            id: "task-pr-1".to_string(),
+            project_id: "proj-pr".to_string(),
+            project_name: "pr-demo".to_string(),
+            title: "PR persistence".to_string(),
+            prompt: "ship pr".to_string(),
+            status: "done".to_string(),
+            mode: "turbo".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "worktree".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: Some("feat/pr-persistence-1234".to_string()),
+            base_branch: Some("main".to_string()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".to_string(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&task).unwrap();
+        assert_eq!(db.get_task("task-pr-1").unwrap().unwrap().pr_url, None);
+
+        db.update_task_pr_url("task-pr-1", Some("  https://github.com/acme/repo/pull/42  "))
+            .unwrap();
+        assert_eq!(
+            db.get_task("task-pr-1").unwrap().unwrap().pr_url.as_deref(),
+            Some("https://github.com/acme/repo/pull/42")
+        );
+        let listed = db.list_tasks(false).unwrap();
+        assert_eq!(
+            listed[0].pr_url.as_deref(),
+            Some("https://github.com/acme/repo/pull/42")
+        );
+
+        // Blank string clears pr_url to None
+        db.update_task_pr_url("task-pr-1", Some("   ")).unwrap();
+        assert_eq!(db.get_task("task-pr-1").unwrap().unwrap().pr_url, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

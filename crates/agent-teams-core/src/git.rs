@@ -1,5 +1,5 @@
 use crate::models::{
-    data_dir, CreatePrResult, DiffFile, DiffResult, MergeResult, PushBranchResult,
+    data_dir, CreatePrResult, DiffFile, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
 };
 use anyhow::{anyhow, Context, Result};
 use std::collections::hash_map::DefaultHasher;
@@ -41,6 +41,211 @@ pub fn is_dirty(path: &str) -> bool {
     git_cmd(path, &["status", "--porcelain"])
         .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Detects the repository's real default base branch without hardcoded `"main"` assumptions:
+/// 1. `git symbolic-ref --short refs/remotes/origin/HEAD` (stripping `origin/`)
+/// 2. Currently checked-out branch (`current_branch`)
+/// 3. Existing local `main`, then local `master`
+/// 4. Fallback `"main"`
+pub fn detect_default_base_branch(repo_dir: &str) -> String {
+    if Path::new(repo_dir).exists() && is_git_repo(repo_dir) {
+        if let Ok(out) = git_cmd(repo_dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
+                if !stripped.is_empty() && stripped != "HEAD" {
+                    return stripped.to_string();
+                }
+            }
+        }
+        if let Some(cur) = current_branch(repo_dir) {
+            if !cur.is_empty() {
+                return cur;
+            }
+        }
+        for candidate in ["main", "master"] {
+            let ref_name = format!("refs/heads/{}", candidate);
+            if git_cmd(repo_dir, &["rev-parse", "--verify", &ref_name])
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return candidate.to_string();
+            }
+        }
+    }
+    "main".to_string()
+}
+
+fn match_explicit_conventional_prefix(text: &str) -> Option<&'static str> {
+    let lower = text.trim_start().to_ascii_lowercase();
+    for (prefix, canonical) in [
+        ("feat", "feat"),
+        ("fix", "fix"),
+        ("docs", "docs"),
+        ("doc", "docs"),
+        ("refactor", "refactor"),
+        ("test", "test"),
+        ("chore", "chore"),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            if rest.starts_with(':') || rest.starts_with('(') || rest.starts_with('/') {
+                return Some(canonical);
+            }
+        }
+    }
+    None
+}
+
+fn strip_explicit_conventional_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["feat", "fix", "docs", "doc", "refactor", "test", "chore"] {
+        if let Some(rest_lower) = lower.strip_prefix(prefix) {
+            let prefix_len = prefix.len();
+            if rest_lower.starts_with(':') {
+                return trimmed[prefix_len + 1..].trim();
+            }
+            if rest_lower.starts_with('(') {
+                if let Some(close_idx) = rest_lower.find("):") {
+                    return trimmed[prefix_len + close_idx + 2..].trim();
+                }
+            }
+            if rest_lower.starts_with('/') {
+                return trimmed[prefix_len + 1..].trim();
+            }
+        }
+    }
+    trimmed
+}
+
+fn infer_prefix_from_text(text: &str) -> Option<&'static str> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(explicit) = match_explicit_conventional_prefix(trimmed) {
+        return Some(explicit);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_token = |candidates: &[&str]| tokens.iter().any(|t| candidates.contains(t));
+    let has_cjk = |candidates: &[&str]| candidates.iter().any(|c| trimmed.contains(c));
+
+    if has_token(&[
+        "fix", "fixes", "fixed", "fixing", "hotfix", "bug", "bugs", "bugfix", "error", "errors",
+        "crash", "crashes", "broken",
+    ]) || has_cjk(&["修复", "报错", "崩溃", "缺陷", "故障", "修补"])
+    {
+        return Some("fix");
+    }
+    if has_token(&["readme", "doc", "docs", "documentation", "changelog"])
+        || has_cjk(&["文档", "说明文档"])
+    {
+        return Some("docs");
+    }
+    if has_token(&[
+        "refactor",
+        "refactoring",
+        "slim",
+        "clean",
+        "cleanup",
+        "simplify",
+        "optimize",
+        "optimization",
+    ]) || has_cjk(&["重构", "瘦身", "优化", "精简", "清理"])
+    {
+        return Some("refactor");
+    }
+    if has_token(&["test", "tests", "testing", "spec", "specs", "unittest", "e2e"])
+        || has_cjk(&["单测", "测试"])
+    {
+        return Some("test");
+    }
+    if has_token(&[
+        "ci",
+        "cd",
+        "build",
+        "config",
+        "configs",
+        "configuration",
+        "deps",
+        "dep",
+        "dependency",
+        "dependencies",
+        "chore",
+        "bump",
+        "upgrade",
+        "lint",
+    ]) || has_cjk(&["配置", "依赖", "构建", "脚手架"])
+    {
+        return Some("chore");
+    }
+    None
+}
+
+/// Infers a standard engineering conventional branch prefix (`fix` / `docs` / `refactor` /
+/// `test` / `chore` / default `feat`) from the task title and optional prompt intent.
+pub fn infer_branch_prefix(title: &str, prompt: Option<&str>) -> &'static str {
+    if let Some(p) = infer_prefix_from_text(title) {
+        return p;
+    }
+    if let Some(prompt_text) = prompt {
+        let excerpt: String = prompt_text.chars().take(240).collect();
+        if let Some(p) = infer_prefix_from_text(&excerpt) {
+            return p;
+        }
+    }
+    "feat"
+}
+
+/// Builds a clean conventional feature branch name without any `agent/` prefix, e.g.
+/// `docs/update-readme-127d` or `feat/oauth-login-a3b2` (with a 4-char short ID suffix).
+pub fn build_feature_branch_name(
+    task_title: &str,
+    task_prompt: Option<&str>,
+    task_id: &str,
+) -> String {
+    let prefix = infer_branch_prefix(task_title, task_prompt);
+    let stripped_title = strip_explicit_conventional_prefix(task_title);
+    let slug_source = if stripped_title.is_empty() {
+        task_title
+    } else {
+        stripped_title
+    };
+    let task_slug = slugify(slug_source, 24);
+    let short_branch_id: String = task_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(4)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let suffix = if short_branch_id.is_empty() {
+        "0000"
+    } else {
+        short_branch_id.as_str()
+    };
+    format!("{}/{}-{}", prefix, task_slug, suffix)
+}
+
+fn is_auto_feature_branch(branch: &str) -> bool {
+    let b = branch.trim();
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "agent/",
+        "feat/",
+        "fix/",
+        "docs/",
+        "refactor/",
+        "test/",
+        "chore/",
+    ];
+    ALLOWED_PREFIXES
+        .iter()
+        .any(|p| b.starts_with(p) && b.len() > p.len())
 }
 
 fn slugify(input: &str, max_len: usize) -> String {
@@ -86,6 +291,28 @@ pub fn prepare_workdir(
     running_tasks_count: i64,
     init_script: Option<&str>,
 ) -> Result<PreparedWorkdir> {
+    prepare_workdir_with_prompt(
+        project_path,
+        project_name,
+        task_id,
+        task_title,
+        None,
+        requested_isolation,
+        running_tasks_count,
+        init_script,
+    )
+}
+
+pub fn prepare_workdir_with_prompt(
+    project_path: &str,
+    project_name: &str,
+    task_id: &str,
+    task_title: &str,
+    task_prompt: Option<&str>,
+    requested_isolation: &str,
+    running_tasks_count: i64,
+    init_script: Option<&str>,
+) -> Result<PreparedWorkdir> {
     if !Path::new(project_path).exists() {
         return Err(anyhow!("项目目录不存在: {}", project_path));
     }
@@ -100,7 +327,8 @@ pub fn prepare_workdir(
         });
     }
 
-    let base_branch = current_branch(project_path).unwrap_or_else(|| "main".to_string());
+    let base_branch = current_branch(project_path)
+        .unwrap_or_else(|| detect_default_base_branch(project_path));
     let use_worktree = match requested_isolation {
         "worktree" => true,
         "direct" => false,
@@ -133,8 +361,7 @@ pub fn prepare_workdir(
 
     let short_id: String = task_id.chars().take(8).collect();
     let proj_slug = slugify(project_name, 24);
-    let task_slug = slugify(task_title, 24);
-    let branch_name = format!("agent/{}-{}", task_slug, short_id);
+    let branch_name = build_feature_branch_name(task_title, task_prompt, task_id);
 
     let base_dir: PathBuf = data_dir().join("worktrees").join(&proj_slug);
     std::fs::create_dir_all(&base_dir)?;
@@ -763,6 +990,286 @@ fn extract_http_url_from_text(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn parse_gh_pr_state_json(stdout: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let raw = val.get("state").and_then(|v| v.as_str())?.trim();
+    match raw.to_ascii_uppercase().as_str() {
+        "OPEN" => Some("open".to_string()),
+        "MERGED" => Some("merged".to_string()),
+        "CLOSED" => Some("closed".to_string()),
+        _ => None,
+    }
+}
+
+fn is_priority_target_branch(name: &str) -> bool {
+    matches!(
+        name,
+        "main" | "master" | "develop" | "dev" | "trunk" | "staging" | "production"
+    ) || name.starts_with("release/")
+}
+
+/// Inspects a repository's Git context for the PR Lifecycle UI:
+/// - Whether `origin` remote is configured (`has_remote`)
+/// - Real `default_base_branch` (never hardcoded `"main"`)
+/// - Deduplicated `target_branches` (capped at 15, excluding `HEAD`, current feature `branch_name`,
+///   and any legacy `agent/*` branches)
+/// - Read-only GitHub PR state (`open` | `merged` | `closed`) when `pr_url` is set on a GitHub repo.
+pub fn inspect_git_context(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    base_branch: Option<&str>,
+    pr_url: Option<&str>,
+) -> TaskGitContext {
+    let fallback_base = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return TaskGitContext {
+            has_remote: false,
+            default_base_branch: fallback_base,
+            target_branches: vec![],
+            pr_state: None,
+        };
+    }
+
+    let remote_url = git_cmd(repo_dir, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_remote = remote_url.is_some();
+
+    let excluded_branch = branch_name.map(str::trim).filter(|s| !s.is_empty());
+    let mut default_base_branch = detect_default_base_branch(repo_dir);
+    if excluded_branch == Some(default_base_branch.as_str()) {
+        // Avoid treating the task's own feature branch (e.g. when `repo_dir` is a worktree
+        // and `origin/HEAD` is unset) as the repository's default base branch.
+        if let Some(base) = base_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && excluded_branch != Some(*s))
+        {
+            default_base_branch = base.to_string();
+        } else {
+            default_base_branch = ["main", "master"]
+                .into_iter()
+                .find(|candidate| {
+                    let ref_name = format!("refs/heads/{}", candidate);
+                    git_cmd(repo_dir, &["rev-parse", "--verify", &ref_name])
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
+                .unwrap_or("main")
+                .to_string();
+        }
+    }
+
+    let mut target_branches: Vec<String> = Vec::new();
+    let mut push_branch = |raw: &str| {
+        if target_branches.len() >= 15 {
+            return;
+        }
+        let name = raw.trim();
+        if name.is_empty()
+            || name == "HEAD"
+            || name == "origin"
+            || name.contains("->")
+            || name.starts_with("agent/")
+        {
+            return;
+        }
+        if excluded_branch == Some(name) {
+            return;
+        }
+        if !target_branches.iter().any(|existing| existing == name) {
+            target_branches.push(name.to_string());
+        }
+    };
+
+    if let Some(base) = base_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        push_branch(base);
+    }
+    push_branch(&default_base_branch);
+
+    let mut collected_candidates: Vec<String> = Vec::new();
+    if let Ok(out) = git_cmd(
+        repo_dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"],
+    ) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if let Some(stripped) = trimmed.strip_prefix("origin/") {
+                    collected_candidates.push(stripped.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(out) = git_cmd(
+        repo_dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    ) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                collected_candidates.push(line.trim().to_string());
+            }
+        }
+    }
+
+    // Prioritize standard integration/release branches before other branches so the 15-item cap
+    // always keeps real target branches (`main`/`master`/`develop`/`release/*`).
+    for candidate in &collected_candidates {
+        if is_priority_target_branch(candidate) {
+            push_branch(candidate);
+        }
+    }
+    for candidate in &collected_candidates {
+        if !is_priority_target_branch(candidate) {
+            push_branch(candidate);
+        }
+    }
+
+    let pr_state = match (
+        remote_url.as_deref(),
+        pr_url.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(url), Some(pr_ref)) => {
+            let is_github = parse_git_remote(url)
+                .map(|p| p.kind == GitHostKind::GitHub)
+                .unwrap_or(false);
+            if is_github {
+                let target = excluded_branch.unwrap_or(pr_ref);
+                let token = resolve_github_token_for_remote(repo_dir, url);
+                run_gh_cmd(
+                    repo_dir,
+                    &["pr", "view", target, "--json", "state"],
+                    token.as_deref(),
+                )
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_gh_pr_state_json(&o.stdout))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    TaskGitContext {
+        has_remote,
+        default_base_branch,
+        target_branches,
+        pr_state,
+    }
+}
+
+/// Commits any uncommitted changes inside ONLY `worktree_dir` (if dirty) and pushes ONLY that
+/// feature branch to `origin` without `--force` (auto-matching multi-account GitHub tokens).
+pub fn push_worktree_branch_update(
+    worktree_dir: &str,
+    base_branch: &str,
+    branch_name: &str,
+    commit_message: Option<&str>,
+) -> Result<PushBranchResult> {
+    let branch = branch_name.trim();
+    let base = base_branch.trim();
+
+    if branch.is_empty()
+        || branch.eq_ignore_ascii_case("main")
+        || branch.eq_ignore_ascii_case("master")
+        || branch == base
+    {
+        return Err(anyhow!(
+            "安全保护：禁止直接对空分支、主分支或基线分支（{}）执行 PR 更新推送。",
+            if branch.is_empty() { "<empty>" } else { branch }
+        ));
+    }
+    if base.is_empty() || branch.starts_with('-') || base.starts_with('-') {
+        return Err(anyhow!("分支名参数非法，无法推送更新。"));
+    }
+    if !Path::new(worktree_dir).exists() || !is_git_repo(worktree_dir) {
+        return Err(anyhow!("任务 Worktree 目录不存在或不是有效的 Git 仓库。"));
+    }
+    if let Some(checked_out) = current_branch(worktree_dir) {
+        if checked_out != branch {
+            return Err(anyhow!(
+                "安全保护：Worktree 当前检出分支为 '{}'，与预期特性分支 '{}' 不一致，已中止推送。",
+                checked_out,
+                branch
+            ));
+        }
+    }
+
+    let resolved_commit_msg = commit_message
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Update PR changes");
+
+    if is_dirty(worktree_dir) {
+        let add = git_cmd(worktree_dir, &["add", "-A"])?;
+        if !add.status.success() {
+            let err = String::from_utf8_lossy(&add.stderr);
+            return Err(anyhow!("在 worktree 中暂存变更失败: {}", err.trim()));
+        }
+        let commit = git_cmd(worktree_dir, &["commit", "-m", resolved_commit_msg])?;
+        if !commit.status.success() {
+            let err = String::from_utf8_lossy(&commit.stderr);
+            let out = String::from_utf8_lossy(&commit.stdout);
+            let detail = if !err.trim().is_empty() {
+                err.trim()
+            } else {
+                out.trim()
+            };
+            return Err(anyhow!("在 worktree 中提交变更失败: {}", detail));
+        }
+    }
+
+    let remote_out = git_cmd(worktree_dir, &["remote", "get-url", "origin"])?;
+    if !remote_out.status.success() {
+        let stderr = String::from_utf8_lossy(&remote_out.stderr).trim().to_string();
+        return Err(anyhow!("未配置 origin 远程仓库: {}", stderr));
+    }
+    let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+
+    let ahead = git_cmd(worktree_dir, &["rev-list", "--count", "@{u}..HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
+
+    if ahead == Some(0) {
+        return Ok(PushBranchResult {
+            branch_name: branch.to_string(),
+            remote_name: "origin".to_string(),
+            pushed_commits: 0,
+            message: format!("分支 {} 已与远端 origin 同步，无需重复推送。", branch),
+        });
+    }
+
+    let push = git_push_with_auto_auth(
+        worktree_dir,
+        &["push", "-u", "origin", branch],
+        &remote_url,
+    )?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
+    }
+
+    let count = ahead.unwrap_or_else(|| count_commits_ahead(worktree_dir, base).unwrap_or(1));
+    let message = match ahead {
+        Some(n) => format!("已推送分支 {} 的最新更新至 origin（{} 个新提交）。", branch, n),
+        None => format!("已推送分支 {} 的更新至 origin。", branch),
+    };
+    Ok(PushBranchResult {
+        branch_name: branch.to_string(),
+        remote_name: "origin".to_string(),
+        pushed_commits: count,
+        message,
+    })
+}
+
 /// Pushes a task's isolated feature branch (auto-committing dirty files inside ONLY `worktree_dir`)
 /// and creates or reuses a GitHub PR via `gh`, or gracefully falls back to a browser PR URL
 /// for GitHub / GitLab / Bitbucket.
@@ -1141,7 +1648,8 @@ pub fn cleanup_worktree(
 
     if delete_branch {
         if let Some(br) = branch_name {
-            if br.starts_with("agent/") {
+            let main_cur = current_branch(project_path);
+            if is_auto_feature_branch(br) && main_cur.as_deref() != Some(br) {
                 let ref_name = format!("refs/heads/{}", br);
                 let exists = git_cmd(project_path, &["rev-parse", "--verify", &ref_name])
                     .map(|o| o.status.success())
@@ -1197,7 +1705,9 @@ mod tests {
         assert_eq!(p2.isolation_type, "worktree");
         assert!(Path::new(&p2.workdir).exists());
         let br = p2.branch_name.clone().unwrap();
-        assert!(br.starts_with("agent/"));
+        assert!(br.starts_with("feat/"), "expected feat/ prefix, got {}", br);
+        assert!(!br.starts_with("agent/"), "branch must not use agent/ prefix: {}", br);
+        assert!(br.ends_with("-3333"), "expected 4-char short id suffix, got {}", br);
 
         // 3. Edit tracked + add untracked file in worktree, inspect diff
         fs::write(Path::new(&p2.workdir).join("hello.txt"), "line1\nline2\n").unwrap();
@@ -1555,6 +2065,183 @@ mod tests {
         let second = push_current_branch(&repo_str).unwrap();
         assert_eq!(second.pushed_commits, 0);
 
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_conventional_branch_naming_prefixes_and_short_id() {
+        assert_eq!(
+            build_feature_branch_name("OAuth login", None, "a3b29999-1111"),
+            "feat/oauth-login-a3b2"
+        );
+        assert_eq!(
+            build_feature_branch_name("Update README", None, "127d8888-2222"),
+            "docs/update-readme-127d"
+        );
+        assert_eq!(
+            build_feature_branch_name("Fix auth crash on startup", None, "deadbeef-3333"),
+            "fix/fix-auth-crash-on-startu-dead"
+        );
+        assert_eq!(
+            build_feature_branch_name("Slim down App.tsx", None, "cafe0001-4444"),
+            "refactor/slim-down-app-tsx-cafe"
+        );
+        assert_eq!(
+            build_feature_branch_name("Add unit tests for git", None, "9876abcd-5555"),
+            "test/add-unit-tests-for-git-9876"
+        );
+        assert_eq!(
+            build_feature_branch_name("Bump CI build deps", None, "f00d1234-6666"),
+            "chore/bump-ci-build-deps-f00d"
+        );
+        // Explicit conventional prefix does not duplicate itself
+        assert_eq!(
+            build_feature_branch_name("fix(auth): token expiry", None, "abcd9999"),
+            "fix/token-expiry-abcd"
+        );
+        // Chinese intent detection + prompt fallback
+        assert!(build_feature_branch_name("修复登录报错", None, "11223344").starts_with("fix/"));
+        assert!(build_feature_branch_name("重构状态管理", None, "11223344").starts_with("refactor/"));
+        assert!(build_feature_branch_name("更新项目文档", None, "11223344").starts_with("docs/"));
+        assert!(
+            build_feature_branch_name("登录流程", Some("请修复 OAuth 回调报错"), "11223344")
+                .starts_with("fix/")
+        );
+        // Ensure substring traps do not misclassify ("prefix" != "fix", "decision" != "ci")
+        assert!(build_feature_branch_name("Branch prefix decision", None, "aaaa1111").starts_with("feat/"));
+        assert!(!build_feature_branch_name("OAuth login", None, "a3b29999").contains("agent/"));
+    }
+
+    #[test]
+    fn test_detect_default_base_branch_and_inspect_git_context() {
+        // 1. Repo with `master` as sole branch (no remote) -> detects `master`
+        let repo = std::env::temp_dir().join(format!("agent-teams-master-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        assert!(git_cmd(&repo_str, &["init", "-b", "master"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["config", "user.email", "test@local"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["config", "user.name", "Test"]).unwrap().status.success());
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "init"]).unwrap().status.success());
+
+        assert_eq!(detect_default_base_branch(&repo_str), "master");
+
+        // Local-only repo context: has_remote = false, default_base_branch = master
+        let local_ctx = inspect_git_context(&repo_str, Some("feat/my-task-1234"), Some("master"), None);
+        assert!(!local_ctx.has_remote);
+        assert_eq!(local_ctx.default_base_branch, "master");
+        assert_eq!(local_ctx.target_branches, vec!["master".to_string()]);
+        assert_eq!(local_ctx.pr_state, None);
+
+        // 2. Add bare remote with `origin/HEAD -> origin/develop` + extra branches + legacy agent/*
+        let bare = std::env::temp_dir().join(format!("agent-teams-ctx-bare-{}.git", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "develop"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "release/v1"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "agent/legacy-1234"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "feat/current-ab12"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["push", "origin", "master", "develop", "release/v1"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]).unwrap().status.success());
+
+        // origin/HEAD wins over current branch `master`
+        assert_eq!(detect_default_base_branch(&repo_str), "develop");
+
+        let ctx = inspect_git_context(
+            &repo_str,
+            Some("feat/current-ab12"),
+            Some("master"),
+            None,
+        );
+        assert!(ctx.has_remote);
+        assert_eq!(ctx.default_base_branch, "develop");
+        assert_eq!(ctx.target_branches[0], "master");
+        assert_eq!(ctx.target_branches[1], "develop");
+        assert!(ctx.target_branches.contains(&"release/v1".to_string()));
+        assert!(!ctx.target_branches.contains(&"feat/current-ab12".to_string()));
+        assert!(!ctx.target_branches.contains(&"agent/legacy-1234".to_string()));
+        assert!(!ctx.target_branches.contains(&"HEAD".to_string()));
+        assert!(ctx.target_branches.len() <= 15);
+
+        // PR state JSON parsing helper
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"OPEN"}"#).as_deref(), Some("open"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"MERGED"}"#).as_deref(), Some("merged"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"CLOSED"}"#).as_deref(), Some("closed"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"UNKNOWN"}"#), None);
+        assert_eq!(parse_gh_pr_state_json(b"not-json"), None);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_push_worktree_branch_update_commits_and_pushes_safely() {
+        let repo = init_temp_repo("agent-teams-pr-update-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-pr-update-bare-{}.git",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["push", "-u", "origin", "main"]).unwrap().status.success());
+
+        // Reject main/master/base branches
+        assert!(push_worktree_branch_update(&repo_str, "main", "main", None).is_err());
+        assert!(push_worktree_branch_update(&repo_str, "main", "master", None).is_err());
+
+        let unique_id = uuid::Uuid::new_v4().to_string();
+        let wt = prepare_workdir(
+            &repo_str,
+            "demo",
+            &unique_id,
+            "Add PR update flow",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        // 1. Dirty worktree with explicit commit message -> commits & pushes
+        fs::write(Path::new(&wt.workdir).join("iter1.txt"), "round 1\n").unwrap();
+        let res1 = push_worktree_branch_update(&wt.workdir, "main", &br, Some("fix: address review")).unwrap();
+        assert_eq!(res1.branch_name, br);
+        assert_eq!(res1.remote_name, "origin");
+        assert!(res1.pushed_commits >= 1);
+        assert!(!is_dirty(&wt.workdir));
+        assert!(!is_dirty(&repo_str));
+
+        let last_msg = String::from_utf8_lossy(
+            &git_cmd(&wt.workdir, &["log", "-1", "--pretty=%s"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(last_msg, "fix: address review");
+
+        // 2. Clean & synced worktree -> returns 0 pushed_commits cleanly
+        let res2 = push_worktree_branch_update(&wt.workdir, "main", &br, None).unwrap();
+        assert_eq!(res2.pushed_commits, 0);
+
+        // 3. Dirty worktree with blank commit message -> uses fallback "Update PR changes"
+        fs::write(Path::new(&wt.workdir).join("iter2.txt"), "round 2\n").unwrap();
+        let res3 = push_worktree_branch_update(&wt.workdir, "main", &br, Some("   ")).unwrap();
+        assert_eq!(res3.pushed_commits, 1);
+        let fallback_msg = String::from_utf8_lossy(
+            &git_cmd(&wt.workdir, &["log", "-1", "--pretty=%s"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(fallback_msg, "Update PR changes");
+
+        let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
     }

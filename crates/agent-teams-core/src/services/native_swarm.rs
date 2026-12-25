@@ -876,6 +876,7 @@ mod tests {
             workdir: "/tmp".into(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: Some("conv-1".into()),
             latest_step_text: String::new(),
             final_summary: None,

@@ -1,10 +1,38 @@
 use crate::git;
-use crate::models::{data_dir, CreatePrResult, DiffResult, MergeResult, PushBranchResult};
+use crate::models::{
+    data_dir, CreatePrResult, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
+};
 use crate::orchestrator::Orchestrator;
 use crate::recovery::{self, WorktreeGcReport};
 use anyhow::{anyhow, Result};
 
 impl Orchestrator {
+    pub fn get_task_git_context(&self, task_id: &str) -> Result<TaskGitContext> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+
+        let repo_dir = if std::path::Path::new(&project.path).exists()
+            && git::is_git_repo(&project.path)
+        {
+            project.path.as_str()
+        } else {
+            task.workdir.as_str()
+        };
+
+        Ok(git::inspect_git_context(
+            repo_dir,
+            task.branch_name.as_deref(),
+            task.base_branch.as_deref(),
+            task.pr_url.as_deref(),
+        ))
+    }
+
     pub fn get_task_diff(&self, task_id: &str) -> Result<DiffResult> {
         let task = self
             .db
@@ -31,6 +59,7 @@ impl Orchestrator {
         title: Option<&str>,
         body: Option<&str>,
         draft: bool,
+        base_branch: Option<&str>,
     ) -> Result<CreatePrResult> {
         let task = self
             .db
@@ -41,18 +70,28 @@ impl Orchestrator {
                 "该任务未运行在独立 Worktree 分支上，无法一键推送创建 PR。"
             ));
         }
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
         let branch = task
             .branch_name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow!("任务没有记录独立特性分支名，无法创建 PR。"))?;
-        let base = task
-            .base_branch
-            .as_deref()
+        let base = base_branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("main");
+            .map(str::to_string)
+            .or_else(|| {
+                task.base_branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
 
         let resolved_title = title
             .map(str::trim)
@@ -86,12 +125,17 @@ impl Orchestrator {
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
         let res = git::push_branch_and_create_pr(
             &task.workdir,
-            base,
+            &base,
             branch,
             resolved_title,
             &resolved_body,
             draft,
         )?;
+        if !res.used_fallback_url
+            && (res.pr_url.starts_with("https://") || res.pr_url.starts_with("http://"))
+        {
+            let _ = self.db.update_task_pr_url(task_id, Some(&res.pr_url));
+        }
         let _ = self.db.append_task_event(
             task_id,
             "pr",
@@ -99,6 +143,48 @@ impl Orchestrator {
             None,
             &format!("{} ({})", res.message, res.pr_url),
         );
+        self.emit_task_updated(task_id);
+        Ok(res)
+    }
+
+    pub fn update_task_pr(
+        &self,
+        task_id: &str,
+        commit_message: Option<&str>,
+    ) -> Result<PushBranchResult> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.isolation_type != "worktree" {
+            return Err(anyhow!(
+                "该任务未运行在独立 Worktree 分支上，无法执行 PR 更新推送。"
+            ));
+        }
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+        let branch = task
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("任务没有记录独立特性分支名，无法推送更新。"))?;
+        let base = task
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
+
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let res = git::push_worktree_branch_update(&task.workdir, &base, branch, commit_message)?;
+        let _ = self
+            .db
+            .append_task_event(task_id, "push", None, None, &res.message);
         self.emit_task_updated(task_id);
         Ok(res)
     }
@@ -119,11 +205,17 @@ impl Orchestrator {
             .branch_name
             .as_deref()
             .ok_or_else(|| anyhow!("任务没有记录分支名"))?;
-        let base = task.base_branch.as_deref().unwrap_or("main");
+        let base = task
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
 
         let git_lock = self.project_git_lock(&task.project_id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let res = git::merge_worktree(&project.path, &task.workdir, branch, base, &task.title)?;
+        let res = git::merge_worktree(&project.path, &task.workdir, branch, &base, &task.title)?;
         let _ = self
             .db
             .append_task_event(task_id, "merge", None, None, &res.message);
@@ -239,5 +331,179 @@ impl Orchestrator {
         let root = data_dir().join("worktrees");
         let active_workdirs = self.db.list_active_workdirs()?;
         recovery::scan_and_gc_orphan_worktrees(&root, &active_workdirs, dry_run, min_age_secs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db::Database;
+    use crate::git;
+    use crate::host::HostBridge;
+    use crate::models::{Project, Task};
+    use crate::orchestrator::Orchestrator;
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    struct NoopHost;
+    impl HostBridge for NoopHost {
+        fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_update_task_pr_and_get_task_git_context() {
+        let repo_dir = std::env::temp_dir().join(format!("agent-teams-gitsvc-{}", Uuid::new_v4()));
+        let bare_dir =
+            std::env::temp_dir().join(format!("agent-teams-gitsvc-bare-{}.git", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let bare_str = bare_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare_str, &["init", "--bare"]);
+        run_git(&repo_str, &["init", "-b", "master"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "init"]);
+        run_git(&repo_str, &["remote", "add", "origin", &bare_str]);
+        run_git(&repo_str, &["push", "-u", "origin", "master"]);
+
+        let unique_task_id = Uuid::new_v4().to_string();
+        let wt = git::prepare_workdir(
+            &repo_str,
+            "gitsvc-demo",
+            &unique_task_id,
+            "Update docs",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+        assert!(br.starts_with("docs/"));
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-gitsvc".into(),
+            name: "gitsvc-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-gitsvc-wt".into(),
+            project_id: "proj-gitsvc".into(),
+            project_name: "gitsvc-demo".into(),
+            title: "Update docs".into(),
+            prompt: "update readme".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: Some(br.clone()),
+            base_branch: wt.base_branch.clone(),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-gitsvc-direct".into(),
+            project_id: "proj-gitsvc".into(),
+            project_name: "gitsvc-demo".into(),
+            title: "Direct task".into(),
+            prompt: "inspect".into(),
+            status: "done".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("master".into()),
+            base_branch: Some("master".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // Direct task must be rejected by update_task_pr
+        assert!(orch.update_task_pr("task-gitsvc-direct", None).is_err());
+
+        // Inspect context returns master & excludes feature branch
+        let ctx = orch.get_task_git_context("task-gitsvc-wt").unwrap();
+        assert!(ctx.has_remote);
+        assert_eq!(ctx.default_base_branch, "master");
+        assert!(ctx.target_branches.contains(&"master".to_string()));
+        assert!(!ctx.target_branches.contains(&br));
+
+        // Update PR commits dirty file in worktree, pushes to bare origin, and records push event
+        std::fs::write(Path::new(&wt.workdir).join("README.md"), "updated\n").unwrap();
+        let push_res = orch
+            .update_task_pr("task-gitsvc-wt", Some("docs: polish README"))
+            .unwrap();
+        assert_eq!(push_res.branch_name, br);
+        assert!(push_res.pushed_commits >= 1);
+
+        let events = db.list_task_events("task-gitsvc-wt", 20).unwrap();
+        assert!(events.iter().any(|e| e.event_type == "push"));
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&bare_dir);
     }
 }

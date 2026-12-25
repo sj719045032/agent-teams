@@ -20,17 +20,17 @@ use uuid::Uuid;
 // =========================================================================
 
 #[test]
-fn test_fresh_db_migrates_v0_to_v4() {
+fn test_fresh_db_migrates_v0_to_latest() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 5);
+    assert_eq!(all_migrations().len(), 6);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5]);
-    assert_eq!(report.applied_names.len(), 5);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(report.applied_names.len(), 6);
     assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
     // Core + v3 + v4 + v5 tables exist
@@ -54,8 +54,14 @@ fn test_fresh_db_migrates_v0_to_v4() {
         );
     }
 
-    // v2 task columns
-    for col in ["provider", "duration_ms", "estimated_cost_usd", "parent_task_id"] {
+    // v2 & v6 task columns
+    for col in [
+        "provider",
+        "duration_ms",
+        "estimated_cost_usd",
+        "parent_task_id",
+        "pr_url",
+    ] {
         assert!(
             column_exists(&conn, "tasks", col).unwrap(),
             "expected tasks.{col} to exist"
@@ -184,7 +190,7 @@ fn test_legacy_db_upgrades_losslessly() {
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -256,13 +262,34 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6]);
 
     let second = run_migrations(&conn).unwrap();
     assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
     assert_eq!(second.to_version, LATEST_SCHEMA_VERSION);
     assert!(second.applied_versions.is_empty());
     assert!(second.applied_names.is_empty());
+
+    // Simulate a v5 database that ALREADY had `pr_url` added manually before v6 runs:
+    // migration v5 -> v6 must succeed idempotently without failing on duplicate column.
+    let pre_altered = Connection::open_in_memory().unwrap();
+    let up_to_v5: Vec<Migration> = all_migrations()
+        .iter()
+        .copied()
+        .filter(|m| m.version <= 5)
+        .collect();
+    run_migration_list(&pre_altered, &up_to_v5).unwrap();
+    assert_eq!(current_schema_version(&pre_altered).unwrap(), 5);
+    assert!(!column_exists(&pre_altered, "tasks", "pr_url").unwrap());
+    pre_altered
+        .execute("ALTER TABLE tasks ADD COLUMN pr_url TEXT", [])
+        .unwrap();
+    assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
+    let upgraded = run_migrations(&pre_altered).unwrap();
+    assert_eq!(upgraded.from_version, 5);
+    assert_eq!(upgraded.to_version, LATEST_SCHEMA_VERSION);
+    assert_eq!(upgraded.applied_versions, vec![6]);
+    assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
 
     // Atomic rollback test: a failing next migration must leave both table and user_version untouched
     fn failing_next(conn: &Connection) -> anyhow::Result<()> {

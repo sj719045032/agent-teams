@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 5;
+pub const LATEST_SCHEMA_VERSION: u32 = 6;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +134,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 5,
         name: "team_collaboration_board",
         up: migrate_v5_team_collaboration,
+    },
+    Migration {
+        version: 6,
+        name: "task_pr_url",
+        up: migrate_v6_task_pr_url,
     },
 ];
 
@@ -554,6 +559,11 @@ fn migrate_v5_team_collaboration(conn: &Connection) -> Result<()> {
         ",
     )?;
 
+    Ok(())
+}
+
+fn migrate_v6_task_pr_url(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "tasks", "pr_url", "TEXT")?;
     Ok(())
 }
 
