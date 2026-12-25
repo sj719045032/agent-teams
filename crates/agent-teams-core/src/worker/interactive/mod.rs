@@ -496,4 +496,55 @@ mod tests {
         assert!(prompt_starts_with_native_team_slash("/batch migrate files"));
         assert!(!prompt_starts_with_native_team_slash("normal task"));
     }
+
+    #[test]
+    fn test_codex_mcp_elicitation_routing_and_responses() {
+        use crate::worker::permission::{PermissionMode, PermissionPolicy, ToolDescriptor, ToolTrustTier};
+
+        // Built-in team board MCP must normalize to InternalSafe and auto-approve in every mode
+        let board_params = json!({
+            "serverName": "agent_teams_board",
+            "threadId": "thr_1",
+            "mode": "form",
+            "message": "Allow agent_teams_board tool team_post?",
+            "_meta": { "tool_name": "team_post" },
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let (raw_name, kind, title, detail) = parse_codex_mcp_elicitation_request(&board_params);
+        assert_eq!(raw_name, "mcp__agent_teams_board__team_post");
+        assert_eq!(kind, "tool");
+        let desc = ToolDescriptor::normalize(&raw_name, &format!("{} {}", title, detail));
+        assert_eq!(desc.trust_tier, ToolTrustTier::InternalSafe);
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &desc));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &desc));
+
+        // Third-party MCP must normalize to ExternalTool and require approval in Plan / AcceptEdits
+        let ext_params = json!({
+            "serverName": "github",
+            "threadId": "thr_1",
+            "mode": "form",
+            "message": "Allow github tool create_issue?",
+            "_meta": { "tool_name": "create_issue" },
+            "requestedSchema": { "type": "object", "properties": {} }
+        });
+        let (ext_name, _kind, ext_title, ext_detail) =
+            parse_codex_mcp_elicitation_request(&ext_params);
+        let ext_desc = ToolDescriptor::normalize(&ext_name, &format!("{} {}", ext_title, ext_detail));
+        assert_eq!(ext_desc.trust_tier, ToolTrustTier::ExternalTool);
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &ext_desc));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &ext_desc));
+
+        let accept = build_codex_mcp_elicitation_response(&json!(9), &ApprovalDecision::AllowOnce);
+        assert_eq!(accept["id"], 9);
+        assert_eq!(accept["result"]["action"], "accept");
+        assert_eq!(accept["result"]["content"], json!({}));
+
+        let decline = build_codex_mcp_elicitation_response(
+            &json!(10),
+            &ApprovalDecision::Deny { reason: None },
+        );
+        assert_eq!(decline["id"], 10);
+        assert_eq!(decline["result"]["action"], "decline");
+        assert!(decline["result"]["content"].is_null());
+    }
 }

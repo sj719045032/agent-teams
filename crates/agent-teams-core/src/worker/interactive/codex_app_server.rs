@@ -292,6 +292,87 @@ pub(crate) fn build_codex_approval_response(
 }
 
 
+/// Parses a Codex `app-server` `mcpServer/elicitation/request` payload into
+/// `(raw_tool_name, kind, title, detail)` so it routes through `ToolDescriptor::normalize`
+/// and `PermissionPolicy::requires_interactive_approval` like every other tool.
+pub(crate) fn parse_codex_mcp_elicitation_request(
+    params: &Value,
+) -> (String, String, String, String) {
+    let server_name = params
+        .get("serverName")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp");
+    let meta = params.get("_meta");
+    let tool_hint = meta
+        .and_then(|m| {
+            m.get("tool_name")
+                .or_else(|| m.get("toolName"))
+                .or_else(|| m.get("codex_mcp_tool_name"))
+                .or_else(|| m.get("tool"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let raw_tool_name = match tool_hint {
+        Some(t) => format!("mcp__{}__{}", server_name, t),
+        None => format!("mcp__{}", server_name),
+    };
+
+    let message = params
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let title = if !message.is_empty() {
+        truncate_hint(message, 96)
+    } else if let Some(t) = tool_hint {
+        format!("MCP 工具 {}/{}", server_name, t)
+    } else {
+        format!("MCP 工具 {}", server_name)
+    };
+    let detail = if !message.is_empty() {
+        format!("[{}] {}", server_name, message)
+    } else {
+        serde_json::to_string_pretty(params)
+            .unwrap_or_default()
+            .chars()
+            .take(600)
+            .collect()
+    };
+
+    (raw_tool_name, "tool".to_string(), title, detail)
+}
+
+/// Builds a Codex `app-server` JSON-RPC response for `mcpServer/elicitation/request`.
+pub(crate) fn build_codex_mcp_elicitation_response(
+    rpc_id: &Value,
+    decision: &ApprovalDecision,
+) -> Value {
+    match decision {
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::AllowTask
+        | ApprovalDecision::Answer { .. } => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "action": "accept",
+                "content": {}
+            }
+        }),
+        ApprovalDecision::Deny { .. } => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "result": {
+                "action": "decline",
+                "content": null
+            }
+        }),
+    }
+}
+
 pub(super) async fn run_codex_app_server_worker(
     req: InteractiveWorkerRequest,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -634,6 +715,47 @@ pub(super) async fn run_codex_app_server_worker(
                         }
                     }
 
+                    if method == "mcpServer/elicitation/request" {
+                        let (raw_tool_name, kind, title, detail) =
+                            parse_codex_mcp_elicitation_request(&params);
+                        let desc = ToolDescriptor::normalize(
+                            &raw_tool_name,
+                            &format!("{} {}", title, detail),
+                        );
+                        let decision = if !req.mode.uses_interactive_approval(false)
+                            || !PermissionPolicy::requires_interactive_approval(req.mode, &desc)
+                        {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            let Some(d) = await_live_approval(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut allow_all_for_run,
+                                &mut cancel_rx,
+                                desc.canonical_name,
+                                kind,
+                                title,
+                                detail,
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            d
+                        };
+                        let resp = build_codex_mcp_elicitation_response(&rpc_id, &decision);
+                        if let Err(e) = write_json_line(&mut stdin, &resp).await {
+                            logging::warn(
+                                "worker-codex-appserver",
+                                &format!("回写 MCP 审批响应失败: {}", e),
+                            );
+                            break;
+                        }
+                        continue;
+                    }
+
                     let is_approval = matches!(
                         method,
                         "item/commandExecution/requestApproval"
@@ -771,6 +893,113 @@ pub(super) async fn run_codex_app_server_worker(
                                     step_type: "tool".to_string(),
                                     summary_text: summary,
                                     raw_content: format!("[tool:file_change {}]", status),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                            "mcpToolCall" | "mcp_tool_call" => {
+                                let server = item
+                                    .get("server")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("mcp");
+                                let tool = item
+                                    .get("tool")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tool");
+                                let status = item
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(if method == "item/completed" { "completed" } else { "inProgress" });
+                                let err_msg = item
+                                    .get("error")
+                                    .and_then(|e| {
+                                        e.get("message")
+                                            .and_then(|v| v.as_str())
+                                            .or_else(|| e.as_str())
+                                    })
+                                    .unwrap_or("");
+                                let desc = ToolDescriptor::normalize(
+                                    &format!("mcp__{}__{}", server, tool),
+                                    &format!("{} {}", server, tool),
+                                );
+                                let is_err = status == "failed" || !err_msg.is_empty();
+                                let summary = if is_err {
+                                    format!(
+                                        "⚠ {} 失败{}",
+                                        desc.display_label,
+                                        if err_msg.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(": {}", truncate_hint(err_msg, 64))
+                                        }
+                                    )
+                                } else {
+                                    format!("{} ({})", desc.display_label, status)
+                                };
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: summary,
+                                    raw_content: format!(
+                                        "[tool:mcp/{}/{} {}]{}",
+                                        server,
+                                        tool,
+                                        status,
+                                        if err_msg.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" {}", err_msg)
+                                        }
+                                    ),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                            "collabAgentToolCall" | "collab_agent_tool_call" => {
+                                let tool = item
+                                    .get("tool")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("agent");
+                                let status = item
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(if method == "item/completed" { "completed" } else { "inProgress" });
+                                let prompt_hint = item
+                                    .get("prompt")
+                                    .and_then(|v| v.as_str())
+                                    .map(|p| truncate_hint(p, 56))
+                                    .unwrap_or_default();
+                                let summary = if prompt_hint.is_empty() {
+                                    format!("协同子 Agent · {} ({})", tool, status)
+                                } else {
+                                    format!("协同子 Agent · {}: {}", tool, prompt_hint)
+                                };
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: summary,
+                                    raw_content: format!("[tool:collab/{} {}] {}", tool, status, prompt_hint),
+                                    total_tokens: last_tokens,
+                                });
+                            }
+                            "subAgentActivity" | "sub_agent_activity" => {
+                                let agent_path = item
+                                    .get("agentPath")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("subagent");
+                                let kind = item
+                                    .get("kind")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("activity");
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "tool".to_string(),
+                                    summary_text: format!("子 Agent {} · {}", agent_path, kind),
+                                    raw_content: format!("[subagent:{} {}]", agent_path, kind),
                                     total_tokens: last_tokens,
                                 });
                             }
