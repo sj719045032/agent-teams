@@ -7,10 +7,13 @@ import {
   appStore,
   createAppStore,
   createSelectorSnapshot,
+  selectActiveTeams,
+  selectStandaloneTaskCounts,
+  selectStandaloneTasks,
   shallowEqual,
   useAppStore,
 } from "../store/appStore";
-import type { MasterMessage, Project, Task } from "../types";
+import type { MasterMessage, PendingApproval, Project, Task, TeamDetail } from "../types";
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
@@ -48,6 +51,8 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     diffFilesCount: overrides.diffFilesCount ?? 0,
     diffAdditions: overrides.diffAdditions ?? 0,
     diffDeletions: overrides.diffDeletions ?? 0,
+    teamId: overrides.teamId ?? null,
+    memberName: overrides.memberName ?? "",
     lastActivityAt: overrides.lastActivityAt ?? 1_700_000_001_000,
     createdAt: overrides.createdAt ?? 1_700_000_000_000,
     updatedAt: overrides.updatedAt ?? 1_700_000_001_000,
@@ -344,6 +349,93 @@ describe("appStore", () => {
       expect(state.settings).toEqual(DEFAULT_SETTINGS);
 
       unsub();
+    });
+  });
+
+  describe("teams, approvals, and canonical selectors", () => {
+    it("separates standalone tasks from team members and computes accurate counts", () => {
+      const tasks: Task[] = [
+        makeTask({ id: "solo-run", status: "running", teamId: null }),
+        makeTask({ id: "solo-wait", status: "waiting_input", teamId: undefined }),
+        makeTask({ id: "solo-done", status: "done", teamId: null }),
+        makeTask({
+          id: "team-m1",
+          status: "running",
+          teamId: "team-1",
+          memberName: "reader-agy",
+        }),
+        makeTask({
+          id: "team-m2",
+          status: "standby",
+          teamId: "team-1",
+          memberName: "reviewer-claude",
+        }),
+      ];
+
+      expect(selectStandaloneTasks(tasks).map((t) => t.id)).toEqual([
+        "solo-run",
+        "solo-wait",
+        "solo-done",
+      ]);
+      expect(selectStandaloneTaskCounts(tasks)).toEqual({
+        runningCount: 1,
+        attentionCount: 1,
+      });
+    });
+
+    it("manages pending approval queue ordering and active team filtering", () => {
+      const store = createAppStore();
+      const mkApproval = (id: string, createdAt: number): PendingApproval => ({
+        approvalId: id,
+        taskId: "t1",
+        projectName: "demo",
+        taskTitle: "Check",
+        provider: "agy",
+        toolName: "Bash",
+        kind: "command",
+        title: "Run tests",
+        detail: "pnpm test",
+        interactionType: "approval",
+        questions: [],
+        createdAt,
+      });
+
+      store.upsertPendingApproval(mkApproval("a2", 200));
+      store.upsertPendingApproval(mkApproval("a1", 100));
+      expect(store.getState().pendingApprovals.map((a) => a.approvalId)).toEqual([
+        "a1",
+        "a2",
+      ]);
+
+      store.removePendingApproval("a1");
+      expect(store.getState().pendingApprovals.map((a) => a.approvalId)).toEqual([
+        "a2",
+      ]);
+
+      const mkTeam = (id: string, status: TeamDetail["team"]["status"]): TeamDetail => ({
+        team: {
+          id,
+          title: id,
+          goal: "",
+          status,
+          maxHandoffRounds: 8,
+          handoffRoundsUsed: 0,
+          createdAt: 1,
+          updatedAt: 1,
+        },
+        members: [],
+        messages: [],
+      });
+
+      store.setTeams([
+        mkTeam("t-active", "active"),
+        mkTeam("t-completed", "completed"),
+        mkTeam("t-disbanded", "disbanded"),
+      ]);
+      expect(selectActiveTeams(store.getState().teams).map((t) => t.team.id)).toEqual([
+        "t-active",
+        "t-completed",
+      ]);
     });
   });
 });

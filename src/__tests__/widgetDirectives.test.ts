@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { parseMessageDirectives } from "../components/widgets/WidgetRegistry";
-import { splitCardLeadAndVerbose } from "../components/MasterChat";
+import { parseMessageDirectives } from "../components/widgets/widgetDirectives";
+import { splitCardLeadAndVerbose } from "../components/masterChatUtils";
 
 describe("parseMessageDirectives", () => {
   it("extracts valid <ui_cards> and <next_actions> and strips them from cleanText", () => {

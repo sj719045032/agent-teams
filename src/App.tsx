@@ -4,21 +4,17 @@ import type {
   AppSettings,
   ApprovalDecisionAction,
   MasterBusyEvent,
-  MasterStreamEvent,
-  MasterTraceEvent,
-  ModelInfo,
-  PendingApproval,
   ProjectDiffResponse,
-  ProviderBinaryStatus,
   Task,
   TaskEvent,
-  TeamDetail,
+  UiActionEvent,
 } from "./types";
 import {
   appStoreActions,
   selectStandaloneTaskCounts,
   useAppStore,
 } from "./store/appStore";
+import { useBackendBridge } from "./hooks/useBackendBridge";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
@@ -63,36 +59,29 @@ function AppWorkspace({
   const { t, locale } = useI18n();
   const projects = useAppStore((s) => s.projects);
   const tasks = useAppStore((s) => s.tasks);
+  const teams = useAppStore((s) => s.teams);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const messages = useAppStore((s) => s.masterMessages);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
   const toasts = useAppStore((s) => s.toasts);
-  const [models, setModels] = useState<ModelInfo[]>([]);
-  const [providers, setProviders] = useState<ProviderBinaryStatus[]>([]);
-  const [masterBusy, setMasterBusy] = useState<MasterBusyEvent>({
-    busy: false,
-    statusText: "",
-  });
-  const [masterStream, setMasterStream] = useState<MasterStreamEvent>({
-    active: false,
-    role: "assistant",
-    text: "",
-  });
-  const [masterTrace, setMasterTrace] = useState<MasterTraceEvent>({
-    active: false,
-    steps: [],
-  });
-  const [taskStreams, setTaskStreams] = useState<Record<string, string>>({});
-  const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
-    []
+  const models = useAppStore((s) => s.availableModels);
+  const providers = useAppStore((s) => s.providers);
+  const masterBusyFlag = useAppStore((s) => s.masterBusy);
+  const masterStatusText = useAppStore((s) => s.masterStatusText);
+  const masterStream = useAppStore((s) => s.masterStream);
+  const masterTrace = useAppStore((s) => s.masterTrace);
+  const taskStreams = useAppStore((s) => s.taskStreams);
+  const masterBusy = useMemo<MasterBusyEvent>(
+    () => ({ busy: masterBusyFlag, statusText: masterStatusText }),
+    [masterBusyFlag, masterStatusText]
   );
-  const [teams, setTeams] = useState<TeamDetail[]>([]);
+
+  // Pure ephemeral UI state (drawers, modals, input prefill) stays local to App shell
   const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
     open: boolean;
     teamId: string | null;
   }>({ open: false, teamId: null });
-
-  // Extreme Single-Canvas UI State: Master Console + Optional Read-Only Artifact Drawer + Settings Overview
   const [compact, setCompact] = useState(false);
   const [inspectedTask, setInspectedTask] = useState<{
     id: string;
@@ -161,34 +150,6 @@ function AppWorkspace({
     };
   }, [persistLocaleRef, showToast]);
 
-  const loadAll = useCallback(async () => {
-    try {
-      const [p, tList, m, s] = await Promise.all([
-        api.listProjects(),
-        api.listTasks(true),
-        api.listMasterMessages(),
-        api.getSettings(),
-      ]);
-      appStoreActions.setProjects(p);
-      appStoreActions.setTasks(tList);
-      appStoreActions.setMasterMessages(m);
-      appStoreActions.setSettings(s);
-      if (s.language) {
-        onSyncBackendLocale(s.language);
-      }
-      api.listAvailableModels(false).then(setModels).catch(() => {});
-      api.detectProviders().then(setProviders).catch(() => {});
-      api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
-      api.listPendingApprovals().then(setPendingApprovals).catch(() => {});
-      api.listTeams().then(setTeams).catch(() => {});
-    } catch (e) {
-      showToast(
-        "error",
-        tRef.current("common.toast.initFailed", { error: String(e) })
-      );
-    }
-  }, [showToast, onSyncBackendLocale]);
-
   const loadTaskEvents = useCallback(async (taskId: string) => {
     setInspectedTaskEvents((prev) =>
       prev.length > 0 && prev[0].taskId === taskId ? prev : []
@@ -203,180 +164,116 @@ function AppWorkspace({
     }
   }, []);
 
-  useEffect(() => {
-    loadAll();
+  const handleBridgeTaskEvent = useCallback((ev: TaskEvent) => {
+    if (inspectedTaskIdRef.current !== ev.taskId) return;
+    setInspectedTaskEvents((prev) => {
+      if (prev.length > 0 && prev[0].taskId !== ev.taskId) return [ev];
+      if (prev.some((x) => x.id === ev.id)) return prev;
+      return [...prev, ev];
+    });
+  }, []);
 
-    let cancelled = false;
-    const unsubs: Array<() => void> = [];
-    const register = (p: Promise<() => void>) => {
-      p.then((u) => {
-        if (cancelled) {
-          u();
-        } else {
-          unsubs.push(u);
-        }
-      });
-    };
-
-    register(api.onTasksUpdated(appStoreActions.setTasks));
-    register(api.onTaskUpdated(appStoreActions.upsertTask));
-    register(api.onProjectsUpdated(appStoreActions.setProjects));
-    register(
-      api.onMasterMessagesUpdated((msgs) => {
-        appStoreActions.setMasterMessages(msgs);
-        setMasterStream((cur) =>
-          cur.active ? { active: false, role: "assistant", text: "" } : cur
-        );
-        setMasterTrace((cur) =>
-          cur.active ? { active: false, steps: [] } : cur
-        );
-      })
-    );
-    register(api.onMasterBusy(setMasterBusy));
-    register(api.onMasterStream(setMasterStream));
-    register(api.onMasterTrace(setMasterTrace));
-    register(api.onHealthUpdated(appStoreActions.setHealth));
-    register(
-      api.onSettingsUpdated((s) => {
-        appStoreActions.setSettings(s);
-        if (s.language) {
-          onSyncBackendLocale(s.language);
-        }
-      })
-    );
-    register(
-      api.onTaskStream((ev) => {
-        setTaskStreams((prev) => {
-          if (!ev.active) {
-            if (!(ev.taskId in prev)) return prev;
-            const next = { ...prev };
-            delete next[ev.taskId];
-            return next;
-          }
-          return { ...prev, [ev.taskId]: ev.text };
-        });
-      })
-    );
-    register(
-      api.onApprovalRequested((approval) => {
-        setPendingApprovals((prev) => {
-          const filtered = prev.filter(
-            (a) => a.approvalId !== approval.approvalId
-          );
-          return [...filtered, approval].sort(
-            (a, b) => a.createdAt - b.createdAt
-          );
-        });
-      })
-    );
-    register(
-      api.onApprovalResolved((evt) => {
-        setPendingApprovals((prev) =>
-          prev.filter((a) => a.approvalId !== evt.approvalId)
-        );
-      })
-    );
-    register(api.onTeamsUpdated(setTeams));
-    register(
-      api.onTaskEvent((ev) => {
-        if (inspectedTaskIdRef.current !== ev.taskId) return;
-        setInspectedTaskEvents((prev) => {
-          if (prev.length > 0 && prev[0].taskId !== ev.taskId) return [ev];
-          if (prev.some((x) => x.id === ev.id)) return prev;
-          return [...prev, ev];
-        });
-      })
-    );
-    register(
-      api.onUiAction((evt) => {
-        const p = evt.payload || {};
-        switch (evt.kind) {
-          case "open_diff": {
-            const projectId =
-              typeof p.projectId === "string" ? p.projectId : "";
-            const taskId = typeof p.taskId === "string" ? p.taskId : "";
-            if (projectId && p.diff) {
-              const preloaded = p as unknown as ProjectDiffResponse;
-              if (compactRef.current) {
-                setCompact(false);
-                void api.setCompactMode(false);
-              }
-              setInspectedTask(null);
-              markOpenedDiffRef.current();
-              setDirectDiffTarget({
-                projectId,
-                projectName: preloaded.projectName,
-                projectPath: preloaded.projectPath,
-                scope: preloaded.scope || "auto",
-                commitRef: preloaded.commitRef ?? null,
-                preloaded,
-              });
-            } else if (projectId) {
-              if (compactRef.current) {
-                setCompact(false);
-                void api.setCompactMode(false);
-              }
-              setInspectedTask(null);
-              markOpenedDiffRef.current();
-              const proj = projectsRef.current.find((x) => x.id === projectId);
-              setDirectDiffTarget({
-                projectId,
-                projectName: proj?.name,
-                projectPath: proj?.path,
-                scope: typeof p.scope === "string" ? p.scope : "auto",
-                commitRef:
-                  typeof p.commitRef === "string" ? p.commitRef : null,
-                preloaded: null,
-              });
-            } else if (taskId) {
-              if (compactRef.current) {
-                setCompact(false);
-                void api.setCompactMode(false);
-              }
-              setDirectDiffTarget(null);
-              setInspectedTask({ id: taskId, tab: "diff" });
+  const handleBridgeUiAction = useCallback(
+    (evt: UiActionEvent) => {
+      const p = evt.payload || {};
+      switch (evt.kind) {
+        case "open_diff": {
+          const projectId =
+            typeof p.projectId === "string" ? p.projectId : "";
+          const taskId = typeof p.taskId === "string" ? p.taskId : "";
+          if (projectId && p.diff) {
+            const preloaded = p as unknown as ProjectDiffResponse;
+            if (compactRef.current) {
+              setCompact(false);
+              void api.setCompactMode(false);
             }
-            break;
-          }
-          case "open_task": {
-            const taskId = typeof p.taskId === "string" ? p.taskId : "";
-            const tab =
-              typeof p.tab === "string" ? (p.tab as ArtifactTab) : undefined;
-            if (taskId) {
-              if (compactRef.current) {
-                setCompact(false);
-                void api.setCompactMode(false);
-              }
-              setDirectDiffTarget(null);
-              setInspectedTask({ id: taskId, tab });
+            setInspectedTask(null);
+            markOpenedDiffRef.current();
+            setDirectDiffTarget({
+              projectId,
+              projectName: preloaded.projectName,
+              projectPath: preloaded.projectPath,
+              scope: preloaded.scope || "auto",
+              commitRef: preloaded.commitRef ?? null,
+              preloaded,
+            });
+          } else if (projectId) {
+            if (compactRef.current) {
+              setCompact(false);
+              void api.setCompactMode(false);
             }
-            break;
+            setInspectedTask(null);
+            markOpenedDiffRef.current();
+            const proj = projectsRef.current.find((x) => x.id === projectId);
+            setDirectDiffTarget({
+              projectId,
+              projectName: proj?.name,
+              projectPath: proj?.path,
+              scope: typeof p.scope === "string" ? p.scope : "auto",
+              commitRef: typeof p.commitRef === "string" ? p.commitRef : null,
+              preloaded: null,
+            });
+          } else if (taskId) {
+            if (compactRef.current) {
+              setCompact(false);
+              void api.setCompactMode(false);
+            }
+            setDirectDiffTarget(null);
+            setInspectedTask({ id: taskId, tab: "diff" });
           }
-          case "open_settings": {
-            setSettingsOpen(true);
-            break;
-          }
-          case "toast": {
-            const toastType =
-              p.type === "success" || p.type === "error" ? p.type : "info";
-            const text =
-              typeof p.text === "string"
-                ? p.text
-                : typeof p.message === "string"
-                ? p.message
-                : "";
-            if (text) showToast(toastType, text);
-            break;
-          }
+          break;
         }
-      })
-    );
+        case "open_task": {
+          const taskId = typeof p.taskId === "string" ? p.taskId : "";
+          const tab =
+            typeof p.tab === "string" ? (p.tab as ArtifactTab) : undefined;
+          if (taskId) {
+            if (compactRef.current) {
+              setCompact(false);
+              void api.setCompactMode(false);
+            }
+            setDirectDiffTarget(null);
+            setInspectedTask({ id: taskId, tab });
+          }
+          break;
+        }
+        case "open_settings": {
+          setSettingsOpen(true);
+          break;
+        }
+        case "toast": {
+          const toastType =
+            p.type === "success" || p.type === "error" ? p.type : "info";
+          const text =
+            typeof p.text === "string"
+              ? p.text
+              : typeof p.message === "string"
+              ? p.message
+              : "";
+          if (text) showToast(toastType, text);
+          break;
+        }
+      }
+    },
+    [showToast]
+  );
 
-    return () => {
-      cancelled = true;
-      unsubs.forEach((u) => u());
-    };
-  }, [loadAll, showToast, onSyncBackendLocale]);
+  const handleBridgeInitError = useCallback(
+    (e: unknown) => {
+      showToast(
+        "error",
+        tRef.current("common.toast.initFailed", { error: String(e) })
+      );
+    },
+    [showToast]
+  );
+
+  useBackendBridge({
+    onSyncBackendLocale,
+    onTaskEvent: handleBridgeTaskEvent,
+    onUiAction: handleBridgeUiAction,
+    onInitError: handleBridgeInitError,
+  });
 
   // Global shortcut: Cmd+M toggles mini always-on-top mode
   useEffect(() => {
@@ -625,7 +522,7 @@ function AppWorkspace({
     setInspectedTask(null);
     setDirectDiffTarget(null);
     setTeamBoardDrawer({ open: true, teamId: teamId ?? null });
-    api.listTeams().then(setTeams).catch(() => {});
+    api.listTeams().then(appStoreActions.setTeams).catch(() => {});
   }, []);
 
   const handlePostTeamMessage = useCallback(
@@ -633,7 +530,7 @@ function AppWorkspace({
       try {
         await api.postTeamMessage(teamId, content);
         const refreshed = await api.listTeams();
-        setTeams(refreshed);
+        appStoreActions.setTeams(refreshed);
       } catch (e) {
         showToast("error", String(e));
       }
@@ -646,7 +543,7 @@ function AppWorkspace({
       try {
         await api.disbandTeam(teamId);
         const refreshed = await api.listTeams();
-        setTeams(refreshed);
+        appStoreActions.setTeams(refreshed);
         showToast("info", tRef.current("team.statusDisbanded"));
       } catch (e) {
         showToast("error", String(e));
@@ -754,9 +651,7 @@ function AppWorkspace({
     ) => {
       try {
         await api.resolveTaskApproval(approvalId, decision, reason, answers);
-        setPendingApprovals((prev) =>
-          prev.filter((a) => a.approvalId !== approvalId)
-        );
+        appStoreActions.removePendingApproval(approvalId);
         if (decision === "allow_task") {
           showToast("success", tRef.current("approval.toastAllowedTask"));
         } else if (decision === "allow_once") {
@@ -769,7 +664,10 @@ function AppWorkspace({
       } catch (e) {
         showToast("error", String(e));
         // Resync in case the approval already expired/completed
-        api.listPendingApprovals().then(setPendingApprovals).catch(() => {});
+        api
+          .listPendingApprovals()
+          .then(appStoreActions.setPendingApprovals)
+          .catch(() => {});
       }
     },
     [showToast]
@@ -851,7 +749,7 @@ function AppWorkspace({
   const handleRefreshProviders = useCallback(async () => {
     try {
       const detected = await api.detectProviders();
-      setProviders(detected);
+      appStoreActions.setProviders(detected);
       const readyCount = detected.filter((p) => p.installed).length;
       showToast(
         "success",
@@ -1204,7 +1102,7 @@ function AppWorkspace({
           logFile={health?.logFile}
           onRefreshModels={async () => {
             const refreshed = await api.listAvailableModels(true);
-            setModels(refreshed);
+            appStoreActions.setAvailableModels(refreshed);
             showToast(
               "success",
               tRef.current("common.toast.modelsRefreshed", {
@@ -1220,7 +1118,7 @@ function AppWorkspace({
               onSyncBackendLocale(s.language);
             }
             api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
-            api.detectProviders().then(setProviders).catch(() => {});
+            api.detectProviders().then(appStoreActions.setProviders).catch(() => {});
             showToast("success", tRef.current("common.toast.settingsSaved"));
           }}
           onResetMaster={handleResetMaster}

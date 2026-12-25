@@ -7,9 +7,12 @@ import type {
   MasterStreamEvent,
   MasterTraceEvent,
   ModelInfo,
+  PendingApproval,
   Project,
+  ProviderBinaryStatus,
   Task,
   TaskStreamEvent,
+  TeamDetail,
 } from "../types";
 
 export type ToastType = "info" | "success" | "error";
@@ -30,10 +33,13 @@ export interface PushToastInput {
 export interface AppState {
   projects: Project[];
   tasks: Task[];
+  teams: TeamDetail[];
+  pendingApprovals: PendingApproval[];
   masterMessages: MasterMessage[];
   settings: AppSettings;
   health: HealthStatus | null;
   availableModels: ModelInfo[];
+  providers: ProviderBinaryStatus[];
   masterBusy: boolean;
   masterStatusText: string;
   masterStream: MasterStreamEvent;
@@ -70,10 +76,13 @@ export function createInitialAppState(): AppState {
   return {
     projects: [],
     tasks: [],
+    teams: [],
+    pendingApprovals: [],
     masterMessages: [],
     settings: { ...DEFAULT_SETTINGS, providerPaths: {} },
     health: null,
     availableModels: [],
+    providers: [],
     masterBusy: false,
     masterStatusText: "",
     masterStream: {
@@ -170,12 +179,17 @@ export interface AppStoreActions {
   upsertTask: (task: Task) => void;
   patchTask: (taskId: string, patch: Partial<Task>) => void;
   removeTask: (taskId: string) => void;
+  setTeams: (teams: TeamDetail[]) => void;
+  setPendingApprovals: (approvals: PendingApproval[]) => void;
+  upsertPendingApproval: (approval: PendingApproval) => void;
+  removePendingApproval: (approvalId: string) => void;
   setMasterMessages: (messages: MasterMessage[]) => void;
   appendMasterMessage: (message: MasterMessage) => void;
   setSettings: (settings: AppSettings) => void;
   patchSettings: (patch: Partial<AppSettings>) => void;
   setHealth: (health: HealthStatus | null) => void;
   setAvailableModels: (models: ModelInfo[]) => void;
+  setProviders: (providers: ProviderBinaryStatus[]) => void;
   setMasterBusy: (busyOrEvent: boolean | MasterBusyEvent, statusText?: string) => void;
   setMasterStream: (stream: MasterStreamEvent) => void;
   setMasterTrace: (trace: MasterTraceEvent) => void;
@@ -358,6 +372,50 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     );
   };
 
+  const setProviders = (providers: ProviderBinaryStatus[]) => {
+    setState((prev) =>
+      Object.is(prev.providers, providers) ? prev : { ...prev, providers }
+    );
+  };
+
+  const setTeams = (teams: TeamDetail[]) => {
+    setState((prev) => (Object.is(prev.teams, teams) ? prev : { ...prev, teams }));
+  };
+
+  const setPendingApprovals = (pendingApprovals: PendingApproval[]) => {
+    setState((prev) =>
+      Object.is(prev.pendingApprovals, pendingApprovals)
+        ? prev
+        : { ...prev, pendingApprovals }
+    );
+  };
+
+  const upsertPendingApproval = (approval: PendingApproval) => {
+    setState((prev) => {
+      const filtered = prev.pendingApprovals.filter(
+        (a) => a.approvalId !== approval.approvalId
+      );
+      const next = [...filtered, approval].sort(
+        (a, b) => a.createdAt - b.createdAt
+      );
+      return { ...prev, pendingApprovals: next };
+    });
+  };
+
+  const removePendingApproval = (approvalId: string) => {
+    setState((prev) => {
+      if (!prev.pendingApprovals.some((a) => a.approvalId === approvalId)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        pendingApprovals: prev.pendingApprovals.filter(
+          (a) => a.approvalId !== approvalId
+        ),
+      };
+    });
+  };
+
   const setMasterBusy = (
     busyOrEvent: boolean | MasterBusyEvent,
     statusText?: string
@@ -470,12 +528,17 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     upsertTask,
     patchTask,
     removeTask,
+    setTeams,
+    setPendingApprovals,
+    upsertPendingApproval,
+    removePendingApproval,
     setMasterMessages,
     appendMasterMessage,
     setSettings,
     patchSettings,
     setHealth,
     setAvailableModels,
+    setProviders,
     setMasterBusy,
     setMasterStream,
     setMasterTrace,
@@ -499,12 +562,17 @@ export const appStoreActions: AppStoreActions = {
   upsertTask: appStore.upsertTask,
   patchTask: appStore.patchTask,
   removeTask: appStore.removeTask,
+  setTeams: appStore.setTeams,
+  setPendingApprovals: appStore.setPendingApprovals,
+  upsertPendingApproval: appStore.upsertPendingApproval,
+  removePendingApproval: appStore.removePendingApproval,
   setMasterMessages: appStore.setMasterMessages,
   appendMasterMessage: appStore.appendMasterMessage,
   setSettings: appStore.setSettings,
   patchSettings: appStore.patchSettings,
   setHealth: appStore.setHealth,
   setAvailableModels: appStore.setAvailableModels,
+  setProviders: appStore.setProviders,
   setMasterBusy: appStore.setMasterBusy,
   setMasterStream: appStore.setMasterStream,
   setMasterTrace: appStore.setMasterTrace,
@@ -596,4 +664,8 @@ export function selectStandaloneTaskCounts(tasks: Task[]): {
     else if (t.status === "waiting_input" || t.status === "error") attentionCount++;
   }
   return { runningCount, attentionCount };
+}
+
+export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {
+  return teams.filter((t) => t.team.status !== "disbanded");
 }
