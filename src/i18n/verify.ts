@@ -149,9 +149,9 @@ export function verifyI18n(): VerifySummary {
     "numeric 0 interpolation"
   );
   assertEqual(
-    tEn("widgets.diff.subtitle", { files: 3, additions: 42, deletions: 7 }),
-    "3 files · +42 -7",
-    "widget diff interpolation"
+    tEn("artifactDrawer.changes.filesCount", { count: 3 }),
+    "3 changed files",
+    "changes filesCount interpolation"
   );
   assertEqual(
     interpolate("Hello {name}, {missing}!", { name: "Ada" }),

@@ -15,7 +15,7 @@ export interface ParsedMessageDirectives {
   actions: NextActionChip[];
 }
 
-const SINGLETON_CARD_TYPES = new Set(["tasks", "projects", "settings", "repos"]);
+const SINGLETON_CARD_TYPES = new Set(["tasks", "projects", "repos"]);
 const DIRECTIVE_PREFIXES = ["<ui_cards", "<next_actions"];
 
 /**
@@ -117,20 +117,17 @@ export function parseMessageDirectives(raw: string): ParsedMessageDirectives {
 
 /**
  * Declarative lifecycle policy per widget type:
- * - `"live-singleton"`: global live state view (`tasks`, `projects`, `settings`).
+ * - `"live-singleton"`: global live state view (`tasks`, `projects`).
  *   Only the most recent occurrence in the conversation mounts the live interactive
  *   widget; older occurrences collapse into a zero-subscription static stub so
  *   high-frequency task updates never cause O(N) duplicate re-renders.
- * - `"snapshot"`: point-in-time immutable payload (`diff`, `git_log`, `repos`).
+ * - `"snapshot"`: point-in-time immutable payload (`repos`).
  */
 export type WidgetLifecycle = "live-singleton" | "snapshot";
 
 export const WIDGET_LIFECYCLE_BY_TYPE: Record<string, WidgetLifecycle> = {
   tasks: "live-singleton",
   projects: "live-singleton",
-  settings: "live-singleton",
-  diff: "snapshot",
-  git_log: "snapshot",
   repos: "snapshot",
 };
 

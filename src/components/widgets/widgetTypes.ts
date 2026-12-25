@@ -1,5 +1,5 @@
 import React from "react";
-import type { AppSettings, Task } from "../../types";
+import type { Task } from "../../types";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import type { UiCardSpec } from "./widgetDirectives";
 
@@ -21,14 +21,8 @@ export interface WidgetContext {
   onArchiveTask: (taskId: string) => void;
   onArchiveAllDone: (doneTasks: Task[]) => void;
   onQuoteTaskToMaster: (task: Task) => void;
-  onOpenProjectDiff: (
-    projectId: string,
-    scope?: string,
-    commitRef?: string | null
-  ) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
-  onSaveSettings: (next: AppSettings) => Promise<void> | void;
   onRegisterRepo: (repo: { name: string; path: string }) => Promise<void>;
 }
 

@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  AtSign,
   CheckCircle2,
   ChevronDown,
   Code2,
@@ -22,7 +23,6 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
-  Terminal,
   Trash2,
   Users,
   XCircle,
@@ -65,11 +65,6 @@ interface TopBarProps {
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
-  onOpenProjectDiff: (
-    projectId: string,
-    scope?: string,
-    commitRef?: string | null
-  ) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
 }
@@ -97,7 +92,6 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onUnarchiveTask,
     onDeleteTask,
     onQuoteTaskToMaster,
-    onOpenProjectDiff,
     onDeleteProject,
     onPromptMaster,
   }) => {
@@ -805,27 +799,21 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   <button
                                     onClick={() => {
                                       setOpenMenu(null);
-                                      onOpenProjectDiff(p.id, "auto");
+                                      onPromptMaster(`@${p.name} `);
                                     }}
-                                    title={t("topBar.projects.viewDiff")}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium text-indigo-300 hover:text-indigo-100 hover:bg-indigo-500/20 cursor-pointer"
+                                    title={t("widgets.projects.dispatch")}
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium text-emerald-300 hover:text-emerald-100 hover:bg-emerald-500/20 cursor-pointer"
                                   >
-                                    <FileDiff className="w-3.5 h-3.5" />
-                                    <span>{t("common.actions.viewDiff")}</span>
+                                    <AtSign className="w-3 h-3" />
+                                    <span>{t("widgets.projects.dispatch")}</span>
                                   </button>
                                   <button
                                     onClick={() => api.openInIde(p.path)}
                                     title={t("topBar.projects.openIde")}
-                                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
                                   >
                                     <Code2 className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    onClick={() => api.openInTerminal(p.path)}
-                                    title={t("topBar.projects.openTerminal")}
-                                    className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-                                  >
-                                    <Terminal className="w-3.5 h-3.5" />
+                                    <span>{t("widgets.projects.openIde")}</span>
                                   </button>
                                   <ConfirmPopover
                                     title={t(
@@ -904,8 +892,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onClick={onOpenOnboarding}
               title={
                 locale === "en-US"
-                  ? "Quickstart Guide & Tour (/guide)"
-                  : "新手指引与功能导览 (/guide)"
+                  ? "Quickstart Guide & Tour"
+                  : "新手指引与功能导览"
               }
               className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] border border-transparent hover:border-white/[0.07] transition-colors cursor-pointer"
             >

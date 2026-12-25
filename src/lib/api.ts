@@ -7,6 +7,7 @@ import type {
   ApprovalDecisionAction,
   ApprovalResolvedEvent,
   Attachment,
+  CreatePrResult,
   DiagnosticExportResult,
   DiffResult,
   HealthStatus,
@@ -21,8 +22,6 @@ import type {
   NativeMultiAgentSnapshot,
   PendingApproval,
   Project,
-  ProjectDiffResponse,
-  ProjectGitLog,
   ProviderBinaryStatus,
   SchedulerSnapshot,
   SkillDef,
@@ -172,18 +171,18 @@ export const api = {
   deleteTask: (taskId: string) => invoke<void>("delete_task", { taskId }),
   getTaskDiff: (taskId: string) =>
     invoke<DiffResult>("get_task_diff", { taskId }),
-  getProjectDiff: (
-    projectId: string,
-    scope = "auto",
-    commitRef?: string | null
+  createTaskPr: (
+    taskId: string,
+    options?: { title?: string; body?: string; draft?: boolean }
   ) =>
-    invoke<ProjectDiffResponse>("get_project_diff", {
-      projectId,
-      scope,
-      commitRef: commitRef ?? null,
+    invoke<CreatePrResult>("create_task_pr", {
+      taskId,
+      title: options?.title ?? null,
+      body: options?.body ?? null,
+      draft: options?.draft ?? false,
     }),
-  getProjectGitLog: (projectId: string, limit = 10) =>
-    invoke<ProjectGitLog>("get_project_git_log", { projectId, limit }),
+  openExternalUrl: (url: string) =>
+    invoke<void>("open_external_url", { url }),
   mergeTaskWorktree: (taskId: string) =>
     invoke<MergeResult>("merge_task_worktree", { taskId }),
   cleanupTaskWorktree: (taskId: string, deleteBranch = true) =>

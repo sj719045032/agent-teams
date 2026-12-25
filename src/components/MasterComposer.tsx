@@ -31,12 +31,7 @@ import {
   type PendingAttachment,
 } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
-import {
-  filterSkills,
-  groupSkills,
-  resolveDirectDiffTarget,
-  type DirectDiffResolution,
-} from "./composer/skillHelpers";
+import { filterSkills, groupSkills } from "./composer/skillHelpers";
 
 type PaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
@@ -50,8 +45,6 @@ interface MasterComposerProps {
   projects: Project[];
   activeTasks: Task[];
   models: ModelInfo[];
-  masterProvider?: string;
-  masterModel: string;
   providers: ProviderBinaryStatus[];
   defaultWorkerProvider: string;
   workerModel?: string;
@@ -62,8 +55,6 @@ interface MasterComposerProps {
   nextActions: NextActionChip[];
   prefillInput?: string;
   onClearPrefill?: () => void;
-  onChangeMasterProvider?: (provider: string) => void;
-  onChangeMasterModel: (model: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
@@ -79,7 +70,6 @@ interface MasterComposerProps {
   onDragOverChange: (over: boolean) => void;
   onOpenOnboarding?: () => void;
   onOpenSettings?: () => void;
-  onDirectOpenDiff?: (target: DirectDiffResolution) => void;
 }
 
 export const MasterComposer = React.memo<MasterComposerProps>(
@@ -87,8 +77,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     projects,
     activeTasks,
     models,
-    masterProvider = "agy",
-    masterModel,
     providers,
     defaultWorkerProvider,
     workerModel = "",
@@ -99,8 +87,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     nextActions,
     prefillInput,
     onClearPrefill,
-    onChangeMasterProvider,
-    onChangeMasterModel,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
@@ -112,7 +98,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     onDragOverChange,
     onOpenOnboarding,
     onOpenSettings,
-    onDirectOpenDiff,
   }) => {
     const { t, locale } = useI18n();
     const skills = useAppStore((s) => s.skills);
@@ -199,15 +184,29 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       return null;
     }, [input, paletteDismissedFor, selectedSkill]);
 
-    const groupedSlashSkills = useMemo(() => {
+    const filteredSlashSkills = useMemo(() => {
       if (!triggerMatch || triggerMatch.mode !== "slash") return [];
-      return groupSkills(filterSkills(skills, triggerMatch.query));
+      return filterSkills(skills, triggerMatch.query);
     }, [triggerMatch, skills]);
+
+    const showSkillCategories = filteredSlashSkills.length > 6;
+
+    const groupedSlashSkills = useMemo(() => {
+      if (!showSkillCategories) return [];
+      return groupSkills(filteredSlashSkills);
+    }, [showSkillCategories, filteredSlashSkills]);
 
     const paletteItems = useMemo<PaletteItem[]>(() => {
       if (!triggerMatch) return [];
       const q = triggerMatch.query;
       if (triggerMatch.mode === "slash") {
+        if (!showSkillCategories) {
+          return filteredSlashSkills.map((skill) => ({
+            kind: "slash" as const,
+            key: skill.id,
+            skill,
+          }));
+        }
         const flat: PaletteItem[] = [];
         for (const group of groupedSlashSkills) {
           for (const skill of group.items) {
@@ -236,7 +235,14 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         }
       }
       return items.slice(0, 10);
-    }, [triggerMatch, groupedSlashSkills, projects, activeTasks]);
+    }, [
+      triggerMatch,
+      showSkillCategories,
+      filteredSlashSkills,
+      groupedSlashSkills,
+      projects,
+      activeTasks,
+    ]);
 
     useEffect(() => {
       setPaletteIdx(0);
@@ -280,26 +286,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           }
         }
 
-        // Zero-latency direct diff when `/diff` targets a single unambiguous project or task
-        if (
-          activeSkill?.directAction === "open_diff_view" &&
-          onDirectOpenDiff &&
-          attachments.length === 0
-        ) {
-          const directTarget = resolveDirectDiffTarget(
-            text,
-            projects,
-            activeTasks
-          );
-          if (directTarget) {
-            setInput("");
-            setSelectedSkillId(null);
-            setPaletteDismissedFor(null);
-            onDirectOpenDiff(directTarget);
-            return;
-          }
-        }
-
         const attIds = attachments.map((a) => a.meta.id);
         const allowEmptyWithSkill = Boolean(
           activeSkill && !activeSkill.requiresTarget
@@ -325,14 +311,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         }
       },
       [
-        activeTasks,
         attachments,
         isWorking,
         onBeforeSendScroll,
-        onDirectOpenDiff,
         onSend,
         onSendingChange,
-        projects,
         runDirectAction,
         skills,
       ]
@@ -536,9 +519,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const canSend = Boolean(
       input.trim() ||
         attachments.length > 0 ||
-        (selectedSkill && !selectedSkill.requiresTarget) ||
-        (selectedSkill?.directAction === "open_diff_view" &&
-          projects.length === 1)
+        (selectedSkill && !selectedSkill.requiresTarget)
     );
 
     return (
@@ -559,53 +540,92 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               </div>
               <div className="max-h-80 overflow-y-auto p-1">
                 {triggerMatch.mode === "slash" ? (
-                  (() => {
-                    let flatIdx = 0;
-                    return groupedSlashSkills.map((group) => (
-                      <div key={group.category} className="mb-1 last:mb-0">
-                        <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-medium tracking-wide text-slate-500 select-none">
-                          {group.label}
+                  showSkillCategories ? (
+                    (() => {
+                      let flatIdx = 0;
+                      return groupedSlashSkills.map((group) => (
+                        <div key={group.category} className="mb-1 last:mb-0">
+                          <div className="px-2.5 pt-1.5 pb-1 text-[10.5px] font-medium tracking-wide text-slate-500 select-none">
+                            {group.label}
+                          </div>
+                          {group.items.map((skill) => {
+                            const idx = flatIdx++;
+                            const active = idx === paletteIdx;
+                            return (
+                              <button
+                                key={skill.id}
+                                type="button"
+                                onMouseEnter={() => setPaletteIdx(idx)}
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  applyPaletteItem({
+                                    kind: "slash",
+                                    key: skill.id,
+                                    skill,
+                                  });
+                                }}
+                                className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
+                                  active
+                                    ? "bg-indigo-500/20 text-white"
+                                    : "text-slate-300 hover:bg-white/[0.05]"
+                                }`}
+                              >
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                  <SkillIcon icon={skill.icon} />
+                                  <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
+                                    {skill.cmd}
+                                  </span>
+                                  <span className="text-[12.5px] font-medium truncate">
+                                    {skill.label}
+                                  </span>
+                                </div>
+                                <span className="text-[11px] text-slate-400 truncate max-w-[46%]">
+                                  {skill.desc}
+                                </span>
+                              </button>
+                            );
+                          })}
                         </div>
-                        {group.items.map((skill) => {
-                          const idx = flatIdx++;
-                          const active = idx === paletteIdx;
-                          return (
-                            <button
-                              key={skill.id}
-                              type="button"
-                              onMouseEnter={() => setPaletteIdx(idx)}
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                applyPaletteItem({
-                                  kind: "slash",
-                                  key: skill.id,
-                                  skill,
-                                });
-                              }}
-                              className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                                active
-                                  ? "bg-indigo-500/20 text-white"
-                                  : "text-slate-300 hover:bg-white/[0.05]"
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <SkillIcon icon={skill.icon} />
-                                <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
-                                  {skill.cmd}
-                                </span>
-                                <span className="text-[12.5px] font-medium truncate">
-                                  {skill.label}
-                                </span>
-                              </div>
-                              <span className="text-[11px] text-slate-400 truncate max-w-[46%]">
-                                {skill.desc}
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ));
-                  })()
+                      ));
+                    })()
+                  ) : (
+                    filteredSlashSkills.map((skill, idx) => {
+                      const active = idx === paletteIdx;
+                      return (
+                        <button
+                          key={skill.id}
+                          type="button"
+                          onMouseEnter={() => setPaletteIdx(idx)}
+                          onMouseDown={(e) => {
+                            e.preventDefault();
+                            applyPaletteItem({
+                              kind: "slash",
+                              key: skill.id,
+                              skill,
+                            });
+                          }}
+                          className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
+                            active
+                              ? "bg-indigo-500/20 text-white"
+                              : "text-slate-300 hover:bg-white/[0.05]"
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <SkillIcon icon={skill.icon} />
+                            <span className="font-mono text-[12px] font-semibold text-indigo-300 shrink-0">
+                              {skill.cmd}
+                            </span>
+                            <span className="text-[12.5px] font-medium truncate">
+                              {skill.label}
+                            </span>
+                          </div>
+                          <span className="text-[11px] text-slate-400 truncate max-w-[46%]">
+                            {skill.desc}
+                          </span>
+                        </button>
+                      );
+                    })
+                  )
                 ) : (
                   paletteItems.map((item, idx) => {
                     const active = idx === paletteIdx;
@@ -798,17 +818,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
             <div className="px-2.5 pb-2 pt-1 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                <EngineConfigPopover
-                  role="master"
-                  providerId={masterProvider}
-                  modelValue={masterModel}
-                  providers={providers}
-                  agyModels={models}
-                  disabled={isWorking}
-                  onChangeProvider={onChangeMasterProvider ?? (() => {})}
-                  onChangeModel={onChangeMasterModel}
-                />
-
                 {onChangeDefaultWorkerProvider && (
                   <EngineConfigPopover
                     role="worker"
@@ -888,9 +897,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
-                <span className="hidden md:inline text-[10.5px] text-slate-500 font-mono">
-                  {t("composer.shortcutHint")}
-                </span>
+                {!hasMessages && (
+                  <span className="hidden md:inline text-[10.5px] text-slate-500 font-mono">
+                    {t("composer.shortcutHint")}
+                  </span>
+                )}
                 {isWorking ? (
                   <button
                     type="button"

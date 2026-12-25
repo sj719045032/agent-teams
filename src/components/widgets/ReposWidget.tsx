@@ -1,8 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
   Check,
-  FileDiff,
-  FolderGit2,
   FolderPlus,
   GitBranch,
   Loader2,
@@ -158,24 +156,10 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   {isRegistered ? (
-                    <>
-                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/25">
-                        <Check className="w-3 h-3" />
-                        {t("widgets.repos.connected")}
-                      </span>
-                      {existingProj && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            ctx.onOpenProjectDiff(existingProj.id, "auto")
-                          }
-                          className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
-                          title={t("topBar.projects.viewDiff")}
-                        >
-                          <FileDiff className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-emerald-300 bg-emerald-500/12 border border-emerald-400/25">
+                      <Check className="w-3 h-3" />
+                      {t("widgets.repos.connected")}
+                    </span>
                   ) : (
                     <button
                       type="button"

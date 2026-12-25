@@ -3,7 +3,6 @@ import { api } from "./lib/api";
 import type {
   AppSettings,
   ApprovalDecisionAction,
-  ProjectDiffResponse,
   Task,
   TaskEvent,
   UiActionEvent,
@@ -17,7 +16,6 @@ import { useBackendBridge } from "./hooks/useBackendBridge";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
-import type { DirectDiffResolution } from "./components/composer/skillHelpers";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   OnboardingQuickstart,
@@ -25,19 +23,12 @@ import {
   useOnboarding,
 } from "./components/onboarding";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
-import type { DirectDiffTarget } from "./components/DirectDiffDrawer";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
 import { AlertTriangle, X } from "lucide-react";
 
 const LazyTaskArtifactDrawer = lazy(() =>
   import("./components/TaskArtifactDrawer").then((m) => ({
     default: m.TaskArtifactDrawer,
-  }))
-);
-
-const LazyDirectDiffDrawer = lazy(() =>
-  import("./components/DirectDiffDrawer").then((m) => ({
-    default: m.DirectDiffDrawer,
   }))
 );
 
@@ -87,8 +78,6 @@ function AppWorkspace({
     returnTeamId?: string | null;
   } | null>(null);
   const [inspectedTaskEvents, setInspectedTaskEvents] = useState<TaskEvent[]>([]);
-  const [directDiffTarget, setDirectDiffTarget] =
-    useState<DirectDiffTarget | null>(null);
   const [healthDismissed, setHealthDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
@@ -112,10 +101,6 @@ function AppWorkspace({
     inspectedTaskIdRef.current = inspectedTask?.id ?? null;
   }, [inspectedTask]);
 
-  const modelsRef = useRef(models);
-  modelsRef.current = models;
-  const projectsRef = useRef(projects);
-  projectsRef.current = projects;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const compactRef = useRef(compact);
@@ -132,8 +117,6 @@ function AppWorkspace({
     messages,
     settings,
   });
-  const markOpenedDiffRef = useRef(onboarding.markOpenedDiff);
-  markOpenedDiffRef.current = onboarding.markOpenedDiff;
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
@@ -190,47 +173,12 @@ function AppWorkspace({
       const p = evt.payload || {};
       switch (evt.kind) {
         case "open_diff": {
-          const projectId =
-            typeof p.projectId === "string" ? p.projectId : "";
           const taskId = typeof p.taskId === "string" ? p.taskId : "";
-          if (projectId && p.diff) {
-            const preloaded = p as unknown as ProjectDiffResponse;
+          if (taskId) {
             if (compactRef.current) {
               setCompact(false);
               void api.setCompactMode(false);
             }
-            setInspectedTask(null);
-            markOpenedDiffRef.current();
-            setDirectDiffTarget({
-              projectId,
-              projectName: preloaded.projectName,
-              projectPath: preloaded.projectPath,
-              scope: preloaded.scope || "auto",
-              commitRef: preloaded.commitRef ?? null,
-              preloaded,
-            });
-          } else if (projectId) {
-            if (compactRef.current) {
-              setCompact(false);
-              void api.setCompactMode(false);
-            }
-            setInspectedTask(null);
-            markOpenedDiffRef.current();
-            const proj = projectsRef.current.find((x) => x.id === projectId);
-            setDirectDiffTarget({
-              projectId,
-              projectName: proj?.name,
-              projectPath: proj?.path,
-              scope: typeof p.scope === "string" ? p.scope : "auto",
-              commitRef: typeof p.commitRef === "string" ? p.commitRef : null,
-              preloaded: null,
-            });
-          } else if (taskId) {
-            if (compactRef.current) {
-              setCompact(false);
-              void api.setCompactMode(false);
-            }
-            setDirectDiffTarget(null);
             setInspectedTask({ id: taskId, tab: "diff" });
           }
           break;
@@ -244,7 +192,6 @@ function AppWorkspace({
               setCompact(false);
               void api.setCompactMode(false);
             }
-            setDirectDiffTarget(null);
             setInspectedTask({ id: taskId, tab });
           }
           break;
@@ -356,54 +303,6 @@ function AppWorkspace({
     }
   }, [showToast]);
 
-  const handleChangeMasterModel = useCallback(
-    async (model: string) => {
-      try {
-        const updated = await api.setMasterModel(model);
-        appStoreActions.setSettings(updated);
-        const label =
-          modelsRef.current.find((m) => m.id === model)?.label ||
-          model ||
-          tRef.current("common.toast.defaultModel");
-        showToast(
-          "success",
-          tRef.current("common.toast.masterModelSwitched", { model: label })
-        );
-      } catch (e) {
-        showToast("error", String(e));
-      }
-    },
-    [showToast]
-  );
-
-  const handleChangeMasterProvider = useCallback(
-    async (provider: string) => {
-      try {
-        const current = settingsRef.current;
-        const next: AppSettings = {
-          ...current,
-          masterProvider: provider,
-          masterModel:
-            (current.masterProvider || "agy") === provider
-              ? current.masterModel
-              : "",
-        };
-        const saved = await api.saveSettings(next);
-        appStoreActions.setSettings(saved);
-        api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
-        showToast(
-          "success",
-          tRef.current("common.toast.masterProviderSwitched", {
-            provider: saved.masterProvider || provider,
-          })
-        );
-      } catch (e) {
-        showToast("error", String(e));
-      }
-    },
-    [showToast]
-  );
-
   const handleChangeDefaultWorkerProvider = useCallback(
     async (provider: string) => {
       try {
@@ -489,47 +388,9 @@ function AppWorkspace({
         setCompact(false);
         void api.setCompactMode(false);
       }
-      setDirectDiffTarget(null);
       setInspectedTask({ id: taskId, tab, returnTeamId: returnTeamId ?? null });
     },
     []
-  );
-
-  const handleOpenProjectDiff = useCallback(
-    (
-      projectId: string,
-      scope = "auto",
-      commitRef?: string | null,
-      preloaded?: ProjectDiffResponse | null
-    ) => {
-      if (compactRef.current) {
-        setCompact(false);
-        void api.setCompactMode(false);
-      }
-      setInspectedTask(null);
-      markOpenedDiffRef.current();
-      const proj = projectsRef.current.find((p) => p.id === projectId);
-      setDirectDiffTarget({
-        projectId,
-        projectName: preloaded?.projectName ?? proj?.name,
-        projectPath: preloaded?.projectPath ?? proj?.path,
-        scope: preloaded?.scope ?? scope,
-        commitRef: preloaded?.commitRef ?? commitRef ?? null,
-        preloaded: preloaded ?? null,
-      });
-    },
-    []
-  );
-
-  const handleDirectOpenDiff = useCallback(
-    (target: DirectDiffResolution) => {
-      if (target.kind === "project") {
-        handleOpenProjectDiff(target.projectId, "auto", null);
-      } else {
-        handleInspectTask(target.taskId, "diff");
-      }
-    },
-    [handleOpenProjectDiff, handleInspectTask]
   );
 
   const handleStopTask = useCallback(
@@ -550,7 +411,6 @@ function AppWorkspace({
       void api.setCompactMode(false);
     }
     setInspectedTask(null);
-    setDirectDiffTarget(null);
     setTeamBoardDrawer({ open: true, teamId: teamId ?? null });
     api.listTeams().then(appStoreActions.setTeams).catch(() => {});
   }, []);
@@ -754,9 +614,10 @@ function AppWorkspace({
     [showToast]
   );
 
-  const handleSaveInlineSettings = useCallback(
-    async (next: AppSettings) => {
+  const handleUpdatePartialSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
       try {
+        const next: AppSettings = { ...settingsRef.current, ...patch };
         const modeChanged =
           next.defaultWorkerMode !== settingsRef.current.defaultWorkerMode;
         const saved = await api.saveSettings(next);
@@ -773,13 +634,6 @@ function AppWorkspace({
       }
     },
     [showToast, onSyncBackendLocale]
-  );
-
-  const handleUpdatePartialSettings = useCallback(
-    async (patch: Partial<AppSettings>) => {
-      await handleSaveInlineSettings({ ...settingsRef.current, ...patch });
-    },
-    [handleSaveInlineSettings]
   );
 
   const handleRefreshProviders = useCallback(async () => {
@@ -824,10 +678,6 @@ function AppWorkspace({
     [showToast]
   );
 
-  const handleQuoteTextToMaster = useCallback((text: string) => {
-    setChatPrefill(text);
-  }, []);
-
   const handleClearPrefill = useCallback(() => {
     setChatPrefill(undefined);
   }, []);
@@ -844,10 +694,8 @@ function AppWorkspace({
       onArchiveTask: handleArchiveTask,
       onArchiveAllDone: handleArchiveAllDone,
       onQuoteTaskToMaster: handleQuoteTaskToMaster,
-      onOpenProjectDiff: handleOpenProjectDiff,
       onDeleteProject: handleDeleteProject,
       onPromptMaster: handlePromptMaster,
-      onSaveSettings: handleSaveInlineSettings,
       onRegisterRepo: handleRegisterRepo,
     }),
     [
@@ -861,10 +709,8 @@ function AppWorkspace({
       handleArchiveTask,
       handleArchiveAllDone,
       handleQuoteTaskToMaster,
-      handleOpenProjectDiff,
       handleDeleteProject,
       handlePromptMaster,
-      handleSaveInlineSettings,
       handleRegisterRepo,
     ]
   );
@@ -879,21 +725,16 @@ function AppWorkspace({
     : null;
 
   const anyDrawerOpen =
-    teamBoardDrawer.open || Boolean(activeArtifactTask) || Boolean(directDiffTarget);
+    teamBoardDrawer.open || Boolean(activeArtifactTask);
   const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
   const pinnedRightOffset =
-    effectiveDrawerPinned && anyDrawerOpen
-      ? directDiffTarget
-        ? "52vw"
-        : "46vw"
-      : undefined;
+    effectiveDrawerPinned && anyDrawerOpen ? "46vw" : undefined;
   const toggleDrawerPin = useCallback(() => {
     setDrawerPinned((cur) => !cur);
   }, []);
 
   const nativeDropEnabled =
     (!activeArtifactTask &&
-      !directDiffTarget &&
       !teamBoardDrawer.open &&
       !previewFile &&
       !settingsOpen) ||
@@ -924,7 +765,6 @@ function AppWorkspace({
     }
     setSettingsOpen(false);
     setInspectedTask(null);
-    setDirectDiffTarget(null);
     onboarding.reopenQuickstart();
   }, [onboarding.reopenQuickstart]);
 
@@ -993,7 +833,6 @@ function AppWorkspace({
         onUnarchiveTask={handleUnarchiveTask}
         onDeleteTask={handleDeleteTask}
         onQuoteTaskToMaster={handleQuoteTaskToMaster}
-        onOpenProjectDiff={handleOpenProjectDiff}
         onDeleteProject={handleDeleteProject}
         onPromptMaster={handlePromptMaster}
       />
@@ -1036,16 +875,12 @@ function AppWorkspace({
           tasks={tasks}
           projects={projects}
           models={models}
-          masterProvider={settings.masterProvider || "agy"}
-          masterModel={settings.masterModel}
           providers={providers}
           defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
           workerModel={settings.workerModel}
           defaultWorkerMode={settings.defaultWorkerMode}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
-          onChangeMasterProvider={handleChangeMasterProvider}
-          onChangeMasterModel={handleChangeMasterModel}
           onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
           onChangeWorkerModel={handleChangeWorkerModel}
           onChangeWorkerMode={handleChangeWorkerMode}
@@ -1067,7 +902,6 @@ function AppWorkspace({
           onboardingSlot={onboardingSlot}
           onOpenOnboarding={handleOpenOnboardingGuide}
           onOpenSettings={handleOpenSettings}
-          onDirectOpenDiff={handleDirectOpenDiff}
         />
       </main>
 
@@ -1146,20 +980,6 @@ function AppWorkspace({
             onUnarchiveTask={handleUnarchiveTask}
             onDeleteTask={handleDeleteTask}
             onQuoteToMaster={handleQuoteTaskToMaster}
-          />
-        </Suspense>
-      )}
-
-      {/* Lazy Direct Project Diff Drawer (0ms Preloaded Dual-Column Diff) */}
-      {directDiffTarget && (
-        <Suspense fallback={null}>
-          <LazyDirectDiffDrawer
-            key={`${directDiffTarget.projectId}-${directDiffTarget.scope}-${directDiffTarget.commitRef ?? ""}`}
-            target={directDiffTarget}
-            pinned={effectiveDrawerPinned}
-            onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
-            onClose={() => setDirectDiffTarget(null)}
-            onQuoteToMaster={handleQuoteTextToMaster}
           />
         </Suspense>
       )}

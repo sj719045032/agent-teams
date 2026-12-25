@@ -162,9 +162,7 @@ export interface TranslationDict {
       activeCount: string;
       scanRepos: string;
       pickFolder: string;
-      viewDiff: string;
       openIde: string;
-      openTerminal: string;
       removeProject: string;
     };
     compact: {
@@ -287,6 +285,35 @@ export interface TranslationDict {
     quoteDiffHint: string;
     switchCliTitle: string;
     handoffContinue: string;
+    changes: {
+      filesCount: string;
+      notGitRepo: string;
+      noChanges: string;
+      openInIde: string;
+      clickToPreview: string;
+      statusAdded: string;
+      statusModified: string;
+      statusDeleted: string;
+      statusRenamed: string;
+      viewRawPatch: string;
+      hideRawPatch: string;
+      copyRawPatch: string;
+      truncatedNotice: string;
+    };
+    pr: {
+      createBtn: string;
+      creating: string;
+      popoverTitle: string;
+      branchRoute: string;
+      titleLabel: string;
+      titlePlaceholder: string;
+      draftLabel: string;
+      confirmBtn: string;
+      createdBadge: string;
+      fallbackBadge: string;
+      openInBrowser: string;
+      copyUrl: string;
+    };
     timeline: {
       userInstruction: string;
       workerOutput: string;
@@ -346,31 +373,6 @@ export interface TranslationDict {
     };
   };
 
-  diffDrawer: {
-    title: string;
-    workspaceChanges: string;
-    latestCommitHead: string;
-    changedFiles: string;
-    allChanges: string;
-    notGitRepo: string;
-    noChanges: string;
-    noDiffContent: string;
-    wrapLines: string;
-    wrapLinesTitle: string;
-    unifiedView: string;
-    splitView: string;
-    copyPath: string;
-    copyPathTitle: string;
-    copyDiff: string;
-    copyDiffTitle: string;
-    truncatedNotice: string;
-    binaryFile: string;
-    emptyOrRenamed: string;
-    branchLabel: string;
-    commitLabel: string;
-    quoteProjectDiff: string;
-  };
-
   widgets: {
     common: {
       collapse: string;
@@ -398,32 +400,7 @@ export interface TranslationDict {
       empty: string;
       activeTasks: string;
       dispatch: string;
-      viewDiff: string;
       openIde: string;
-      openTerminal: string;
-    };
-    settings: {
-      title: string;
-      subtitle: string;
-      workerMode: string;
-      masterModel: string;
-      workerModel: string;
-      provider: string;
-      language: string;
-      ideCommand: string;
-      stallTimeout: string;
-      notifications: string;
-      enabled: string;
-      disabled: string;
-      openFullSettings: string;
-    };
-    diff: {
-      title: string;
-      subtitle: string;
-      branch: string;
-      openFullDiff: string;
-      noChanges: string;
-      moreFiles: string;
     };
     repos: {
       title: string;
@@ -435,14 +412,6 @@ export interface TranslationDict {
       connectAllNew: string;
       filterPlaceholder: string;
       filterEmpty: string;
-    };
-    gitLog: {
-      title: string;
-      subtitle: string;
-      empty: string;
-      viewCommitDiff: string;
-      copyHash: string;
-      authorAndTime: string;
     };
   };
 
