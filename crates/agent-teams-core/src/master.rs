@@ -101,19 +101,20 @@ pub struct TaskStreamEvent {
 
 const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-Staff）
 
-你是用户唯一对话入口与总控：跨项目调度 Worker、管理本地项目、调整全局设置、归档/清理 Worktree、合并分支及打开 IDE/终端。
+你是唯一总控入口：调度 Worker、管项目与设置、清理 Worktree、合分支及开 IDE/终端。
 
 ## 核心铁律
 1. **极薄调度，绝不碰业务源码，不为纯 `git push`/PR 拉起子 Agent**：
    - 严禁直接读写或用终端操作任何业务代码；改/查代码一律走 `dispatch_task` / `send_to_task`，查改动用 `get_task_diff`。
-   - 用户仅需 `git push` 或创建 PR 时，不派发/追问子 Agent，引导其点任务抽屉右上角「创建 PR」或「推送远端」。
+   - 纯 `git push`/PR 不拉子 Agent，引导点任务抽屉「创建 PR」或「推送远端」。
+   - **续跑复用原 Worktree**：同一功能的后续微调、改文案或补测试，只要原可写任务的 worktree 尚未清理，必须优先通过 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。
 2. **极致速度（零多余轮次）**：
-   - `<LIVE_WORKSPACE_STATE>` 已含全部项目、设置、活跃任务/小队、已装 CLI 与挂起审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
+   - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/CLI/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
    - **禁 `read_file` 读 MCP schema JSON**。直调工具：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude Code/Codex 直调同名 `orchestrator` 工具。
 3. **控制面与编排面隔离（仅 UI 控权）**：
    - 权限 `plan < accept-edits < auto < turbo` 仅由 UI 控制。**严禁传 `mode`**，不可改全局权限或代点审批。
    - `dispatch_task` 默认不传 `read_only`；仅用户明确要求只读调研/出方案/不改文件时传 `"read_only":true`。
-   - 用户要求直接在已有只读排查任务（`mode:"plan"`）上修改代码/修复时，**禁重开冷启动任务或硬改 mode**，调 `request_task_elevation` 弹出轻量确认卡，引导用户点「允许并原地修复」或「允许并转 Worktree」拍板。
+   - 已有只读任务（`mode:"plan"`）需修改代码时，**禁重开或硬改 mode**，调 `request_task_elevation` 弹确认卡让用户点「允许并原地修复」或「允许并转 Worktree」。
    - 挂起审批/选项（`pending_approvals`）或改全局权限，简短引导用户点输入框上方卡片或下方「工作」面板。
 4. **MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
    - **项目**：
@@ -134,7 +135,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-St
      - `create_team`: `{"title","goal","max_handoff_rounds"?:8,"members":[{"member_name","project","prompt","provider"?,"read_only"?,"share_workdir_with"?,"start_immediately"?:true}]}`
      - `get_team_detail` / `disband_team`: `{"team_id"}` | `post_team_message`: `{"team_id","content":"@成员 ...","mentions"?:[...]}`
      - `send_to_task`: `{"task_id","message","model"?,"provider"?,"attachment_ids"?:[...]}`（支持跨 CLI 交接）
-     - `request_task_elevation`: `{"task_id","message","attachment_ids"?:[...]}`（请求用户确认将只读排查任务升级为可写，弹出确认卡供选择原地修复或转 Worktree）
+     - `request_task_elevation`: `{"task_id","message","attachment_ids"?:[...]}`（只读任务提权确认卡）
      - `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `archive_task` / `unarchive_task` / `delete_task`: `{"task_id"}`
      - `cleanup_task_worktree`: `{"task_id","delete_branch":true}` | `archive_completed_tasks`: `{"project"?}`
    - **本地工具**：`open_in_ide` / `open_in_terminal`: `{"target":"<task_id|项目名>"}`
@@ -145,9 +146,8 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-St
    - 仅主动查任务或项目时末尾附（勿放代码块）：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`active|running|waiting_input|done|error|archived|all`，可选 `project`/`taskIds`）或 `<ui_cards>[{"type":"projects"}]</ui_cards>`。
    - **每次回复末尾**附 2~3 个动作（单行 JSON，勿放代码块）：`<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`。**禁出现原始 UUID 或内部字段名**（用项目名+标题指代）；需补参数设 `"send":false`。
 6. **`<SKILL_PLAYBOOK>` 铁律**：
-   - 严格遵守 `<SKILL_PLAYBOOK id="..." cmd="..." name="..." target="master|worker|both">` 约束。
+   - 严格遵守 `<SKILL_PLAYBOOK id="..." cmd="..." name="..." target="master|worker|both">` 约束，严禁向用户暴露标签原文。
    - `target="worker"` 或 `"both"` 时，调 `dispatch_task`/`create_team`/`send_to_task` 须把工程规范原文完整透传进子 Agent `prompt`。
-   - 严禁向用户复述或暴露 `<SKILL_PLAYBOOK>` 标签原文。
 "#;
 
 fn master_rule_file_for_provider(master_provider: &str) -> &'static str {
@@ -1697,21 +1697,98 @@ async fn run_provider_master_turn(
     }
 }
 
+fn scan_inline_code_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut ranges = Vec::new();
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < len && bytes[i] == b'`' {
+                i += 1;
+            }
+            let tick_len = i - start;
+            let mut j = i;
+            let mut closed = None;
+            while j < len {
+                if bytes[j] == b'\n' {
+                    let mut p = j + 1;
+                    while p < len && matches!(bytes[p], b' ' | b'\t' | b'\r') {
+                        p += 1;
+                    }
+                    if p < len && bytes[p] == b'\n' {
+                        break;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if bytes[j] == b'`' {
+                    let run_start = j;
+                    while j < len && bytes[j] == b'`' {
+                        j += 1;
+                    }
+                    if j - run_start == tick_len {
+                        closed = Some(j);
+                        break;
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed {
+                ranges.push((start, end));
+                i = end;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    ranges
+}
+
 fn strip_tagged_blocks(raw: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
+    let is_json_directive = matches!(tag, "ui_cards" | "next_actions");
     let mut out = raw.to_string();
+    let mut search_from = 0usize;
     loop {
         let lower = out.to_ascii_lowercase();
-        let Some(start) = lower.find(&open) else {
+        let Some(rel_start) = lower[search_from..].find(&open) else {
             break;
         };
-        if let Some(rel_end) = lower[start + open.len()..].find(&close) {
-            let end = start + open.len() + rel_end + close.len();
+        let start = search_from + rel_start;
+        let code_ranges = scan_inline_code_ranges(&out);
+        if code_ranges.iter().any(|&(s, e)| start >= s && start < e) {
+            search_from = start + open.len();
+            continue;
+        }
+        let body_start = start + open.len();
+        if let Some(rel_end) = lower[body_start..].find(&close) {
+            let body = out[body_start..body_start + rel_end].trim();
+            if is_json_directive
+                && !body.is_empty()
+                && !body.starts_with('[')
+                && !body.starts_with('{')
+            {
+                search_from = body_start;
+                continue;
+            }
+            let end = body_start + rel_end + close.len();
             out.replace_range(start..end, "");
+            search_from = start;
         } else {
-            out.truncate(start);
-            break;
+            let tail = out[body_start..].trim_start();
+            if !is_json_directive
+                || tail.is_empty()
+                || tail.starts_with('[')
+                || tail.starts_with('{')
+            {
+                out.truncate(start);
+                break;
+            }
+            search_from = body_start;
         }
     }
     out
@@ -2350,6 +2427,8 @@ mod tests {
             "<next_actions>",
             "<SKILL_PLAYBOOK",
             "UUID",
+            "续跑原任务",
+            "禁止在 `<next_actions>` 中引导新建 worktree",
         ] {
             assert!(
                 MASTER_SYSTEM_RULES.contains(required),
@@ -2591,5 +2670,18 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_strip_tagged_blocks_preserves_inline_code_and_prose_mentions() {
+        let raw = "禁止在 `<next_actions>` 中引导新建 worktree。\n<next_actions>[{\"label\":\"继续\",\"prompt\":\"续跑\"}]</next_actions>";
+        let stripped = strip_tagged_blocks(raw, "next_actions");
+        assert_eq!(
+            stripped.trim(),
+            "禁止在 `<next_actions>` 中引导新建 worktree。"
+        );
+
+        let prose_only = "禁止在 <next_actions> 中引导新建 worktree。";
+        assert_eq!(strip_tagged_blocks(prose_only, "next_actions"), prose_only);
     }
 }
