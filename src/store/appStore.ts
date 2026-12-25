@@ -673,3 +673,58 @@ export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {
 export function selectDisbandedTeams(teams: TeamDetail[]): TeamDetail[] {
   return teams.filter((t) => t.team.status === "disbanded");
 }
+
+export function isTeamRunning(detail: TeamDetail): boolean {
+  if (detail.team.status === "disbanded") return false;
+  return detail.members.some(
+    (m) => m.status === "running" || m.status === "queued"
+  );
+}
+
+export function teamMatchesFilter(
+  detail: TeamDetail,
+  filter: string,
+  projectFilter?: string | null
+): boolean {
+  if (projectFilter) {
+    const q = projectFilter.toLowerCase();
+    const hasMatchingProject = detail.members.some(
+      (m) =>
+        m.projectId.toLowerCase() === q || m.projectName.toLowerCase() === q
+    );
+    if (!hasMatchingProject) return false;
+  }
+
+  if (filter === "all") return true;
+  if (filter === "active") return detail.team.status !== "disbanded";
+  if (filter === "running") return isTeamRunning(detail);
+  if (filter === "done") return detail.team.status === "completed";
+  if (filter === "error" || filter === "waiting_input") {
+    return (
+      detail.team.status === "paused" ||
+      detail.members.some((m) => m.status === filter)
+    );
+  }
+  return detail.team.status === filter;
+}
+
+export function selectFilteredTeams(
+  teams: TeamDetail[],
+  filter: string,
+  projectFilter?: string | null
+): TeamDetail[] {
+  const rank = (d: TeamDetail) => {
+    if (d.team.status === "paused") return 0;
+    if (isTeamRunning(d)) return 1;
+    if (d.team.status === "active") return 2;
+    if (d.team.status === "completed") return 3;
+    return 4;
+  };
+
+  return teams
+    .filter((d) => teamMatchesFilter(d, filter, projectFilter))
+    .sort((a, b) => {
+      const r = rank(a) - rank(b);
+      return r !== 0 ? r : b.team.updatedAt - a.team.updatedAt;
+    });
+}

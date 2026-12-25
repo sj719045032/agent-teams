@@ -390,6 +390,10 @@ export const zhCN = {
       empty: "当前没有符合条件的任务",
       inspect: "查看详情",
       archiveAllDone: "归档已完成",
+      sectionTeams: "协作小队",
+      sectionStandalone: "独立任务",
+      countWithTeams: "{tasks} 任务 · {teams} 小队",
+      countTeamsOnly: "{teams} 小队",
     },
     projects: {
       title: "已接入项目",

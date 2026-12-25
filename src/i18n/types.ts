@@ -363,6 +363,10 @@ export interface TranslationDict {
       empty: string;
       inspect: string;
       archiveAllDone: string;
+      sectionTeams: string;
+      sectionStandalone: string;
+      countWithTeams: string;
+      countTeamsOnly: string;
     };
     projects: {
       title: string;

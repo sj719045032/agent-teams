@@ -1,0 +1,204 @@
+import React from "react";
+import { Users } from "lucide-react";
+import type { TeamDetail } from "../types";
+import { useI18n } from "../i18n";
+import { isTeamRunning } from "../store/appStore";
+import { ProviderBadge } from "./ProviderBadge";
+import { ConfirmPopover } from "./ConfirmPopover";
+
+interface TeamSummaryRowProps {
+  detail: TeamDetail;
+  density?: "popover" | "inline";
+  onOpenTeamBoard: (teamId: string) => void;
+  onDisbandTeam?: (teamId: string) => void;
+}
+
+/**
+ * Single source of truth for compact team overview rows across both
+ * `TopBar` (Teams popover) and `TasksWidget` (inline chat overview).
+ */
+export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
+  ({ detail, density = "inline", onOpenTeamBoard, onDisbandTeam }) => {
+    const { t, formatRelativeTime } = useI18n();
+    const { team, members } = detail;
+    const running = isTeamRunning(detail);
+
+    const statusMeta =
+      team.status === "paused"
+        ? {
+            dot: "bg-amber-400",
+            label: t("team.statusPaused"),
+            badge: "bg-amber-500/15 text-amber-200 border-amber-400/30",
+          }
+        : team.status === "completed"
+        ? {
+            dot: "bg-sky-400",
+            label: t("team.statusCompleted"),
+            badge: "bg-sky-500/15 text-sky-200 border-sky-400/30",
+          }
+        : team.status === "disbanded"
+        ? {
+            dot: "bg-slate-600",
+            label: t("team.statusDisbanded"),
+            badge: "bg-slate-500/15 text-slate-400 border-white/[0.08]",
+          }
+        : {
+            dot: running ? "bg-violet-400 status-pulse" : "bg-emerald-400",
+            label: t("team.statusActive"),
+            badge: "bg-emerald-500/15 text-emerald-200 border-emerald-400/30",
+          };
+
+    const activeMember = members.find(
+      (m) =>
+        m.status === "running" ||
+        m.status === "queued" ||
+        m.status === "waiting_input"
+    );
+
+    if (density === "inline") {
+      return (
+        <div
+          onClick={() => onOpenTeamBoard(team.id)}
+          className={`group rounded-xl border px-3 py-2 transition-colors cursor-pointer ${
+            team.status === "paused"
+              ? "border-amber-400/30 bg-amber-500/[0.05] hover:border-amber-400/50"
+              : running
+              ? "border-violet-400/35 bg-violet-500/[0.06] hover:border-violet-400/55"
+              : "border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.05] hover:border-violet-400/35"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dot}`}
+              />
+              <Users className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              <span className="text-[12.5px] font-medium text-slate-100 truncate">
+                {team.title}
+              </span>
+              <span
+                className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium border shrink-0 ${statusMeta.badge}`}
+              >
+                {statusMeta.label}
+              </span>
+              <div className="flex items-center gap-1 flex-wrap">
+                {members.map((m) => (
+                  <span
+                    key={m.id}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-white/[0.04] border border-white/[0.06] text-[10.5px] text-slate-300"
+                  >
+                    <span className="font-mono text-indigo-200">
+                      @{m.memberName || m.id.slice(0, 6)}
+                    </span>
+                    <ProviderBadge provider={m.provider} />
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div
+              className="flex items-center gap-1.5 shrink-0"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <button
+                type="button"
+                onClick={() => onOpenTeamBoard(team.id)}
+                className="px-2 py-0.5 rounded-md text-[11px] font-medium text-violet-200 bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/25 transition-colors cursor-pointer"
+              >
+                {t("team.openBoard")}
+              </button>
+              {team.status !== "disbanded" && onDisbandTeam && (
+                <ConfirmPopover
+                  title={t("team.disbandConfirmTitle")}
+                  description={t("team.disbandConfirmDesc")}
+                  okText={t("team.disband")}
+                  cancelText={t("common.actions.cancel")}
+                  onConfirm={() => onDisbandTeam(team.id)}
+                >
+                  <button
+                    type="button"
+                    title={t("team.disband")}
+                    className="px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                  >
+                    {t("team.disband")}
+                  </button>
+                </ConfirmPopover>
+              )}
+            </div>
+          </div>
+
+          {activeMember?.latestStepText && (
+            <div className="mt-1 pl-4 text-[11px] text-slate-400 truncate">
+              <span className="font-mono text-indigo-300/90 mr-1.5">
+                @{activeMember.memberName || activeMember.id.slice(0, 6)}
+              </span>
+              {activeMember.latestStepText}
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    return (
+      <div
+        onClick={() => onOpenTeamBoard(team.id)}
+        className="group rounded-xl border border-white/[0.07] hover:border-violet-400/40 bg-white/[0.025] hover:bg-white/[0.05] px-3 py-2.5 transition-colors cursor-pointer"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dot}`}
+            />
+            <span className="text-[12.5px] font-medium text-slate-100 truncate">
+              {team.title}
+            </span>
+            <span
+              className={`px-1.5 py-0.2 rounded-full text-[10px] font-medium border shrink-0 ${statusMeta.badge}`}
+            >
+              {statusMeta.label}
+            </span>
+          </div>
+          <span className="text-[10.5px] text-slate-500 shrink-0 tabular-nums">
+            {formatRelativeTime(team.updatedAt)}
+          </span>
+        </div>
+
+        <div className="mt-1.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            {members.map((m) => (
+              <span
+                key={m.id}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[10.5px] text-slate-300"
+              >
+                <span className="font-mono text-indigo-200">
+                  @{m.memberName || m.id.slice(0, 6)}
+                </span>
+                <ProviderBadge provider={m.provider} />
+              </span>
+            ))}
+          </div>
+
+          {team.status !== "disbanded" && onDisbandTeam && (
+            <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+              <ConfirmPopover
+                title={t("team.disbandConfirmTitle")}
+                description={t("team.disbandConfirmDesc")}
+                okText={t("team.disband")}
+                cancelText={t("common.actions.cancel")}
+                onConfirm={() => onDisbandTeam(team.id)}
+              >
+                <button
+                  type="button"
+                  title={t("team.disband")}
+                  className="px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                >
+                  {t("team.disband")}
+                </button>
+              </ConfirmPopover>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+);

@@ -226,8 +226,8 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
         .collect();
 
     let card_brevity_rule = match loc {
-        i18n::Locale::ZhCn => "【卡片防冗余规则】本回合若附带 <ui_cards>（tasks/projects/settings/repos/git_log/diff），正文严禁再用 `- ` / `* ` / `1. ` 逐条罗列明细，只允许写 1 句极简总览（≤30字），明细全部交由下方卡片展示。",
-        i18n::Locale::EnUs => "[Card Brevity Rule] When attaching <ui_cards> (tasks/projects/settings/repos/git_log/diff), NEVER enumerate items with `- ` / `* ` / `1. ` lists in prose; write ONLY 1 ultra-brief summary sentence (<=20 words) and let the card render all details.",
+        i18n::Locale::ZhCn => "【卡片防冗余与口径规则】本回合若附带 <ui_cards>（tasks/projects/settings/repos/git_log/diff），正文严禁再用 `- ` / `* ` / `1. ` 逐条罗列明细，只允许写 1 句极简总览（≤35字），明细全部交由下方卡片展示。汇报活跃工作状态时请同时统计独立任务（active_tasks）与协作小队（active_teams），例如「当前共有 6 个独立任务、1 个协作小队」，切勿把小队成员重复计入独立任务数，也不要遗漏活跃小队。",
+        i18n::Locale::EnUs => "[Card Brevity & Counting Rule] When attaching <ui_cards> (tasks/projects/settings/repos/git_log/diff), NEVER enumerate items with `- ` / `* ` / `1. ` lists in prose; write ONLY 1 ultra-brief summary sentence (<=25 words) and let the card render all details. When summarizing active work, report both standalone tasks (`active_tasks`) and teams (`active_teams`) together (e.g. '6 standalone tasks and 1 active team') without double-counting team members or omitting active teams.",
     };
 
     let installed_providers = orch.get_installed_provider_ids();

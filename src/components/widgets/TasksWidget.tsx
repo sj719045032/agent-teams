@@ -1,13 +1,19 @@
 import React, { useMemo, useState } from "react";
 import { Archive, ListChecks } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { selectStandaloneTasks, useAppStore } from "../../store/appStore";
+import {
+  selectFilteredTeams,
+  selectStandaloneTasks,
+  useAppStore,
+} from "../../store/appStore";
 import { InlineTaskCard } from "../InlineTaskCard";
+import { TeamSummaryRow } from "../TeamSummaryRow";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t, locale } = useI18n();
   const tasks = useAppStore((s) => s.tasks);
+  const teams = useAppStore((s) => s.teams);
   const initialFilter =
     typeof card.filter === "string" && card.filter.trim()
       ? card.filter.trim().toLowerCase()
@@ -67,6 +73,11 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
       });
   }, [tasks, filter, projectFilter, taskIds]);
 
+  const filteredTeams = useMemo(() => {
+    if (taskIds && taskIds.length > 0) return [];
+    return selectFilteredTeams(teams, filter, projectFilter);
+  }, [teams, filter, projectFilter, taskIds]);
+
   const doneInView = useMemo(
     () => filteredTasks.filter((t) => t.status === "done"),
     [filteredTasks]
@@ -79,6 +90,19 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
     { key: "all", label: locale === "en-US" ? "All" : "全部" },
   ];
 
+  const countLabel =
+    filteredTeams.length > 0 && filteredTasks.length > 0
+      ? t("widgets.tasks.countWithTeams", {
+          tasks: filteredTasks.length,
+          teams: filteredTeams.length,
+        })
+      : filteredTeams.length > 0
+      ? t("widgets.tasks.countTeamsOnly", { teams: filteredTeams.length })
+      : String(filteredTasks.length);
+
+  const showSectionLabels =
+    filteredTeams.length > 0 && filteredTasks.length > 0;
+
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
       <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2 flex-wrap">
@@ -89,7 +113,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
             {projectFilter ? ` · ${String(card.project)}` : ""}
           </span>
           <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-            {filteredTasks.length}
+            {countLabel}
           </span>
         </div>
 
@@ -126,25 +150,56 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
         </div>
       </div>
 
-      <div className="p-2 space-y-1.5">
-        {filteredTasks.length === 0 ? (
+      <div className="p-2 space-y-2">
+        {filteredTeams.length === 0 && filteredTasks.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
             {t("widgets.tasks.empty")}
           </div>
         ) : (
-          filteredTasks.map((t) => (
-            <InlineTaskCard
-              key={t.id}
-              task={t}
-              onInspectTask={ctx.onInspectTask}
-              onStopTask={ctx.onStopTask}
-              onResumeTask={ctx.onResumeTask}
-              onQuickApprove={ctx.onQuickApprove}
-              onQuickMerge={ctx.onQuickMerge}
-              onArchiveTask={ctx.onArchiveTask}
-              onQuoteTaskToMaster={ctx.onQuoteTaskToMaster}
-            />
-          ))
+          <>
+            {filteredTeams.length > 0 && (
+              <div className="space-y-1.5">
+                {showSectionLabels && (
+                  <div className="px-1 text-[10.5px] font-medium text-violet-300/80 tracking-wide">
+                    {t("widgets.tasks.sectionTeams")} ({filteredTeams.length})
+                  </div>
+                )}
+                {filteredTeams.map((detail) => (
+                  <TeamSummaryRow
+                    key={detail.team.id}
+                    detail={detail}
+                    density="inline"
+                    onOpenTeamBoard={ctx.onOpenTeamBoard}
+                    onDisbandTeam={ctx.onDisbandTeam}
+                  />
+                ))}
+              </div>
+            )}
+
+            {filteredTasks.length > 0 && (
+              <div className="space-y-1.5">
+                {showSectionLabels && (
+                  <div className="px-1 pt-0.5 text-[10.5px] font-medium text-slate-400 tracking-wide">
+                    {t("widgets.tasks.sectionStandalone")} ({filteredTasks.length})
+                  </div>
+                )}
+                {filteredTasks.map((task) => (
+                  <InlineTaskCard
+                    key={task.id}
+                    task={task}
+                    onInspectTask={ctx.onInspectTask}
+                    onOpenTeamBoard={ctx.onOpenTeamBoard}
+                    onStopTask={ctx.onStopTask}
+                    onResumeTask={ctx.onResumeTask}
+                    onQuickApprove={ctx.onQuickApprove}
+                    onQuickMerge={ctx.onQuickMerge}
+                    onArchiveTask={ctx.onArchiveTask}
+                    onQuoteTaskToMaster={ctx.onQuoteTaskToMaster}
+                  />
+                ))}
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>

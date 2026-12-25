@@ -400,6 +400,10 @@ export const enUS = {
       empty: "No matching tasks",
       inspect: "Inspect",
       archiveAllDone: "Archive done",
+      sectionTeams: "Teams",
+      sectionStandalone: "Standalone Tasks",
+      countWithTeams: "{tasks} tasks · {teams} teams",
+      countTeamsOnly: "{teams} teams",
     },
     projects: {
       title: "Connected Projects",

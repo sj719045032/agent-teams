@@ -12,6 +12,8 @@ import type { UiCardSpec } from "./widgetDirectives";
  */
 export interface WidgetContext {
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard: (teamId: string) => void;
+  onDisbandTeam: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;

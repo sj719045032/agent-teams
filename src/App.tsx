@@ -816,6 +816,8 @@ function AppWorkspace({
   const widgetContext = useMemo<WidgetContext>(
     () => ({
       onInspectTask: handleInspectTask,
+      onOpenTeamBoard: handleOpenTeamBoard,
+      onDisbandTeam: handleDisbandTeam,
       onStopTask: handleStopTask,
       onResumeTask: handleResumeTask,
       onQuickApprove: handleQuickApprove,
@@ -831,6 +833,8 @@ function AppWorkspace({
     }),
     [
       handleInspectTask,
+      handleOpenTeamBoard,
+      handleDisbandTeam,
       handleStopTask,
       handleResumeTask,
       handleQuickApprove,

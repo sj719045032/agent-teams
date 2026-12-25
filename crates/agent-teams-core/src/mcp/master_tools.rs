@@ -1022,6 +1022,61 @@ fn execute_tool_structured(
                     })
                 })
                 .collect();
+            let teams: Vec<Value> = orch
+                .db
+                .list_teams(24)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|team| include_archived || team.status != "disbanded")
+                .filter_map(|team| {
+                    let members = orch.db.list_tasks_for_team(&team.id).unwrap_or_default();
+                    if let Some(pf) = project_filter {
+                        let matches_project = members.iter().any(|m| {
+                            m.project_id == pf || m.project_name.eq_ignore_ascii_case(pf)
+                        });
+                        if !matches_project {
+                            return None;
+                        }
+                    }
+                    if let Some(st) = status_filter {
+                        let matches_status = match st {
+                            "running" => {
+                                team.status != "disbanded"
+                                    && members
+                                        .iter()
+                                        .any(|m| m.status == "running" || m.status == "queued")
+                            }
+                            "done" => team.status == "completed",
+                            "active" => team.status != "disbanded",
+                            other => team.status == other,
+                        };
+                        if !matches_status {
+                            return None;
+                        }
+                    }
+                    let member_summaries: Vec<Value> = members
+                        .into_iter()
+                        .map(|m| {
+                            json!({
+                                "member_name": m.member_name,
+                                "task_id": m.id,
+                                "project": m.project_name,
+                                "provider": m.provider,
+                                "status": m.status,
+                                "latest_step": m.latest_step_text,
+                            })
+                        })
+                        .collect();
+                    Some(json!({
+                        "team_id": team.id,
+                        "title": team.title,
+                        "status": team.status,
+                        "rounds": format!("{}/{}", team.handoff_rounds_used, team.max_handoff_rounds),
+                        "members": member_summaries,
+                    }))
+                })
+                .collect();
+
             let mut task_card = json!({
                 "type": "tasks",
                 "filter": status_filter.unwrap_or(if include_archived { "all" } else { "active" })
@@ -1029,7 +1084,11 @@ fn execute_tool_structured(
             if let Some(pf) = project_filter {
                 task_card["project"] = json!(pf);
             }
-            Ok(ToolExecResult::query(serde_json::to_string_pretty(&filtered)?)
+            let payload = json!({
+                "standalone_tasks": filtered,
+                "teams": teams,
+            });
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&payload)?)
                 .with_card(task_card))
         }
         "get_task_detail" => {

@@ -7,8 +7,10 @@ import {
   appStore,
   createAppStore,
   createSelectorSnapshot,
+  isTeamRunning,
   selectActiveTeams,
   selectDisbandedTeams,
+  selectFilteredTeams,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   shallowEqual,
@@ -440,6 +442,68 @@ describe("appStore", () => {
       expect(selectDisbandedTeams(store.getState().teams).map((t) => t.team.id)).toEqual([
         "t-disbanded",
       ]);
+    });
+
+    it("filters and sorts teams consistently across active, running, done, all, and project filters", () => {
+      const mkDetail = (
+        id: string,
+        status: TeamDetail["team"]["status"],
+        updatedAt: number,
+        members: Task[]
+      ): TeamDetail => ({
+        team: {
+          id,
+          title: id,
+          goal: "",
+          status,
+          maxHandoffRounds: 8,
+          handoffRoundsUsed: 1,
+          createdAt: 1,
+          updatedAt,
+        },
+        members,
+        messages: [],
+      });
+
+      const teams: TeamDetail[] = [
+        mkDetail("team-completed", "completed", 300, [
+          makeTask({ id: "m1", projectId: "p1", projectName: "agent-teams", status: "done", teamId: "team-completed" }),
+        ]),
+        mkDetail("team-running", "active", 200, [
+          makeTask({ id: "m2", projectId: "p1", projectName: "agent-teams", status: "running", teamId: "team-running" }),
+          makeTask({ id: "m3", projectId: "p1", projectName: "agent-teams", status: "standby", teamId: "team-running" }),
+        ]),
+        mkDetail("team-paused", "paused", 100, [
+          makeTask({ id: "m4", projectId: "p2", projectName: "web", status: "error", teamId: "team-paused" }),
+        ]),
+        mkDetail("team-disbanded", "disbanded", 400, [
+          makeTask({ id: "m5", projectId: "p1", projectName: "agent-teams", status: "running", teamId: "team-disbanded" }),
+        ]),
+      ];
+
+      expect(isTeamRunning(teams[1])).toBe(true);
+      expect(isTeamRunning(teams[3])).toBe(false);
+
+      expect(selectFilteredTeams(teams, "active").map((t) => t.team.id)).toEqual([
+        "team-paused",
+        "team-running",
+        "team-completed",
+      ]);
+      expect(selectFilteredTeams(teams, "running").map((t) => t.team.id)).toEqual([
+        "team-running",
+      ]);
+      expect(selectFilteredTeams(teams, "done").map((t) => t.team.id)).toEqual([
+        "team-completed",
+      ]);
+      expect(selectFilteredTeams(teams, "all").map((t) => t.team.id)).toEqual([
+        "team-paused",
+        "team-running",
+        "team-completed",
+        "team-disbanded",
+      ]);
+      expect(
+        selectFilteredTeams(teams, "active", "web").map((t) => t.team.id)
+      ).toEqual(["team-paused"]);
     });
   });
 });
