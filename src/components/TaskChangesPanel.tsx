@@ -232,6 +232,10 @@ function buildDisplayFiles(diff: DiffResult): ChangedFileSummary[] {
   return merged;
 }
 
+export function isRawDiffTruncated(rawDiff: string): boolean {
+  return rawDiff.includes("[Diff 过大，已截断") || rawDiff.length >= 295_000;
+}
+
 function splitPathParts(filePath: string): { dir: string; name: string } {
   const idx = filePath.lastIndexOf("/");
   if (idx === -1) return { dir: "", name: filePath };
@@ -356,7 +360,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   }
 
   const rawDiff = diff.rawDiff ?? "";
-  const isTruncated = rawDiff.includes("truncated") || rawDiff.length >= 295_000;
+  const isTruncated = isRawDiffTruncated(rawDiff);
 
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#0b0e15]">

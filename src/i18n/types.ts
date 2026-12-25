@@ -310,6 +310,7 @@ export interface TranslationDict {
       draftLabel: string;
       confirmBtn: string;
       createdBadge: string;
+      updatedBadge: string;
       fallbackBadge: string;
       openInBrowser: string;
       copyUrl: string;

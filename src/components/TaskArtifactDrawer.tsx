@@ -238,7 +238,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   );
   const hasAnyChanges = hasDiff || (diff?.files?.length ?? 0) > 0;
   const canCreatePr =
-    !isRunning && hasFeatureBranch && (hasAnyChanges || isDone);
+    task.isolationType === "worktree" &&
+    !isRunning &&
+    hasFeatureBranch &&
+    (hasAnyChanges || isDone);
   const canMerge =
     task.isolationType === "worktree" && !isRunning && hasAnyChanges;
 
@@ -686,15 +689,17 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 <div className="flex items-center gap-2 min-w-0 flex-wrap">
                   <span
                     className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-medium border shrink-0 ${
-                      prResult.created
-                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
-                        : "bg-indigo-500/15 text-indigo-200 border-indigo-400/30"
+                      prResult.usedFallbackUrl
+                        ? "bg-indigo-500/15 text-indigo-200 border-indigo-400/30"
+                        : "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
                     }`}
                   >
                     <GitPullRequest className="w-3 h-3" />
-                    {prResult.created
+                    {prResult.usedFallbackUrl
+                      ? t("artifactDrawer.pr.fallbackBadge")
+                      : prResult.created
                       ? t("artifactDrawer.pr.createdBadge")
-                      : t("artifactDrawer.pr.fallbackBadge")}
+                      : t("artifactDrawer.pr.updatedBadge")}
                   </span>
                   {prResult.prUrl && (
                     <button

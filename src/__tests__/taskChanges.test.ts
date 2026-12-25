@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  isRawDiffTruncated,
   normalizeChangedStatus,
   parseChangedFiles,
 } from "../components/TaskChangesPanel";
@@ -142,5 +143,15 @@ describe("parseChangedFiles", () => {
     expect(normalizeChangedStatus("D")).toBe("deleted");
     expect(normalizeChangedStatus("R100")).toBe("renamed");
     expect(normalizeChangedStatus("M")).toBe("modified");
+  });
+
+  it("detects raw diff truncation without false-positives on code identifiers", () => {
+    expect(
+      isRawDiffTruncated("+  truncated: boolean;\n+  if (res.truncated) return;")
+    ).toBe(false);
+    expect(
+      isRawDiffTruncated("diff --git a/a.ts b/a.ts\n... [Diff 过大，已截断，仅显示前 300KB]")
+    ).toBe(true);
+    expect(isRawDiffTruncated("x".repeat(295_000))).toBe(true);
   });
 });

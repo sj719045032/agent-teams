@@ -306,6 +306,7 @@ export const zhCN = {
       draftLabel: "创建为 Draft PR（草稿）",
       confirmBtn: "确认推送并创建",
       createdBadge: "PR 已创建",
+      updatedBadge: "PR 已更新",
       fallbackBadge: "已打开 PR 创建页",
       openInBrowser: "在浏览器中打开 PR",
       copyUrl: "复制 PR 链接",
