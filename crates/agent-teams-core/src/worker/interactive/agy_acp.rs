@@ -385,7 +385,10 @@ pub(crate) fn format_acp_question_reply(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("我取消了本次选择，请停止修改或直接给出简要建议。")
             .to_string(),
-        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => "继续。".to_string(),
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::AllowTask
+        | ApprovalDecision::UpgradeInPlace
+        | ApprovalDecision::UpgradeWorktree => "继续。".to_string(),
     }
 }
 
@@ -482,7 +485,9 @@ pub(crate) fn pick_acp_option_id(params: &Value, decision: &ApprovalDecision) ->
     };
 
     match decision {
-        ApprovalDecision::AllowOnce => {
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::UpgradeInPlace
+        | ApprovalDecision::UpgradeWorktree => {
             find_by_kind(&["allow_once", "allow_always"]).unwrap_or_else(|| "allow".to_string())
         }
         ApprovalDecision::AllowTask => {

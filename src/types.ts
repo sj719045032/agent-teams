@@ -224,6 +224,8 @@ export type ApprovalDecisionAction =
   | "allow_once"
   | "allow_task"
   | "answer"
+  | "upgrade_in_place"
+  | "upgrade_worktree"
   | "deny";
 
 export interface QuestionOption {
@@ -249,9 +251,17 @@ export interface PendingApproval {
   taskTitle: string;
   provider: AgentCliProviderId;
   taskMode?: string;
+  targetMode?: string;
   toolName: string;
-  kind: "command" | "file_edit" | "permissions" | "tool" | "question" | string;
-  interactionType?: "approval" | "question" | string;
+  kind:
+    | "command"
+    | "file_edit"
+    | "permissions"
+    | "tool"
+    | "question"
+    | "elevation"
+    | string;
+  interactionType?: "approval" | "question" | "elevation" | string;
   title: string;
   detail: string;
   questions?: InteractionQuestion[];

@@ -161,7 +161,10 @@ pub(crate) fn build_claude_question_response(
                 }
             })
         }
-        ApprovalDecision::AllowOnce | ApprovalDecision::AllowTask => json!({
+        ApprovalDecision::AllowOnce
+        | ApprovalDecision::AllowTask
+        | ApprovalDecision::UpgradeInPlace
+        | ApprovalDecision::UpgradeWorktree => json!({
             "type": "control_response",
             "response": {
                 "subtype": "success",
@@ -258,6 +261,8 @@ pub(crate) fn build_claude_control_response(
     match decision {
         ApprovalDecision::AllowOnce
         | ApprovalDecision::AllowTask
+        | ApprovalDecision::UpgradeInPlace
+        | ApprovalDecision::UpgradeWorktree
         | ApprovalDecision::Answer { .. } => json!({
             "type": "control_response",
             "response": {

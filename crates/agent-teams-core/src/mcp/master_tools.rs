@@ -273,6 +273,23 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "request_task_elevation",
+            "description": "当用户要求直接在已有的只读（plan）排查任务上修改代码/修复时调用。不会越权修改任务权限，而是向用户界面发送轻量提权确认卡（允许并原地修复 / 允许并转 Worktree），待用户显式拍板后自动执行。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "目标只读排查任务的 ID（或前 6+ 位）" },
+                    "message": { "type": "string", "description": "用户确认提权后将发送给子 Agent 执行的修复指令" },
+                    "attachment_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：透传用户附带的图片附件 ID 列表"
+                    }
+                },
+                "required": ["task_id", "message"]
+            }
+        },
+        {
             "name": "get_task_diff",
             "description": "获取指定任务当前的 Git 文件变更列表与精简 Diff。",
             "inputSchema": {
@@ -431,6 +448,24 @@ fn resolve_task_id(orch: &Orchestrator, id_or_prefix: &str) -> anyhow::Result<St
         .map(|t| t.id)
         .collect();
     resolve_task_id_from_list(&all, q)
+}
+
+const TASK_DETAIL_SUMMARY_MAX_CHARS: usize = 4000;
+
+fn truncate_task_detail_summary(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let suffix = "\n…(truncated)";
+        let suffix_len = suffix.chars().count();
+        if max_chars <= suffix_len {
+            return taken;
+        }
+        let prefix: String = taken.chars().take(max_chars - suffix_len).collect();
+        format!("{}{}", prefix.trim_end(), suffix)
+    } else {
+        taken
+    }
 }
 
 fn parse_attachment_ids(args: &Value) -> Vec<String> {
@@ -1074,6 +1109,10 @@ fn execute_tool_structured(
                     )
                 })
                 .collect();
+            let final_summary = task
+                .final_summary
+                .as_deref()
+                .map(|s| truncate_task_detail_summary(s, TASK_DETAIL_SUMMARY_MAX_CHARS));
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -1087,7 +1126,7 @@ fn execute_tool_structured(
                 "latest_step": task.latest_step_text,
                 "waiting_reason": task.waiting_reason,
                 "error_message": task.error_message,
-                "final_summary": task.final_summary,
+                "final_summary": final_summary,
                 "recent_steps": recent_steps
             }))?)
             .with_touched_task(task_id))
@@ -1132,6 +1171,31 @@ fn execute_tool_structured(
                 "message": "已向子 Agent 发送指令并恢复执行"
             }))?)
             .with_dispatched_task(dispatched_id))
+        }
+        "request_task_elevation" => {
+            let raw_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
+            let task_id = resolve_task_id(orch, raw_id)?;
+            let message = args
+                .get("message")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 message"))?
+                .to_string();
+            let attachment_ids = parse_attachment_ids(args);
+            let pending = orch.request_task_elevation(&task_id, message, attachment_ids)?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+                "approval_id": pending.approval_id,
+                "task_id": pending.task_id,
+                "project": pending.project_name,
+                "title": pending.task_title,
+                "current_mode": pending.task_mode,
+                "target_mode": pending.target_mode,
+                "status": "awaiting_user_confirmation",
+                "message": "已向用户发送只读转可写确认卡片，请引导用户点击输入框上方卡片中的「允许并原地修复」或「允许并转 Worktree」。"
+            }))?)
+            .with_touched_task(task_id))
         }
         "get_task_diff" => {
             let raw_id = args
@@ -1403,6 +1467,235 @@ mod tests {
             projects_res.effective_ui_cards().is_empty(),
             "list_projects is a pure data read and must not implicitly pop a projects UI card"
         );
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_get_task_detail_caps_long_final_summary_at_4000_chars() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{Project, Task};
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-detail-summary-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let project = Project {
+            id: "proj-detail".to_string(),
+            name: "demo".to_string(),
+            path: "/tmp/demo".to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let make_task = |id: &str, summary: String| Task {
+            id: id.to_string(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: "Long summary test".to_string(),
+            prompt: "Summarize".to_string(),
+            status: "done".to_string(),
+            mode: "plan".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: project.path.clone(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "已完成".to_string(),
+            final_summary: Some(summary),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        let huge_summary = "报告内容".repeat(1250); // 5000 chars
+        assert_eq!(huge_summary.chars().count(), 5000);
+        db.insert_task(&make_task("task-huge-summary", huge_summary))
+            .unwrap();
+        db.insert_task(&make_task(
+            "task-short-summary",
+            "短结论完整保留".to_string(),
+        ))
+        .unwrap();
+
+        let raw_huge = execute_tool(
+            &orch,
+            "get_task_detail",
+            &json!({ "task_id": "task-huge-summary" }),
+        )
+        .unwrap();
+        let parsed_huge: Value = serde_json::from_str(&raw_huge).unwrap();
+        let capped = parsed_huge["final_summary"].as_str().unwrap();
+        assert!(capped.chars().count() <= TASK_DETAIL_SUMMARY_MAX_CHARS);
+        assert!(capped.ends_with("…(truncated)"));
+
+        let raw_short = execute_tool(
+            &orch,
+            "get_task_detail",
+            &json!({ "task_id": "task-short-summary" }),
+        )
+        .unwrap();
+        let parsed_short: Value = serde_json::from_str(&raw_short).unwrap();
+        assert_eq!(parsed_short["final_summary"].as_str(), Some("短结论完整保留"));
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_request_task_elevation_never_silently_mutates_mode_and_validates_plan() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{Project, Task};
+        use std::sync::Mutex;
+        use uuid::Uuid;
+
+        struct RecordingHost(Mutex<Vec<(String, serde_json::Value)>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        // Schema invariant: request_task_elevation must NEVER accept `mode`
+        let defs = tool_definitions();
+        let elev_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "request_task_elevation")
+            .expect("request_task_elevation tool must be defined");
+        let props = elev_tool["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!props.contains_key("mode"));
+        assert!(props.contains_key("task_id"));
+        assert!(props.contains_key("message"));
+
+        let tmp = std::env::temp_dir().join(format!("agent-teams-elev-mcp-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+
+        let project = Project {
+            id: "proj-elev".to_string(),
+            name: "demo".to_string(),
+            path: "/tmp/demo".to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let make_task = |id: &str, mode: &str| Task {
+            id: id.to_string(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: format!("Task {}", id),
+            prompt: "Audit issue".to_string(),
+            status: "done".to_string(),
+            mode: mode.to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: project.path.clone(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "已完成（只读）".to_string(),
+            final_summary: Some("Root cause located in foo.rs".to_string()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.insert_task(&make_task("task-plan-only", "plan")).unwrap();
+        db.insert_task(&make_task("task-already-auto", "auto"))
+            .unwrap();
+
+        // Already-writable task is rejected with helpful guidance
+        let err = execute_tool(
+            &orch,
+            "request_task_elevation",
+            &json!({ "task_id": "task-already-auto", "message": "Fix now" }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("已是可写模式"));
+
+        // Plan task registers confirmation card WITHOUT mutating task.mode
+        let out = execute_tool(
+            &orch,
+            "request_task_elevation",
+            &json!({
+                "task_id": "task-plan-only",
+                "message": "按刚才的方案修复 foo.rs"
+            }),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["status"], "awaiting_user_confirmation");
+        let approval_id = parsed["approval_id"].as_str().unwrap().to_string();
+
+        // DB mode MUST remain "plan" until user clicks confirm
+        assert_eq!(
+            db.get_task("task-plan-only").unwrap().unwrap().mode,
+            "plan"
+        );
+        let pending = orch.list_pending_approvals();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].interaction_type, "elevation");
+        assert_eq!(pending[0].detail, "按刚才的方案修复 foo.rs");
+
+        // User denying keeps mode as "plan"
+        orch.resolve_approval(&approval_id, "deny", None, None)
+            .unwrap();
+        assert_eq!(
+            db.get_task("task-plan-only").unwrap().unwrap().mode,
+            "plan"
+        );
+        assert!(orch.list_pending_approvals().is_empty());
 
         let _ = std::fs::remove_file(tmp);
     }

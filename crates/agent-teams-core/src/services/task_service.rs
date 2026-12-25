@@ -4,11 +4,13 @@ use crate::db::Database;
 use crate::git;
 use crate::guardrails::GuardrailDecision;
 use crate::host::{emit_serialized, HostBridge};
+use crate::i18n;
 use crate::logging;
 use crate::migrations::TelemetryRun;
 use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput, Task, TaskEvent};
 use crate::orchestrator::{Orchestrator, QueuedLaunchSpec};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
+use crate::worker::approval::{ElevationRequest, PendingApproval};
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
 use crate::worker::permission::{PermissionMode, PermissionPolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
@@ -243,6 +245,14 @@ impl Orchestrator {
     }
 
     pub fn dispatch_task(&self, input: DispatchTaskInput) -> Result<Task> {
+        self.dispatch_task_inner(input, None)
+    }
+
+    fn dispatch_task_inner(
+        &self,
+        input: DispatchTaskInput,
+        transient_handoff_prefix: Option<String>,
+    ) -> Result<Task> {
         let project = self
             .db
             .find_project_by_name_or_id(&input.project_id)?
@@ -548,6 +558,17 @@ impl Orchestrator {
                 effective_prompt = format!("{}\n\n{}", effective_prompt, immediate_handoff);
             } else {
                 effective_prompt = format!("{}\n\n{}", immediate_handoff, effective_prompt);
+            }
+        }
+        if let Some(handoff_prefix) = transient_handoff_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if effective_prompt.trim_start().starts_with('/') {
+                effective_prompt = format!("{}\n\n{}", effective_prompt, handoff_prefix);
+            } else {
+                effective_prompt = format!("{}\n\n{}", handoff_prefix, effective_prompt);
             }
         }
         if let Some(ref tid) = task.team_id {
@@ -1089,7 +1110,18 @@ impl Orchestrator {
         // Persist updated mode into SQLite BEFORE spawning!
         if let Some(m) = override_mode {
             let normalized = normalize_mode(&m);
-            self.db.update_task_mode(task_id, normalized)?;
+            if normalized != prev_task.mode {
+                self.db.update_task_mode(task_id, normalized)?;
+                if let Ok(ev) = self.db.append_task_event(
+                    task_id,
+                    "mode_upgrade",
+                    None,
+                    Some(normalized),
+                    &format!("权限模式已切换：{} → {}", prev_task.mode, normalized),
+                ) {
+                    self.emit_event("task-event", ev);
+                }
+            }
         } else if force_skip_permissions {
             // Approving permissions upgrades the task to turbo cleanly so it won't stall again
             self.db.update_task_mode(task_id, "turbo")?;
@@ -1184,6 +1216,206 @@ impl Orchestrator {
                 native_team: false,
             },
         )
+    }
+
+    /// Control-plane action: promotes an existing task (typically read-only `plan`) into a new
+    /// isolated Git Worktree task in writable mode, carrying forward the source task's full
+    /// investigation conclusion as transient handoff context (keeping DB events clean).
+    pub fn promote_task_to_worktree(
+        &self,
+        source_task_id: &str,
+        instruction: Option<String>,
+        override_mode: Option<String>,
+        attachment_ids: Vec<String>,
+    ) -> Result<Task> {
+        let source_task = self
+            .db
+            .get_task(source_task_id)?
+            .ok_or_else(|| anyhow!("找不到源任务: {}", source_task_id))?;
+        if source_task.status == "archived" {
+            return Err(anyhow!("归档任务已封存，请先取消归档后再转独立 Worktree 执行"));
+        }
+
+        let settings = self.db.load_settings().unwrap_or_default();
+        let locale = i18n::normalize_locale(&settings.language);
+        let target_mode = PermissionPolicy::resolve_writable_upgrade_mode(
+            override_mode.as_deref(),
+            &settings.default_worker_mode,
+        );
+
+        let clean_instruction = instruction
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match locale {
+                i18n::Locale::EnUs => {
+                    "Implement the fix based on the investigation findings in this isolated Worktree branch and run verification."
+                        .to_string()
+                }
+                i18n::Locale::ZhCn => {
+                    "请基于上述只读排查结论，在独立 Worktree 分支中完成代码修复并运行验证。"
+                        .to_string()
+                }
+            });
+
+        // Resolve the fullest available investigation conclusion (self-healing historical truncated tasks)
+        let conclusion = self.resolve_best_task_conclusion(&source_task);
+        let handoff_context = build_investigation_handoff_context(&source_task, &conclusion);
+
+        let new_title = build_worktree_fix_title(&source_task.title, locale);
+        let model = (!source_task.model.trim().is_empty()).then(|| source_task.model.clone());
+
+        self.cancel_task_approvals(source_task_id);
+
+        let created = self.dispatch_task_inner(
+            DispatchTaskInput {
+                project_id: source_task.project_id.clone(),
+                title: new_title,
+                prompt: clean_instruction,
+                isolation: Some("worktree".to_string()),
+                mode: Some(target_mode.as_str().to_string()),
+                model,
+                provider: Some(source_task.provider.clone()),
+                attachment_ids,
+                depends_on: vec![],
+                allow_mode_escalation: true,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: true,
+            },
+            Some(handoff_context),
+        )?;
+
+        if let Ok(ev) = self.db.append_task_event(
+            source_task_id,
+            "mode_upgrade",
+            None,
+            Some("worktree"),
+            &format!(
+                "已转独立 Worktree 执行 → 《{}》（权限：{}）",
+                created.title, created.mode
+            ),
+        ) {
+            self.emit_event("task-event", ev);
+        }
+
+        Ok(created)
+    }
+
+    /// Orchestration-plane request: asks the user via an interactive confirmation card
+    /// (`ApprovalBanner`) to explicitly approve upgrading a read-only `plan` task to writable
+    /// (either in-place or in a new isolated Worktree).
+    ///
+    /// Security invariant (AGENTS.md §1.4): NEVER mutates `task.mode` or starts a write run
+    /// until the user clicks an approval button on the UI Control Plane.
+    pub fn request_task_elevation(
+        &self,
+        task_id: &str,
+        message: String,
+        attachment_ids: Vec<String>,
+    ) -> Result<PendingApproval> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.status == "archived" {
+            return Err(anyhow!("归档任务已封存，请先取消归档后再操作"));
+        }
+        if PermissionMode::parse(&task.mode) != PermissionMode::Plan {
+            return Err(anyhow!(
+                "任务《{}》当前已是可写模式（{}），无需提权，请直接向该任务发送指令。",
+                task.title,
+                task.mode
+            ));
+        }
+        let clean_message = message.trim().to_string();
+        if clean_message.is_empty() {
+            return Err(anyhow!("缺少要执行的修复指令 message"));
+        }
+
+        let settings = self.db.load_settings().unwrap_or_default();
+        let locale = i18n::normalize_locale(&settings.language);
+        let target_mode =
+            PermissionPolicy::resolve_writable_upgrade_mode(None, &settings.default_worker_mode);
+
+        let title = match locale {
+            i18n::Locale::EnUs => format!(
+                "Upgrade read-only task to writable ({})",
+                target_mode.as_str()
+            ),
+            i18n::Locale::ZhCn => format!(
+                "请求将只读任务升级为可写（{}）",
+                target_mode.as_str()
+            ),
+        };
+
+        let (pending, replaced) = self.approvals.register_elevation(
+            task.id.clone(),
+            task.project_name.clone(),
+            task.title.clone(),
+            task.provider.clone(),
+            title,
+            ElevationRequest {
+                task_id: task.id.clone(),
+                target_mode: target_mode.as_str().to_string(),
+                instruction: clean_message,
+                attachment_ids: attachment_ids
+                    .into_iter()
+                    .take(attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                    .collect(),
+            },
+        );
+
+        for old in replaced {
+            self.emit_event(
+                "approval-resolved",
+                serde_json::json!({
+                    "approvalId": old.approval_id,
+                    "taskId": old.task_id,
+                    "allowed": false,
+                    "allowTask": false,
+                }),
+            );
+        }
+        self.emit_event("approval-requested", &pending);
+        let (notif_title, notif_body) = match locale {
+            i18n::Locale::EnUs => (
+                format!("Confirm Write Upgrade · {}", task.project_name),
+                format!("\"{}\" requests upgrade from Plan to {}", task.title, target_mode.as_str()),
+            ),
+            i18n::Locale::ZhCn => (
+                format!("需要确认提权 · {}", task.project_name),
+                format!("《{}》请求由 Plan 只读升级为 {}", task.title, target_mode.as_str()),
+            ),
+        };
+        self.send_native_notification(&notif_title, &notif_body);
+
+        Ok(pending)
+    }
+
+    fn resolve_best_task_conclusion(&self, task: &Task) -> String {
+        if let Ok(events) = self.db.list_task_events(&task.id, 60) {
+            for ev in events.iter().rev() {
+                if (ev.event_type == "done" || ev.step_type.as_deref() == Some("agent_response"))
+                    && !ev.content.trim().is_empty()
+                {
+                    return ev.content.trim().to_string();
+                }
+            }
+        }
+        if let Some(summary) = task
+            .final_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return summary.to_string();
+        }
+        task.latest_step_text.trim().to_string()
     }
 
     /// Wakes a team member to process unread board messages:
@@ -2563,6 +2795,52 @@ pub(crate) fn resolve_effective_worker_model(
     }
 }
 
+pub(crate) fn build_worktree_fix_title(source_title: &str, locale: i18n::Locale) -> String {
+    let trimmed = source_title.trim();
+    if trimmed.is_empty() {
+        return match locale {
+            i18n::Locale::EnUs => "Worktree Fix".to_string(),
+            i18n::Locale::ZhCn => "独立分支修复".to_string(),
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.contains("修复") || lower.contains("fix") {
+        trimmed.to_string()
+    } else {
+        match locale {
+            i18n::Locale::EnUs => format!("{} · Fix", trimmed),
+            i18n::Locale::ZhCn => format!("{} · 修复", trimmed),
+        }
+    }
+}
+
+pub(crate) fn build_investigation_handoff_context(source_task: &Task, conclusion: &str) -> String {
+    const MAX_ORIG_PROMPT_CHARS: usize = 1600;
+    const MAX_CONCLUSION_CHARS: usize = 6000;
+
+    let orig_prompt: String = source_task.prompt.trim().chars().take(MAX_ORIG_PROMPT_CHARS).collect();
+    let trimmed_conclusion = conclusion.trim();
+    let mut conclusion_chars = trimmed_conclusion.chars();
+    let taken_conclusion: String = conclusion_chars
+        .by_ref()
+        .take(MAX_CONCLUSION_CHARS)
+        .collect();
+    let conclusion_block = if trimmed_conclusion.is_empty() {
+        "（原任务暂无文字结论）".to_string()
+    } else if conclusion_chars.next().is_some() {
+        format!("{}\n…(truncated)", taken_conclusion.trim_end())
+    } else {
+        taken_conclusion
+    };
+
+    format!(
+        "<INVESTIGATION_HANDOFF>\n以下内容来自前置只读排查任务，请直接基于已定位结论在当前独立 Worktree 分支实施修复，避免重复做全量排查：\n\n- 原排查任务：{}\n- 原始排查目标：{}\n- 排查结论与方案：\n{}\n</INVESTIGATION_HANDOFF>",
+        source_task.title.trim(),
+        if orig_prompt.is_empty() { "（无）" } else { &orig_prompt },
+        conclusion_block
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve_effective_worker_model;
@@ -3581,6 +3859,268 @@ done
             &repo_str,
             &owner_after.workdir,
             owner_after.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[test]
+    fn test_worktree_fix_title_and_investigation_handoff_helpers() {
+        assert_eq!(
+            super::build_worktree_fix_title("排查事件丢弃", crate::i18n::Locale::ZhCn),
+            "排查事件丢弃 · 修复"
+        );
+        assert_eq!(
+            super::build_worktree_fix_title("修复事件丢弃", crate::i18n::Locale::ZhCn),
+            "修复事件丢弃"
+        );
+        assert_eq!(
+            super::build_worktree_fix_title("Audit race condition", crate::i18n::Locale::EnUs),
+            "Audit race condition · Fix"
+        );
+
+        let src = Task {
+            id: "src-1".into(),
+            project_id: "p1".into(),
+            project_name: "demo".into(),
+            title: "排查导出截断".into(),
+            prompt: "检查为什么 1800 字被截断".into(),
+            status: "done".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: "/tmp/demo".into(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: Some("已定位根因".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let block = super::build_investigation_handoff_context(&src, "根因在 orchestrator.rs");
+        assert!(block.contains("<INVESTIGATION_HANDOFF>"));
+        assert!(block.contains("排查导出截断"));
+        assert!(block.contains("根因在 orchestrator.rs"));
+    }
+
+    #[tokio::test]
+    async fn test_plan_elevation_in_place_and_promote_to_worktree_e2e() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        struct NoopHost;
+        impl crate::host::HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let aux_dir = std::env::temp_dir().join(format!(
+            "agent-teams-elev-e2e-aux-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = std::env::temp_dir().join(format!(
+            "agent-teams-elev-e2e-repo-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Fake agy ACP script that records received prompts & mode changes
+        let prompt_log = aux_dir.join("prompts.log");
+        let fake_agy = aux_dir.join("fake-agy.sh");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1}}}}\n'
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-elev-1"}}}}\n'
+      ;;
+    *'"method":"session/load"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"sessionId":"sess-elev-1"}}}}\n'
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' "$line" >> "{log}"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "${{id:-3}}"
+      ;;
+    *'"method":"session/prompt"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '%s\n' "$line" >> "{log}"
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"sess-elev-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"Fixed and verified"}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "${{id:-4}}"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log = prompt_log.display()
+        );
+        std::fs::write(&fake_agy, script).unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let db_path = aux_dir.join("test.db");
+        let db = std::sync::Arc::new(Database::open(db_path).unwrap());
+        let mut settings = db.load_settings().unwrap();
+        settings.agy_path = fake_agy.to_string_lossy().to_string();
+        settings.default_worker_mode = "auto".to_string();
+        db.save_settings(&settings).unwrap();
+
+        let orch = crate::orchestrator::Orchestrator::new(
+            std::sync::Arc::clone(&db),
+            std::sync::Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let proj = Project {
+            id: "proj-elev-e2e".into(),
+            name: "demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let plan_task = Task {
+            id: "task-plan-src".into(),
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            title: "排查渲染问题".into(),
+            prompt: "只读排查为什么列表闪烁".into(),
+            status: "done".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: repo_str.clone(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: Some("sess-elev-1".into()),
+            latest_step_text: "已完成（只读）".into(),
+            final_summary: Some("已定位到缺失 key 导致重渲染".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        db.insert_task(&plan_task).unwrap();
+
+        // 1. Test Master request_task_elevation -> user clicks "upgrade_worktree"
+        let elev_wt = orch
+            .request_task_elevation(
+                &plan_task.id,
+                "把排查出来的 key 问题修掉".into(),
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(elev_wt.target_mode.as_deref(), Some("auto"));
+
+        orch.resolve_approval(&elev_wt.approval_id, "upgrade_worktree", None, None)
+            .unwrap();
+
+        let all_tasks = db.list_tasks(true).unwrap();
+        let wt_task = all_tasks
+            .iter()
+            .find(|t| t.id != plan_task.id)
+            .expect("upgrade_worktree must create a new task");
+        assert_eq!(wt_task.isolation_type, "worktree");
+        assert_eq!(wt_task.mode, "auto");
+        assert_eq!(wt_task.prompt, "把排查出来的 key 问题修掉");
+        assert!(
+            !wt_task.prompt.contains("<INVESTIGATION_HANDOFF>"),
+            "persisted task.prompt must stay clean without XML wrappers"
+        );
+
+        // Wait for worktree task to finish
+        for _ in 0..80 {
+            if db.get_task(&wt_task.id).unwrap().unwrap().status == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_eq!(db.get_task(&wt_task.id).unwrap().unwrap().status, "done");
+
+        // Verify transient CLI prompt received the investigation handoff context
+        let log_content = std::fs::read_to_string(&prompt_log).unwrap();
+        assert!(
+            log_content.contains("INVESTIGATION_HANDOFF")
+                && log_content.contains("已定位到缺失 key 导致重渲染"),
+            "CLI worker must receive transient investigation handoff context"
+        );
+
+        // 2. Test Master request_task_elevation -> user clicks "upgrade_in_place"
+        let elev_in_place = orch
+            .request_task_elevation(
+                &plan_task.id,
+                "直接在原会话里修掉".into(),
+                vec![],
+            )
+            .unwrap();
+        orch.resolve_approval(&elev_in_place.approval_id, "upgrade_in_place", None, None)
+            .unwrap();
+
+        for _ in 0..80 {
+            if db.get_task(&plan_task.id).unwrap().unwrap().status == "done" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let upgraded = db.get_task(&plan_task.id).unwrap().unwrap();
+        assert_eq!(upgraded.mode, "auto");
+        assert_eq!(upgraded.status, "done");
+
+        let src_events = db.list_task_events(&plan_task.id, 30).unwrap();
+        assert!(
+            src_events.iter().any(|e| e.event_type == "mode_upgrade"),
+            "source task must record clean mode_upgrade milestone events"
+        );
+
+        let wt_final = db.get_task(&wt_task.id).unwrap().unwrap();
+        let _ = crate::git::cleanup_worktree(
+            &repo_str,
+            &wt_final.workdir,
+            wt_final.branch_name.as_deref(),
             true,
         );
         let _ = std::fs::remove_dir_all(&repo_dir);

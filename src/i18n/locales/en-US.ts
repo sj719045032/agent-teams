@@ -339,6 +339,25 @@ export const enUS = {
     imageOnlyFallback: "Please inspect the attached image(s) and continue based on context.",
     switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",
     handoffContinue: "Continue with {provider}",
+    planUpgrade: {
+      modePlan: "Plan (Read-Only)",
+      modeWritable: "Writable · {mode}",
+      modeWorktree: "Fork to Worktree",
+      planHint: "Read-only mode — investigates without modifying files",
+      inPlaceHint: "Reuses active session in place with zero cold-start",
+      worktreeHint: "Creates an isolated branch carrying investigation findings",
+      inPlacePlaceholder:
+        "Describe fix details, or click \"Fix in Place\" to apply the proposed plan…",
+      worktreePlaceholder:
+        "Describe fix details, or click \"Run in Worktree\" to fix on an isolated branch…",
+      sendInPlace: "Fix in Place",
+      sendWorktree: "Run in Worktree",
+      defaultInPlacePrompt:
+        "Apply the fix based on the investigation findings and run verification.",
+      defaultWorktreePrompt:
+        "Implement the fix based on the investigation findings in this isolated Worktree branch and run verification.",
+      worktreePromotedToast: "Started isolated Worktree fix task \"{title}\"",
+    },
     changes: {
       filesCount: "{count} changed files",
       notGitRepo: "This workspace is not a Git repository.",
@@ -789,6 +808,7 @@ export const enUS = {
   approval: {
     bannerTitle: "Permission Approval Needed",
     questionBannerTitle: "Choice Needed",
+    elevationBannerTitle: "Confirm Upgrade to Writable",
     queueCount: "+{count} queued",
     prevItem: "Previous pending item",
     nextItem: "Next pending item",
@@ -798,6 +818,8 @@ export const enUS = {
     kindPermissions: "Permissions",
     kindTool: "Tool Call",
     kindQuestion: "Question",
+    kindElevation: "Plan → Writable",
+    elevationInstructionLabel: "Instruction to run",
     modePlan: "Plan (Read-Only)",
     modePlanHint: "This task runs in read-only Plan mode; shell commands require your approval",
     modeAcceptEdits: "Accept-Edits",
@@ -807,12 +829,16 @@ export const enUS = {
     otherPlaceholder: "Type a custom answer...",
     allowOnce: "Allow Once",
     allowTask: "Allow for Task",
+    allowInPlace: "Allow & Fix in Place",
+    allowWorktree: "Allow & Fork Worktree",
     submitAnswer: "Submit Choice",
     cancelQuestion: "Cancel",
     deny: "Deny",
     toastAllowedOnce: "Approved this action; worker resumed",
     toastAllowedTask: "Approved all remaining actions for this task",
     toastAnswered: "Submitted your choice; worker resumed",
+    toastUpgradedInPlace: "Approved — upgraded to writable mode in place",
+    toastUpgradedWorktree: "Approved — started isolated Worktree fix task",
     toastDenied: "Denied action; waiting for worker to adjust",
   },
 
