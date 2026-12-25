@@ -20,10 +20,81 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
+
+const THOUGHT_PREVIEW_THROTTLE: Duration = Duration::from_millis(500);
+const THOUGHT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const THOUGHT_HINT_MAX_CHARS: usize = 48;
+const DEFAULT_THOUGHT_HINT: &str = "正在分析与规划...";
+
+fn clean_thought_fragment(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '•' | '·'))
+        .trim_end_matches(|c: char| matches!(c, '*' | ':' | '：'))
+        .trim();
+    let collapsed = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('`', "");
+    collapsed
+        .trim_matches(|c: char| matches!(c, '*' | '_' | '#' | ':' | '：'))
+        .trim()
+        .to_string()
+}
+
+fn truncate_thought_hint(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 1 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let short: String = trimmed.chars().take(max_chars - 1).collect();
+    format!("{}…", short.trim_end())
+}
+
+/// Extracts a concise single-line thinking hint (<= 48 chars) from accumulated
+/// `agent_thought_chunk` text: prefers the latest complete bold markdown title
+/// (`**...**`), otherwise falls back to the latest clean non-empty line, or
+/// `"正在分析与规划..."`.
+pub(crate) fn extract_thought_hint(thought_text: &str) -> String {
+    let mut latest_bold: Option<String> = None;
+    let mut rest = thought_text;
+    while let Some(start) = rest.find("**") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("**") else {
+            break;
+        };
+        let candidate = &after_open[..end];
+        if !candidate.contains('\n') {
+            let cleaned = clean_thought_fragment(candidate);
+            if !cleaned.is_empty() && cleaned.chars().any(|c| c.is_alphanumeric() || !c.is_ascii())
+            {
+                latest_bold = Some(cleaned);
+            }
+        }
+        rest = &after_open[end + 2..];
+    }
+
+    if let Some(title) = latest_bold {
+        return truncate_thought_hint(&title, THOUGHT_HINT_MAX_CHARS);
+    }
+
+    for line in thought_text.lines().rev() {
+        let cleaned = clean_thought_fragment(line);
+        if !cleaned.is_empty() && cleaned.chars().any(|c| c.is_alphanumeric() || !c.is_ascii()) {
+            return truncate_thought_hint(&cleaned, THOUGHT_HINT_MAX_CHARS);
+        }
+    }
+
+    DEFAULT_THOUGHT_HINT.to_string()
+}
 
 pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, String, String) {
     let tc = params.get("toolCall").unwrap_or(params);
@@ -783,8 +854,11 @@ pub(super) async fn run_agy_acp_worker(
     }
 
     let mut accumulated_response = String::new();
+    let mut thought_buffer = String::new();
     let mut last_tokens: Option<i64> = None;
     let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut last_thought_emit = Instant::now() - THOUGHT_PREVIEW_THROTTLE;
+    let mut last_thought_hint = String::new();
     let mut allow_all_for_run = false;
     let mut cancelled = false;
     let mut emitted_terminal = false;
@@ -932,6 +1006,42 @@ pub(super) async fn run_agy_acp_worker(
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     match kind {
+                        "agent_thought_chunk" => {
+                            let text = update
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(|v| v.as_str())
+                                .or_else(|| update.get("text").and_then(|v| v.as_str()))
+                                .unwrap_or("");
+                            if !text.is_empty() {
+                                thought_buffer.push_str(text);
+                                if thought_buffer.len() > 8192 {
+                                    let mut trim_at = thought_buffer.len() - 4096;
+                                    while trim_at < thought_buffer.len()
+                                        && !thought_buffer.is_char_boundary(trim_at)
+                                    {
+                                        trim_at += 1;
+                                    }
+                                    thought_buffer.drain(..trim_at);
+                                }
+                                let elapsed = last_thought_emit.elapsed();
+                                if elapsed >= THOUGHT_PREVIEW_THROTTLE {
+                                    let hint = extract_thought_hint(&thought_buffer);
+                                    if hint != last_thought_hint
+                                        || elapsed >= THOUGHT_HEARTBEAT_INTERVAL
+                                    {
+                                        last_thought_emit = Instant::now();
+                                        last_thought_hint = hint.clone();
+                                        let _ = event_tx.send(WorkerEvent::Preview {
+                                            task_id: req.task_id.clone(),
+                                            run_id: req.run_id,
+                                            summary_text: format!("💭 {}", hint),
+                                            total_tokens: last_tokens,
+                                        });
+                                    }
+                                }
+                            }
+                        }
                         "agent_message_chunk" => {
                             let text = update
                                 .get("content")
@@ -939,6 +1049,8 @@ pub(super) async fn run_agy_acp_worker(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
                             if !text.is_empty() {
+                                thought_buffer.clear();
+                                last_thought_hint.clear();
                                 accumulated_response.push_str(text);
                                 if last_stream_emit.elapsed() >= STREAM_THROTTLE {
                                     last_stream_emit = Instant::now();
@@ -952,6 +1064,8 @@ pub(super) async fn run_agy_acp_worker(
                             }
                         }
                         "tool_call" | "tool_call_update" => {
+                            thought_buffer.clear();
+                            last_thought_hint.clear();
                             let status = update
                                 .get("status")
                                 .and_then(|v| v.as_str())
@@ -1150,6 +1264,45 @@ mod tests {
     use crate::worker::permission::ToolTrustTier;
 
     #[test]
+    fn test_extract_thought_hint_prefers_latest_bold_title_and_handles_fallbacks() {
+        // Empty / whitespace / punctuation-only -> default fallback
+        assert_eq!(extract_thought_hint(""), "正在分析与规划...");
+        assert_eq!(extract_thought_hint("   \n\t  "), "正在分析与规划...");
+        assert_eq!(extract_thought_hint("**   **"), "正在分析与规划...");
+
+        // Single bold markdown title
+        assert_eq!(
+            extract_thought_hint("**Inspecting git worktree setup**\nLet me read task_service.rs"),
+            "Inspecting git worktree setup"
+        );
+
+        // Multiple bold titles -> picks the latest complete one, ignoring trailing incomplete `**`
+        assert_eq!(
+            extract_thought_hint(
+                "**Step 1: Auditing DB**\ndetails\n**Step 2: Decoupling worktree add**\nnow **partial"
+            ),
+            "Step 2: Decoupling worktree add"
+        );
+
+        // No bold title -> latest meaningful single-line snippet with markdown markers stripped
+        assert_eq!(
+            extract_thought_hint("Initial note\n\n### Checking `task_service.rs` lock scope  \n"),
+            "Checking task_service.rs lock scope"
+        );
+
+        // Truncation strictly enforces <= 48 chars including ellipsis (ASCII & CJK)
+        let long_ascii = "**This is a very long thinking heading that definitely exceeds forty eight characters in total**";
+        let hint_ascii = extract_thought_hint(long_ascii);
+        assert!(hint_ascii.chars().count() <= 48, "got {} chars: {}", hint_ascii.chars().count(), hint_ascii);
+        assert!(hint_ascii.ends_with('…'));
+
+        let long_cjk = "正在深度排查并重构任务调度器与异步工作区准备流程中的所有竞态条件与共享目录同步逻辑以保证零阻塞启动";
+        let hint_cjk = extract_thought_hint(long_cjk);
+        assert!(hint_cjk.chars().count() <= 48, "got {} chars: {}", hint_cjk.chars().count(), hint_cjk);
+        assert!(hint_cjk.ends_with('…'));
+    }
+
+    #[test]
     fn test_parse_acp_permission_request_preserves_mcp_server_name_even_with_large_args() {
         let long_content = "x".repeat(1200);
         let board_params = json!({
@@ -1257,6 +1410,97 @@ mod handshake_cancel_tests {
             }
         }
         assert!(saw_stopped, "expected WorkerEvent::Stopped on handshake cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_agent_thought_chunk_emits_throttled_preview_without_step() {
+        let dir = std::env::temp_dir().join(format!("acp-thought-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("thought-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"thought-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thought-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Analyzing architecture**\\nInspecting core services"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thought-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\\n**Rapid skipped heading**\\nfast burst"}}}}\n'
+      sleep 0.55
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thought-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"\\n**Implementing async worktree**\\nupdating task_service.rs"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"thought-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"All done."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-thought".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-thought".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let mut previews = Vec::new();
+        let mut saw_step = false;
+        let mut saw_done = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::Preview { summary_text, .. } => previews.push(summary_text),
+                WorkerEvent::Step { .. } => saw_step = true,
+                WorkerEvent::Done { .. } => saw_done = true,
+                _ => {}
+            }
+        }
+
+        assert!(saw_done, "expected WorkerEvent::Done");
+        assert!(!saw_step, "agent_thought_chunk must NEVER emit WorkerEvent::Step");
+        assert_eq!(
+            previews,
+            vec![
+                "💭 Analyzing architecture".to_string(),
+                "💭 Implementing async worktree".to_string()
+            ],
+            "expected throttled thought previews with latest bold titles"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

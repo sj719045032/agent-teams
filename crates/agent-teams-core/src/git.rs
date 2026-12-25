@@ -6,6 +6,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn git_cmd(dir: &str, args: &[&str]) -> Result<std::process::Output> {
@@ -274,12 +275,166 @@ fn slugify(input: &str, max_len: usize) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkdirPlan {
+    pub isolation_type: String, // direct | worktree
+    pub workdir: String,
+    pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
+    pub needs_materialization: bool,
+}
+
 pub struct PreparedWorkdir {
     pub isolation_type: String, // direct | worktree
     pub workdir: String,
     pub branch_name: Option<String>,
     pub base_branch: Option<String>,
     pub init_warning: Option<String>,
+}
+
+/// Fast, read-only workspace planning without running `git worktree add` or `init_script`.
+/// Computes deterministic worktree path and conventional feature branch name so task
+/// insertion and MCP responses never block on slow filesystem/script setup.
+pub fn plan_workdir_with_prompt(
+    project_path: &str,
+    project_name: &str,
+    task_id: &str,
+    task_title: &str,
+    task_prompt: Option<&str>,
+    requested_isolation: &str,
+    running_tasks_count: i64,
+) -> Result<WorkdirPlan> {
+    if !Path::new(project_path).exists() {
+        return Err(anyhow!("项目目录不存在: {}", project_path));
+    }
+
+    if !is_git_repo(project_path) {
+        return Ok(WorkdirPlan {
+            isolation_type: "direct".to_string(),
+            workdir: project_path.to_string(),
+            branch_name: None,
+            base_branch: None,
+            needs_materialization: false,
+        });
+    }
+
+    let base_branch =
+        current_branch(project_path).unwrap_or_else(|| detect_default_base_branch(project_path));
+    let use_worktree = match requested_isolation {
+        "worktree" => true,
+        "direct" => false,
+        _ => running_tasks_count > 0 || is_dirty(project_path),
+    };
+
+    if !use_worktree {
+        return Ok(WorkdirPlan {
+            isolation_type: "direct".to_string(),
+            workdir: project_path.to_string(),
+            branch_name: Some(base_branch.clone()),
+            base_branch: Some(base_branch),
+            needs_materialization: false,
+        });
+    }
+
+    // Ensure repo has at least one commit before creating a worktree
+    let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_head {
+        return Ok(WorkdirPlan {
+            isolation_type: "direct".to_string(),
+            workdir: project_path.to_string(),
+            branch_name: Some(base_branch.clone()),
+            base_branch: Some(base_branch),
+            needs_materialization: false,
+        });
+    }
+
+    let short_id: String = task_id.chars().take(8).collect();
+    let proj_slug = slugify(project_name, 24);
+    let branch_name = build_feature_branch_name(task_title, task_prompt, task_id);
+
+    let base_dir: PathBuf = data_dir().join("worktrees").join(&proj_slug);
+    let wt_path = base_dir.join(&short_id);
+    let wt_path_str = wt_path.to_string_lossy().to_string();
+
+    Ok(WorkdirPlan {
+        isolation_type: "worktree".to_string(),
+        workdir: wt_path_str,
+        branch_name: Some(branch_name),
+        base_branch: Some(base_branch),
+        needs_materialization: true,
+    })
+}
+
+/// Materializes the git worktree directory on disk for a planned worktree (without running
+/// `init_script`, so callers can release per-project git locks before slow script execution).
+/// Idempotent if the worktree `.git` entry already exists at `plan.workdir`.
+pub fn create_worktree_dir(project_path: &str, plan: &WorkdirPlan) -> Result<PreparedWorkdir> {
+    if !plan.needs_materialization || plan.isolation_type != "worktree" {
+        return Ok(PreparedWorkdir {
+            isolation_type: plan.isolation_type.clone(),
+            workdir: plan.workdir.clone(),
+            branch_name: plan.branch_name.clone(),
+            base_branch: plan.base_branch.clone(),
+            init_warning: None,
+        });
+    }
+
+    let wt_path = Path::new(&plan.workdir);
+    if wt_path.join(".git").exists() {
+        return Ok(PreparedWorkdir {
+            isolation_type: "worktree".to_string(),
+            workdir: plan.workdir.clone(),
+            branch_name: plan.branch_name.clone(),
+            base_branch: plan.base_branch.clone(),
+            init_warning: None,
+        });
+    }
+
+    let branch_name = plan
+        .branch_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("创建 git worktree 失败: 缺少目标分支名"))?;
+
+    if let Some(parent) = wt_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let out = git_cmd(
+        project_path,
+        &["worktree", "add", "-b", branch_name, &plan.workdir, "HEAD"],
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!("创建 git worktree 失败: {}", stderr.trim()));
+    }
+
+    Ok(PreparedWorkdir {
+        isolation_type: "worktree".to_string(),
+        workdir: plan.workdir.clone(),
+        branch_name: Some(branch_name.to_string()),
+        base_branch: plan.base_branch.clone(),
+        init_warning: None,
+    })
+}
+
+/// Runs a project's `init_script` inside a materialized worktree with timeout and optional
+/// cooperative cancellation flag (which terminates the child process group promptly).
+pub fn run_worktree_init_script(
+    script: &str,
+    workdir: &str,
+    project_path: &str,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Option<String> {
+    let trimmed = script.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    run_init_script_with_timeout(trimmed, Path::new(workdir), project_path, timeout, cancel_flag)
 }
 
 pub fn prepare_workdir(
@@ -313,86 +468,30 @@ pub fn prepare_workdir_with_prompt(
     running_tasks_count: i64,
     init_script: Option<&str>,
 ) -> Result<PreparedWorkdir> {
-    if !Path::new(project_path).exists() {
-        return Err(anyhow!("项目目录不存在: {}", project_path));
-    }
-
-    if !is_git_repo(project_path) {
-        return Ok(PreparedWorkdir {
-            isolation_type: "direct".to_string(),
-            workdir: project_path.to_string(),
-            branch_name: None,
-            base_branch: None,
-            init_warning: None,
-        });
-    }
-
-    let base_branch = current_branch(project_path)
-        .unwrap_or_else(|| detect_default_base_branch(project_path));
-    let use_worktree = match requested_isolation {
-        "worktree" => true,
-        "direct" => false,
-        _ => running_tasks_count > 0 || is_dirty(project_path),
-    };
-
-    if !use_worktree {
-        return Ok(PreparedWorkdir {
-            isolation_type: "direct".to_string(),
-            workdir: project_path.to_string(),
-            branch_name: Some(base_branch.clone()),
-            base_branch: Some(base_branch),
-            init_warning: None,
-        });
-    }
-
-    // Ensure repo has at least one commit before creating a worktree
-    let has_head = git_cmd(project_path, &["rev-parse", "--verify", "HEAD"])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !has_head {
-        return Ok(PreparedWorkdir {
-            isolation_type: "direct".to_string(),
-            workdir: project_path.to_string(),
-            branch_name: Some(base_branch.clone()),
-            base_branch: Some(base_branch),
-            init_warning: None,
-        });
-    }
-
-    let short_id: String = task_id.chars().take(8).collect();
-    let proj_slug = slugify(project_name, 24);
-    let branch_name = build_feature_branch_name(task_title, task_prompt, task_id);
-
-    let base_dir: PathBuf = data_dir().join("worktrees").join(&proj_slug);
-    std::fs::create_dir_all(&base_dir)?;
-
-    let wt_path = base_dir.join(&short_id);
-    let wt_path_str = wt_path.to_string_lossy().to_string();
-
-    let out = git_cmd(
+    let plan = plan_workdir_with_prompt(
         project_path,
-        &["worktree", "add", "-b", &branch_name, &wt_path_str, "HEAD"],
+        project_name,
+        task_id,
+        task_title,
+        task_prompt,
+        requested_isolation,
+        running_tasks_count,
     )?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(anyhow!("创建 git worktree 失败: {}", stderr.trim()));
-    }
 
-    let mut init_warning: Option<String> = None;
-    if let Some(script) = init_script {
-        let trimmed = script.trim();
-        if !trimmed.is_empty() {
-            init_warning = run_init_script_with_timeout(trimmed, &wt_path, project_path, Duration::from_secs(60));
+    let mut prepared = create_worktree_dir(project_path, &plan)?;
+    if plan.needs_materialization {
+        if let Some(script) = init_script {
+            prepared.init_warning = run_worktree_init_script(
+                script,
+                &prepared.workdir,
+                project_path,
+                Duration::from_secs(60),
+                None,
+            );
         }
     }
 
-    Ok(PreparedWorkdir {
-        isolation_type: "worktree".to_string(),
-        workdir: wt_path_str,
-        branch_name: Some(branch_name),
-        base_branch: Some(base_branch),
-        init_warning,
-    })
+    Ok(prepared)
 }
 
 fn run_init_script_with_timeout(
@@ -400,7 +499,12 @@ fn run_init_script_with_timeout(
     wt_path: &Path,
     project_path: &str,
     timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Option<String> {
+    if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+        return Some("init_script 已因任务取消而跳过".to_string());
+    }
+
     let mut cmd = Command::new("sh");
     cmd.arg("-lc")
         .arg(script)
@@ -427,6 +531,14 @@ fn run_init_script_with_timeout(
     let pid = child.id();
     let start = Instant::now();
     loop {
+        if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
+            crate::worker::kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let msg = "init_script 已因任务取消而中止".to_string();
+            crate::logging::warn("git", &msg);
+            return Some(msg);
+        }
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {

@@ -757,6 +757,23 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_task_workspace(
+        &self,
+        id: &str,
+        isolation_type: &str,
+        workdir: &str,
+        branch_name: Option<&str>,
+        base_branch: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET isolation_type = ?1, workdir = ?2, branch_name = ?3, base_branch = ?4, updated_at = ?5 WHERE id = ?6",
+            params![isolation_type, workdir, branch_name, base_branch, now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_task_pr_url(&self, task_id: &str, pr_url: Option<&str>) -> Result<()> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();

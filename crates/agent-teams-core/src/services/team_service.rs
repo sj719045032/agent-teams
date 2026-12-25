@@ -526,6 +526,7 @@ impl Orchestrator {
 
         // Phase 1: Stop & detach ALL active members BEFORE inspecting or cleaning any worktree.
         for m in &members {
+            self.clear_worktree_tracking(&m.id);
             if matches!(m.status.as_str(), "running" | "queued" | "waiting_input") {
                 self.cancel_task_approvals(&m.id);
                 self.stalled_notified
@@ -1826,5 +1827,254 @@ mod tests {
         assert!(followup_with_att.content.contains("请核对这张截图的间距"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_create_team_shared_workdir_awaits_owner_async_worktree_and_syncs_standby_reviewer()
+    {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{AppSettings, CreateTeamMemberInput, Project};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = std::env::temp_dir().join(format!("agent-teams-team-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let aux_dir =
+            std::env::temp_dir().join(format!("agent-teams-team-wt-aux-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let log_file = aux_dir.join("team-cli.log");
+        let stub = aux_dir.join("mock-team-agy.sh");
+        let body = format!(
+            r#"#!/bin/sh
+LOG_FILE="{}"
+HAS_READY="no"
+if [ -f "$PWD/init_ready.txt" ]; then
+  HAS_READY="yes"
+fi
+printf '%s|%s\n' "$PWD" "$HAS_READY" >> "$LOG_FILE"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"team-mock-sess"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log_file.to_string_lossy()
+        );
+        std::fs::write(&stub, body).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let mut settings = AppSettings::default();
+        settings.agy_path = stub.to_string_lossy().to_string();
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-team-wt".into(),
+            name: "team-wt-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some("sleep 0.35 && echo ok > init_ready.txt".into()),
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        let create_start = Instant::now();
+        let detail = orch
+            .create_team(CreateTeamInput {
+                title: "异步共享工作区小队".into(),
+                goal: "验证共享工作区等待与同步".into(),
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "dev".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("实现功能".into()),
+                        prompt: "write feature".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        read_only: false,
+                        isolation: Some("worktree".into()),
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: true,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "live-peer".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("并行检查".into()),
+                        prompt: "inspect live worktree".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        read_only: true,
+                        isolation: None,
+                        share_workdir_with: Some("dev".into()),
+                        native_team: false,
+                        start_immediately: true,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "standby-reviewer".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("待命审查".into()),
+                        prompt: "review code".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        read_only: true,
+                        isolation: None,
+                        share_workdir_with: Some("dev".into()),
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        let create_elapsed = create_start.elapsed();
+        assert!(
+            create_elapsed < Duration::from_millis(300),
+            "create_team must return immediately without blocking on init_script (took {:?})",
+            create_elapsed
+        );
+        assert_eq!(detail.members.len(), 3);
+        let dev_id = detail.members[0].id.clone();
+        let peer_id = detail.members[1].id.clone();
+        let reviewer_id = detail.members[2].id.clone();
+        assert_eq!(detail.members[0].isolation_type, "worktree");
+        assert_eq!(detail.members[1].isolation_type, "shared");
+        assert_eq!(detail.members[2].isolation_type, "shared");
+        assert_eq!(detail.members[2].status, "standby");
+
+        // Wait for both `dev` and concurrent `live-peer` to finish
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let d = db.get_task(&dev_id).unwrap().unwrap();
+            let p = db.get_task(&peer_id).unwrap().unwrap();
+            if d.status == "done" && p.status == "done" {
+                break;
+            }
+            assert_ne!(d.status, "error", "dev failed: {:?}", d.error_message);
+            assert_ne!(p.status, "error", "live-peer failed: {:?}", p.error_message);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let dev_done = db.get_task(&dev_id).unwrap().unwrap();
+        let peer_done = db.get_task(&peer_id).unwrap().unwrap();
+        assert_eq!(dev_done.status, "done");
+        assert_eq!(peer_done.status, "done");
+        assert_eq!(peer_done.workdir, dev_done.workdir);
+        assert_eq!(peer_done.branch_name, dev_done.branch_name);
+        assert_eq!(peer_done.base_branch, dev_done.base_branch);
+        assert!(Path::new(&dev_done.workdir).join("init_ready.txt").exists());
+
+        // Now wake standby reviewer and verify it also runs in owner's materialized worktree
+        orch.send_to_task(
+            &reviewer_id,
+            "请开始审查".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        )
+        .unwrap();
+
+        let reviewer_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < reviewer_deadline {
+            let r = db.get_task(&reviewer_id).unwrap().unwrap();
+            if r.status == "done" {
+                break;
+            }
+            assert_ne!(r.status, "error", "reviewer failed: {:?}", r.error_message);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let reviewer_done = db.get_task(&reviewer_id).unwrap().unwrap();
+        assert_eq!(reviewer_done.status, "done");
+        assert_eq!(reviewer_done.workdir, dev_done.workdir);
+        assert_eq!(reviewer_done.branch_name, dev_done.branch_name);
+
+        let expected_pwd = std::fs::canonicalize(&dev_done.workdir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let log_lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            log_lines.len(),
+            3,
+            "all 3 members must have launched CLI in materialized worktree: {:?}",
+            log_lines
+        );
+        for line in &log_lines {
+            assert_eq!(
+                line,
+                &format!("{}|yes", expected_pwd),
+                "every member must launch inside {} AFTER init_ready.txt exists",
+                expected_pwd
+            );
+        }
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &dev_done.workdir,
+            dev_done.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
     }
 }

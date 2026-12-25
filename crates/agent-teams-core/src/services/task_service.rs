@@ -1,7 +1,9 @@
 use crate::attachments;
 use crate::dag::{self, TaskDag, UpstreamTaskResult};
+use crate::db::Database;
 use crate::git;
 use crate::guardrails::GuardrailDecision;
+use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::migrations::TelemetryRun;
 use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput, Task, TaskEvent};
@@ -10,13 +12,127 @@ use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
 use crate::worker::permission::{PermissionMode, PermissionPolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
+use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
-use tokio::sync::oneshot;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+struct PendingWorktreeSpec {
+    project_path: String,
+    plan: git::WorkdirPlan,
+    init_script: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum WorktreeReadyState {
+    Pending,
+    Preparing,
+    Ready {
+        workdir: String,
+        branch_name: Option<String>,
+        base_branch: Option<String>,
+    },
+    Failed(String),
+    Cancelled,
+}
+
+struct WorktreeEntry {
+    spec: Option<PendingWorktreeSpec>,
+    preparing_run_id: Option<u64>,
+    tx: watch::Sender<WorktreeReadyState>,
+}
+
+#[derive(Default)]
+struct WorktreePrepRegistry {
+    worktrees: HashMap<(usize, String), WorktreeEntry>,
+    shared_owners: HashMap<(usize, String), String>,
+}
+
+fn worktree_registry() -> &'static Mutex<WorktreePrepRegistry> {
+    static REGISTRY: OnceLock<Mutex<WorktreePrepRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(WorktreePrepRegistry::default()))
+}
+
+fn db_scope_key(db: &Arc<Database>) -> usize {
+    Arc::as_ptr(db) as usize
+}
+
+fn register_planned_worktree(scope: usize, task_id: &str, spec: PendingWorktreeSpec) {
+    let mut reg = worktree_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (tx, _rx) = watch::channel(WorktreeReadyState::Pending);
+    reg.worktrees.insert(
+        (scope, task_id.to_string()),
+        WorktreeEntry {
+            spec: Some(spec),
+            preparing_run_id: None,
+            tx,
+        },
+    );
+}
+
+fn register_shared_owner(scope: usize, task_id: &str, owner_task_id: &str) {
+    let mut reg = worktree_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.shared_owners
+        .insert((scope, task_id.to_string()), owner_task_id.to_string());
+}
+
+fn cleanup_task_worktree_tracking(scope: usize, task_id: &str) {
+    let mut reg = worktree_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.worktrees.remove(&(scope, task_id.to_string())) {
+        let _ = entry.tx.send(WorktreeReadyState::Cancelled);
+    }
+    reg.shared_owners.remove(&(scope, task_id.to_string()));
+}
+
+fn mark_worktree_state_if_run(
+    scope: usize,
+    owner_task_id: &str,
+    run_id: u64,
+    next_state: WorktreeReadyState,
+    clear_spec: bool,
+) {
+    let mut reg = worktree_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = reg.worktrees.get_mut(&(scope, owner_task_id.to_string())) {
+        if entry.preparing_run_id == Some(run_id) {
+            entry.preparing_run_id = None;
+            if clear_spec {
+                entry.spec = None;
+            }
+            let _ = entry.tx.send(next_state);
+        }
+    }
+}
+
+enum WorkerWorkspacePrep {
+    Immediate,
+    MaterializeSelf {
+        spec: PendingWorktreeSpec,
+    },
+    WaitSharedOwner {
+        owner_task_id: String,
+        ready_rx: watch::Receiver<WorktreeReadyState>,
+    },
+    MaterializeSharedOwner {
+        owner_task_id: String,
+        spec: PendingWorktreeSpec,
+    },
+    SharedOwnerFailed(String),
+}
 
 impl Orchestrator {
     pub fn update_task_mode(&self, task_id: &str, mode: &str) -> Result<Task> {
@@ -243,51 +359,71 @@ impl Orchestrator {
             .map(str::to_string)
             .unwrap_or_default();
 
-        // Hold per-project git lock across running_count check + worktree creation + task insert
-        // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode.
+        // Hold per-project git lock across running_count check + fast workdir planning + task insert
+        // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode,
+        // WITHOUT blocking MCP responses on slow `git worktree add` or `init_script` execution.
         // Note: `count_running_tasks_for_project` counts both `running` and `queued` tasks.
-        let (mut task, init_warning) = {
+        let (mut task, needs_async_worktree) = {
             let git_lock = self.project_git_lock(&project.id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-            let (isolation_type, workdir, branch_name, base_branch, init_warning) =
-                if let Some(ref share_tid) = input
-                    .share_workdir_from_task_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let owner = self
-                        .db
-                        .get_task(share_tid)?
-                        .ok_or_else(|| anyhow!("共享工作目录的目标任务不存在: {}", share_tid))?;
-                    (
-                        "shared".to_string(),
-                        owner.workdir,
-                        owner.branch_name,
-                        owner.base_branch,
-                        None,
-                    )
+            let (
+                isolation_type,
+                workdir,
+                branch_name,
+                base_branch,
+                pending_spec,
+                shared_owner_id,
+            ) = if let Some(ref share_tid) = input
+                .share_workdir_from_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let owner = self
+                    .db
+                    .get_task(share_tid)?
+                    .ok_or_else(|| anyhow!("共享工作目录的目标任务不存在: {}", share_tid))?;
+                (
+                    "shared".to_string(),
+                    owner.workdir,
+                    owner.branch_name,
+                    owner.base_branch,
+                    None,
+                    Some((*share_tid).to_string()),
+                )
+            } else {
+                let running_count = self.db.count_running_tasks_for_project(&project.id)?;
+                let plan = git::plan_workdir_with_prompt(
+                    &project.path,
+                    &project.name,
+                    &task_id,
+                    &input.title,
+                    Some(&input.prompt),
+                    req_iso,
+                    running_count,
+                )?;
+                let pending = if plan.needs_materialization {
+                    Some(PendingWorktreeSpec {
+                        project_path: project.path.clone(),
+                        plan: plan.clone(),
+                        init_script: effective_init_script
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string),
+                    })
                 } else {
-                    let running_count = self.db.count_running_tasks_for_project(&project.id)?;
-                    let prepared = git::prepare_workdir_with_prompt(
-                        &project.path,
-                        &project.name,
-                        &task_id,
-                        &input.title,
-                        Some(&input.prompt),
-                        req_iso,
-                        running_count,
-                        effective_init_script,
-                    )?;
-                    (
-                        prepared.isolation_type,
-                        prepared.workdir,
-                        prepared.branch_name,
-                        prepared.base_branch,
-                        prepared.init_warning,
-                    )
+                    None
                 };
+                (
+                    plan.isolation_type,
+                    plan.workdir,
+                    plan.branch_name,
+                    plan.base_branch,
+                    pending,
+                    None,
+                )
+            };
 
             let now = Utc::now().timestamp_millis();
             let initial_status = if input.start_immediately {
@@ -326,16 +462,15 @@ impl Orchestrator {
                 updated_at: now,
             };
 
-            if let Err(e) = self.db.insert_task(&task) {
-                if task.isolation_type == "worktree" {
-                    let _ = git::cleanup_worktree(
-                        &project.path,
-                        &task.workdir,
-                        task.branch_name.as_deref(),
-                        true,
-                    );
-                }
-                return Err(e);
+            self.db.insert_task(&task)?;
+
+            let scope = db_scope_key(&self.db);
+            let has_pending_wt = pending_spec.is_some();
+            if let Some(spec) = pending_spec {
+                register_planned_worktree(scope, &task.id, spec);
+            }
+            if let Some(owner_id) = shared_owner_id {
+                register_shared_owner(scope, &task.id, &owner_id);
             }
 
             if !depends_on.is_empty() {
@@ -343,7 +478,7 @@ impl Orchestrator {
                     logging::warn("dag", &format!("持久化任务依赖关系失败: {}", e));
                 }
             }
-            (task, init_warning)
+            (task, has_pending_wt)
         };
 
         let dep_note = if depends_on.is_empty() {
@@ -369,15 +504,6 @@ impl Orchestrator {
                 None,
                 Some("guardrail"),
                 &warn_msg,
-            );
-        }
-        if let Some(warn_msg) = init_warning {
-            let _ = self.db.append_task_event(
-                &task.id,
-                "waiting_input",
-                None,
-                None,
-                &format!("Worktree 初始化脚本警告：{}", warn_msg),
             );
         }
 
@@ -446,7 +572,11 @@ impl Orchestrator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task.id);
-                    let step = format!("正在启动 {} 子 Agent...", provider);
+                    let step = if needs_async_worktree {
+                        "正在准备隔离工作区 (Worktree)...".to_string()
+                    } else {
+                        format!("正在启动 {} 子 Agent...", provider)
+                    };
                     let transitioned = self
                         .db
                         .update_task_status_if(
@@ -926,6 +1056,7 @@ impl Orchestrator {
             self.emit_event("task-event", ev);
         }
 
+        let _ = self.sync_shared_workdir_from_owner(task_id);
         let refreshed = self
             .db
             .get_task(task_id)?
@@ -991,6 +1122,7 @@ impl Orchestrator {
             self.emit_event("task-event", ev);
         }
 
+        let _ = self.sync_shared_workdir_from_owner(task_id);
         let refreshed = self
             .db
             .get_task(task_id)?
@@ -1190,6 +1322,7 @@ impl Orchestrator {
         self.db
             .update_task_status(task_id, "running", Some(&step), None, None, None)?;
 
+        let _ = self.sync_shared_workdir_from_owner(task_id);
         let refreshed = self
             .db
             .get_task(task_id)?
@@ -1202,6 +1335,241 @@ impl Orchestrator {
             return Err(e);
         }
         Ok(refreshed)
+    }
+
+    fn find_shared_workdir_owner_id(&self, task: &Task) -> Option<String> {
+        let scope = db_scope_key(&self.db);
+        {
+            let reg = worktree_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(owner_id) = reg.shared_owners.get(&(scope, task.id.clone())) {
+                return Some(owner_id.clone());
+            }
+        }
+        let target_key = git::normalize_workdir_key(&task.workdir);
+        if target_key.is_empty() {
+            return None;
+        }
+        self.db
+            .list_tasks_for_project(&task.project_id)
+            .ok()
+            .and_then(|tasks| {
+                tasks.into_iter().find_map(|other| {
+                    if other.id != task.id
+                        && other.isolation_type == "worktree"
+                        && git::normalize_workdir_key(&other.workdir) == target_key
+                    {
+                        Some(other.id)
+                    } else {
+                        None
+                    }
+                })
+            })
+    }
+
+    /// Synchronizes a `shared` task's `workdir` / `branch_name` / `base_branch` from its
+    /// owner task in SQLite when the owner's finalized workspace metadata differs.
+    fn sync_shared_workdir_from_owner(&self, task_id: &str) -> Result<()> {
+        let Some(task) = self.db.get_task(task_id)? else {
+            return Ok(());
+        };
+        if task.isolation_type != "shared" {
+            return Ok(());
+        }
+        let Some(owner_id) = self.find_shared_workdir_owner_id(&task) else {
+            return Ok(());
+        };
+        let Some(owner) = self.db.get_task(&owner_id)? else {
+            return Ok(());
+        };
+        if owner.workdir != task.workdir
+            || owner.branch_name != task.branch_name
+            || owner.base_branch != task.base_branch
+        {
+            self.db.update_task_workspace(
+                task_id,
+                "shared",
+                &owner.workdir,
+                owner.branch_name.as_deref(),
+                owner.base_branch.as_deref(),
+            )?;
+            self.emit_task_updated(task_id);
+        }
+        Ok(())
+    }
+
+    fn reconstruct_worktree_spec(&self, task: &Task) -> Option<PendingWorktreeSpec> {
+        let project = self.db.get_project(&task.project_id).ok().flatten()?;
+        let effective_init_script = project
+            .init_script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|script| {
+                match self.evaluate_command_guardrail(
+                    Some(&task.id),
+                    Some(&project.id),
+                    "init_script",
+                    script,
+                    Path::new(&project.path),
+                ) {
+                    GuardrailDecision::Allow => Some(script.to_string()),
+                    GuardrailDecision::Block { .. } | GuardrailDecision::RequireApproval { .. } => {
+                        None
+                    }
+                }
+            });
+        let branch_name = task.branch_name.clone().or_else(|| {
+            Some(git::build_feature_branch_name(
+                &task.title,
+                Some(&task.prompt),
+                &task.id,
+            ))
+        });
+        let base_branch = task
+            .base_branch
+            .clone()
+            .or_else(|| Some(git::detect_default_base_branch(&project.path)));
+        Some(PendingWorktreeSpec {
+            project_path: project.path,
+            plan: git::WorkdirPlan {
+                isolation_type: "worktree".to_string(),
+                workdir: task.workdir.clone(),
+                branch_name,
+                base_branch,
+                needs_materialization: true,
+            },
+            init_script: effective_init_script,
+        })
+    }
+
+    fn claim_workspace_prep(&self, task: &Task, run_id: u64) -> WorkerWorkspacePrep {
+        let scope = db_scope_key(&self.db);
+        if task.isolation_type == "worktree" {
+            {
+                let mut reg = worktree_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = reg.worktrees.get_mut(&(scope, task.id.clone())) {
+                    if let Some(spec) = entry.spec.clone() {
+                        entry.preparing_run_id = Some(run_id);
+                        let _ = entry.tx.send(WorktreeReadyState::Preparing);
+                        return WorkerWorkspacePrep::MaterializeSelf { spec };
+                    }
+                    return WorkerWorkspacePrep::Immediate;
+                }
+            }
+            if !Path::new(&task.workdir).join(".git").exists() {
+                if let Some(spec) = self.reconstruct_worktree_spec(task) {
+                    let mut reg = worktree_registry()
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let (tx, _rx) = watch::channel(WorktreeReadyState::Preparing);
+                    reg.worktrees.insert(
+                        (scope, task.id.clone()),
+                        WorktreeEntry {
+                            spec: Some(spec.clone()),
+                            preparing_run_id: Some(run_id),
+                            tx,
+                        },
+                    );
+                    return WorkerWorkspacePrep::MaterializeSelf { spec };
+                }
+            }
+            return WorkerWorkspacePrep::Immediate;
+        }
+
+        if task.isolation_type == "shared" {
+            let Some(owner_id) = self.find_shared_workdir_owner_id(task) else {
+                return WorkerWorkspacePrep::Immediate;
+            };
+            {
+                let mut reg = worktree_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = reg.worktrees.get_mut(&(scope, owner_id.clone())) {
+                    let cur_state = entry.tx.borrow().clone();
+                    match cur_state {
+                        WorktreeReadyState::Preparing => {
+                            return WorkerWorkspacePrep::WaitSharedOwner {
+                                owner_task_id: owner_id,
+                                ready_rx: entry.tx.subscribe(),
+                            };
+                        }
+                        WorktreeReadyState::Ready { .. } => {
+                            return WorkerWorkspacePrep::Immediate;
+                        }
+                        WorktreeReadyState::Pending => {
+                            if let Some(spec) = entry.spec.clone() {
+                                entry.preparing_run_id = Some(run_id);
+                                let _ = entry.tx.send(WorktreeReadyState::Preparing);
+                                return WorkerWorkspacePrep::MaterializeSharedOwner {
+                                    owner_task_id: owner_id,
+                                    spec,
+                                };
+                            }
+                            return WorkerWorkspacePrep::Immediate;
+                        }
+                        WorktreeReadyState::Failed(msg) => {
+                            let exists = self
+                                .db
+                                .get_task(&owner_id)
+                                .ok()
+                                .flatten()
+                                .map(|o| Path::new(&o.workdir).join(".git").exists())
+                                .unwrap_or(false);
+                            if exists {
+                                return WorkerWorkspacePrep::Immediate;
+                            }
+                            return WorkerWorkspacePrep::SharedOwnerFailed(msg);
+                        }
+                        WorktreeReadyState::Cancelled => {
+                            let exists = self
+                                .db
+                                .get_task(&owner_id)
+                                .ok()
+                                .flatten()
+                                .map(|o| Path::new(&o.workdir).join(".git").exists())
+                                .unwrap_or(false);
+                            if exists {
+                                return WorkerWorkspacePrep::Immediate;
+                            }
+                            return WorkerWorkspacePrep::SharedOwnerFailed(
+                                "共享工作区所属任务已中止，工作区未就绪".to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Ok(Some(owner)) = self.db.get_task(&owner_id) {
+                if owner.isolation_type == "worktree"
+                    && !Path::new(&owner.workdir).join(".git").exists()
+                {
+                    if let Some(spec) = self.reconstruct_worktree_spec(&owner) {
+                        let mut reg = worktree_registry()
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let (tx, _rx) = watch::channel(WorktreeReadyState::Preparing);
+                        reg.worktrees.insert(
+                            (scope, owner_id.clone()),
+                            WorktreeEntry {
+                                spec: Some(spec.clone()),
+                                preparing_run_id: Some(run_id),
+                                tx,
+                            },
+                        );
+                        return WorkerWorkspacePrep::MaterializeSharedOwner {
+                            owner_task_id: owner_id,
+                            spec,
+                        };
+                    }
+                }
+            }
+        }
+
+        WorkerWorkspacePrep::Immediate
     }
 
     fn spawn_worker_run(
@@ -1263,13 +1631,15 @@ impl Orchestrator {
             )
         };
 
-        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
         // Allocates a fresh run_id and cancels any older run cleanly without race clobbering
         let run_id = self.workers.start_new_run(task.id.clone(), cancel_tx);
         self.task_started_at
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(task.id.clone(), Utc::now().timestamp_millis());
+
+        let workspace_prep = self.claim_workspace_prep(task, run_id);
 
         let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
             (
@@ -1282,7 +1652,7 @@ impl Orchestrator {
 
         let transient_prompt = apply_plan_mode_tool_guidance(effective_perm_mode, prompt);
 
-        let interactive_req = InteractiveWorkerRequest {
+        let mut interactive_req = InteractiveWorkerRequest {
             task_id: task.id.clone(),
             run_id,
             project_name: task.project_name.clone(),
@@ -1300,7 +1670,214 @@ impl Orchestrator {
             native_team,
         };
         let approvals = Arc::clone(&self.approvals);
+        let db = Arc::clone(&self.db);
+        let host = Arc::clone(&self.host);
+        let git_lock = self.project_git_lock(&task.project_id);
+        let scope = db_scope_key(&self.db);
+
         self.runtime.spawn(async move {
+            match workspace_prep {
+                WorkerWorkspacePrep::Immediate => {}
+                WorkerWorkspacePrep::SharedOwnerFailed(msg) => {
+                    let _ = tx.send(WorkerEvent::Error {
+                        task_id: interactive_req.task_id,
+                        run_id,
+                        message: format!("共享工作区准备失败: {}", msg),
+                    });
+                    return;
+                }
+                WorkerWorkspacePrep::MaterializeSelf { spec } => {
+                    let Some(ready_workdir) = run_async_worktree_materialization(
+                        scope,
+                        interactive_req.task_id.clone(),
+                        interactive_req.task_id.clone(),
+                        run_id,
+                        spec,
+                        Arc::clone(&db),
+                        Arc::clone(&host),
+                        git_lock,
+                        Arc::clone(&workers),
+                        &tx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    interactive_req.workdir = ready_workdir;
+                    let _ = tx.send(WorkerEvent::Preview {
+                        task_id: interactive_req.task_id.clone(),
+                        run_id,
+                        summary_text: format!("正在启动 {} 子 Agent...", interactive_req.provider_id),
+                        total_tokens: None,
+                    });
+                }
+                WorkerWorkspacePrep::MaterializeSharedOwner {
+                    owner_task_id,
+                    spec,
+                } => {
+                    let Some(ready_workdir) = run_async_worktree_materialization(
+                        scope,
+                        owner_task_id,
+                        interactive_req.task_id.clone(),
+                        run_id,
+                        spec,
+                        Arc::clone(&db),
+                        Arc::clone(&host),
+                        git_lock,
+                        Arc::clone(&workers),
+                        &tx,
+                        &mut cancel_rx,
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    interactive_req.workdir = ready_workdir.clone();
+                    interactive_req.extra_dirs.retain(|d| {
+                        git::normalize_workdir_key(d) != git::normalize_workdir_key(&ready_workdir)
+                    });
+                    let _ = tx.send(WorkerEvent::Preview {
+                        task_id: interactive_req.task_id.clone(),
+                        run_id,
+                        summary_text: format!("正在启动 {} 子 Agent...", interactive_req.provider_id),
+                        total_tokens: None,
+                    });
+                }
+                WorkerWorkspacePrep::WaitSharedOwner {
+                    owner_task_id,
+                    mut ready_rx,
+                } => {
+                    let _ = tx.send(WorkerEvent::Preview {
+                        task_id: interactive_req.task_id.clone(),
+                        run_id,
+                        summary_text: "等待共享工作区 (Worktree) 就绪...".to_string(),
+                        total_tokens: None,
+                    });
+                    loop {
+                        let state = ready_rx.borrow_and_update().clone();
+                        match state {
+                            WorktreeReadyState::Ready {
+                                workdir,
+                                branch_name,
+                                base_branch,
+                                ..
+                            } => {
+                                let _ = db.update_task_workspace(
+                                    &interactive_req.task_id,
+                                    "shared",
+                                    &workdir,
+                                    branch_name.as_deref(),
+                                    base_branch.as_deref(),
+                                );
+                                if let Ok(Some(updated)) = db.get_task(&interactive_req.task_id) {
+                                    emit_serialized(host.as_ref(), "task-updated", &updated);
+                                }
+                                interactive_req.workdir = workdir.clone();
+                                interactive_req.extra_dirs.retain(|d| {
+                                    git::normalize_workdir_key(d)
+                                        != git::normalize_workdir_key(&workdir)
+                                });
+                                let _ = tx.send(WorkerEvent::Preview {
+                                    task_id: interactive_req.task_id.clone(),
+                                    run_id,
+                                    summary_text: format!(
+                                        "正在启动 {} 子 Agent...",
+                                        interactive_req.provider_id
+                                    ),
+                                    total_tokens: None,
+                                });
+                                break;
+                            }
+                            WorktreeReadyState::Failed(msg) => {
+                                let _ = tx.send(WorkerEvent::Error {
+                                    task_id: interactive_req.task_id,
+                                    run_id,
+                                    message: format!("共享工作区准备失败: {}", msg),
+                                });
+                                return;
+                            }
+                            WorktreeReadyState::Cancelled => {
+                                let owner_ready = db
+                                    .get_task(&owner_task_id)
+                                    .ok()
+                                    .flatten()
+                                    .filter(|o| Path::new(&o.workdir).join(".git").exists());
+                                if let Some(owner) = owner_ready {
+                                    let _ = db.update_task_workspace(
+                                        &interactive_req.task_id,
+                                        "shared",
+                                        &owner.workdir,
+                                        owner.branch_name.as_deref(),
+                                        owner.base_branch.as_deref(),
+                                    );
+                                    if let Ok(Some(updated)) = db.get_task(&interactive_req.task_id)
+                                    {
+                                        emit_serialized(host.as_ref(), "task-updated", &updated);
+                                    }
+                                    interactive_req.workdir = owner.workdir;
+                                    break;
+                                }
+                                let _ = tx.send(WorkerEvent::Error {
+                                    task_id: interactive_req.task_id,
+                                    run_id,
+                                    message: "共享工作区所属任务已中止，工作区未就绪".to_string(),
+                                });
+                                return;
+                            }
+                            WorktreeReadyState::Pending | WorktreeReadyState::Preparing => {
+                                tokio::select! {
+                                    biased;
+                                    _ = &mut cancel_rx => {
+                                        let _ = tx.send(WorkerEvent::Stopped {
+                                            task_id: interactive_req.task_id,
+                                            run_id,
+                                        });
+                                        return;
+                                    }
+                                    res = ready_rx.changed() => {
+                                        if res.is_err() {
+                                            let owner_ready = db
+                                                .get_task(&owner_task_id)
+                                                .ok()
+                                                .flatten()
+                                                .filter(|o| Path::new(&o.workdir).exists());
+                                            if let Some(owner) = owner_ready {
+                                                let _ = db.update_task_workspace(
+                                                    &interactive_req.task_id,
+                                                    "shared",
+                                                    &owner.workdir,
+                                                    owner.branch_name.as_deref(),
+                                                    owner.base_branch.as_deref(),
+                                                );
+                                                if let Ok(Some(updated)) =
+                                                    db.get_task(&interactive_req.task_id)
+                                                {
+                                                    emit_serialized(
+                                                        host.as_ref(),
+                                                        "task-updated",
+                                                        &updated,
+                                                    );
+                                                }
+                                                interactive_req.workdir = owner.workdir;
+                                                break;
+                                            }
+                                            let _ = tx.send(WorkerEvent::Error {
+                                                task_id: interactive_req.task_id,
+                                                run_id,
+                                                message: "等待共享工作区时所属任务状态已关闭"
+                                                    .to_string(),
+                                            });
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             run_interactive_worker(interactive_req, tx, workers, approvals, cancel_rx).await;
         });
         Ok(())
@@ -1460,6 +2037,7 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
         self.cancel_task_approvals(task_id);
+        cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
         self.db.delete_task(task_id)?;
         let was_active = task_before
             .as_ref()
@@ -1475,6 +2053,268 @@ impl Orchestrator {
         self.emit_tasks_changed();
         Ok(())
     }
+
+    pub(crate) fn clear_worktree_tracking(&self, task_id: &str) {
+        cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+    }
+}
+
+/// Runs `git worktree add` (under `project_git_lock`) + optional `init_script` (lock-free,
+/// cancellable) asynchronously on Tokio's blocking pool right before spawning the interactive CLI.
+/// Persists finalized workspace metadata to SQLite via `db.update_task_workspace`, emits
+/// `task-updated` / `task-event`, broadcasts readiness to any waiting shared-workdir peers,
+/// and guarantees clean cancellation/error rollback via `WorkerEvent::Stopped` / `Error`.
+#[allow(clippy::too_many_arguments)]
+async fn run_async_worktree_materialization(
+    scope: usize,
+    owner_task_id: String,
+    launcher_task_id: String,
+    run_id: u64,
+    spec: PendingWorktreeSpec,
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    git_lock: Arc<Mutex<()>>,
+    workers: Arc<WorkerPool>,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> Option<String> {
+    let _ = tx.send(WorkerEvent::Preview {
+        task_id: launcher_task_id.clone(),
+        run_id,
+        summary_text: "正在准备隔离工作区 (Worktree)...".to_string(),
+        total_tokens: None,
+    });
+
+    if cancel_rx.try_recv().is_ok() || !workers.is_current_run(&launcher_task_id, run_id) {
+        mark_worktree_state_if_run(
+            scope,
+            &owner_task_id,
+            run_id,
+            WorktreeReadyState::Cancelled,
+            false,
+        );
+        let _ = tx.send(WorkerEvent::Stopped {
+            task_id: launcher_task_id,
+            run_id,
+        });
+        return None;
+    }
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let created_new_dir = Arc::new(AtomicBool::new(false));
+
+    let spec_bg = spec.clone();
+    let git_lock_bg = Arc::clone(&git_lock);
+    let cancel_flag_bg = Arc::clone(&cancel_flag);
+    let created_new_bg = Arc::clone(&created_new_dir);
+
+    let mut blocking_handle = tokio::task::spawn_blocking(move || -> Result<git::PreparedWorkdir> {
+        let mut prepared = {
+            let _guard = git_lock_bg.lock().unwrap_or_else(|e| e.into_inner());
+            if cancel_flag_bg.load(Ordering::SeqCst) {
+                return Err(anyhow!("__WORKTREE_PREP_CANCELLED__"));
+            }
+            let already_existed = Path::new(&spec_bg.plan.workdir).join(".git").exists();
+            let p = git::create_worktree_dir(&spec_bg.project_path, &spec_bg.plan)?;
+            if !already_existed && p.isolation_type == "worktree" {
+                created_new_bg.store(true, Ordering::SeqCst);
+            }
+            p
+        };
+
+        if cancel_flag_bg.load(Ordering::SeqCst) {
+            return Err(anyhow!("__WORKTREE_PREP_CANCELLED__"));
+        }
+
+        if let Some(ref script) = spec_bg.init_script {
+            prepared.init_warning = git::run_worktree_init_script(
+                script,
+                &prepared.workdir,
+                &spec_bg.project_path,
+                Duration::from_secs(60),
+                Some(&cancel_flag_bg),
+            );
+        }
+        Ok(prepared)
+    });
+
+    let cleanup_if_cancelled_new_dir = || {
+        if !created_new_dir.load(Ordering::SeqCst) {
+            return None;
+        }
+        // Only remove a brand-new worktree if no newer run has taken over this task.
+        let safe_to_clean = workers.is_current_run(&launcher_task_id, run_id)
+            || db
+                .get_task(&owner_task_id)
+                .ok()
+                .flatten()
+                .map(|t| t.status == "archived")
+                .unwrap_or(true);
+        if !safe_to_clean {
+            return None;
+        }
+        let proj = spec.project_path.clone();
+        let wt = spec.plan.workdir.clone();
+        let br = spec.plan.branch_name.clone();
+        let lock = Arc::clone(&git_lock);
+        Some(tokio::task::spawn_blocking(move || {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = git::cleanup_worktree(&proj, &wt, br.as_deref(), true);
+        }))
+    };
+
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut *cancel_rx => {
+            cancel_flag.store(true, Ordering::SeqCst);
+            let _ = blocking_handle.await;
+            if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
+                let _ = clean_handle.await;
+            }
+            mark_worktree_state_if_run(
+                scope,
+                &owner_task_id,
+                run_id,
+                WorktreeReadyState::Cancelled,
+                false,
+            );
+            let _ = tx.send(WorkerEvent::Stopped {
+                task_id: launcher_task_id,
+                run_id,
+            });
+            return None;
+        }
+        res = &mut blocking_handle => res,
+    };
+
+    let prepared = match outcome {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            if cancel_flag.load(Ordering::SeqCst) || msg == "__WORKTREE_PREP_CANCELLED__" {
+                if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
+                    let _ = clean_handle.await;
+                }
+                mark_worktree_state_if_run(
+                    scope,
+                    &owner_task_id,
+                    run_id,
+                    WorktreeReadyState::Cancelled,
+                    false,
+                );
+                let _ = tx.send(WorkerEvent::Stopped {
+                    task_id: launcher_task_id,
+                    run_id,
+                });
+                return None;
+            }
+            mark_worktree_state_if_run(
+                scope,
+                &owner_task_id,
+                run_id,
+                WorktreeReadyState::Failed(msg.clone()),
+                false,
+            );
+            let _ = tx.send(WorkerEvent::Error {
+                task_id: launcher_task_id,
+                run_id,
+                message: format!("准备隔离工作区失败: {}", msg),
+            });
+            return None;
+        }
+        Err(join_err) => {
+            let msg = format!("Worktree 准备后台任务异常退出: {}", join_err);
+            mark_worktree_state_if_run(
+                scope,
+                &owner_task_id,
+                run_id,
+                WorktreeReadyState::Failed(msg.clone()),
+                false,
+            );
+            let _ = tx.send(WorkerEvent::Error {
+                task_id: launcher_task_id,
+                run_id,
+                message: msg,
+            });
+            return None;
+        }
+    };
+
+    if cancel_rx.try_recv().is_ok() || !workers.is_current_run(&launcher_task_id, run_id) {
+        if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
+            let _ = clean_handle.await;
+        }
+        mark_worktree_state_if_run(
+            scope,
+            &owner_task_id,
+            run_id,
+            WorktreeReadyState::Cancelled,
+            false,
+        );
+        let _ = tx.send(WorkerEvent::Stopped {
+            task_id: launcher_task_id,
+            run_id,
+        });
+        return None;
+    }
+
+    if let Err(e) = db.update_task_workspace(
+        &owner_task_id,
+        &prepared.isolation_type,
+        &prepared.workdir,
+        prepared.branch_name.as_deref(),
+        prepared.base_branch.as_deref(),
+    ) {
+        logging::warn(
+            "worktree",
+            &format!("更新任务 {} Worktree 元数据失败: {}", owner_task_id, e),
+        );
+    }
+
+    if owner_task_id != launcher_task_id {
+        let _ = db.update_task_workspace(
+            &launcher_task_id,
+            "shared",
+            &prepared.workdir,
+            prepared.branch_name.as_deref(),
+            prepared.base_branch.as_deref(),
+        );
+    }
+
+    if let Some(warn_msg) = prepared.init_warning {
+        if let Ok(ev) = db.append_task_event(
+            &owner_task_id,
+            "waiting_input",
+            None,
+            None,
+            &format!("Worktree 初始化脚本警告：{}", warn_msg),
+        ) {
+            emit_serialized(host.as_ref(), "task-event", &ev);
+        }
+    }
+
+    if let Ok(Some(updated_owner)) = db.get_task(&owner_task_id) {
+        emit_serialized(host.as_ref(), "task-updated", &updated_owner);
+    }
+    if owner_task_id != launcher_task_id {
+        if let Ok(Some(updated_launcher)) = db.get_task(&launcher_task_id) {
+            emit_serialized(host.as_ref(), "task-updated", &updated_launcher);
+        }
+    }
+
+    mark_worktree_state_if_run(
+        scope,
+        &owner_task_id,
+        run_id,
+        WorktreeReadyState::Ready {
+            workdir: prepared.workdir.clone(),
+            branch_name: prepared.branch_name,
+            base_branch: prepared.base_branch,
+        },
+        true,
+    );
+
+    Some(prepared.workdir)
 }
 
 /// Read-only (`plan`) tasks requesting `"auto"` (or default) isolation NEVER create a worktree
@@ -1980,5 +2820,424 @@ mod tests {
         assert_eq!(branches, vec!["main".to_string()]);
 
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_agy_acp_script(dir: &std::path::Path, log_file: &std::path::Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("mock-agy-acp.sh");
+        let body = format!(
+            r#"#!/bin/sh
+LOG_FILE="{}"
+HAS_INIT="no"
+if [ -f "$PWD/init_done.txt" ]; then
+  HAS_INIT="yes"
+fi
+printf '%s|%s\n' "$PWD" "$HAS_INIT" >> "$LOG_FILE"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"mock-sess-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log_file.to_string_lossy()
+        );
+        std::fs::write(&script, body).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        script
+    }
+
+    #[cfg(unix)]
+    fn init_temp_git_repo(prefix: &str) -> std::path::PathBuf {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_async_worktree_prep_nonblocking_and_init_warning() {
+        use crate::git;
+        use crate::host::HostBridge;
+        use crate::models::{AppSettings, DispatchTaskInput};
+        use crate::orchestrator::Orchestrator;
+        use std::path::Path;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        struct RecordingHost(Arc<Mutex<Vec<String>>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(event.to_string());
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = init_temp_git_repo("agent-teams-async-wt");
+        let aux_dir = std::env::temp_dir().join(format!("agent-teams-async-wt-aux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let log_file = aux_dir.join("cli.log");
+        let stub = write_mock_agy_acp_script(&aux_dir, &log_file);
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let mut settings = AppSettings::default();
+        settings.agy_path = stub.to_string_lossy().to_string();
+        db.save_settings(&settings).unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost(Arc::clone(&events))),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = chrono::Utc::now().timestamp_millis();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-async-wt".into(),
+            name: "async-wt-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some("sleep 0.35 && echo ok > init_done.txt && echo warn_detail >&2 && exit 2".into()),
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        let start = Instant::now();
+        let task = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-async-wt".into(),
+                title: "Async worktree feature".into(),
+                prompt: "implement async prep".into(),
+                isolation: Some("worktree".into()),
+                mode: Some("turbo".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: true,
+            })
+            .unwrap();
+        let dispatch_elapsed = start.elapsed();
+
+        assert!(
+            dispatch_elapsed < Duration::from_millis(280),
+            "dispatch_task must return without waiting for slow init_script (took {:?})",
+            dispatch_elapsed
+        );
+        assert_eq!(task.isolation_type, "worktree");
+        assert!(task.branch_name.is_some());
+
+        // Wait for async worktree + init_script + mock CLI completion
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut final_task = task.clone();
+        while Instant::now() < deadline {
+            if let Ok(Some(cur)) = db.get_task(&task.id) {
+                final_task = cur;
+                if final_task.status == "done" || final_task.status == "error" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert_eq!(
+            final_task.status, "done",
+            "expected done, got status={} err={:?}",
+            final_task.status, final_task.error_message
+        );
+        assert!(Path::new(&final_task.workdir).join(".git").exists());
+        assert!(Path::new(&final_task.workdir).join("init_done.txt").exists());
+
+        // Verify CLI ran inside the materialized worktree AFTER init_script ran
+        let cli_log = std::fs::read_to_string(&log_file).unwrap();
+        let expected_pwd = std::fs::canonicalize(&final_task.workdir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(
+            cli_log.contains(&format!("{}|yes", expected_pwd)),
+            "expected CLI to run in {} after init_script, got log: {}",
+            expected_pwd,
+            cli_log
+        );
+
+        // Verify init_warning was persisted as a waiting_input task event and task-updated emitted
+        let task_events = db.list_task_events(&task.id, 50).unwrap();
+        assert!(
+            task_events
+                .iter()
+                .any(|ev| ev.event_type == "waiting_input" && ev.content.contains("Worktree 初始化脚本警告")),
+            "expected init_script warning event, got: {:?}",
+            task_events
+        );
+        assert!(
+            events.lock().unwrap().iter().any(|e| e == "task-updated"),
+            "expected task-updated event after async worktree materialization"
+        );
+        assert_eq!(orch.scheduler.snapshot().running_count, 0);
+
+        let _ = git::cleanup_worktree(&repo_str, &final_task.workdir, final_task.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_async_worktree_failure_releases_scheduler_slot_and_marks_error() {
+        use crate::host::HostBridge;
+        use crate::models::{AppSettings, DispatchTaskInput};
+        use crate::orchestrator::Orchestrator;
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = init_temp_git_repo("agent-teams-wt-fail");
+        let aux_dir = std::env::temp_dir().join(format!("agent-teams-wt-fail-aux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let stub = write_mock_agy_acp_script(&aux_dir, &aux_dir.join("cli.log"));
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let mut settings = AppSettings::default();
+        settings.agy_path = stub.to_string_lossy().to_string();
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-wt-fail".into(),
+            name: "wt-fail-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        // Dispatch standby so we can pre-create a conflicting branch before async materialization
+        let task = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-wt-fail".into(),
+                title: "Conflict branch test".into(),
+                prompt: "test failure cleanup".into(),
+                isolation: Some("worktree".into()),
+                mode: Some("turbo".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: false,
+            })
+            .unwrap();
+        let conflicting_branch = task.branch_name.clone().unwrap();
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_str)
+            .args(["branch", &conflicting_branch])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        orch.send_to_task(&task.id, "go".into(), None, None, None, false, vec![])
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut after = task.clone();
+        while Instant::now() < deadline {
+            if let Ok(Some(cur)) = db.get_task(&task.id) {
+                after = cur;
+                if after.status == "error" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        assert_eq!(after.status, "error");
+        assert!(
+            after
+                .error_message
+                .as_deref()
+                .map(|m| m.contains("准备隔离工作区失败"))
+                .unwrap_or(false),
+            "expected worktree failure error_message, got: {:?}",
+            after.error_message
+        );
+        assert_eq!(
+            orch.scheduler.snapshot().running_count,
+            0,
+            "scheduler slot must be released when async worktree prep fails"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_async_worktree_cancel_during_init_script_stops_promptly_and_cleans_up() {
+        use crate::host::HostBridge;
+        use crate::models::{AppSettings, DispatchTaskInput};
+        use crate::orchestrator::Orchestrator;
+        use std::path::Path;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = init_temp_git_repo("agent-teams-wt-cancel");
+        let aux_dir = std::env::temp_dir().join(format!("agent-teams-wt-cancel-aux-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let stub = write_mock_agy_acp_script(&aux_dir, &aux_dir.join("cli.log"));
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let mut settings = AppSettings::default();
+        settings.agy_path = stub.to_string_lossy().to_string();
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-wt-cancel".into(),
+            name: "wt-cancel-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some("sleep 15".into()),
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        let task = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-wt-cancel".into(),
+                title: "Cancel slow init".into(),
+                prompt: "test cancel".into(),
+                isolation: Some("worktree".into()),
+                mode: Some("turbo".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: true,
+            })
+            .unwrap();
+
+        // Wait until worktree directory exists and init_script is sleeping
+        let wait_wt = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait_wt && !Path::new(&task.workdir).join(".git").exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(Path::new(&task.workdir).join(".git").exists());
+
+        let stop_start = Instant::now();
+        orch.stop_task(&task.id).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut after = task.clone();
+        while Instant::now() < deadline {
+            if let Ok(Some(cur)) = db.get_task(&task.id) {
+                after = cur;
+                if after.status == "stopped" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        assert_eq!(after.status, "stopped");
+        assert!(
+            stop_start.elapsed() < Duration::from_secs(4),
+            "cancelling during init_script must not wait 15s (took {:?})",
+            stop_start.elapsed()
+        );
+        assert_eq!(orch.scheduler.snapshot().running_count, 0);
+        assert!(
+            !Path::new(&task.workdir).exists(),
+            "unstarted worktree must be cleaned up when cancelled during prep"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
     }
 }
