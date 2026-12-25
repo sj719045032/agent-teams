@@ -650,6 +650,28 @@ export interface TranslationDict {
     viewSource: string;
     clickToPreview: string;
   };
+
+  updater: {
+    sectionTitle: string;
+    sectionDesc: string;
+    checkBtn: string;
+    downloadBtn: string;
+    relaunchBtn: string;
+    relaunchAnywayBtn: string;
+    laterBtn: string;
+    badgeAvailable: string;
+    badgeDownloading: string;
+    badgeDownloadingPct: string;
+    badgeReady: string;
+    popoverTitle: string;
+    downloadingDetail: string;
+    statusChecking: string;
+    statusUpToDate: string;
+    statusAvailable: string;
+    statusReady: string;
+    statusError: string;
+    runningTasksWarning: string;
+  };
 }
 
 /**

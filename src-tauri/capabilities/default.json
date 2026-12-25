@@ -13,6 +13,8 @@
     "core:window:allow-inner-size",
     "dialog:default",
     "notification:default",
-    "opener:default"
+    "opener:default",
+    "process:allow-restart",
+    "updater:default"
   ]
 }

@@ -681,6 +681,29 @@ export const enUS = {
     viewSource: "Source",
     clickToPreview: "Click to preview local file: {path}",
   },
+
+  updater: {
+    sectionTitle: "Software Updates",
+    sectionDesc: "Automatically check signed GitHub Releases and update in one click.",
+    checkBtn: "Check for Updates",
+    downloadBtn: "Download & Install",
+    relaunchBtn: "Restart to Update",
+    relaunchAnywayBtn: "Restart Anyway",
+    laterBtn: "Later",
+    badgeAvailable: "v{version} Available",
+    badgeDownloading: "Downloading…",
+    badgeDownloadingPct: "Downloading {pct}%",
+    badgeReady: "Restart to Update",
+    popoverTitle: "Update Available: v{version}",
+    downloadingDetail: "Downloading & verifying signature…",
+    statusChecking: "Checking for updates…",
+    statusUpToDate: "You are on the latest version.",
+    statusAvailable: "Version v{version} is available to download.",
+    statusReady: "v{version} is ready — restart to apply.",
+    statusError: "Update check failed: {error}",
+    runningTasksWarning:
+      "{count} background task(s)/team(s) are currently running. Restarting will interrupt them.",
+  },
 } as const satisfies TranslationDict;
 
 export type EnUSDict = typeof enUS;

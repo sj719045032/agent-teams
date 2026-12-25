@@ -57,6 +57,7 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm exec tsc --noEmit
           pnpm test
+          node src/i18n/verify.ts
 
       # Detect optional signing/updater secrets so the workflow runs cleanly even
       # before Apple Developer notarization or Tauri Updater keys are configured.

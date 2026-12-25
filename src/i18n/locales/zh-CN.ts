@@ -671,6 +671,29 @@ export const zhCN = {
     viewSource: "源码",
     clickToPreview: "点击预览本地文件：{path}",
   },
+
+  updater: {
+    sectionTitle: "软件自动更新",
+    sectionDesc: "通过 GitHub Releases 自动检查签名版本并一键热更新。",
+    checkBtn: "检查更新",
+    downloadBtn: "下载并安装",
+    relaunchBtn: "立即重启更新",
+    relaunchAnywayBtn: "仍要重启更新",
+    laterBtn: "稍后再说",
+    badgeAvailable: "发现 v{version}",
+    badgeDownloading: "下载更新中…",
+    badgeDownloadingPct: "下载中 {pct}%",
+    badgeReady: "重启更新",
+    popoverTitle: "发现新版本 v{version}",
+    downloadingDetail: "正在后台下载并校验签名…",
+    statusChecking: "正在检查最新版本…",
+    statusUpToDate: "当前已是最新版本。",
+    statusAvailable: "发现新版本 v{version}，可点击下载安装。",
+    statusReady: "v{version} 已下载就绪，重启后立即生效。",
+    statusError: "检查更新失败：{error}",
+    runningTasksWarning:
+      "当前有 {count} 个后台任务/小队正在运行，重启会中断它们，建议等完成后再更新。",
+  },
 } as const satisfies TranslationDict;
 
 export type ZhCNDict = typeof zhCN;

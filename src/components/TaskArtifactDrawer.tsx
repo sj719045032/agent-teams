@@ -495,7 +495,144 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             </h3>
           </div>
 
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="text-[11px] text-slate-500 font-mono tabular-nums mr-1 shrink-0">
+              {elapsed}
+            </span>
+            {onTogglePin && (
+              <button
+                type="button"
+                onClick={onTogglePin}
+                title={
+                  pinned
+                    ? t("artifactDrawer.unpinSplit")
+                    : t("artifactDrawer.pinSplit")
+                }
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                  pinned
+                    ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/40"
+                    : "bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.09] border-white/[0.08]"
+                }`}
+              >
+                <PanelRight className="w-3.5 h-3.5" />
+                <span>
+                  {pinned
+                    ? t("artifactDrawer.pinnedShort")
+                    : t("artifactDrawer.pinShort")}
+                </span>
+              </button>
+            )}
+            {!pinned && (
+              <button
+                onClick={() => setExpanded((v) => !v)}
+                title={
+                  expanded
+                    ? t("artifactDrawer.restoreWidth")
+                    : t("artifactDrawer.expandWidth")
+                }
+                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                {expanded ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+              </button>
+            )}
+            <button
+              onClick={requestClose}
+              title={t("common.actions.closeEsc")}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Engine / Team / Branch Meta (Left) + Task & Git Actions (Right) */}
+        <div className="px-4 py-2 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-2 flex-wrap shrink-0">
+          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+            {(isError || isStopped) && onChangeTaskProvider ? (
+              <div
+                title={t("artifactDrawer.switchCliTitle")}
+                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
+              >
+                {(providers.length > 0
+                  ? providers.map((p) => p.providerId)
+                  : [...KNOWN_PROVIDERS]
+                ).map((pid) => {
+                  const cur = normalizeProviderId(task.provider);
+                  const active = cur === pid;
+                  const status = providers.find((x) => x.providerId === pid);
+                  return (
+                    <button
+                      key={pid}
+                      type="button"
+                      disabled={switchingProvider}
+                      title={
+                        status && !status.installed
+                          ? t("composer.workerCliNotInstalled", {
+                              provider: pid,
+                            })
+                          : `${pid} CLI`
+                      }
+                      onClick={async () => {
+                        if (active) return;
+                        setSwitchingProvider(true);
+                        try {
+                          await onChangeTaskProvider(task.id, pid);
+                        } finally {
+                          setSwitchingProvider(false);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                        active
+                          ? getProviderActiveButtonStyle(pid)
+                          : "text-slate-400 hover:text-slate-200 border-transparent"
+                      }`}
+                    >
+                      {status && (
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            status.installed
+                              ? "bg-emerald-400"
+                              : "bg-slate-600"
+                          }`}
+                        />
+                      )}
+                      <span>{pid}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <ProviderBadge provider={task.provider} />
+            )}
+
+            {task.teamId && onOpenTeamBoard && (
+              <button
+                type="button"
+                onClick={() => onOpenTeamBoard(task.teamId!)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 text-indigo-200 text-[10.5px] font-medium cursor-pointer shrink-0"
+              >
+                <Users className="w-3 h-3" />
+                <span>
+                  {task.memberName
+                    ? `@${task.memberName} · ${t("team.openBoard")}`
+                    : t("team.openBoard")}
+                </span>
+              </button>
+            )}
+
+            {task.isolationType === "worktree" && task.branchName && (
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono shrink-0">
+                <GitBranch className="w-3 h-3" />
+                <span className="max-w-[200px] truncate">{task.branchName}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 flex-wrap shrink-0">
             {isRunning && (
               <button
                 onClick={() => onStopTask(task.id)}
@@ -741,142 +878,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 )}
               </div>
             )}
-            {onTogglePin && (
-              <button
-                type="button"
-                onClick={onTogglePin}
-                title={
-                  pinned
-                    ? t("artifactDrawer.unpinSplit")
-                    : t("artifactDrawer.pinSplit")
-                }
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                  pinned
-                    ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/40"
-                    : "bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.09] border-white/[0.08]"
-                }`}
-              >
-                <PanelRight className="w-3.5 h-3.5" />
-                <span>
-                  {pinned
-                    ? t("artifactDrawer.pinnedShort")
-                    : t("artifactDrawer.pinShort")}
-                </span>
-              </button>
-            )}
-            {!pinned && (
-              <button
-                onClick={() => setExpanded((v) => !v)}
-                title={
-                  expanded
-                    ? t("artifactDrawer.restoreWidth")
-                    : t("artifactDrawer.expandWidth")
-                }
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-              >
-                {expanded ? (
-                  <Minimize2 className="w-3.5 h-3.5" />
-                ) : (
-                  <Maximize2 className="w-3.5 h-3.5" />
-                )}
-              </button>
-            )}
-            <button
-              onClick={requestClose}
-              title={t("common.actions.closeEsc")}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
           </div>
-        </div>
-
-        {/* Compact Task Metadata Bar: Read-only ProviderBadge (switcher only when error/stopped) + Team + Branch + Elapsed */}
-        <div className="px-4 py-1.5 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-2 flex-wrap shrink-0">
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            {(isError || isStopped) && onChangeTaskProvider ? (
-              <div
-                title={t("artifactDrawer.switchCliTitle")}
-                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
-              >
-                {(providers.length > 0
-                  ? providers.map((p) => p.providerId)
-                  : [...KNOWN_PROVIDERS]
-                ).map((pid) => {
-                  const cur = normalizeProviderId(task.provider);
-                  const active = cur === pid;
-                  const status = providers.find((x) => x.providerId === pid);
-                  return (
-                    <button
-                      key={pid}
-                      type="button"
-                      disabled={switchingProvider}
-                      title={
-                        status && !status.installed
-                          ? t("composer.workerCliNotInstalled", {
-                              provider: pid,
-                            })
-                          : `${pid} CLI`
-                      }
-                      onClick={async () => {
-                        if (active) return;
-                        setSwitchingProvider(true);
-                        try {
-                          await onChangeTaskProvider(task.id, pid);
-                        } finally {
-                          setSwitchingProvider(false);
-                        }
-                      }}
-                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
-                        active
-                          ? getProviderActiveButtonStyle(pid)
-                          : "text-slate-400 hover:text-slate-200 border-transparent"
-                      }`}
-                    >
-                      {status && (
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            status.installed
-                              ? "bg-emerald-400"
-                              : "bg-slate-600"
-                          }`}
-                        />
-                      )}
-                      <span>{pid}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <ProviderBadge provider={task.provider} />
-            )}
-
-            {task.teamId && onOpenTeamBoard && (
-              <button
-                type="button"
-                onClick={() => onOpenTeamBoard(task.teamId!)}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 text-indigo-200 text-[10.5px] font-medium cursor-pointer shrink-0"
-              >
-                <Users className="w-3 h-3" />
-                <span>
-                  {task.memberName
-                    ? `@${task.memberName} · ${t("team.openBoard")}`
-                    : t("team.openBoard")}
-                </span>
-              </button>
-            )}
-
-            {task.isolationType === "worktree" && task.branchName && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono shrink-0">
-                <GitBranch className="w-3 h-3" />
-                <span className="max-w-[200px] truncate">{task.branchName}</span>
-              </span>
-            )}
-          </div>
-
-          <span className="text-[11px] text-slate-500 font-mono tabular-nums shrink-0">
-            {elapsed}
-          </span>
         </div>
 
         {/* Clean Tab Bar */}

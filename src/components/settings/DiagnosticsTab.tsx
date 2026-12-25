@@ -1,7 +1,26 @@
-import React from "react";
-import { Activity, Download, RotateCcw } from "lucide-react";
+import React, { useMemo } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowUpCircle,
+  Download,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  RotateCw,
+} from "lucide-react";
 import type { TelemetrySummary } from "../../types";
 import { useI18n } from "../../i18n";
+import {
+  appUpdater,
+  computeDownloadPercent,
+  useAppUpdater,
+} from "../../lib/appUpdater";
+import {
+  isTeamRunning,
+  selectStandaloneTaskCounts,
+  useAppStore,
+} from "../../store/appStore";
 
 interface DiagnosticsTabProps {
   telemetry: TelemetrySummary | null;
@@ -38,9 +57,108 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
   onResetMaster,
 }) => {
   const { t } = useI18n();
+  const updater = useAppUpdater();
+  const tasks = useAppStore((s) => s.tasks);
+  const teams = useAppStore((s) => s.teams);
+  const activeWorkCount = useMemo(() => {
+    const standaloneRunning = selectStandaloneTaskCounts(tasks).runningCount;
+    const runningTeams = teams.filter((team) => isTeamRunning(team)).length;
+    return standaloneRunning + runningTeams;
+  }, [tasks, teams]);
+  const downloadPct = computeDownloadPercent(
+    updater.downloadedBytes,
+    updater.totalBytes
+  );
 
   return (
     <>
+      {/* Software Update Row */}
+      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-2.5">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-slate-100">
+              <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-400" />
+              <span>{t("updater.sectionTitle")}</span>
+              <span className="px-1.5 py-0.5 rounded bg-white/[0.06] font-mono text-[10.5px] text-slate-300">
+                v{updater.currentVersion}
+              </span>
+            </div>
+            <p className="text-[11.5px] text-slate-400 mt-0.5">
+              {updater.status === "checking"
+                ? t("updater.statusChecking")
+                : updater.status === "up_to_date"
+                ? t("updater.statusUpToDate")
+                : updater.status === "available"
+                ? t("updater.statusAvailable", {
+                    version: updater.latestVersion ?? "",
+                  })
+                : updater.status === "downloading"
+                ? downloadPct !== null
+                  ? t("updater.badgeDownloadingPct", { pct: downloadPct })
+                  : t("updater.badgeDownloading")
+                : updater.status === "ready"
+                ? t("updater.statusReady", {
+                    version: updater.latestVersion ?? "",
+                  })
+                : updater.status === "error"
+                ? t("updater.statusError", { error: updater.error ?? "" })
+                : t("updater.sectionDesc")}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {updater.status === "available" ? (
+              <button
+                type="button"
+                onClick={() => void appUpdater.downloadAndInstall()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 cursor-pointer transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {t("updater.downloadBtn")}
+              </button>
+            ) : updater.status === "ready" ? (
+              <button
+                type="button"
+                onClick={() => void appUpdater.relaunchApp()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 cursor-pointer transition-colors"
+              >
+                <RotateCw className="w-3.5 h-3.5" />
+                {activeWorkCount > 0
+                  ? t("updater.relaunchAnywayBtn")
+                  : t("updater.relaunchBtn")}
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={
+                  updater.status === "checking" ||
+                  updater.status === "downloading"
+                }
+                onClick={() => void appUpdater.checkForUpdates({ silent: false })}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 cursor-pointer disabled:opacity-40 transition-colors"
+              >
+                {updater.status === "checking" ||
+                updater.status === "downloading" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                {t("updater.checkBtn")}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {updater.status === "ready" && activeWorkCount > 0 && (
+          <div className="rounded-lg bg-amber-500/[0.08] border border-amber-400/25 px-3 py-1.5 flex items-center gap-2 text-[11.5px] text-amber-200">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>
+              {t("updater.runningTasksWarning", { count: activeWorkCount })}
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* Telemetry & Diagnostics Bundle */}
       <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-3.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">

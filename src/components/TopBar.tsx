@@ -33,6 +33,7 @@ import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { TeamSummaryRow } from "./TeamSummaryRow";
@@ -886,6 +887,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
         {/* Right: Minimal Utility Icons Only */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <UpdateBadge />
+
           {onOpenOnboarding && (
             <button
               type="button"

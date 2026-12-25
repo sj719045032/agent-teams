@@ -1,5 +1,6 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./lib/api";
+import { appUpdater } from "./lib/appUpdater";
 import type {
   AppSettings,
   ApprovalDecisionAction,
@@ -233,6 +234,12 @@ function AppWorkspace({
     onUiAction: handleBridgeUiAction,
     onInitError: handleBridgeInitError,
   });
+
+  // Initialize desktop auto-updater (version lookup + silent production check)
+  useEffect(() => {
+    appUpdater.init();
+    return () => appUpdater.dispose();
+  }, []);
 
   // Global shortcut: Cmd+M toggles mini always-on-top mode
   useEffect(() => {
