@@ -556,8 +556,8 @@ impl Orchestrator {
     /// - If any member is still active (`running | queued | waiting_input`), keeps `active`.
     /// - If any member still has unconsumed `@mentions` on the board, keeps `active`.
     /// - Otherwise all members have settled:
-    ///   - Any member in `error` -> transitions team to `paused`
-    ///   - All members settled cleanly (`done | standby | stopped | archived`) -> `completed`
+    ///   - ALL members finished cleanly (`done | archived`, with zero `error`, `stopped`, or un-woken `standby`) -> `completed`
+    ///   - Any member in `error`, `stopped`, or still un-woken in `standby` -> `paused`
     ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
     pub fn reconcile_team_lifecycle(&self, team_id: &str) {
         let Ok(Some(team)) = self.db.get_team(team_id) else {
@@ -602,8 +602,17 @@ impl Orchestrator {
         }
 
         let error_members: Vec<&Task> = members.iter().filter(|m| m.status == "error").collect();
-        let has_errors = !error_members.is_empty();
-        let next_status = if has_errors { "paused" } else { "completed" };
+        let standby_members: Vec<&Task> =
+            members.iter().filter(|m| m.status == "standby").collect();
+        let stopped_members: Vec<&Task> =
+            members.iter().filter(|m| m.status == "stopped").collect();
+        let is_fully_completed =
+            error_members.is_empty() && standby_members.is_empty() && stopped_members.is_empty();
+        let next_status = if is_fully_completed {
+            "completed"
+        } else {
+            "paused"
+        };
 
         if self.db.update_team_status(team_id, next_status).is_err() {
             return;
@@ -645,17 +654,62 @@ impl Orchestrator {
                     .find(|m| m.sender_name != "system")
             });
 
-        let board_note = if has_errors {
-            let names: Vec<String> = error_members
-                .iter()
-                .map(|m| format!("@{}", m.member_name))
-                .collect();
-            format!(
+        let join_names = |list: &[&Task]| -> String {
+            list.iter()
+                .map(|m| {
+                    if m.member_name.is_empty() {
+                        m.title.clone()
+                    } else {
+                        format!("@{}", m.member_name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("、")
+        };
+
+        let (board_note, notify_title, notify_body, phase_label) = if !error_members.is_empty() {
+            let names = join_names(&error_members);
+            let note = format!(
                 "本轮协作已暂停：成员 {} 执行出错。请检查报错详情，或在留言板中 @成员 继续协作。",
-                names.join("、")
+                names
+            );
+            (
+                note.clone(),
+                format!("⚠ 小队暂停（有成员出错）· {}", team.title),
+                note,
+                "已暂停（有成员报错）",
+            )
+        } else if !standby_members.is_empty() {
+            let names = join_names(&standby_members);
+            let note = format!(
+                "本轮协作已暂停：待命成员 {} 尚未被唤醒交接（协作未闭环）。可在留言板中 @成员 手动唤醒继续。",
+                names
+            );
+            (
+                note.clone(),
+                format!("⏸ 小队暂停（待命成员未交接）· {}", team.title),
+                note,
+                "已暂停（存在待命成员未被唤醒交接）",
+            )
+        } else if !stopped_members.is_empty() {
+            let names = join_names(&stopped_members);
+            let note = format!(
+                "本轮协作已暂停：成员 {} 已中止。如需继续，可在留言板中 @成员 恢复。",
+                names
+            );
+            (
+                note.clone(),
+                format!("⏸ 小队暂停（成员已中止）· {}", team.title),
+                note,
+                "已暂停（有成员被中止）",
             )
         } else {
-            "本轮小队协作已全部完成。如需继续，可直接在留言板中 @成员 随时唤醒。".to_string()
+            (
+                "本轮小队协作已全部完成。如需继续，可直接在留言板中 @成员 随时唤醒。".to_string(),
+                format!("✓ 小队协作已完成 · {}", team.title),
+                "所有成员均已收敛，点击小队面板查看留言板结论。".to_string(),
+                "已完成",
+            )
         };
 
         let _ = self
@@ -663,27 +717,13 @@ impl Orchestrator {
             .append_team_message(team_id, None, "system", &[], &board_note, "");
         self.emit_teams_changed();
 
-        if has_errors {
-            self.send_native_notification(
-                &format!("⚠ 小队暂停（有成员出错）· {}", team.title),
-                &board_note,
-            );
-        } else {
-            self.send_native_notification(
-                &format!("✓ 小队协作已完成 · {}", team.title),
-                "所有成员均已收敛，点击小队面板查看留言板结论。",
-            );
-        }
+        self.send_native_notification(&notify_title, &notify_body);
 
         let mut detail = format!(
             "小队「{}」(team_id: {}) 阶段状态：{}\n目标：{}\n成员汇总：\n{}",
             team.title,
             team.id,
-            if has_errors {
-                "已暂停（有成员报错）"
-            } else {
-                "已完成"
-            },
+            phase_label,
             if team.goal.is_empty() {
                 team.title.as_str()
             } else {
@@ -702,10 +742,10 @@ impl Orchestrator {
                 task_id: format!("team:{}", team.id),
                 project_name: "协作小队".to_string(),
                 task_title: team.title,
-                kind: if has_errors {
-                    "team_paused".to_string()
-                } else {
+                kind: if is_fully_completed {
                     "team_completed".to_string()
+                } else {
+                    "team_paused".to_string()
                 },
                 detail,
             }));
@@ -1019,12 +1059,23 @@ mod tests {
         db.insert_task(&mk_member("m1", "reader-agy", "done")).unwrap();
         db.insert_task(&mk_member("m2", "reviewer-claude", "standby")).unwrap();
 
+        // Un-woken `standby` member means handoff did not close the loop -> `paused`
+        orch.reconcile_team_lifecycle("team-lifecycle-1");
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "paused"
+        );
+        assert!(events.lock().unwrap().iter().any(|e| e == "teams-updated"));
+
+        // Once all members have actually completed (`done`), team converges to `completed`
+        db.update_team_status("team-lifecycle-1", "active").unwrap();
+        db.update_task_status("m2", "done", None, Some("reviewed"), None, None)
+            .unwrap();
         orch.reconcile_team_lifecycle("team-lifecycle-1");
         assert_eq!(
             db.get_team("team-lifecycle-1").unwrap().unwrap().status,
             "completed"
         );
-        assert!(events.lock().unwrap().iter().any(|e| e == "teams-updated"));
 
         // Reactivate via user @mention from `completed` back to `active`
         let resumed_msg = orch
@@ -1043,7 +1094,17 @@ mod tests {
             "active"
         );
 
+        // Verify stopped member converges to `paused`
+        db.update_task_status("m1", "stopped", None, None, None, None)
+            .unwrap();
+        orch.reconcile_team_lifecycle("team-lifecycle-1");
+        assert_eq!(
+            db.get_team("team-lifecycle-1").unwrap().unwrap().status,
+            "paused"
+        );
+
         // Verify error member converges to `paused`, then Master @mention reactivates
+        db.update_team_status("team-lifecycle-1", "active").unwrap();
         db.update_task_status("m1", "done", None, None, None, None)
             .unwrap();
         db.update_task_status("m2", "error", None, None, Some("boom"), None)

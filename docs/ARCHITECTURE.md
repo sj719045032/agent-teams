@@ -213,11 +213,11 @@ stateDiagram-v2
     [*] --> active : create_team 创建小队
 
     active --> active : 成员互 @ 唤醒 (handoff_rounds_used <= max_handoff_rounds)
-    active --> paused : 达到互唤轮次熔断 / 全部收敛但存在 error 成员
-    active --> completed : 无活跃成员且无未消费 @mention, 全员成功或待命
+    active --> paused : 达到互唤轮次熔断 / 全部静止但存在 error、stopped 或未唤醒 standby 成员
+    active --> completed : 无活跃成员且无未消费 @mention, 全员成功完成 (done / archived)
 
-    paused --> active : 用户或总控在留言板再次 @成员 (用户干预重置轮次)
-    completed --> active : 用户或总控在留言板再次 @成员
+    paused --> active : 用户或总控在留言板再次 @成员 (重置互唤轮次)
+    completed --> active : 用户或总控在留言板再次 @成员 (重置互唤轮次)
 
     active --> disbanded : disband_team 安全解散
     paused --> disbanded : disband_team 安全解散
@@ -228,7 +228,7 @@ stateDiagram-v2
 **小队自动收敛与合并汇报规则**：
 - 每当任意成员进入终态（`done / error / stopped`）时，调用 `TeamService::reconcile_team_lifecycle(team_id)`：
   - 若仍有成员处于 `running / queued / waiting_input`，保持 `active`；
-  - 若全部静止且无未消费 `@mention`：存在 `error` 成员 → 置为 `paused`；否则 → 置为 `completed`；
+  - 若全部静止且无未消费 `@mention`：仅当全员成功完成（`done / archived`）→ 置为 `completed`；若存在 `error` / `stopped` / 尚未被唤醒交接的 `standby` 成员 → 置为 `paused` 并写明暂停原因；
   - 状态发生收敛时，向总控会话发送 **1 条聚合阶段汇报**（汇总各成员状态与最新留言结论），不再逐成员刷屏。
 
 **安全解散（`disband_team`）Git 契约**：

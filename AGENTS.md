@@ -15,7 +15,7 @@
   - `TaskStatus`: `queued | running | standby | waiting_input | done | error | stopped | archived`
     - `standby` 专用于“休眠待命、等待 `@mention` 或依赖触发的小队成员”，绝不与用户中止的 `stopped` 混用。
   - `TeamStatus`: `active | paused | completed | disbanded`
-    - 小队必须有明确的收敛逻辑：无活跃成员且无未消费 `@mention` 时，全员成功/待命自动进入 `completed`，若存在 `error` 成员则进入 `paused`，并向总控发 1 条合并阶段汇报；用户或总控在留言板再次 `@mention` 时恢复 `active`。
+    - 小队必须有明确的收敛逻辑：无活跃成员且无未消费 `@mention` 时，**仅当全员成功完成（`done` / `archived`，无 `error` / `stopped` / 未唤醒的 `standby`）**才进入 `completed`；若存在出错、被中止或尚未被唤醒交接的 `standby` 成员，则进入 `paused` 并向总控发 1 条合并阶段汇报；用户或总控在留言板再次 `@mention` 时恢复 `active`。
     - 安全解散契约（`disband_team`）：停止活跃成员、归档非报错成员，**仅自动清理无未合并改动的临时 Worktree**；存在未合并代码改动时保留 Worktree 并提示用户验收。
 - 状态迁移必须集中在后端服务层（`services/*` / `orchestrator.rs`），前后端状态判断优先走共享辅助函数/Selector，不散落裸字符串对比。
 
