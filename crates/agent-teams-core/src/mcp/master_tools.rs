@@ -947,8 +947,7 @@ fn execute_tool_structured(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
             let team = orch.disband_team(team_id)?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?)
-                .with_touched_task(format!("team:{}", team_id)))
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?))
         }
         "list_tasks" => {
             let include_archived = args

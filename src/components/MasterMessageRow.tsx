@@ -74,13 +74,24 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     const { t, locale, formatRelativeTime } = useI18n();
     const [proseExpanded, setProseExpanded] = useState(false);
 
-    const { teams: relatedTeams, tasks: relatedTasks } = useMemo(
+    const { teams: allRelatedTeams, tasks: relatedTasks } = useMemo(
       () =>
         msg.relatedTaskIds.length > 0
           ? resolveMessageEntities(msg.relatedTaskIds, taskMap, teamMap)
           : { teams: [], tasks: [] },
       [msg.relatedTaskIds, taskMap, teamMap]
     );
+
+    // When a single turn disbands an old team and creates a replacement team,
+    // hide the disbanded team card so only live/relevant teams occupy the reply.
+    const relatedTeams = useMemo(() => {
+      const hasLiveTeam = allRelatedTeams.some(
+        (d) => d.team.status !== "disbanded"
+      );
+      return hasLiveTeam
+        ? allRelatedTeams.filter((d) => d.team.status !== "disbanded")
+        : allRelatedTeams;
+    }, [allRelatedTeams]);
 
     const handleOpenTeam = onOpenTeamBoard ?? widgetContext.onOpenTeamBoard;
 
