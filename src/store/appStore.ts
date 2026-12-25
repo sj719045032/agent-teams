@@ -575,3 +575,25 @@ export function useAppStore<T = AppState>(
 
   return useSyncExternalStore(appStore.subscribe, getSnapshot, getSnapshot);
 }
+
+/**
+ * Canonical domain selectors (Single Source of Truth — see `AGENTS.md` §1.6).
+ * Always use these helpers instead of scattering `!t.teamId` checks across components.
+ */
+export function selectStandaloneTasks(tasks: Task[]): Task[] {
+  return tasks.filter((t) => !t.teamId);
+}
+
+export function selectStandaloneTaskCounts(tasks: Task[]): {
+  runningCount: number;
+  attentionCount: number;
+} {
+  let runningCount = 0;
+  let attentionCount = 0;
+  for (const t of tasks) {
+    if (t.teamId) continue;
+    if (t.status === "running" || t.status === "queued") runningCount++;
+    else if (t.status === "waiting_input" || t.status === "error") attentionCount++;
+  }
+  return { runningCount, attentionCount };
+}

@@ -35,6 +35,7 @@ export interface Project {
 
 export type TaskStatus =
   | "queued"
+  | "standby"
   | "running"
   | "waiting_input"
   | "done"

@@ -14,7 +14,11 @@ import type {
   TaskEvent,
   TeamDetail,
 } from "./types";
-import { appStoreActions, useAppStore } from "./store/appStore";
+import {
+  appStoreActions,
+  selectStandaloneTaskCounts,
+  useAppStore,
+} from "./store/appStore";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
@@ -654,47 +658,10 @@ function AppWorkspace({
   const handleResumeTask = useCallback(
     async (task: Task) => {
       try {
-        const hasSession = Boolean(task.agyConversationId);
-        let msg: string;
-        if (hasSession && (Boolean(task.finalSummary?.trim()) || task.status !== "error")) {
-          msg = "上次执行被中断，请从中断处继续完成剩余任务。";
-        } else {
-          // Cross-engine retry or fresh recovery: carry over prior progress, error, and workspace diff context
-          const sections: string[] = [
-            `[任务接力恢复上下文]\n原始任务目标：${task.prompt}`,
-          ];
-          if (task.latestStepText?.trim()) {
-            sections.push(`上一任最后进展：${task.latestStepText.trim()}`);
-          }
-          if (task.finalSummary?.trim()) {
-            sections.push(
-              `上一任已输出摘要：\n${task.finalSummary.trim().slice(0, 1200)}`
-            );
-          }
-          if (task.errorMessage?.trim()) {
-            sections.push(
-              `上次中断/报错信息：${task.errorMessage.trim().slice(0, 600)}`
-            );
-          }
-          if (
-            task.diffFilesCount > 0 ||
-            task.diffAdditions > 0 ||
-            task.diffDeletions > 0
-          ) {
-            sections.push(
-              `当前工作区已有未提交改动：${task.diffFilesCount} 个文件 (+${task.diffAdditions} -${task.diffDeletions})，请先检查现有改动再继续完成剩余工作，不要重复返工。`
-            );
-          }
-          sections.push("请基于当前工作区现状继续完成任务并汇报结果。");
-          msg = sections.join("\n\n");
-        }
-        await api.sendToTask(
-          task.id,
-          msg,
-          task.mode,
-          task.mode === "turbo",
-          task.model || undefined
-        );
+        await api.resumeTask(task.id, {
+          provider: task.provider || undefined,
+          model: task.model || undefined,
+        });
         showToast(
           "success",
           tRef.current("common.toast.taskResumed", { title: task.title })
@@ -974,16 +941,10 @@ function AppWorkspace({
     ]
   );
 
-  const { runningCount, attentionCount } = useMemo(() => {
-    let running = 0;
-    let attention = 0;
-    for (const t of tasks) {
-      if (t.teamId) continue;
-      if (t.status === "running" || t.status === "queued") running++;
-      else if (t.status === "waiting_input" || t.status === "error") attention++;
-    }
-    return { runningCount: running, attentionCount: attention };
-  }, [tasks]);
+  const { runningCount, attentionCount } = useMemo(
+    () => selectStandaloneTaskCounts(tasks),
+    [tasks]
+  );
 
   const activeArtifactTask = inspectedTask
     ? tasks.find((t) => t.id === inspectedTask.id) ?? null

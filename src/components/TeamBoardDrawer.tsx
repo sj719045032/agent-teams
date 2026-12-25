@@ -101,6 +101,11 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
           label: t("team.statusPaused"),
           cls: "bg-amber-500/18 text-amber-200 border-amber-400/35",
         };
+      case "completed":
+        return {
+          label: t("team.statusCompleted"),
+          cls: "bg-sky-500/18 text-sky-200 border-sky-400/35",
+        };
       case "disbanded":
         return {
           label: t("team.statusDisbanded"),
@@ -280,6 +285,8 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                             ? "bg-amber-400"
                             : isError
                             ? "bg-rose-400"
+                            : m.status === "standby"
+                            ? "bg-violet-400"
                             : m.status === "done"
                             ? "bg-emerald-400"
                             : "bg-slate-500"

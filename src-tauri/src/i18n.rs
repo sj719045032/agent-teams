@@ -72,6 +72,8 @@ pub fn status_label(status: &str, locale: Locale) -> &'static str {
     match (status.trim().to_ascii_lowercase().as_str(), locale) {
         ("queued", Locale::ZhCn) => "排队中",
         ("queued", Locale::EnUs) => "Queued",
+        ("standby", Locale::ZhCn) => "待命中",
+        ("standby", Locale::EnUs) => "Standby",
         ("running", Locale::ZhCn) => "运行中",
         ("running", Locale::EnUs) => "Running",
         ("waiting_input", Locale::ZhCn) => "待处理",

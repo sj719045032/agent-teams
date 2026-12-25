@@ -85,15 +85,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 }) => {
   const { t, formatRelativeTime } = useI18n();
   const isRunning = task.status === "running" || task.status === "queued";
+  const isStandby = task.status === "standby";
   const isWaiting = task.status === "waiting_input";
   const isError = task.status === "error";
   const isDone = task.status === "done";
   const isStopped = task.status === "stopped";
-  const isStandby =
-    isStopped &&
-    Boolean(task.teamId) &&
-    !task.agyConversationId &&
-    !task.finalSummary;
   const isArchived = task.status === "archived";
   const hasDiff =
     task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;

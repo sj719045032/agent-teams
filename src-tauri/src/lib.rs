@@ -183,6 +183,20 @@ fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::T
 }
 
 #[tauri::command]
+fn resume_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    message: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+) -> Result<Task, String> {
+    state
+        .orch
+        .resume_task(&task_id, message, provider, model)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_task_mode(
     state: State<'_, AppState>,
     task_id: String,
@@ -630,6 +644,7 @@ pub fn run() {
             get_task_events,
             dispatch_task,
             send_to_task,
+            resume_task,
             list_pending_approvals,
             resolve_task_approval,
             list_teams,

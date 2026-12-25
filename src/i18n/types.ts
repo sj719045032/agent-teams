@@ -570,6 +570,7 @@ export interface TranslationDict {
     rounds: string;
     statusActive: string;
     statusPaused: string;
+    statusCompleted: string;
     statusDisbanded: string;
     membersTitle: string;
     boardTitle: string;

@@ -1287,6 +1287,9 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             let filtered: Vec<Value> = tasks
                 .into_iter()
                 .filter(|t| {
+                    if t.team_id.is_some() {
+                        return false;
+                    }
                     if let Some(st) = status_filter {
                         if t.status != st {
                             return false;
@@ -1686,7 +1689,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
             let tasks = orch.db.list_tasks(false)?;
             let mut archived_ids = Vec::new();
             for t in tasks {
-                if t.status != "done" {
+                if t.team_id.is_some() || t.status != "done" {
                     continue;
                 }
                 if let Some(pf) = project_filter {

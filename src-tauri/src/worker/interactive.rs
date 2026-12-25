@@ -15,7 +15,7 @@ use crate::worker::approval::{
     ApprovalBroker, ApprovalDecision, InteractionQuestion, QuestionOption,
 };
 use crate::worker::claude_provider::ClaudeProvider;
-use crate::worker::permission::{PermissionMode, PermissionPolicy};
+use crate::worker::permission::{PermissionMode, PermissionPolicy, ToolDescriptor};
 use crate::worker::provider::{
     append_image_attachment_instructions, default_provider_env, localize_tool_label,
     split_model_and_effort, truncate_hint, AgentCliKind, AgentCliProvider, NormalizedStreamEvent,
@@ -54,31 +54,6 @@ pub struct InteractiveWorkerRequest {
     pub mcp_url: Option<String>,
     /// Enable the target CLI's native multi-agent / swarm orchestration.
     pub native_team: bool,
-}
-
-/// Returns true for our own strictly-scoped internal team collaboration MCP tools
-/// (`agent-teams-board`: `team_roster`, `team_read`, `team_post`). These tools are
-/// read/board-only and have zero filesystem or shell access, so they should always
-/// auto-approve even in `plan` / `accept-edits` modes to keep team handoffs seamless.
-pub(crate) fn is_internal_team_board_tool(tool_name: &str, title_or_detail: &str) -> bool {
-    let tn = tool_name.to_ascii_lowercase();
-    if tn.contains("agent-teams-board")
-        || tn.contains("agent_teams_board")
-        || matches!(tn.as_str(), "team_roster" | "team_read" | "team_post")
-    {
-        return true;
-    }
-    if tn == "call_mcp_tool" {
-        let d = title_or_detail.to_ascii_lowercase();
-        if d.contains("agent-teams-board")
-            || d.contains("team_roster")
-            || d.contains("team_read")
-            || d.contains("team_post")
-        {
-            return true;
-        }
-    }
-    false
 }
 
 /// Detects whether a prompt explicitly invokes a native slash orchestration command.
@@ -1514,8 +1489,9 @@ async fn run_agy_acp_worker(
                     } else {
                         let (tool_name, kind, title, detail) =
                             parse_acp_permission_request(&params);
-                        if is_internal_team_board_tool(&tool_name, &format!("{} {}", title, detail))
-                        {
+                        let desc =
+                            ToolDescriptor::normalize(&tool_name, &format!("{} {}", title, detail));
+                        if !PermissionPolicy::requires_interactive_approval(req.mode, &desc) {
                             ApprovalDecision::AllowOnce
                         } else {
                             let Some(d) = await_live_approval(
@@ -1524,7 +1500,7 @@ async fn run_agy_acp_worker(
                                 &event_tx,
                                 &mut allow_all_for_run,
                                 &mut cancel_rx,
-                                tool_name,
+                                desc.canonical_name,
                                 kind,
                                 title,
                                 detail,
@@ -1668,32 +1644,27 @@ async fn run_agy_acp_worker(
                             if (kind == "tool_call" || is_terminal)
                                 && reported_tools.insert(dedup_key)
                             {
-                                let effective_tool = if name == "call_mcp_tool" {
-                                    if title.contains("team_post") {
-                                        "team_post"
-                                    } else if title.contains("team_read") {
-                                        "team_read"
-                                    } else if title.contains("team_roster") {
-                                        "team_roster"
-                                    } else {
-                                        name
-                                    }
-                                } else {
-                                    name
-                                };
-                                let label = localize_tool_label(effective_tool);
-                                let summary = if effective_tool != name {
+                                let desc = ToolDescriptor::normalize(name, title);
+                                let summary = if desc.canonical_name != name {
                                     if matches!(status, "failed" | "error") {
-                                        format!("⚠ {} 失败", label)
+                                        format!("⚠ {} 失败", desc.display_label)
                                     } else {
-                                        label.to_string()
+                                        desc.display_label.clone()
                                     }
                                 } else if title.is_empty() {
-                                    format!("{} ({})", label, status)
+                                    format!("{} ({})", desc.display_label, status)
                                 } else if matches!(status, "failed" | "error") {
-                                    format!("⚠ {} 失败: {}", label, truncate_hint(title, 64))
+                                    format!(
+                                        "⚠ {} 失败: {}",
+                                        desc.display_label,
+                                        truncate_hint(title, 64)
+                                    )
                                 } else {
-                                    format!("{}: {}", label, truncate_hint(title, 64))
+                                    format!(
+                                        "{}: {}",
+                                        desc.display_label,
+                                        truncate_hint(title, 64)
+                                    )
                                 };
                                 let _ = event_tx.send(WorkerEvent::Step {
                                     task_id: req.task_id.clone(),
@@ -2022,9 +1993,12 @@ async fn run_claude_interactive_worker(
                                 } else {
                                     let (tool_name, kind, title, detail) =
                                         parse_claude_control_request(&req_obj);
-                                    if is_internal_team_board_tool(
+                                    let desc = ToolDescriptor::normalize(
                                         &tool_name,
                                         &format!("{} {}", title, detail),
+                                    );
+                                    if !PermissionPolicy::requires_interactive_approval(
+                                        req.mode, &desc,
                                     ) {
                                         ApprovalDecision::AllowOnce
                                     } else {
@@ -2034,7 +2008,7 @@ async fn run_claude_interactive_worker(
                                             &event_tx,
                                             &mut allow_all_for_run,
                                             &mut cancel_rx,
-                                            tool_name,
+                                            desc.canonical_name,
                                             kind,
                                             title,
                                             detail,
@@ -2587,10 +2561,11 @@ async fn run_codex_app_server_worker(
                         } else {
                             let (tool_name, kind, title, detail) =
                                 parse_codex_approval_request(method, &params);
-                            if is_internal_team_board_tool(
+                            let desc = ToolDescriptor::normalize(
                                 &tool_name,
                                 &format!("{} {}", title, detail),
-                            ) {
+                            );
+                            if !PermissionPolicy::requires_interactive_approval(req.mode, &desc) {
                                 ApprovalDecision::AllowOnce
                             } else {
                                 let Some(d) = await_live_approval(
@@ -2599,7 +2574,7 @@ async fn run_codex_app_server_worker(
                                     &event_tx,
                                     &mut allow_all_for_run,
                                     &mut cancel_rx,
-                                    tool_name,
+                                    desc.canonical_name,
                                     kind,
                                     title,
                                     detail,

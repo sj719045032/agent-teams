@@ -295,7 +295,7 @@ impl Orchestrator {
             let initial_status = if input.start_immediately {
                 "queued"
             } else {
-                "stopped"
+                "standby"
             };
             let task = Task {
                 id: task_id.clone(),
@@ -905,6 +905,252 @@ impl Orchestrator {
             att_paths,
             false,
         )?;
+        Ok(refreshed)
+    }
+
+    /// Wakes a team member to process unread board messages:
+    /// - Persists a clean `team_handoff` domain event (pure Markdown, zero XML prompt wrappers)
+    /// - Dynamically passes `<TEAM_BOARD_UPDATE>` only transiently to the worker CLI process.
+    pub fn wake_task_for_team_handoff(
+        &self,
+        task_id: &str,
+        clean_board_markdown: String,
+        cli_prompt_with_xml: String,
+    ) -> Result<Task> {
+        let _prev = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+
+        self.db.update_task_status(
+            task_id,
+            "running",
+            Some("收到小队交接，继续执行中..."),
+            None,
+            None,
+            None,
+        )?;
+        if let Ok(ev) = self.db.append_task_event(
+            task_id,
+            "team_handoff",
+            None,
+            Some("team_board"),
+            &clean_board_markdown,
+        ) {
+            let _ = self.app.emit("task-event", ev);
+        }
+
+        let refreshed = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.scheduler
+            .mark_running(&refreshed.id, &refreshed.project_id);
+        self.emit_tasks_changed();
+        self.spawn_worker_run(&refreshed, cli_prompt_with_xml, false, vec![], false)?;
+        Ok(refreshed)
+    }
+
+    /// Backend-owned task resume / cross-engine handoff (stays within the same `Task`).
+    ///
+    /// - Persists a clean `engine_handoff` (when switching engines) or `followup` domain event
+    ///   without polluting `task_events` with LLM XML wrappers.
+    /// - Dynamically builds `<RESUME_HANDOFF_CONTEXT>` (original prompt + prior summary/error +
+    ///   current worktree diff summary) transiently only when invoking the CLI process.
+    pub fn resume_task(
+        &self,
+        task_id: &str,
+        message: Option<String>,
+        override_provider: Option<String>,
+        override_model: Option<String>,
+    ) -> Result<Task> {
+        let prev_task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+
+        let prev_prov = normalize_provider_id(&prev_task.provider);
+        let mut target_prov = prev_prov.clone();
+        let mut provider_switched = false;
+
+        if let Some(raw_prov) = override_provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let next_prov = normalize_provider_id(raw_prov);
+            if next_prov != prev_prov {
+                provider_switched = true;
+                target_prov = next_prov.clone();
+                let clear_model = override_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none();
+                self.db
+                    .update_task_provider(task_id, &next_prov, true, clear_model)?;
+            }
+        }
+
+        if let Some(mdl) = override_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.db.update_task_model(task_id, mdl)?;
+        }
+
+        let user_note = message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let default_instruction = if provider_switched {
+            format!(
+                "已由 {} 切换至 {} 接力续跑，请结合已有进展与工作区改动继续完成任务。",
+                prev_prov, target_prov
+            )
+        } else {
+            "请从上次中断处继续完成任务。".to_string()
+        };
+
+        // 1. Persist clean domain event (Events != Prompts)
+        if provider_switched {
+            let clean_event = match &user_note {
+                Some(note) => format!(
+                    "换引擎续跑（{} → {}）：{}",
+                    prev_prov, target_prov, note
+                ),
+                None => format!("换引擎续跑（{} → {}）", prev_prov, target_prov),
+            };
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                "engine_handoff",
+                None,
+                Some(&format!("{}->{}", prev_prov, target_prov)),
+                &clean_event,
+            ) {
+                let _ = self.app.emit("task-event", ev);
+            }
+        } else {
+            let clean_event = user_note
+                .clone()
+                .unwrap_or_else(|| "从中断处继续执行".to_string());
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                "followup",
+                None,
+                Some("user_input"),
+                &format!("续跑：{}", clean_event),
+            ) {
+                let _ = self.app.emit("task-event", ev);
+            }
+        }
+
+        // 2. Dynamically assemble transient CLI handoff prompt (never persisted to task_events)
+        let needs_handoff_context = provider_switched
+            || prev_task.agy_conversation_id.is_none()
+            || prev_task.status == "error";
+
+        let cli_prompt = if needs_handoff_context {
+            let mut ctx_parts = vec![
+                format!("任务标题：{}", prev_task.title),
+                format!(
+                    "原始目标：{}",
+                    prev_task.prompt.chars().take(800).collect::<String>()
+                ),
+            ];
+            if let Some(summary) = prev_task
+                .final_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(format!(
+                    "上一阶段结论：{}",
+                    summary.chars().take(1200).collect::<String>()
+                ));
+            } else if !prev_task.latest_step_text.trim().is_empty() {
+                ctx_parts.push(format!("上一阶段进度：{}", prev_task.latest_step_text.trim()));
+            }
+            if let Some(err) = prev_task
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                ctx_parts.push(format!(
+                    "上一任报错信息：{}",
+                    err.chars().take(600).collect::<String>()
+                ));
+            }
+            if let Ok(diff) = git::get_diff(
+                &prev_task.workdir,
+                prev_task.base_branch.as_deref(),
+                &prev_task.isolation_type,
+            ) {
+                if !diff.files.is_empty() {
+                    let file_list = diff
+                        .files
+                        .iter()
+                        .take(15)
+                        .map(|f| format!("{} (+{} -{})", f.path, f.additions, f.deletions))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    ctx_parts.push(format!(
+                        "当前工作区已有改动（{} 个文件，+{} -{}）：{}",
+                        diff.files.len(),
+                        diff.total_additions,
+                        diff.total_deletions,
+                        file_list
+                    ));
+                }
+            }
+            let instruction = user_note.unwrap_or(default_instruction);
+            format!(
+                "<RESUME_HANDOFF_CONTEXT>\n{}\n</RESUME_HANDOFF_CONTEXT>\n\n{}",
+                ctx_parts.join("\n"),
+                instruction
+            )
+        } else {
+            user_note.unwrap_or(default_instruction)
+        };
+
+        let step = if provider_switched {
+            format!("已切换至 {} 引擎续跑中...", target_prov)
+        } else {
+            "正在恢复任务执行...".to_string()
+        };
+        self.db
+            .update_task_status(task_id, "running", Some(&step), None, None, None)?;
+
+        let refreshed = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.scheduler
+            .mark_running(&refreshed.id, &refreshed.project_id);
+        self.emit_tasks_changed();
+        self.spawn_worker_run(&refreshed, cli_prompt, false, vec![], false)?;
         Ok(refreshed)
     }
 

@@ -1,8 +1,9 @@
+use crate::git;
 use crate::logging;
 use crate::models::{
     CreateTeamInput, DispatchTaskInput, Task, Team, TeamDetail, TeamMessage,
 };
-use crate::orchestrator::Orchestrator;
+use crate::orchestrator::{CallbackSignal, Orchestrator, SystemCallbackEvent};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -457,30 +458,252 @@ impl Orchestrator {
         Ok(msg)
     }
 
+    /// Disbands a collaboration team safely (see `docs/ARCHITECTURE.md` §4.2):
+    /// 1. Stops any active members (`running | queued | waiting_input`).
+    /// 2. Auto-cleans ONLY temporary Git worktrees that have zero unmerged changes;
+    ///    strictly preserves any worktree with unmerged code changes and notifies the user.
+    /// 3. Archives non-error members cleanly while retaining error members for inspection.
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
         let _ = self
             .db
             .get_team(team_id)?
             .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
         let members = self.db.list_tasks_for_team(team_id)?;
+
+        let mut cleaned_members: Vec<String> = Vec::new();
+        let mut preserved_members: Vec<String> = Vec::new();
+
         for m in members {
+            let label = if m.member_name.is_empty() {
+                m.title.clone()
+            } else {
+                format!("@{}", m.member_name)
+            };
             if matches!(m.status.as_str(), "running" | "queued" | "waiting_input") {
                 let _ = self.stop_task(&m.id);
             }
+
+            let is_error = m.status == "error";
+            if m.isolation_type == "worktree" {
+                let has_unmerged_changes = git::get_diff(
+                    &m.workdir,
+                    m.base_branch.as_deref(),
+                    &m.isolation_type,
+                )
+                .map(|d| !d.files.is_empty())
+                .unwrap_or(true);
+
+                if !has_unmerged_changes {
+                    if self.cleanup_task_worktree(&m.id, true).is_ok() {
+                        cleaned_members.push(label);
+                        continue;
+                    }
+                } else {
+                    let branch_hint = m.branch_name.as_deref().unwrap_or("worktree");
+                    preserved_members.push(format!("{} ({})", label, branch_hint));
+                }
+            }
+
+            if !is_error && m.status != "archived" {
+                let _ = self.db.update_task_status(
+                    &m.id,
+                    "archived",
+                    Some("小队已解散并归档"),
+                    None,
+                    None,
+                    None,
+                );
+            }
         }
+
         self.db.update_team_status(team_id, "disbanded")?;
+
+        let mut note_parts = vec!["小队已解散，所有活跃成员已停止。".to_string()];
+        if !cleaned_members.is_empty() {
+            note_parts.push(format!(
+                "已自动清理无改动的临时 Worktree：{}。",
+                cleaned_members.join("、")
+            ));
+        }
+        if !preserved_members.is_empty() {
+            note_parts.push(format!(
+                "⚠ 以下成员仍有未合并的代码改动，已保留其 Worktree，请点开成员详情先验收/合并：{}。",
+                preserved_members.join("、")
+            ));
+        }
         let _ = self.db.append_team_message(
             team_id,
             None,
             "system",
             &[],
-            "小队已解散，所有活跃成员已停止。",
+            &note_parts.join("\n"),
             "",
         );
+        self.emit_tasks_changed();
         self.emit_teams_changed();
         self.db
             .get_team(team_id)?
             .ok_or_else(|| anyhow!("读取解散后的小队失败"))
+    }
+
+    /// Reconciles an active team's lifecycle after any member reaches a terminal state
+    /// (`done | error | stopped`):
+    /// - If any member is still active (`running | queued | waiting_input`), keeps `active`.
+    /// - If any member still has unconsumed `@mentions` on the board, keeps `active`.
+    /// - Otherwise all members have settled:
+    ///   - Any member in `error` -> transitions team to `paused`
+    ///   - All members settled cleanly (`done | standby | stopped | archived`) -> `completed`
+    ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
+    pub fn reconcile_team_lifecycle(&self, team_id: &str) {
+        let Ok(Some(team)) = self.db.get_team(team_id) else {
+            return;
+        };
+        if team.status != "active" {
+            return;
+        }
+        let Ok(members) = self.db.list_tasks_for_team(team_id) else {
+            return;
+        };
+        if members.is_empty() {
+            return;
+        }
+
+        let any_active = members
+            .iter()
+            .any(|m| matches!(m.status.as_str(), "running" | "queued" | "waiting_input"));
+        if any_active {
+            return;
+        }
+
+        // Check if any member still has an unconsumed `@mention` waiting to be processed
+        for m in &members {
+            if m.member_name.is_empty() || m.status == "error" {
+                continue;
+            }
+            let cursor = self.db.get_task_last_read_team_seq(&m.id).unwrap_or(0);
+            if let Ok(unread) = self.db.list_team_messages(team_id, Some(cursor), 50) {
+                let has_mention = unread.iter().any(|msg| {
+                    msg.sender_task_id.as_deref() != Some(m.id.as_str())
+                        && (msg.mentions.iter().any(|x| x.eq_ignore_ascii_case("all"))
+                            || msg
+                                .mentions
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&m.member_name)))
+                });
+                if has_mention {
+                    return;
+                }
+            }
+        }
+
+        let error_members: Vec<&Task> = members.iter().filter(|m| m.status == "error").collect();
+        let has_errors = !error_members.is_empty();
+        let next_status = if has_errors { "paused" } else { "completed" };
+
+        if self.db.update_team_status(team_id, next_status).is_err() {
+            return;
+        }
+
+        let member_digest: Vec<String> = members
+            .iter()
+            .map(|m| {
+                let name = if m.member_name.is_empty() {
+                    m.title.as_str()
+                } else {
+                    m.member_name.as_str()
+                };
+                let brief = m
+                    .error_message
+                    .as_deref()
+                    .or(m.final_summary.as_deref())
+                    .unwrap_or(&m.latest_step_text)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
+                format!(
+                    "- @{} ({} · {} · +{} -{}): {}",
+                    name, m.provider, m.status, m.diff_additions, m.diff_deletions, brief
+                )
+            })
+            .collect();
+
+        let latest_board_msg = self
+            .db
+            .list_team_messages(team_id, None, 20)
+            .ok()
+            .and_then(|msgs| {
+                msgs.into_iter()
+                    .rev()
+                    .find(|m| m.sender_name != "system")
+            });
+
+        let board_note = if has_errors {
+            let names: Vec<String> = error_members
+                .iter()
+                .map(|m| format!("@{}", m.member_name))
+                .collect();
+            format!(
+                "本轮协作已暂停：成员 {} 执行出错。请检查报错详情，或在留言板中 @成员 继续协作。",
+                names.join("、")
+            )
+        } else {
+            "本轮小队协作已全部完成。如需继续，可直接在留言板中 @成员 随时唤醒。".to_string()
+        };
+
+        let _ = self
+            .db
+            .append_team_message(team_id, None, "system", &[], &board_note, "");
+        self.emit_teams_changed();
+
+        if has_errors {
+            self.send_native_notification(
+                &format!("⚠ 小队暂停（有成员出错）· {}", team.title),
+                &board_note,
+            );
+        } else {
+            self.send_native_notification(
+                &format!("✓ 小队协作已完成 · {}", team.title),
+                "所有成员均已收敛，点击小队面板查看留言板结论。",
+            );
+        }
+
+        let mut detail = format!(
+            "小队「{}」(team_id: {}) 阶段状态：{}\n目标：{}\n成员汇总：\n{}",
+            team.title,
+            team.id,
+            if has_errors {
+                "已暂停（有成员报错）"
+            } else {
+                "已完成"
+            },
+            if team.goal.is_empty() {
+                team.title.as_str()
+            } else {
+                team.goal.as_str()
+            },
+            member_digest.join("\n")
+        );
+        if let Some(msg) = latest_board_msg {
+            let snippet: String = msg.content.chars().take(480).collect();
+            detail.push_str(&format!("\n\n最新留言（@{}）：\n{}", msg.sender_name, snippet));
+        }
+
+        let _ = self
+            .system_callback_tx
+            .send(CallbackSignal::Event(SystemCallbackEvent {
+                task_id: format!("team:{}", team.id),
+                project_name: "协作小队".to_string(),
+                task_title: team.title,
+                kind: if has_errors {
+                    "team_paused".to_string()
+                } else {
+                    "team_completed".to_string()
+                },
+                detail,
+            }));
     }
 
     fn trigger_team_mention_wakeups(&self, team_id: &str, msg: &TeamMessage) {
@@ -516,7 +739,7 @@ impl Orchestrator {
                         .mentions
                         .iter()
                         .any(|x| x.eq_ignore_ascii_case(&m.member_name));
-                matched && matches!(m.status.as_str(), "done" | "stopped")
+                matched && matches!(m.status.as_str(), "done" | "stopped" | "standby")
             })
             .collect();
 
@@ -631,14 +854,19 @@ impl Orchestrator {
         let _ = self.db.update_task_last_read_team_seq(&target.id, max_seq);
 
         let mut lines = Vec::with_capacity(unread.len());
+        let mut clean_blocks = Vec::with_capacity(unread.len());
         for m in &unread {
             let mut block = format!("[#{} @{}]: {}", m.seq, m.sender_name, m.content);
+            let mut clean = format!("**@{}** (#{})\n\n{}", m.sender_name, m.seq, m.content);
             if !m.artifact_summary.trim().is_empty() {
                 block.push_str(&format!("\n  [附带改动摘要]\n  {}", m.artifact_summary));
+                clean.push_str(&format!("\n\n> 改动摘要：{}", m.artifact_summary));
             }
             lines.push(block);
+            clean_blocks.push(clean);
         }
 
+        let clean_board_markdown = clean_blocks.join("\n\n---\n\n");
         let wake_prompt = format!(
             "<TEAM_BOARD_UPDATE>\n\
 队友在团队留言板中 @了你（@{}），以下是未读消息：\n\n\
@@ -649,15 +877,9 @@ impl Orchestrator {
             lines.join("\n\n")
         );
 
-        if let Err(e) = self.send_to_task(
-            &target.id,
-            wake_prompt,
-            None,
-            None,
-            None,
-            false,
-            vec![],
-        ) {
+        if let Err(e) =
+            self.wake_task_for_team_handoff(&target.id, clean_board_markdown, wake_prompt)
+        {
             logging::warn(
                 "team-wakeup",
                 &format!("唤醒小队成员 @{} ({}) 失败: {}", target.member_name, target.id, e),

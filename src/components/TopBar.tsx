@@ -35,6 +35,7 @@ import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { selectStandaloneTasks } from "../store/appStore";
 
 interface TopBarProps {
   tasks: Task[];
@@ -126,9 +127,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       };
     }, [openMenu]);
 
-    // Standalone tasks only — team members belong exclusively under the "小队" capsule
+    // Standalone tasks only — canonical selector from appStore
     const standaloneTasks = useMemo(
-      () => tasks.filter((t) => !t.teamId),
+      () => selectStandaloneTasks(tasks),
       [tasks]
     );
     const activeTasks = useMemo(

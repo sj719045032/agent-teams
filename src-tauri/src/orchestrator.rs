@@ -994,18 +994,16 @@ impl Orchestrator {
                         total_tokens,
                         true,
                     );
-                    if updated_task
+                    if let Some(tid) = updated_task
                         .as_ref()
-                        .and_then(|t| t.team_id.as_ref())
-                        .is_some()
+                        .and_then(|t| t.team_id.as_deref())
                     {
                         self.emit_teams_changed();
                         if new_status == "done" {
                             self.check_pending_team_mentions_on_idle(&task_id);
                         }
-                    }
-
-                    if let Some(t) = updated_task {
+                        self.reconcile_team_lifecycle(tid);
+                    } else if let Some(t) = updated_task {
                         let loc = i18n::normalize_locale(
                             &self
                                 .db
@@ -1092,11 +1090,10 @@ impl Orchestrator {
 
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     self.on_task_terminal_state(task_opt.as_ref(), &task_id, "error", None, true);
-                    if task_opt.as_ref().and_then(|t| t.team_id.as_ref()).is_some() {
+                    if let Some(tid) = task_opt.as_ref().and_then(|t| t.team_id.as_deref()) {
                         self.emit_teams_changed();
-                    }
-
-                    if let Some(t) = task_opt {
+                        self.reconcile_team_lifecycle(tid);
+                    } else if let Some(t) = task_opt {
                         let loc = i18n::normalize_locale(
                             &self
                                 .db
@@ -1157,8 +1154,9 @@ impl Orchestrator {
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     self.on_task_terminal_state(task_opt.as_ref(), &task_id, "stopped", None, true);
                     self.emit_tasks_changed();
-                    if task_opt.as_ref().and_then(|t| t.team_id.as_ref()).is_some() {
+                    if let Some(tid) = task_opt.as_ref().and_then(|t| t.team_id.as_deref()) {
                         self.emit_teams_changed();
+                        self.reconcile_team_lifecycle(tid);
                     }
                 }
             }

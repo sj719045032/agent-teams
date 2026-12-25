@@ -126,6 +126,20 @@ export const api = {
     }),
   disbandTeam: (teamId: string) =>
     invoke<Team>("disband_team", { teamId }),
+  resumeTask: (
+    taskId: string,
+    options?: {
+      message?: string | null;
+      provider?: string | null;
+      model?: string | null;
+    }
+  ) =>
+    invoke<Task>("resume_task", {
+      taskId,
+      message: options?.message ?? null,
+      provider: options?.provider ?? null,
+      model: options?.model ?? null,
+    }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),
   updateTaskModel: (taskId: string, model: string) =>

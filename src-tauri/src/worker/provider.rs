@@ -394,37 +394,9 @@ pub fn truncate_hint(raw: &str, max_chars: usize) -> String {
 }
 
 /// Maps common coding-agent tool names across `agy`, `codex`, and `claude` to consistent Chinese labels.
+/// Delegates to `worker::permission::canonical_tool_label` (single source of truth).
 pub fn localize_tool_label(tool_name: &str) -> &str {
-    match tool_name {
-        "read_file" | "view_file" | "Read" => "读取文件",
-        "write_file" | "write_to_file" | "Write" => "写入文件",
-        "edit_file"
-        | "replace_file_content"
-        | "multi_replace_file_content"
-        | "Edit"
-        | "MultiEdit"
-        | "file_change" => "修改代码",
-        "run_command" | "Bash" | "command_execution" => "执行命令",
-        "grep_search" | "find_by_name" | "Grep" | "Glob" => "搜索代码",
-        "list_dir" | "LS" => "浏览目录",
-        "WebSearch" | "web_search" => "网页搜索",
-        "WebFetch" => "抓取网页",
-        "swarm" => "调度 Swarm 成员",
-        "post_message" => "Swarm 留言板发言",
-        "read_board" => "查看 Swarm 留言板",
-        "swarm_wait" => "等待团队成员回报",
-        "invoke_subagent" | "Task" => "派发子 Agent",
-        "SendMessage" => "通知子 Agent",
-        "ListAgents" => "查看子 Agent 状态",
-        "Monitor" => "监控子任务",
-        "EnterWorktree" | "ExitWorktree" => "切换隔离工作区",
-        "Workflow" | "run_workflow" => "运行多 Agent 工作流",
-        "ask_question" | "AskUserQuestion" => "向用户确认选项",
-        "team_roster" => "查看小队花名册",
-        "team_post" => "小队留言板发言",
-        "team_read" => "读取小队留言板",
-        other => other,
-    }
+    crate::worker::permission::canonical_tool_label(tool_name).unwrap_or(tool_name)
 }
 
 /// Builds a default environment map containing enriched `PATH`.

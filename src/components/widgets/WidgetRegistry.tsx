@@ -33,6 +33,7 @@ import type {
   Task,
 } from "../../types";
 import { api } from "../../lib/api";
+import { selectStandaloneTasks } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { InlineTaskCard } from "../InlineTaskCard";
@@ -226,7 +227,12 @@ const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
         ? 4
         : 5;
 
-    return ctx.tasks
+    const baseTasks =
+      taskIds && taskIds.length > 0
+        ? ctx.tasks
+        : selectStandaloneTasks(ctx.tasks);
+
+    return baseTasks
       .filter((t) => {
         if (taskIds && taskIds.length > 0 && !taskIds.includes(t.id)) {
           return false;

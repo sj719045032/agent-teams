@@ -54,6 +54,226 @@ impl fmt::Display for PermissionMode {
     }
 }
 
+/// Strict 6-tier tool trust classification shared across all CLI engines.
+///
+/// Ordered by security sensitivity; `PermissionPolicy::requires_interactive_approval`
+/// is the single source of truth deciding whether a tool auto-approves or pauses for UI approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTrustTier {
+    /// Built-in Agent Teams collaboration board tools (`agent-teams-board`: `team_roster`, `team_read`, `team_post`).
+    /// Zero filesystem/shell access; always auto-approved in every permission mode.
+    InternalSafe,
+    /// Local read-only inspection & search tools (`read_file`, `Grep`, `Glob`, `list_dir`, etc.).
+    ReadOnly,
+    /// Workspace-scoped file edits/writes (`edit_file`, `write_file`, `Edit`, `Write`, `file_change`).
+    WorkspaceWrite,
+    /// Third-party / external MCP tools outside the built-in `agent-teams-board` bus.
+    ExternalTool,
+    /// Shell / command execution tools (`Bash`, `run_command`, `command_execution`).
+    ShellExec,
+    /// Interactive structured user questions (`ask_question`, `AskUserQuestion`).
+    /// Always surfaced to the user UI regardless of permission mode.
+    InteractiveQuestion,
+}
+
+/// Canonical normalized tool descriptor produced from any CLI engine's raw tool payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolDescriptor {
+    pub canonical_name: String,
+    pub trust_tier: ToolTrustTier,
+    pub display_label: String,
+}
+
+/// Static human-readable Chinese label lookup shared by `ToolDescriptor` and `provider::localize_tool_label`.
+pub fn canonical_tool_label(canonical_name: &str) -> Option<&'static str> {
+    match canonical_name {
+        "read_file" | "view_file" | "Read" => Some("读取文件"),
+        "write_file" | "write_to_file" | "Write" => Some("写入文件"),
+        "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "Edit"
+        | "MultiEdit"
+        | "file_change" => Some("修改代码"),
+        "run_command" | "Bash" | "command_execution" | "exec_command" | "shell" => {
+            Some("执行命令")
+        }
+        "grep_search" | "find_by_name" | "Grep" | "Glob" => Some("搜索代码"),
+        "list_dir" | "LS" => Some("浏览目录"),
+        "WebSearch" | "web_search" => Some("网页搜索"),
+        "WebFetch" => Some("抓取网页"),
+        "swarm" => Some("调度 Swarm 成员"),
+        "post_message" => Some("Swarm 留言板发言"),
+        "read_board" => Some("查看 Swarm 留言板"),
+        "swarm_wait" => Some("等待团队成员回报"),
+        "invoke_subagent" | "Task" => Some("派发子 Agent"),
+        "SendMessage" => Some("通知子 Agent"),
+        "ListAgents" => Some("查看子 Agent 状态"),
+        "Monitor" => Some("监控子任务"),
+        "EnterWorktree" | "ExitWorktree" => Some("切换隔离工作区"),
+        "Workflow" | "run_workflow" => Some("运行多 Agent 工作流"),
+        "ask_question" | "AskUserQuestion" => Some("向用户确认选项"),
+        "team_roster" => Some("查看小队花名册"),
+        "team_post" => Some("小队留言板发言"),
+        "team_read" => Some("读取小队留言板"),
+        _ => None,
+    }
+}
+
+impl ToolDescriptor {
+    /// Normalizes a raw tool name + optional title/detail from `agy`, `claude`, or `codex`
+    /// into a canonical name, strict `ToolTrustTier`, and localized display label.
+    pub fn normalize(raw_tool_name: &str, title_or_detail: &str) -> Self {
+        let trimmed = raw_tool_name.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let detail_lower = title_or_detail.to_ascii_lowercase();
+
+        // 1. Detect built-in `agent-teams-board` tools (across AGY call_mcp_tool, Claude mcp__*, Codex mcp)
+        let is_board_hint = lower.contains("agent-teams-board")
+            || lower.contains("agent_teams_board")
+            || detail_lower.contains("agent-teams-board")
+            || detail_lower.contains("agent_teams_board");
+
+        let board_canonical: Option<&'static str> = if lower == "team_post"
+            || lower.ends_with("__team_post")
+            || (lower == "call_mcp_tool" && detail_lower.contains("team_post"))
+        {
+            Some("team_post")
+        } else if lower == "team_read"
+            || lower.ends_with("__team_read")
+            || (lower == "call_mcp_tool" && detail_lower.contains("team_read"))
+        {
+            Some("team_read")
+        } else if lower == "team_roster"
+            || lower.ends_with("__team_roster")
+            || (lower == "call_mcp_tool" && detail_lower.contains("team_roster"))
+        {
+            Some("team_roster")
+        } else if is_board_hint {
+            Some("team_read")
+        } else {
+            None
+        };
+
+        if let Some(canon) = board_canonical {
+            let label = canonical_tool_label(canon).unwrap_or(canon).to_string();
+            return Self {
+                canonical_name: canon.to_string(),
+                trust_tier: ToolTrustTier::InternalSafe,
+                display_label: label,
+            };
+        }
+
+        // 2. Interactive structured questions (always ask user regardless of mode)
+        if matches!(lower.as_str(), "ask_question" | "askuserquestion") {
+            return Self {
+                canonical_name: trimmed.to_string(),
+                trust_tier: ToolTrustTier::InteractiveQuestion,
+                display_label: "向用户确认选项".to_string(),
+            };
+        }
+
+        // 3. Shell / command execution
+        if matches!(
+            lower.as_str(),
+            "bash"
+                | "run_command"
+                | "command_execution"
+                | "exec_command"
+                | "shell"
+                | "execute_command"
+        ) {
+            return Self {
+                canonical_name: trimmed.to_string(),
+                trust_tier: ToolTrustTier::ShellExec,
+                display_label: "执行命令".to_string(),
+            };
+        }
+
+        // 4. Third-party external MCP tools (anything prefixed `mcp__` or generic `call_mcp_tool`)
+        if lower.starts_with("mcp__") || lower == "call_mcp_tool" {
+            let label = canonical_tool_label(trimmed)
+                .unwrap_or(trimmed)
+                .to_string();
+            return Self {
+                canonical_name: trimmed.to_string(),
+                trust_tier: ToolTrustTier::ExternalTool,
+                display_label: label,
+            };
+        }
+
+        // 5. Local read-only inspection & search tools
+        if matches!(
+            lower.as_str(),
+            "read"
+                | "read_file"
+                | "view_file"
+                | "view_file_outline"
+                | "view_code_item"
+                | "grep"
+                | "grep_search"
+                | "glob"
+                | "find_by_name"
+                | "ls"
+                | "list_dir"
+                | "websearch"
+                | "web_search"
+                | "webfetch"
+                | "read_board"
+                | "listagents"
+                | "monitor"
+                | "swarm_wait"
+        ) {
+            let label = canonical_tool_label(trimmed)
+                .unwrap_or(trimmed)
+                .to_string();
+            return Self {
+                canonical_name: trimmed.to_string(),
+                trust_tier: ToolTrustTier::ReadOnly,
+                display_label: label,
+            };
+        }
+
+        // 6. Workspace-scoped file edit / write tools
+        if matches!(
+            lower.as_str(),
+            "write"
+                | "write_file"
+                | "write_to_file"
+                | "edit"
+                | "edit_file"
+                | "multiedit"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "file_change"
+                | "apply_patch"
+                | "notebookedit"
+                | "enterworktree"
+                | "exitworktree"
+        ) {
+            let label = canonical_tool_label(trimmed)
+                .unwrap_or(trimmed)
+                .to_string();
+            return Self {
+                canonical_name: trimmed.to_string(),
+                trust_tier: ToolTrustTier::WorkspaceWrite,
+                display_label: label,
+            };
+        }
+
+        // 7. Unknown / external custom tools default safely to ExternalTool
+        let label = canonical_tool_label(trimmed)
+            .unwrap_or(trimmed)
+            .to_string();
+        Self {
+            canonical_name: trimmed.to_string(),
+            trust_tier: ToolTrustTier::ExternalTool,
+            display_label: label,
+        }
+    }
+}
+
 /// Resolution outcome when determining a newly dispatched task's effective permission mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResolvedDispatchMode {
@@ -108,6 +328,25 @@ impl PermissionPolicy {
                         requested: Some(req),
                     }
                 }
+            }
+        }
+    }
+
+    /// Single centralized decision point: determines whether invoking `desc` under `mode`
+    /// requires pausing for an interactive user approval / choice prompt.
+    ///
+    /// Strict matrix (see `docs/ARCHITECTURE.md` §2):
+    /// - `InteractiveQuestion` -> ALWAYS `true` (all modes including Turbo)
+    /// - `InternalSafe` / `ReadOnly` -> ALWAYS `false` (auto-allowed in all modes)
+    /// - `WorkspaceWrite` -> `true` only in `Plan`, auto-allowed in `AcceptEdits / Auto / Turbo`
+    /// - `ExternalTool` / `ShellExec` -> `true` in `Plan / AcceptEdits`, auto-allowed in `Auto / Turbo`
+    pub fn requires_interactive_approval(mode: PermissionMode, desc: &ToolDescriptor) -> bool {
+        match desc.trust_tier {
+            ToolTrustTier::InteractiveQuestion => true,
+            ToolTrustTier::InternalSafe | ToolTrustTier::ReadOnly => false,
+            ToolTrustTier::WorkspaceWrite => matches!(mode, PermissionMode::Plan),
+            ToolTrustTier::ExternalTool | ToolTrustTier::ShellExec => {
+                matches!(mode, PermissionMode::Plan | PermissionMode::AcceptEdits)
             }
         }
     }
@@ -207,5 +446,54 @@ mod tests {
             PermissionPolicy::codex_app_server_policy(PermissionMode::Plan),
             ("on-request", "read-only", "user")
         );
+    }
+
+    #[test]
+    fn test_tool_descriptor_and_strict_trust_tier_matrix() {
+        let board = ToolDescriptor::normalize("call_mcp_tool", "MCP Tool agent-teams-board team_post");
+        assert_eq!(board.canonical_name, "team_post");
+        assert_eq!(board.trust_tier, ToolTrustTier::InternalSafe);
+        assert_eq!(board.display_label, "小队留言板发言");
+        for m in [
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::Turbo,
+        ] {
+            assert!(!PermissionPolicy::requires_interactive_approval(m, &board));
+        }
+
+        let read = ToolDescriptor::normalize("Read", "package.json");
+        assert_eq!(read.trust_tier, ToolTrustTier::ReadOnly);
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &read));
+
+        let edit = ToolDescriptor::normalize("Edit", "src/main.rs");
+        assert_eq!(edit.trust_tier, ToolTrustTier::WorkspaceWrite);
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &edit));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &edit));
+
+        let ext = ToolDescriptor::normalize("mcp__notion__create_page", "");
+        assert_eq!(ext.trust_tier, ToolTrustTier::ExternalTool);
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &ext));
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &ext));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &ext));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Turbo, &ext));
+
+        let shell = ToolDescriptor::normalize("Bash", "cargo test");
+        assert_eq!(shell.trust_tier, ToolTrustTier::ShellExec);
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &shell));
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &shell));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &shell));
+
+        let q = ToolDescriptor::normalize("AskUserQuestion", "");
+        assert_eq!(q.trust_tier, ToolTrustTier::InteractiveQuestion);
+        for m in [
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::Turbo,
+        ] {
+            assert!(PermissionPolicy::requires_interactive_approval(m, &q));
+        }
     }
 }

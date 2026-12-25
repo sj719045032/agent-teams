@@ -233,28 +233,32 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
       const result: TimelineItem[] = [];
 
       for (const ev of events) {
+        if (ev.eventType === "team_handoff") {
+          result.push({
+            kind: "team_handoff",
+            id: `th-${ev.id}`,
+            text: ev.content.trim(),
+            createdAt: ev.createdAt,
+          });
+          continue;
+        }
+
+        if (ev.eventType === "engine_handoff") {
+          result.push({
+            kind: "milestone",
+            id: `eh-${ev.id}`,
+            text: ev.content.trim(),
+            createdAt: ev.createdAt,
+          });
+          continue;
+        }
+
         if (ev.eventType === "dispatch" || ev.eventType === "followup") {
           const cleaned = ev.content
             .replace(/^派发任务到 [^\n]+\n指令：/, "")
             .replace(/^追问\/批复：/, "")
-            .replace(/<TEAM_COLLABORATION_CONTEXT>[\s\S]*?<\/TEAM_COLLABORATION_CONTEXT>\s*/g, "")
+            .replace(/^续跑：/, "")
             .trim();
-          const teamUpdateMatch = cleaned.match(
-            /^<TEAM_BOARD_UPDATE>\s*([\s\S]*?)\s*<\/TEAM_BOARD_UPDATE>$/
-          );
-          if (teamUpdateMatch) {
-            const inner = teamUpdateMatch[1]
-              .replace(/^队友在团队留言板中 @了你[^\n]*\n+/, "")
-              .replace(/\n+请结合你的职责处理上述请求[\s\S]*$/, "")
-              .trim();
-            result.push({
-              kind: "team_handoff",
-              id: `th-${ev.id}`,
-              text: inner || teamUpdateMatch[1].trim(),
-              createdAt: ev.createdAt,
-            });
-            continue;
-          }
           result.push({
             kind: "user",
             id: `u-${ev.id}`,
