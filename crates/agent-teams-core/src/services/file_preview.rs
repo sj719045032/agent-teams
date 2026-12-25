@@ -249,7 +249,7 @@ fn percent_decode_path(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn is_blocked_sensitive_path(path: &Path) -> bool {
+pub(crate) fn is_blocked_sensitive_path(path: &Path) -> bool {
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())

@@ -12,7 +12,10 @@ impl Orchestrator {
     pub fn validate_authorized_path(&self, raw_path: &str) -> Result<std::path::PathBuf> {
         let expanded = expand_tilde(raw_path.trim());
         let target = std::fs::canonicalize(&expanded)
-            .map_err(|_| anyhow!("目标目录不存在或无权访问: {}", raw_path))?;
+            .map_err(|_| anyhow!("目标路径不存在或无权访问: {}", raw_path))?;
+        if crate::services::file_preview::is_blocked_sensitive_path(&target) {
+            return Err(anyhow!("出于安全保护，不支持打开敏感凭证文件"));
+        }
         let projects = self.db.list_projects()?;
         for p in &projects {
             if let Ok(base) = std::fs::canonicalize(&p.path) {
@@ -29,7 +32,25 @@ impl Orchestrator {
                 }
             }
         }
-        Err(anyhow!("安全拦截：路径不在任何已登记项目或任务工作区内"))
+        // Also authorize known agent plan / artifact / diagnostics directories
+        // so Markdown reports (e.g. ~/.claude/plans/*.md, ~/.gemini/antigravity*/brain/*)
+        // can be opened directly in the user's IDE.
+        if let Some(home) = dirs::home_dir() {
+            let artifact_roots = [
+                home.join(".claude").join("plans"),
+                home.join(".gemini").join("antigravity").join("brain"),
+                home.join(".gemini").join("antigravity-cli").join("brain"),
+                data_dir(),
+            ];
+            for root in artifact_roots {
+                if let Ok(base) = std::fs::canonicalize(&root) {
+                    if target == base || target.starts_with(&base) {
+                        return Ok(target);
+                    }
+                }
+            }
+        }
+        Err(anyhow!("安全拦截：路径不在任何已登记项目、任务工作区或 Agent 产物目录内"))
     }
 
     pub fn open_path_in_terminal(&self, raw_path: &str) -> Result<()> {

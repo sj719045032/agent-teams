@@ -14,6 +14,7 @@ import {
 import type { LocalFilePreview } from "../types";
 import type { PreviewFileTarget } from "../store/appStore";
 import { api } from "../lib/api";
+import { appStoreActions } from "../store/appStore";
 import { highlightCodeToLines } from "../lib/hljs";
 import { useI18n } from "../i18n";
 import { CopyButton } from "./CopyButton";
@@ -172,9 +173,13 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   const rangeStart = preview?.lineStart ?? null;
   const rangeEnd = preview?.lineEnd ?? preview?.lineStart ?? null;
 
-  const handleOpenInIde = useCallback(() => {
+  const handleOpenInIde = useCallback(async () => {
     if (!displayPath) return;
-    void api.openInIde(displayPath);
+    try {
+      await api.openInIde(displayPath);
+    } catch (e) {
+      appStoreActions.pushToast({ type: "error", text: String(e) });
+    }
   }, [displayPath]);
 
   return (
