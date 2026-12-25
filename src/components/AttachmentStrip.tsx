@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { ImagePlus, X, Loader2 } from "lucide-react";
 import type { Attachment } from "../types";
 import { api } from "../lib/api";
+import { useI18n } from "../i18n";
 
 export interface PendingAttachment {
   meta: Attachment;
@@ -12,7 +13,37 @@ export interface PendingAttachment {
 
 export const MAX_ATTACHMENTS = 5;
 
+export interface AttachmentUploadMessages {
+  unsupportedImage?: string;
+  maxLimit?: string;
+}
+
 const dataUrlCache = new Map<string, string>();
+const activeScopedDropTargets = new Set<React.RefObject<HTMLElement | null>>();
+
+function isPointInsideElement(
+  el: HTMLElement | null,
+  pos?: { x: number; y: number } | null
+): boolean {
+  if (!el || !pos || typeof window === "undefined") return false;
+  const dpr = window.devicePixelRatio || 1;
+  const x = pos.x / dpr;
+  const y = pos.y / dpr;
+  const rect = el.getBoundingClientRect();
+  return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+}
+
+function isClaimedByScopedDropTarget(
+  pos?: { x: number; y: number } | null
+): boolean {
+  if (!pos || activeScopedDropTargets.size === 0) return false;
+  for (const ref of activeScopedDropTargets) {
+    if (isPointInsideElement(ref.current, pos)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export async function loadAttachmentDataUrl(attId: string): Promise<string> {
   const cached = dataUrlCache.get(attId);
@@ -24,15 +55,25 @@ export async function loadAttachmentDataUrl(attId: string): Promise<string> {
 
 export async function uploadImageFiles(
   files: FileList | File[],
-  currentCount: number
+  currentCount: number,
+  messages?: AttachmentUploadMessages
 ): Promise<{ added: PendingAttachment[]; error?: string }> {
   const arr = Array.from(files).filter((f) => f.type.startsWith("image/"));
   if (arr.length === 0) {
-    return { added: [], error: "仅支持上传 PNG / JPEG / WebP / GIF 图片" };
+    return {
+      added: [],
+      error:
+        messages?.unsupportedImage ??
+        "仅支持上传 PNG / JPEG / WebP / GIF 图片",
+    };
   }
   const remain = Math.max(0, MAX_ATTACHMENTS - currentCount);
   if (remain === 0) {
-    return { added: [], error: `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片` };
+    return {
+      added: [],
+      error:
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+    };
   }
   const slice = arr.slice(0, remain);
   const added: PendingAttachment[] = [];
@@ -54,17 +95,27 @@ export async function uploadImageFiles(
 
 export async function uploadImagePaths(
   paths: string[],
-  currentCount: number
+  currentCount: number,
+  messages?: AttachmentUploadMessages
 ): Promise<{ added: PendingAttachment[]; error?: string }> {
   const imagePaths = paths.filter((p) =>
     /\.(png|jpe?g|webp|gif)$/i.test(p.trim())
   );
   if (imagePaths.length === 0) {
-    return { added: [], error: "仅支持拖入 PNG / JPEG / WebP / GIF 格式的图片" };
+    return {
+      added: [],
+      error:
+        messages?.unsupportedImage ??
+        "仅支持拖入 PNG / JPEG / WebP / GIF 格式的图片",
+    };
   }
   const remain = Math.max(0, MAX_ATTACHMENTS - currentCount);
   if (remain === 0) {
-    return { added: [], error: `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片` };
+    return {
+      added: [],
+      error:
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+    };
   }
   const added: PendingAttachment[] = [];
   let lastError: string | undefined;
@@ -82,15 +133,20 @@ export async function uploadImagePaths(
 }
 
 export async function pickAndUploadImages(
-  currentCount: number
+  currentCount: number,
+  messages?: AttachmentUploadMessages
 ): Promise<{ added: PendingAttachment[]; error?: string }> {
   const remain = Math.max(0, MAX_ATTACHMENTS - currentCount);
   if (remain === 0) {
-    return { added: [], error: `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片` };
+    return {
+      added: [],
+      error:
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+    };
   }
   const paths = await api.pickImages();
   if (!paths || paths.length === 0) return { added: [] };
-  return uploadImagePaths(paths, currentCount);
+  return uploadImagePaths(paths, currentCount, messages);
 }
 
 /** Subscribes to Tauri v2 OS-level file/folder drag-drop events when enabled. */
@@ -98,39 +154,64 @@ export function useNativeImageDrop(
   enabled: boolean,
   onDropPaths: (paths: string[]) => void,
   onHoverChange?: (hovering: boolean) => void,
-  acceptAnyPath = false
+  acceptAnyPath = false,
+  targetRef?: React.RefObject<HTMLElement | null>
 ) {
   const dropRef = useRef(onDropPaths);
   const hoverRef = useRef(onHoverChange);
+  const targetRefRef = useRef(targetRef);
   dropRef.current = onDropPaths;
   hoverRef.current = onHoverChange;
+  targetRefRef.current = targetRef;
 
   useEffect(() => {
+    const activeTarget = targetRefRef.current;
     if (!enabled) {
       hoverRef.current?.(false);
       return;
     }
+    if (activeTarget) {
+      activeScopedDropTargets.add(activeTarget);
+    }
     let cancelled = false;
     let unlisten: (() => void) | null = null;
+    let lastPathsMatch = false;
+
+    const pathsMatch = (paths: string[]) =>
+      acceptAnyPath
+        ? paths.length > 0
+        : paths.some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p.trim()));
+
+    const shouldHandleAt = (pos?: { x: number; y: number } | null) => {
+      if (activeTarget) {
+        return isPointInsideElement(activeTarget.current, pos);
+      }
+      return !isClaimedByScopedDropTarget(pos);
+    };
+
     try {
       getCurrentWebview()
         .onDragDropEvent((event) => {
           if (cancelled) return;
           const payload = event.payload;
           if (payload.type === "enter") {
-            const ok =
-              acceptAnyPath
-                ? payload.paths.length > 0
-                : payload.paths.some((p) =>
-                    /\.(png|jpe?g|webp|gif)$/i.test(p.trim())
-                  );
-            if (ok) hoverRef.current?.(true);
+            lastPathsMatch = pathsMatch(payload.paths);
+            hoverRef.current?.(
+              lastPathsMatch && shouldHandleAt(payload.position)
+            );
+          } else if (payload.type === "over") {
+            hoverRef.current?.(
+              lastPathsMatch && shouldHandleAt(payload.position)
+            );
           } else if (payload.type === "drop") {
+            const canHandle = shouldHandleAt(payload.position);
+            lastPathsMatch = false;
             hoverRef.current?.(false);
-            if (payload.paths.length > 0) {
+            if (canHandle && payload.paths.length > 0) {
               dropRef.current(payload.paths);
             }
           } else if (payload.type === "leave") {
+            lastPathsMatch = false;
             hoverRef.current?.(false);
           }
         })
@@ -147,10 +228,13 @@ export function useNativeImageDrop(
     }
     return () => {
       cancelled = true;
+      if (activeTarget) {
+        activeScopedDropTargets.delete(activeTarget);
+      }
       unlisten?.();
       hoverRef.current?.(false);
     };
-  }, [enabled, acceptAnyPath]);
+  }, [enabled, acceptAnyPath, targetRef]);
 }
 
 function formatBytes(n: number): string {
@@ -172,6 +256,7 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
   onAddClick,
   uploading = false,
 }) => {
+  const { t } = useI18n();
   if (items.length === 0 && !uploading) return null;
 
   return (
@@ -197,7 +282,7 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
           <button
             type="button"
             onClick={() => onRemove(item.meta.id)}
-            title="移除图片"
+            title={t("composer.attachments.removeImage")}
             className="absolute top-1 right-1 p-0.5 rounded-full bg-black/60 text-slate-300 hover:text-white hover:bg-rose-500/80 transition-colors cursor-pointer"
           >
             <X className="w-3 h-3" />
@@ -208,7 +293,7 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
       {uploading && (
         <span className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] text-indigo-300">
           <Loader2 className="w-3 h-3 animate-spin" />
-          处理图片中...
+          {t("composer.attachments.processing")}
         </span>
       )}
 
@@ -219,7 +304,10 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
           className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] border border-dashed border-white/[0.12] cursor-pointer"
         >
           <ImagePlus className="w-3.5 h-3.5" />
-          继续加图 ({items.length}/{MAX_ATTACHMENTS})
+          {t("composer.attachments.addMore", {
+            current: items.length,
+            max: MAX_ATTACHMENTS,
+          })}
         </button>
       )}
     </div>
@@ -233,6 +321,7 @@ interface AttachmentGalleryProps {
 export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
   attachments,
 }) => {
+  const { t } = useI18n();
   const [urls, setUrls] = useState<Record<string, string>>({});
   const [lightbox, setLightbox] = useState<{ src: string; name: string } | null>(
     null
@@ -312,7 +401,7 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
               className="max-w-[90vw] max-h-[84vh] rounded-xl border border-white/[0.12] shadow-2xl object-contain cursor-default"
             />
             <span className="mt-3 text-[12px] text-slate-400">
-              {lightbox.name} · 点击空白处或按 Esc 关闭
+              {t("composer.attachments.lightboxHint", { name: lightbox.name })}
             </span>
           </div>,
           document.body

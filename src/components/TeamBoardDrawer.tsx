@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Eye,
   FileDiff,
+  ImagePlus,
   Loader2,
   Maximize2,
   MessageSquare,
@@ -22,6 +23,8 @@ import { ProviderBadge } from "./ProviderBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
+import { AttachmentGallery, PendingAttachmentBar } from "./AttachmentStrip";
+import { useImageAttachments } from "../hooks/useImageAttachments";
 import { isTeamRunning } from "../store/appStore";
 import { useI18n } from "../i18n";
 
@@ -30,11 +33,16 @@ interface TeamBoardDrawerProps {
   activeTeamId: string | null;
   isTopLayer?: boolean;
   pinned?: boolean;
+  nativeDropEnabled?: boolean;
   onTogglePin?: () => void;
   onSelectTeam: (teamId: string) => void;
   onClose: () => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
-  onPostMessage: (teamId: string, content: string) => Promise<void>;
+  onPostMessage: (
+    teamId: string,
+    content: string,
+    attachmentIds?: string[]
+  ) => Promise<void>;
   onResumeTeam?: (teamId: string) => Promise<void> | void;
   onDisbandTeam: (teamId: string) => Promise<void>;
 }
@@ -44,6 +52,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   activeTeamId,
   isTopLayer = true,
   pinned = false,
+  nativeDropEnabled = true,
   onTogglePin,
   onClose,
   onInspectTask,
@@ -59,6 +68,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     Record<number, boolean>
   >({});
   const scrollRef = useRef<HTMLDivElement>(null);
+  const drawerContainerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const current = useMemo(() => {
@@ -70,6 +80,14 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     return teams[0];
   }, [teams, activeTeamId]);
 
+  const canPost = Boolean(current && current.team.status !== "disbanded");
+  const imageAttachments = useImageAttachments({
+    disabled: sending || !canPost,
+    nativeDropEnabled: nativeDropEnabled && isTopLayer && canPost,
+    dropTargetRef: pinned ? drawerContainerRef : undefined,
+    resetKey: current?.team.id ?? null,
+  });
+
   useEffect(() => {
     if (scrollRef.current) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -78,12 +96,24 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!current || sending || !input.trim()) return;
     const text = input.trim();
+    const attIds = imageAttachments.attachmentIds;
+    if (
+      !current ||
+      sending ||
+      imageAttachments.uploading ||
+      (!text && attIds.length === 0)
+    ) {
+      return;
+    }
     setSending(true);
     try {
-      await onPostMessage(current.team.id, text);
+      const effectiveText = text || t("team.imageOnlyFallback");
+      await onPostMessage(current.team.id, effectiveText, attIds);
       setInput("");
+      imageAttachments.clearAttachments();
+    } catch {
+      // Error toast is already surfaced by the caller; keep user draft intact.
     } finally {
       setSending(false);
     }
@@ -137,7 +167,19 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
       onClose={onClose}
     >
       {({ requestClose }) => (
-        <>
+        <div
+          ref={drawerContainerRef}
+          {...imageAttachments.dropHandlers}
+          className="relative flex flex-col flex-1 min-h-0"
+        >
+        {imageAttachments.draggingOver && (
+          <div className="pointer-events-none absolute inset-2 z-30 rounded-2xl border-2 border-dashed border-indigo-400/75 bg-indigo-950/75 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-indigo-100">
+            <ImagePlus className="w-7 h-7 text-indigo-300" />
+            <p className="text-[13px] font-medium">
+              {t("team.dropImagesHint")}
+            </p>
+          </div>
+        )}
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -416,6 +458,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                       <div className="text-[12.5px] text-slate-200 overflow-x-auto">
                         <MarkdownBlock content={msg.content} />
                       </div>
+                      <AttachmentGallery attachments={msg.attachments} />
 
                       {msg.artifactSummary && (
                         <div className="mt-2">
@@ -453,34 +496,76 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             {current.team.status !== "disbanded" && (
               <form
                 onSubmit={(e) => void handleSubmit(e)}
-                className="px-4 py-2.5 border-t border-white/[0.07] bg-[#101421] flex items-center gap-2 shrink-0"
+                className="px-4 py-2.5 border-t border-white/[0.07] bg-[#101421] shrink-0 space-y-1.5"
               >
-                <input
-                  ref={inputRef}
-                  type="text"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  disabled={sending}
-                  placeholder={t("team.inputPlaceholder")}
-                  className="flex-1 rounded-xl bg-[#090c13] border border-white/[0.09] focus:border-indigo-400/55 px-3 py-2 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
-                />
-                <button
-                  type="submit"
-                  disabled={sending || !input.trim()}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12px] font-medium bg-indigo-500 hover:bg-indigo-400 text-white disabled:opacity-40 transition-colors cursor-pointer shrink-0"
-                >
-                  {sending ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Send className="w-3.5 h-3.5" />
+                {imageAttachments.error && (
+                  <p className="text-[11.5px] text-rose-300 px-1">
+                    {imageAttachments.error}
+                  </p>
+                )}
+                <div className="rounded-xl bg-[#090c13] border border-white/[0.09] focus-within:border-indigo-400/55 overflow-hidden transition-colors">
+                  {(imageAttachments.attachments.length > 0 ||
+                    imageAttachments.uploading) && (
+                    <PendingAttachmentBar
+                      items={imageAttachments.attachments}
+                      onRemove={imageAttachments.removeAttachment}
+                      onAddClick={
+                        imageAttachments.canAddMore
+                          ? imageAttachments.pickImages
+                          : undefined
+                      }
+                      uploading={imageAttachments.uploading}
+                    />
                   )}
-                  <span>{t("team.send")}</span>
-                </button>
+                  <div className="flex items-center gap-2 p-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void imageAttachments.pickImages()}
+                      disabled={
+                        sending ||
+                        imageAttachments.uploading ||
+                        !imageAttachments.canAddMore
+                      }
+                      title={t("composer.attachImageTitle")}
+                      aria-label={t("composer.attachImageTitle")}
+                      className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+                    >
+                      <ImagePlus className="w-4 h-4" />
+                    </button>
+                    <input
+                      ref={inputRef}
+                      type="text"
+                      value={input}
+                      onChange={(e) => setInput(e.target.value)}
+                      onPaste={imageAttachments.handlePaste}
+                      disabled={sending}
+                      placeholder={t("team.inputPlaceholder")}
+                      className="flex-1 bg-transparent px-1.5 py-1.5 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={
+                        sending ||
+                        imageAttachments.uploading ||
+                        (!input.trim() &&
+                          imageAttachments.attachments.length === 0)
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-indigo-500 hover:bg-indigo-400 text-white disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                    >
+                      {sending ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Send className="w-3.5 h-3.5" />
+                      )}
+                      <span>{t("team.send")}</span>
+                    </button>
+                  </div>
+                </div>
               </form>
             )}
           </>
         )}
-        </>
+        </div>
       )}
     </SlideDrawer>
   );

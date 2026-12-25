@@ -395,11 +395,38 @@ impl Orchestrator {
         explicit_mentions: &[String],
         content: &str,
         include_diff: bool,
+        attachment_ids: &[String],
     ) -> Result<TeamMessage> {
+        let resolved_attachments = if attachment_ids.is_empty() {
+            Vec::new()
+        } else {
+            let limited: Vec<String> = attachment_ids
+                .iter()
+                .take(crate::attachments::MAX_ATTACHMENTS_PER_MESSAGE)
+                .cloned()
+                .collect();
+            self.db.get_attachments_by_ids(&limited)?
+        };
+
         let trimmed = content.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && resolved_attachments.is_empty() {
             return Err(anyhow!("团队留言内容不能为空"));
         }
+        let effective_content = if trimmed.is_empty() && !resolved_attachments.is_empty() {
+            let is_en = self
+                .db
+                .load_settings()
+                .map(|s| crate::i18n::normalize_locale(&s.language) == crate::i18n::Locale::EnUs)
+                .unwrap_or(false);
+            if is_en {
+                "(Attached image)".to_string()
+            } else {
+                "（附带图片）".to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+
         let team = self
             .db
             .get_team(team_id)?
@@ -414,7 +441,7 @@ impl Orchestrator {
             .filter(|m| !m.member_name.is_empty())
             .map(|m| m.member_name.clone())
             .collect();
-        let mentions = extract_mentions(trimmed, explicit_mentions, &valid_names);
+        let mentions = extract_mentions(&effective_content, explicit_mentions, &valid_names);
 
         let artifact_summary = if include_diff {
             if let Some(tid) = sender_task_id {
@@ -458,13 +485,14 @@ impl Orchestrator {
             let _ = self.db.reset_team_handoff_rounds(team_id);
         }
 
-        let msg = self.db.append_team_message(
+        let msg = self.db.append_team_message_with_attachments(
             team_id,
             sender_task_id,
             sender_name,
             &mentions,
-            trimmed,
+            &effective_content,
             &artifact_summary,
+            &resolved_attachments,
         )?;
         if let Some(tid) = sender_task_id {
             let _ = self.db.update_task_last_read_team_seq(tid, msg.seq);
@@ -1153,6 +1181,8 @@ impl Orchestrator {
 
         let mut lines = Vec::with_capacity(unread.len());
         let mut clean_blocks = Vec::with_capacity(unread.len());
+        let mut seen_att_ids = HashSet::new();
+        let mut unread_att_ids: Vec<String> = Vec::new();
         for m in &unread {
             let mut block = format!("[#{} @{}]: {}", m.seq, m.sender_name, m.content);
             let mut clean = format!("**@{}** (#{})\n\n{}", m.sender_name, m.seq, m.content);
@@ -1160,24 +1190,52 @@ impl Orchestrator {
                 block.push_str(&format!("\n  [附带改动摘要]\n  {}", m.artifact_summary));
                 clean.push_str(&format!("\n\n> 改动摘要：{}", m.artifact_summary));
             }
+            if !m.attachments.is_empty() {
+                for att in &m.attachments {
+                    if seen_att_ids.insert(att.id.clone()) {
+                        unread_att_ids.push(att.id.clone());
+                    }
+                }
+            }
             lines.push(block);
             clean_blocks.push(clean);
         }
+        unread_att_ids.truncate(crate::attachments::MAX_ATTACHMENTS_PER_MESSAGE);
 
         let clean_board_markdown = clean_blocks.join("\n\n---\n\n");
-        let wake_prompt = format!(
-            "<TEAM_BOARD_UPDATE>\n\
+        let wake_result = if !unread_att_ids.is_empty() {
+            // Forward unread board image attachments via `send_to_task` so the woken
+            // worker CLI actually receives the images and `task_events` persists clean
+            // Markdown without XML wrappers (AGENTS.md §1.3).
+            let handoff_message = format!(
+                "收到团队留言板 @{} 唤醒（附带 {} 张图片）：\n\n{}\n\n请结合附带的图片与你的职责处理上述请求；处理完毕后请通过团队留言板向相关队友或 @user 汇报结果。",
+                target.member_name,
+                unread_att_ids.len(),
+                clean_board_markdown
+            );
+            self.send_to_task(
+                &target.id,
+                handoff_message,
+                None,
+                None,
+                None,
+                false,
+                unread_att_ids,
+            )
+        } else {
+            let wake_prompt = format!(
+                "<TEAM_BOARD_UPDATE>\n\
 队友在团队留言板中 @了你（@{}），以下是未读消息：\n\n\
 {}\n\n\
 请结合你的职责处理上述请求；处理完毕后请调用 `team_post` 向相关队友或 `@user` 汇报结果（如有代码改动请传 `include_diff: true`）。\n\
 </TEAM_BOARD_UPDATE>",
-            target.member_name,
-            lines.join("\n\n")
-        );
-
-        if let Err(e) =
+                target.member_name,
+                lines.join("\n\n")
+            );
             self.wake_task_for_team_handoff(&target.id, clean_board_markdown, wake_prompt)
-        {
+        };
+
+        if let Err(e) = wake_result {
             logging::warn(
                 "team-wakeup",
                 &format!("唤醒小队成员 @{} ({}) 失败: {}", target.member_name, target.id, e),
@@ -1361,6 +1419,7 @@ mod tests {
                 &[],
                 "@reader-agy 请再复核一次",
                 false,
+                &[],
             )
             .unwrap();
         assert_eq!(resumed_msg.mentions, vec!["reader-agy".to_string()]);
@@ -1398,6 +1457,7 @@ mod tests {
                 &[],
                 "@reviewer-claude 重试核查",
                 false,
+                &[],
             )
             .unwrap();
         assert_eq!(master_resume.mentions, vec!["reviewer-claude".to_string()]);
@@ -1617,5 +1677,154 @@ mod tests {
             true,
         );
         let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_post_team_message_persists_and_forwards_attachments() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::Attachment;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!("agent-teams-att-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Arc::new(Database::open(tmp_dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&crate::models::Project {
+            id: "proj-att".into(),
+            name: "demo".into(),
+            path: tmp_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "accept-edits".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        let team = Team {
+            id: "team-att-1".into(),
+            title: "图片协作小队".into(),
+            goal: "核对设计稿截图".into(),
+            status: "active".into(),
+            max_handoff_rounds: 4,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_team(&team).unwrap();
+
+        let member = Task {
+            id: "member-ui".into(),
+            project_id: "proj-att".into(),
+            project_name: "demo".into(),
+            title: "UI 检查".into(),
+            prompt: "检查界面".into(),
+            status: "done".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "test-noop".into(),
+            isolation_type: "direct".into(),
+            workdir: tmp_dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: Some("ready".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-att-1".into()),
+            member_name: "ui-dev".into(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&member).unwrap();
+
+        let img_path = tmp_dir.join("mockup.png");
+        std::fs::write(&img_path, [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]).unwrap();
+        let att = Attachment {
+            id: "att_team_img_1".into(),
+            file_name: "mockup.png".into(),
+            mime_type: "image/png".into(),
+            storage_path: img_path.to_string_lossy().to_string(),
+            byte_size: 8,
+            created_at: now,
+        };
+        db.insert_attachment(&att).unwrap();
+
+        // 1. Empty text without attachments is rejected
+        assert!(orch
+            .post_team_message("team-att-1", None, "user", &[], "   ", false, &[])
+            .is_err());
+
+        // 2. Image-only message succeeds with clean default caption and persists attachment
+        let img_only = orch
+            .post_team_message(
+                "team-att-1",
+                None,
+                "user",
+                &[],
+                "",
+                false,
+                &[att.id.clone()],
+            )
+            .unwrap();
+        assert!(!img_only.content.trim().is_empty());
+        assert_eq!(img_only.attachments.len(), 1);
+        assert_eq!(img_only.attachments[0].id, "att_team_img_1");
+
+        // 3. Message mentioning @ui-dev with attachment persists on board AND forwards attachment to woken member via send_to_task
+        let wake_msg = orch
+            .post_team_message(
+                "team-att-1",
+                None,
+                "user",
+                &[],
+                "@ui-dev 请核对这张截图的间距",
+                false,
+                &[att.id.clone()],
+            )
+            .unwrap();
+        assert_eq!(wake_msg.mentions, vec!["ui-dev".to_string()]);
+        assert_eq!(wake_msg.attachments.len(), 1);
+        assert_eq!(wake_msg.attachments[0].file_name, "mockup.png");
+
+        // Reload from SQLite to confirm roundtrip serialization/deserialization
+        let reloaded = db.list_team_messages("team-att-1", None, 10).unwrap();
+        assert_eq!(reloaded.len(), 2);
+        assert_eq!(reloaded[0].attachments.len(), 1);
+        assert_eq!(reloaded[1].attachments.len(), 1);
+        assert_eq!(reloaded[1].attachments[0].id, "att_team_img_1");
+
+        // Verify woken member's task_events received the forwarded attachment cleanly (no XML wrappers)
+        let member_events = db.list_task_events("member-ui", 20).unwrap();
+        let followup_with_att = member_events
+            .iter()
+            .find(|ev| ev.event_type == "followup" && !ev.attachments.is_empty())
+            .expect("woken member should have a followup event carrying the forwarded attachment");
+        assert_eq!(followup_with_att.attachments.len(), 1);
+        assert_eq!(followup_with_att.attachments[0].id, "att_team_img_1");
+        assert!(!followup_with_att.content.contains("<TEAM_BOARD_UPDATE>"));
+        assert!(followup_with_att.content.contains("请核对这张截图的间距"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

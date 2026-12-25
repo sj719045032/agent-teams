@@ -200,6 +200,7 @@ fn post_team_message(
     team_id: String,
     content: String,
     mentions: Option<Vec<String>>,
+    attachment_ids: Option<Vec<String>>,
 ) -> Result<models::TeamMessage, String> {
     state
         .orch
@@ -210,6 +211,7 @@ fn post_team_message(
             &mentions.unwrap_or_default(),
             &content,
             false,
+            &attachment_ids.unwrap_or_default(),
         )
         .map_err(|e| e.to_string())
 }

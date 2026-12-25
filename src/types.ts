@@ -277,6 +277,7 @@ export interface TeamMessage {
   mentions: string[];
   content: string;
   artifactSummary: string;
+  attachments?: Attachment[];
   createdAt: number;
 }
 

@@ -314,6 +314,8 @@ export const enUS = {
     directChatRunningPlaceholder:
       "Worker is running — wait for completion or stop before sending a follow-up…",
     directChatSend: "Send",
+    dropImagesHint: "Drop images to attach to this worker",
+    imageOnlyFallback: "Please inspect the attached image(s) and continue based on context.",
     switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",
     handoffContinue: "Continue with {provider}",
     changes: {
@@ -808,6 +810,8 @@ export const enUS = {
     artifactToggle: "Attached diff summary",
     inputPlaceholder: "Type @member to steer or resume the team (Enter to send)...",
     send: "Send",
+    dropImagesHint: "Drop images to attach to the team board",
+    imageOnlyFallback: "(Attached image)",
     disband: "Disband",
     disbandConfirmTitle: "Disband this team?",
     disbandConfirmDesc: "Stops running members in this team without deleting any code changes.",

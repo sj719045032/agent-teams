@@ -420,12 +420,34 @@ impl Database {
         content: &str,
         artifact_summary: &str,
     ) -> Result<TeamMessage> {
+        self.append_team_message_with_attachments(
+            team_id,
+            sender_task_id,
+            sender_name,
+            mentions,
+            content,
+            artifact_summary,
+            &[],
+        )
+    }
+
+    pub fn append_team_message_with_attachments(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        mentions: &[String],
+        content: &str,
+        artifact_summary: &str,
+        attachments: &[Attachment],
+    ) -> Result<TeamMessage> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         let mentions_json = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string());
+        let attachments_json = serde_json::to_string(attachments)?;
         conn.execute(
-            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 team_id,
                 sender_task_id,
@@ -433,6 +455,7 @@ impl Database {
                 mentions_json,
                 content,
                 artifact_summary,
+                attachments_json,
                 now,
             ],
         )?;
@@ -449,6 +472,7 @@ impl Database {
             mentions: mentions.to_vec(),
             content: content.to_string(),
             artifact_summary: artifact_summary.to_string(),
+            attachments: attachments.to_vec(),
             created_at: now,
         })
     }
@@ -464,6 +488,8 @@ impl Database {
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TeamMessage> {
             let m_raw: String = row.get(4)?;
             let mentions: Vec<String> = serde_json::from_str(&m_raw).unwrap_or_default();
+            let att_raw: String = row.get(7).unwrap_or_else(|_| "[]".to_string());
+            let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
             Ok(TeamMessage {
                 seq: row.get(0)?,
                 team_id: row.get(1)?,
@@ -472,13 +498,14 @@ impl Database {
                 mentions,
                 content: row.get(5)?,
                 artifact_summary: row.get(6)?,
-                created_at: row.get(7)?,
+                attachments,
+                created_at: row.get(8)?,
             })
         };
 
         if let Some(after) = since_seq {
             let mut stmt = conn.prepare(
-                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
                  FROM team_messages
                  WHERE team_id = ?1 AND seq > ?2
                  ORDER BY seq ASC
@@ -488,9 +515,9 @@ impl Database {
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
                  FROM (
-                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
                      FROM team_messages
                      WHERE team_id = ?1
                      ORDER BY seq DESC

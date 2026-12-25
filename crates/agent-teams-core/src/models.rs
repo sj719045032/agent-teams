@@ -102,6 +102,8 @@ pub struct TeamMessage {
     pub content: String,
     #[serde(default)]
     pub artifact_summary: String,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
     pub created_at: i64,
 }
 

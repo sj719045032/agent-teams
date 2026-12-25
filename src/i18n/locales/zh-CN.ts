@@ -306,6 +306,8 @@ export const zhCN = {
     directChatRunningPlaceholder:
       "子 Agent 正在执行中，待完成或停止后即可继续追问…",
     directChatSend: "发送",
+    dropImagesHint: "松手附带图片发送给此子 Agent",
+    imageOnlyFallback: "请查看附带的图片并结合上下文继续处理。",
     switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",
     handoffContinue: "用 {provider} 接力",
     changes: {
@@ -796,6 +798,8 @@ export const zhCN = {
     artifactToggle: "附带改动摘要",
     inputPlaceholder: "输入 @成员名 直接插话或恢复协作（Enter 发送）...",
     send: "发送",
+    dropImagesHint: "松手附带图片发送到小队留言板",
+    imageOnlyFallback: "（附带图片）",
     disband: "解散小队",
     disbandConfirmTitle: "解散该协作小队？",
     disbandConfirmDesc: "将停止该小队内仍在运行的成员，但不会删除已产生的代码改动。",

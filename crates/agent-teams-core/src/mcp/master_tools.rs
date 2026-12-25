@@ -937,7 +937,7 @@ fn execute_tool_structured(
                         .collect()
                 })
                 .unwrap_or_default();
-            let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false)?;
+            let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false, &[])?;
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?)
                 .with_touched_task(format!("team:{}", team_id)))
         }

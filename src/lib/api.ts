@@ -128,12 +128,14 @@ export const api = {
   postTeamMessage: (
     teamId: string,
     content: string,
-    mentions?: string[] | null
+    mentions?: string[] | null,
+    attachmentIds?: string[]
   ) =>
     invoke<TeamMessage>("post_team_message", {
       teamId,
       content,
       mentions: mentions ?? null,
+      attachmentIds: attachmentIds ?? [],
     }),
   disbandTeam: (teamId: string) =>
     invoke<Team>("disband_team", { teamId }),

@@ -527,13 +527,14 @@ function AppWorkspace({
   }, []);
 
   const handlePostTeamMessage = useCallback(
-    async (teamId: string, content: string) => {
+    async (teamId: string, content: string, attachmentIds?: string[]) => {
       try {
-        await api.postTeamMessage(teamId, content);
+        await api.postTeamMessage(teamId, content, null, attachmentIds);
         const refreshed = await api.listTeams();
         appStoreActions.setTeams(refreshed);
       } catch (e) {
         showToast("error", String(e));
+        throw e;
       }
     },
     [showToast]
@@ -1113,6 +1114,7 @@ function AppWorkspace({
             activeTeamId={teamBoardDrawer.teamId}
             isTopLayer={!activeArtifactTask && !previewFile}
             pinned={effectiveDrawerPinned}
+            nativeDropEnabled={!previewFile && !settingsOpen}
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onSelectTeam={(tid) =>
               setTeamBoardDrawer({ open: true, teamId: tid })
@@ -1145,6 +1147,7 @@ function AppWorkspace({
             initialTab={inspectedTask?.tab}
             stacked={teamBoardDrawer.open}
             pinned={effectiveDrawerPinned}
+            nativeDropEnabled={!previewFile && !settingsOpen}
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             providers={providers}
             onClose={() => setInspectedTask(null)}

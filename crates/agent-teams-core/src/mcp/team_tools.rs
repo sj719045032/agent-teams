@@ -143,6 +143,7 @@ pub(crate) fn execute_team_worker_tool(
                 &mentions,
                 content,
                 include_diff,
+                &[],
             )?;
             Ok(serde_json::to_string_pretty(&json!({
                 "seq": posted.seq,

@@ -53,6 +53,7 @@ type TimelineItem =
       kind: "team_handoff";
       id: string;
       text: string;
+      attachments?: Attachment[];
       createdAt: number;
     }
   | {
@@ -319,6 +320,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
             kind: "team_handoff",
             id: `th-${ev.id}`,
             text: ev.content.trim(),
+            attachments: ev.attachments,
             createdAt: ev.createdAt,
           });
           continue;
@@ -497,6 +499,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                   </div>
                   <div className="rounded-2xl rounded-tl-sm px-4 py-3 bg-violet-500/[0.07] border border-violet-400/25 text-[13px] text-slate-200">
                     <MarkdownBlock content={item.text} />
+                    <AttachmentGallery attachments={item.attachments} />
                   </div>
                 </div>
               </div>

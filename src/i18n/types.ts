@@ -308,6 +308,8 @@ export interface TranslationDict {
     directChatPlaceholder: string;
     directChatRunningPlaceholder: string;
     directChatSend: string;
+    dropImagesHint: string;
+    imageOnlyFallback: string;
     switchCliTitle: string;
     handoffContinue: string;
     changes: {
@@ -749,6 +751,8 @@ export interface TranslationDict {
     artifactToggle: string;
     inputPlaceholder: string;
     send: string;
+    dropImagesHint: string;
+    imageOnlyFallback: string;
     disband: string;
     disbandConfirmTitle: string;
     disbandConfirmDesc: string;

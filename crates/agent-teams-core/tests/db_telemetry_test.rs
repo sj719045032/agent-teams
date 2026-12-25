@@ -23,14 +23,14 @@ use uuid::Uuid;
 fn test_fresh_db_migrates_v0_to_latest() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 6);
+    assert_eq!(all_migrations().len(), 7);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
-    assert_eq!(report.applied_names.len(), 6);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(report.applied_names.len(), 7);
     assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
     // Core + v3 + v4 + v5 tables exist
@@ -68,8 +68,9 @@ fn test_fresh_db_migrates_v0_to_latest() {
         );
     }
 
-    // v3 master_messages.session_id
+    // v3 master_messages.session_id & v7 team_messages.attachments_json
     assert!(column_exists(&conn, "master_messages", "session_id").unwrap());
+    assert!(column_exists(&conn, "team_messages", "attachments_json").unwrap());
 
     // v2 default settings seeded
     for (key, expected) in [
@@ -190,7 +191,7 @@ fn test_legacy_db_upgrades_losslessly() {
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -262,7 +263,7 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7]);
 
     let second = run_migrations(&conn).unwrap();
     assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
@@ -270,8 +271,8 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     assert!(second.applied_versions.is_empty());
     assert!(second.applied_names.is_empty());
 
-    // Simulate a v5 database that ALREADY had `pr_url` added manually before v6 runs:
-    // migration v5 -> v6 must succeed idempotently without failing on duplicate column.
+    // Simulate a v5 database that ALREADY had `pr_url` added manually before v6+v7 run:
+    // migration v5 -> v7 must succeed idempotently without failing on duplicate column.
     let pre_altered = Connection::open_in_memory().unwrap();
     let up_to_v5: Vec<Migration> = all_migrations()
         .iter()
@@ -281,6 +282,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     run_migration_list(&pre_altered, &up_to_v5).unwrap();
     assert_eq!(current_schema_version(&pre_altered).unwrap(), 5);
     assert!(!column_exists(&pre_altered, "tasks", "pr_url").unwrap());
+    assert!(!column_exists(&pre_altered, "team_messages", "attachments_json").unwrap());
     pre_altered
         .execute("ALTER TABLE tasks ADD COLUMN pr_url TEXT", [])
         .unwrap();
@@ -288,8 +290,32 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded = run_migrations(&pre_altered).unwrap();
     assert_eq!(upgraded.from_version, 5);
     assert_eq!(upgraded.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded.applied_versions, vec![6]);
+    assert_eq!(upgraded.applied_versions, vec![6, 7]);
     assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
+    assert!(column_exists(&pre_altered, "team_messages", "attachments_json").unwrap());
+
+    // Simulate a v6 database that ALREADY had `team_messages.attachments_json` added manually:
+    // migration v6 -> v7 must succeed idempotently without failing on duplicate column.
+    let pre_v7 = Connection::open_in_memory().unwrap();
+    let up_to_v6: Vec<Migration> = all_migrations()
+        .iter()
+        .copied()
+        .filter(|m| m.version <= 6)
+        .collect();
+    run_migration_list(&pre_v7, &up_to_v6).unwrap();
+    assert_eq!(current_schema_version(&pre_v7).unwrap(), 6);
+    assert!(!column_exists(&pre_v7, "team_messages", "attachments_json").unwrap());
+    pre_v7
+        .execute(
+            "ALTER TABLE team_messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        )
+        .unwrap();
+    let upgraded_v7 = run_migrations(&pre_v7).unwrap();
+    assert_eq!(upgraded_v7.from_version, 6);
+    assert_eq!(upgraded_v7.to_version, LATEST_SCHEMA_VERSION);
+    assert_eq!(upgraded_v7.applied_versions, vec![7]);
+    assert!(column_exists(&pre_v7, "team_messages", "attachments_json").unwrap());
 
     // Atomic rollback test: a failing next migration must leave both table and user_version untouched
     fn failing_next(conn: &Connection) -> anyhow::Result<()> {

@@ -13,6 +13,7 @@ import {
   GitBranch,
   GitMerge,
   GitPullRequest,
+  ImagePlus,
   Loader2,
   Maximize2,
   Minimize2,
@@ -55,6 +56,8 @@ import { CreatePrPopover, UpdatePrPopover } from "./CreatePrPopover";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
+import { PendingAttachmentBar } from "./AttachmentStrip";
+import { useImageAttachments } from "../hooks/useImageAttachments";
 import {
   KNOWN_PROVIDERS,
   ProviderBadge,
@@ -70,6 +73,7 @@ interface TaskArtifactDrawerProps {
   initialTab?: ArtifactTab;
   stacked?: boolean;
   pinned?: boolean;
+  nativeDropEnabled?: boolean;
   onTogglePin?: () => void;
   providers?: ProviderBinaryStatus[];
   onClose: () => void;
@@ -93,6 +97,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   initialTab,
   stacked = false,
   pinned = false,
+  nativeDropEnabled = true,
   onTogglePin,
   providers = [],
   onClose,
@@ -149,10 +154,18 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const scrollRef = useRef<HTMLDivElement>(null);
+  const drawerContainerRef = useRef<HTMLDivElement>(null);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const swarmReqSeqRef = useRef(0);
   const gitCtxReqSeqRef = useRef(0);
   const prevTaskIdRef = useRef(task.id);
+
+  const imageAttachments = useImageAttachments({
+    disabled: isRunning || isArchived || sendingFollowup,
+    nativeDropEnabled: nativeDropEnabled && !isRunning && !isArchived,
+    dropTargetRef: pinned ? drawerContainerRef : undefined,
+    resetKey: task.id,
+  });
 
   useEffect(() => {
     onRefreshEvents(task.id);
@@ -386,12 +399,30 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
   const handleSendFollowup = async () => {
     const text = followupInput.trim();
-    if (!text || isRunning || isArchived || sendingFollowup) return;
+    const attIds = imageAttachments.attachmentIds;
+    if (
+      (!text && attIds.length === 0) ||
+      isRunning ||
+      isArchived ||
+      sendingFollowup ||
+      imageAttachments.uploading
+    ) {
+      return;
+    }
     setSendingFollowup(true);
     setFeedback(null);
     try {
-      await api.sendToTask(task.id, text);
+      const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
+      await api.sendToTask(
+        task.id,
+        effectiveMessage,
+        undefined,
+        false,
+        undefined,
+        attIds
+      );
       setFollowupInput("");
+      imageAttachments.clearAttachments();
       if (tab === "diff") {
         setTab("timeline");
       }
@@ -443,7 +474,19 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       }}
     >
       {({ requestClose }) => (
-        <>
+        <div
+          ref={drawerContainerRef}
+          {...imageAttachments.dropHandlers}
+          className="relative flex flex-col flex-1 min-h-0"
+        >
+        {imageAttachments.draggingOver && (
+          <div className="pointer-events-none absolute inset-2 z-30 rounded-2xl border-2 border-dashed border-indigo-400/75 bg-indigo-950/75 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-indigo-100">
+            <ImagePlus className="w-7 h-7 text-indigo-300" />
+            <p className="text-[13px] font-medium">
+              {t("artifactDrawer.dropImagesHint")}
+            </p>
+          </div>
+        )}
         {/* Crisp 1-Row Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
@@ -1127,39 +1170,83 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
         {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip) */}
         {!isArchived && (
-          <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#0e121e] flex items-end gap-2 shrink-0">
-            <textarea
-              rows={1}
-              value={followupInput}
-              disabled={isRunning || sendingFollowup}
-              onChange={(e) => setFollowupInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing) return;
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  void handleSendFollowup();
-                }
-              }}
-              placeholder={
-                isRunning
-                  ? t("artifactDrawer.directChatRunningPlaceholder")
-                  : t("artifactDrawer.directChatPlaceholder")
-              }
-              className="flex-1 resize-none max-h-24 rounded-xl bg-[#090c13] border border-white/[0.09] focus:border-indigo-400/55 px-3 py-2 text-[12.5px] leading-[1.45] text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
-            />
-            <button
-              type="button"
-              onClick={() => void handleSendFollowup()}
-              disabled={isRunning || sendingFollowup || !followupInput.trim()}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12px] font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0"
-            >
-              {sendingFollowup ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Send className="w-3.5 h-3.5" />
+          <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#0e121e] shrink-0 space-y-1.5">
+            {imageAttachments.error && (
+              <p className="text-[11.5px] text-rose-300 px-1">
+                {imageAttachments.error}
+              </p>
+            )}
+            <div className="rounded-xl bg-[#090c13] border border-white/[0.09] focus-within:border-indigo-400/55 overflow-hidden transition-colors">
+              {(imageAttachments.attachments.length > 0 ||
+                imageAttachments.uploading) && (
+                <PendingAttachmentBar
+                  items={imageAttachments.attachments}
+                  onRemove={imageAttachments.removeAttachment}
+                  onAddClick={
+                    imageAttachments.canAddMore
+                      ? imageAttachments.pickImages
+                      : undefined
+                  }
+                  uploading={imageAttachments.uploading}
+                />
               )}
-              <span>{t("artifactDrawer.directChatSend")}</span>
-            </button>
+              <div className="flex items-end gap-2 p-1.5">
+                <button
+                  type="button"
+                  onClick={() => void imageAttachments.pickImages()}
+                  disabled={
+                    isRunning ||
+                    sendingFollowup ||
+                    imageAttachments.uploading ||
+                    !imageAttachments.canAddMore
+                  }
+                  title={t("composer.attachImageTitle")}
+                  aria-label={t("composer.attachImageTitle")}
+                  className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+                >
+                  <ImagePlus className="w-4 h-4" />
+                </button>
+                <textarea
+                  rows={1}
+                  value={followupInput}
+                  disabled={isRunning || sendingFollowup}
+                  onChange={(e) => setFollowupInput(e.target.value)}
+                  onPaste={imageAttachments.handlePaste}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing) return;
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendFollowup();
+                    }
+                  }}
+                  placeholder={
+                    isRunning
+                      ? t("artifactDrawer.directChatRunningPlaceholder")
+                      : t("artifactDrawer.directChatPlaceholder")
+                  }
+                  className="flex-1 resize-none max-h-24 bg-transparent px-1.5 py-1.5 text-[12.5px] leading-[1.45] text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleSendFollowup()}
+                  disabled={
+                    isRunning ||
+                    sendingFollowup ||
+                    imageAttachments.uploading ||
+                    (!followupInput.trim() &&
+                      imageAttachments.attachments.length === 0)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+                >
+                  {sendingFollowup ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{t("artifactDrawer.directChatSend")}</span>
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
@@ -1254,7 +1341,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             </button>
           </div>
         </div>
-        </>
+        </div>
       )}
     </SlideDrawer>
   );
