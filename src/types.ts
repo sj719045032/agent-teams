@@ -57,6 +57,7 @@ export interface Task {
   workdir: string;
   branchName: string | null;
   baseBranch: string | null;
+  prUrl?: string | null;
   agyConversationId: string | null;
   latestStepText: string;
   finalSummary: string | null;
@@ -157,6 +158,13 @@ export interface PushBranchResult {
   remoteName: string;
   pushedCommits: number;
   message: string;
+}
+
+export interface TaskGitContext {
+  hasRemote: boolean;
+  defaultBaseBranch: string;
+  targetBranches: string[];
+  prState: "open" | "merged" | "closed" | null;
 }
 
 export interface UiActionEvent {

@@ -4,6 +4,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ExternalLink,
+  GitPullRequest,
   Loader2,
   Sparkles,
   User,
@@ -16,6 +18,7 @@ import type {
   MasterTraceEvent,
   Task,
 } from "../types";
+import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
@@ -41,7 +44,7 @@ interface MessageRowProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge: (taskId: string) => void;
+  onQuickMerge?: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
 }
@@ -229,60 +232,64 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
             {!hasTasksCard && relatedTasks.length > 0 && (
               isSystem ? (
                 <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
-                  {relatedTasks.map((t) => {
+                  {relatedTasks.map((task) => {
                     const hasDiff =
-                      t.diffFilesCount > 0 ||
-                      t.diffAdditions > 0 ||
-                      t.diffDeletions > 0;
+                      task.diffFilesCount > 0 ||
+                      task.diffAdditions > 0 ||
+                      task.diffDeletions > 0;
                     const dotColor =
-                      t.status === "error"
+                      task.status === "error"
                         ? "bg-rose-400"
-                        : t.status === "waiting_input"
+                        : task.status === "waiting_input"
                         ? "bg-amber-400"
-                        : t.status === "running" || t.status === "queued"
+                        : task.status === "running" || task.status === "queued"
                         ? "bg-sky-400"
                         : "bg-emerald-400";
                     return (
                       <div
-                        key={t.id}
+                        key={task.id}
                         className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white/[0.035] border border-white/[0.07] text-[11.5px] max-w-full"
                       >
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
                         <button
                           type="button"
-                          onClick={() => onInspectTask(t.id, "summary")}
+                          onClick={() => onInspectTask(task.id, "summary")}
                           className="text-slate-200 hover:text-indigo-200 truncate max-w-[220px] cursor-pointer"
-                          title={`${t.projectName} · ${t.title}`}
+                          title={`${task.projectName} · ${task.title}`}
                         >
-                          {t.title}
+                          {task.title}
                         </button>
                         {hasDiff && (
                           <button
                             type="button"
-                            onClick={() => onInspectTask(t.id, "diff")}
+                            onClick={() => onInspectTask(task.id, "diff")}
                             className="px-1.5 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10.5px] font-mono text-indigo-200 cursor-pointer shrink-0"
                           >
-                            +{t.diffAdditions} -{t.diffDeletions}
+                            +{task.diffAdditions} -{task.diffDeletions}
                           </button>
                         )}
-                        {t.status === "done" &&
-                          t.isolationType === "worktree" &&
-                          hasDiff && (
-                            <button
-                              type="button"
-                              onClick={() => onQuickMerge(t.id)}
-                              className="px-1.5 py-0.2 rounded bg-emerald-500/18 hover:bg-emerald-500/28 text-[10.5px] text-emerald-200 cursor-pointer shrink-0"
-                            >
-                              合回
-                            </button>
-                          )}
-                        {t.status === "error" && (
+                        {task.prUrl && (
                           <button
                             type="button"
-                            onClick={() => onResumeTask(t)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void api.openExternalUrl(task.prUrl!);
+                            }}
+                            title={t("artifactDrawer.pr.openInBrowser")}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-indigo-500/20 hover:bg-indigo-500/32 border border-indigo-400/35 text-[10.5px] font-medium text-indigo-200 cursor-pointer shrink-0"
+                          >
+                            <GitPullRequest className="w-2.5 h-2.5" />
+                            <span>PR</span>
+                            <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+                          </button>
+                        )}
+                        {task.status === "error" && (
+                          <button
+                            type="button"
+                            onClick={() => onResumeTask(task)}
                             className="px-1.5 py-0.2 rounded bg-sky-500/18 hover:bg-sky-500/28 text-[10.5px] text-sky-200 cursor-pointer shrink-0"
                           >
-                            重试
+                            {t("common.actions.retry")}
                           </button>
                         )}
                       </div>
@@ -291,10 +298,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                 </div>
               ) : (
                 <div className="mt-2.5 rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.05] overflow-hidden">
-                  {relatedTasks.map((t) => (
+                  {relatedTasks.map((task) => (
                     <InlineTaskCard
-                      key={t.id}
-                      task={t}
+                      key={task.id}
+                      task={task}
                       variant="row"
                       onInspectTask={onInspectTask}
                       onOpenTeamBoard={onOpenTeamBoard}
