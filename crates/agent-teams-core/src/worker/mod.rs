@@ -59,6 +59,14 @@ pub enum WorkerEvent {
         allow_task: bool,
         title: String,
     },
+    /// Security guardrail audit record emitted by interactive runners for ShellExec checks
+    AuditLog {
+        task_id: String,
+        action: String,
+        target: String,
+        decision: String,
+        detail: String,
+    },
     Done {
         task_id: String,
         run_id: u64,

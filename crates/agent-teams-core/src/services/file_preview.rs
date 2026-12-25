@@ -266,6 +266,8 @@ pub(crate) fn is_blocked_sensitive_path(path: &Path) -> bool {
             | "credentials.json"
             | ".netrc"
             | ".npmrc"
+            | ".git-credentials"
+            | ".claude.json"
     ) {
         return true;
     }
@@ -277,10 +279,35 @@ pub(crate) fn is_blocked_sensitive_path(path: &Path) -> bool {
         return true;
     }
 
-    if path
+    let comps: Vec<String> = path
         .components()
-        .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".ssh"))
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+
+    if comps
+        .iter()
+        .any(|c| matches!(c.as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker"))
     {
+        return true;
+    }
+
+    // Block ~/.codex/auth.json
+    if comps
+        .windows(2)
+        .any(|w| w[0] == ".codex" && w[1] == "auth.json")
+    {
+        return true;
+    }
+
+    // Block ~/.agent-teams/master-workspace (and everything inside it)
+    if comps
+        .windows(2)
+        .any(|w| w[0] == ".agent-teams" && w[1] == "master-workspace")
+    {
+        return true;
+    }
+    let master_ws = crate::models::data_dir().join("master-workspace");
+    if path == master_ws || path.starts_with(&master_ws) {
         return true;
     }
 
@@ -342,40 +369,71 @@ fn trim_incomplete_utf8_tail(buf: &mut Vec<u8>) {
 }
 
 /// Reads a bounded UTF-8 preview of a local file referenced in UI Markdown.
+/// Note: UI commands MUST call `read_authorized_local_file_preview` (via
+/// `Orchestrator::read_authorized_file_preview`) so absolute/`~/`/`file://` paths
+/// are checked against `validate_authorized_path`.
 pub fn read_local_file_preview(
     raw_ref: &str,
     base_dir: Option<&str>,
 ) -> Result<LocalFilePreview> {
+    read_local_file_preview_with_authorizer(raw_ref, base_dir, |p| {
+        std::fs::canonicalize(p).map_err(|_| anyhow!("文件不存在或无法解析规范路径: {}", p.display()))
+    })
+}
+
+/// Reads a bounded UTF-8 preview of a local file after passing through an authorization
+/// callback (e.g. `Orchestrator::validate_authorized_path`) that returns the canonical path.
+pub fn read_authorized_local_file_preview<F>(
+    raw_ref: &str,
+    base_dir: Option<&str>,
+    authorize: F,
+) -> Result<LocalFilePreview>
+where
+    F: FnOnce(&Path) -> Result<PathBuf>,
+{
+    read_local_file_preview_with_authorizer(raw_ref, base_dir, authorize)
+}
+
+fn read_local_file_preview_with_authorizer<F>(
+    raw_ref: &str,
+    base_dir: Option<&str>,
+    authorize: F,
+) -> Result<LocalFilePreview>
+where
+    F: FnOnce(&Path) -> Result<PathBuf>,
+{
     let parsed = parse_local_file_reference_inner(raw_ref, base_dir)?;
     if is_blocked_sensitive_path(&parsed.path) {
         return Err(anyhow!("出于安全保护，不支持直接预览敏感凭证文件"));
     }
 
-    let meta = std::fs::metadata(&parsed.path)
-        .map_err(|_| anyhow!("文件不存在或无法读取: {}", parsed.path.display()))?;
-    if !meta.is_file() {
-        return Err(anyhow!("目标不是可预览的普通文件: {}", parsed.path.display()));
+    // Fail-closed canonicalization & authorization check
+    let canon_path = authorize(&parsed.path)?;
+    if is_blocked_sensitive_path(&canon_path) {
+        return Err(anyhow!("出于安全保护，不支持直接预览敏感凭证文件"));
+    }
+    if let Some(base_root) = &parsed.base_dir_root {
+        let canon_base = std::fs::canonicalize(base_root)
+            .map_err(|_| anyhow!("基础工作目录不存在或无法解析: {}", base_root.display()))?;
+        if !canon_path.starts_with(&canon_base) {
+            return Err(anyhow!(
+                "安全限制：符号链接目标超出工作目录范围: {}",
+                parsed.path.display()
+            ));
+        }
     }
 
-    // Re-check sensitive path and relative base_dir containment after symlink resolution
-    if let Ok(canon_path) = std::fs::canonicalize(&parsed.path) {
-        if is_blocked_sensitive_path(&canon_path) {
-            return Err(anyhow!("出于安全保护，不支持直接预览敏感凭证文件"));
-        }
-        if let Some(base_root) = &parsed.base_dir_root {
-            if let Ok(canon_base) = std::fs::canonicalize(base_root) {
-                if !canon_path.starts_with(&canon_base) {
-                    return Err(anyhow!(
-                        "安全限制：符号链接目标超出工作目录范围: {}",
-                        parsed.path.display()
-                    ));
-                }
-            }
-        }
+    // Open the canonicalized path directly and inspect its handle metadata
+    let mut file = File::open(&canon_path)
+        .map_err(|_| anyhow!("文件不存在或无法读取: {}", canon_path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| anyhow!("无法读取文件元数据: {}", canon_path.display()))?;
+    if !meta.is_file() {
+        return Err(anyhow!("目标不是可预览的普通文件: {}", canon_path.display()));
     }
 
     let size_bytes = meta.len();
-    let mut file = File::open(&parsed.path)?;
     let mut buf = Vec::with_capacity((size_bytes as usize).min(MAX_PREVIEW_BYTES + 1));
     file.by_ref()
         .take((MAX_PREVIEW_BYTES + 1) as u64)
@@ -394,16 +452,15 @@ pub fn read_local_file_preview(
     }
 
     let content = String::from_utf8_lossy(&buf).into_owned();
-    let file_name = parsed
-        .path
+    let file_name = canon_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("file")
         .to_string();
-    let (lang, is_markdown) = detect_language(&parsed.path);
+    let (lang, is_markdown) = detect_language(&canon_path);
 
     Ok(LocalFilePreview {
-        path: parsed.path.to_string_lossy().into_owned(),
+        path: canon_path.to_string_lossy().into_owned(),
         file_name,
         language: lang.to_string(),
         is_markdown,
@@ -524,6 +581,14 @@ mod tests {
             "/Users/demo/project/credentials.json",
             "/Users/demo/.netrc",
             "/Users/demo/.npmrc",
+            "/Users/demo/.aws/credentials",
+            "/Users/demo/.gnupg/secring.gpg",
+            "/Users/demo/.kube/config",
+            "/Users/demo/.docker/config.json",
+            "/Users/demo/.git-credentials",
+            "/Users/demo/.claude.json",
+            "/Users/demo/.codex/auth.json",
+            "/Users/demo/.agent-teams/master-workspace/notes.md",
         ] {
             assert!(
                 read_local_file_preview(blocked, None).is_err(),

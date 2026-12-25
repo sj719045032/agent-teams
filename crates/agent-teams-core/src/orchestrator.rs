@@ -71,6 +71,7 @@ pub struct Orchestrator {
     pub cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
     pub cached_providers: Mutex<Option<Vec<crate::worker::provider::ProviderBinaryStatus>>>,
     project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    team_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     turn_touched_task_ids: Mutex<Vec<String>>,
     turn_ui_cards: Mutex<Vec<serde_json::Value>>,
     report_batches: Mutex<ReportBatchTracker>,
@@ -139,6 +140,7 @@ impl Orchestrator {
             cached_models: Mutex::new(HashMap::new()),
             cached_providers: Mutex::new(None),
             project_git_locks: Mutex::new(HashMap::new()),
+            team_locks: Mutex::new(HashMap::new()),
             turn_touched_task_ids: Mutex::new(Vec::new()),
             turn_ui_cards: Mutex::new(Vec::new()),
             report_batches: Mutex::new(ReportBatchTracker::default()),
@@ -251,6 +253,14 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(project_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    pub(crate) fn team_lock(&self, team_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.team_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(team_id.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(()))),
         )
     }
@@ -1076,6 +1086,16 @@ impl Orchestrator {
                     allow_task,
                     title,
                 } => {
+                    // Always notify frontend to remove the approval card (even on cancel/stale run)
+                    self.emit_event(
+                        "approval-resolved",
+                        serde_json::json!({
+                            "approvalId": approval_id,
+                            "taskId": task_id,
+                            "allowed": allowed,
+                            "allowTask": allow_task,
+                        }),
+                    );
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
@@ -1095,16 +1115,24 @@ impl Orchestrator {
                         None,
                         None,
                     );
-                    self.emit_event(
-                        "approval-resolved",
-                        serde_json::json!({
-                            "approvalId": approval_id,
-                            "taskId": task_id,
-                            "allowed": allowed,
-                            "allowTask": allow_task,
-                        }),
-                    );
                     self.emit_task_updated(&task_id);
+                }
+                WorkerEvent::AuditLog {
+                    task_id,
+                    action,
+                    target,
+                    decision,
+                    detail,
+                } => {
+                    if let Err(e) = self.db.record_audit_log(
+                        Some(&task_id),
+                        &action,
+                        &target,
+                        &decision,
+                        &detail,
+                    ) {
+                        logging::warn("guardrails", &format!("写入 worker shell 审计日志失败: {}", e));
+                    }
                 }
                 WorkerEvent::Done {
                     task_id,

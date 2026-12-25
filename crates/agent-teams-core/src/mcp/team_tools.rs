@@ -60,6 +60,13 @@ pub(crate) fn execute_team_worker_tool(
     if task.team_id.as_deref() != Some(team_id) {
         return Err(anyhow::anyhow!("无权访问该协作小队"));
     }
+    let team = orch
+        .db
+        .get_team(team_id)?
+        .ok_or_else(|| anyhow::anyhow!("找不到协作小队: {}", team_id))?;
+    if team.status == "disbanded" {
+        return Err(anyhow::anyhow!("该协作小队已解散，无法继续访问留言板或花名册"));
+    }
     let sender_name = if task.member_name.trim().is_empty() {
         task.id.chars().take(8).collect::<String>()
     } else {

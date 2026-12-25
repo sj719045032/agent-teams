@@ -1,7 +1,7 @@
 //! OpenAI Codex (`codex app-server --stdio`) JSON-RPC 2.0 interactive bidirectional worker runner.
 
 use super::{
-    await_live_approval, await_live_question, write_json_line, InteractiveWorkerRequest,
+    await_live_question, decide_tool_permission, write_json_line, InteractiveWorkerRequest,
     RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
 };
 use crate::logging;
@@ -150,10 +150,18 @@ pub(crate) fn build_codex_user_input_response(
 
 /// Extracts `(tool_name, kind, title, detail)` from Claude Code `control_request` (`can_use_tool`).
 
+pub(crate) struct CodexApprovalRequest {
+    pub tool_name: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub shell_command: Option<String>,
+}
+
 pub(crate) fn parse_codex_approval_request(
     method: &str,
     params: &Value,
-) -> (String, String, String, String) {
+) -> CodexApprovalRequest {
     match method {
         "item/commandExecution/requestApproval" | "execCommandApproval" => {
             let cmd = params
@@ -179,6 +187,11 @@ pub(crate) fn parse_codex_approval_request(
             } else {
                 "执行终端命令".to_string()
             };
+            let shell_command = if cmd.trim().is_empty() {
+                None
+            } else {
+                Some(cmd.clone())
+            };
             let mut detail = cmd;
             if !cwd.is_empty() {
                 detail = format!("{} (cwd: {})", detail, cwd);
@@ -186,12 +199,13 @@ pub(crate) fn parse_codex_approval_request(
             if !reason.is_empty() {
                 detail = format!("{}\n{}", detail, reason);
             }
-            (
-                "command_execution".to_string(),
-                "command".to_string(),
+            CodexApprovalRequest {
+                tool_name: "command_execution".to_string(),
+                kind: "command".to_string(),
                 title,
                 detail,
-            )
+                shell_command,
+            }
         }
         "item/fileChange/requestApproval" | "applyPatchApproval" => {
             let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
@@ -219,12 +233,13 @@ pub(crate) fn parse_codex_approval_request(
                     .take(500)
                     .collect()
             };
-            (
-                "file_change".to_string(),
-                "file_edit".to_string(),
+            CodexApprovalRequest {
+                tool_name: "file_change".to_string(),
+                kind: "file_edit".to_string(),
                 title,
                 detail,
-            )
+                shell_command: None,
+            }
         }
         _ => {
             let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("");
@@ -238,12 +253,13 @@ pub(crate) fn parse_codex_approval_request(
                 .chars()
                 .take(600)
                 .collect();
-            (
-                method.to_string(),
-                "permissions".to_string(),
+            CodexApprovalRequest {
+                tool_name: method.to_string(),
+                kind: "permissions".to_string(),
                 title,
                 detail,
-            )
+                shell_command: None,
+            }
         }
     }
 }
@@ -292,18 +308,25 @@ pub(crate) fn build_codex_approval_response(
 }
 
 
+pub(crate) struct CodexMcpElicitation {
+    pub raw_tool_name: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub mcp_server: Option<String>,
+    pub mcp_tool: Option<String>,
+}
+
 /// Parses a Codex `app-server` `mcpServer/elicitation/request` payload into
-/// `(raw_tool_name, kind, title, detail)` so it routes through `ToolDescriptor::normalize`
+/// structured fields so it routes through `ToolDescriptor::normalize`
 /// and `PermissionPolicy::requires_interactive_approval` like every other tool.
-pub(crate) fn parse_codex_mcp_elicitation_request(
-    params: &Value,
-) -> (String, String, String, String) {
+pub(crate) fn parse_codex_mcp_elicitation_request(params: &Value) -> CodexMcpElicitation {
     let server_name = params
         .get("serverName")
         .and_then(|v| v.as_str())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("mcp");
+        .filter(|s| !s.is_empty());
+    let server_display = server_name.unwrap_or("mcp");
     let meta = params.get("_meta");
     let tool_hint = meta
         .and_then(|m| {
@@ -317,8 +340,8 @@ pub(crate) fn parse_codex_mcp_elicitation_request(
         .filter(|s| !s.is_empty());
 
     let raw_tool_name = match tool_hint {
-        Some(t) => format!("mcp__{}__{}", server_name, t),
-        None => format!("mcp__{}", server_name),
+        Some(t) => format!("mcp__{}__{}", server_display, t),
+        None => format!("mcp__{}", server_display),
     };
 
     let message = params
@@ -329,12 +352,12 @@ pub(crate) fn parse_codex_mcp_elicitation_request(
     let title = if !message.is_empty() {
         truncate_hint(message, 96)
     } else if let Some(t) = tool_hint {
-        format!("MCP 工具 {}/{}", server_name, t)
+        format!("MCP 工具 {}/{}", server_display, t)
     } else {
-        format!("MCP 工具 {}", server_name)
+        format!("MCP 工具 {}", server_display)
     };
     let detail = if !message.is_empty() {
-        format!("[{}] {}", server_name, message)
+        format!("[{}] {}", server_display, message)
     } else {
         serde_json::to_string_pretty(params)
             .unwrap_or_default()
@@ -343,7 +366,14 @@ pub(crate) fn parse_codex_mcp_elicitation_request(
             .collect()
     };
 
-    (raw_tool_name, "tool".to_string(), title, detail)
+    CodexMcpElicitation {
+        raw_tool_name,
+        kind: "tool".to_string(),
+        title,
+        detail,
+        mcp_server: server_name.map(|s| s.to_string()),
+        mcp_tool: tool_hint.map(|s| s.to_string()),
+    }
 }
 
 /// Builds a Codex `app-server` JSON-RPC response for `mcpServer/elicitation/request`.
@@ -539,19 +569,31 @@ pub(super) async fn run_codex_app_server_worker(
     if req.native_team {
         cmd.args(["-c", "features.multi_agent_v2=true"]);
     }
+    let mut extra_env = default_provider_env();
     if let Some(url) = req
         .mcp_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Ok(toml_str) = serde_json::to_string(url) {
+        if let Some((clean_url, token)) = crate::mcp::split_mcp_url_and_token(url) {
+            if let Ok(toml_str) = serde_json::to_string(&clean_url) {
+                cmd.arg("-c")
+                    .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str))
+                    .arg("-c")
+                    .arg(format!(
+                        "mcp_servers.agent_teams_board.bearer_token_env_var=\"{}\"",
+                        crate::mcp::CODEX_MCP_TOKEN_ENV_VAR
+                    ));
+                extra_env.insert(crate::mcp::CODEX_MCP_TOKEN_ENV_VAR.to_string(), token);
+            }
+        } else if let Ok(toml_str) = serde_json::to_string(url) {
             cmd.arg("-c")
                 .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str));
         }
     }
     cmd.args(["app-server", "--stdio"])
-        .envs(default_provider_env())
+        .envs(extra_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -948,34 +990,28 @@ pub(super) async fn run_codex_app_server_worker(
                     }
 
                     if method == "mcpServer/elicitation/request" {
-                        let (raw_tool_name, kind, title, detail) =
-                            parse_codex_mcp_elicitation_request(&params);
+                        let elicitation = parse_codex_mcp_elicitation_request(&params);
                         let desc = ToolDescriptor::normalize(
-                            &raw_tool_name,
-                            &format!("{} {}", title, detail),
+                            &elicitation.raw_tool_name,
+                            elicitation.mcp_server.as_deref(),
+                            elicitation.mcp_tool.as_deref(),
                         );
-                        let decision = if !req.mode.uses_interactive_approval(false)
-                            || !PermissionPolicy::requires_interactive_approval(req.mode, &desc)
-                        {
-                            ApprovalDecision::AllowOnce
-                        } else {
-                            let Some(d) = await_live_approval(
-                                &req,
-                                &approvals,
-                                &event_tx,
-                                &mut allow_all_for_run,
-                                &mut cancel_rx,
-                                desc.canonical_name,
-                                kind,
-                                title,
-                                detail,
-                            )
-                            .await
-                            else {
-                                cancelled = true;
-                                break;
-                            };
-                            d
+                        let Some(decision) = decide_tool_permission(
+                            &req,
+                            &approvals,
+                            &event_tx,
+                            &mut allow_all_for_run,
+                            &mut cancel_rx,
+                            desc,
+                            elicitation.kind,
+                            elicitation.title,
+                            elicitation.detail,
+                            None,
+                        )
+                        .await
+                        else {
+                            cancelled = true;
+                            break;
                         };
                         let resp = build_codex_mcp_elicitation_response(&rpc_id, &decision);
                         if let Err(e) = write_json_line(&mut stdin, &resp).await {
@@ -997,36 +1033,24 @@ pub(super) async fn run_codex_app_server_worker(
                             | "execCommandApproval"
                     );
                     if is_approval {
-                        let decision = if !req.mode.uses_interactive_approval(false) {
-                            ApprovalDecision::AllowOnce
-                        } else {
-                            let (tool_name, kind, title, detail) =
-                                parse_codex_approval_request(method, &params);
-                            let desc = ToolDescriptor::normalize(
-                                &tool_name,
-                                &format!("{} {}", title, detail),
-                            );
-                            if !PermissionPolicy::requires_interactive_approval(req.mode, &desc) {
-                                ApprovalDecision::AllowOnce
-                            } else {
-                                let Some(d) = await_live_approval(
-                                    &req,
-                                    &approvals,
-                                    &event_tx,
-                                    &mut allow_all_for_run,
-                                    &mut cancel_rx,
-                                    desc.canonical_name,
-                                    kind,
-                                    title,
-                                    detail,
-                                )
-                                .await
-                                else {
-                                    cancelled = true;
-                                    break;
-                                };
-                                d
-                            }
+                        let parsed = parse_codex_approval_request(method, &params);
+                        let desc = ToolDescriptor::normalize(&parsed.tool_name, None, None);
+                        let Some(decision) = decide_tool_permission(
+                            &req,
+                            &approvals,
+                            &event_tx,
+                            &mut allow_all_for_run,
+                            &mut cancel_rx,
+                            desc,
+                            parsed.kind,
+                            parsed.title,
+                            parsed.detail,
+                            parsed.shell_command.as_deref(),
+                        )
+                        .await
+                        else {
+                            cancelled = true;
+                            break;
                         };
                         let resp =
                             build_codex_approval_response(&rpc_id, method, &params, &decision);
@@ -1222,7 +1246,8 @@ pub(super) async fn run_codex_app_server_worker(
                                     .unwrap_or("");
                                 let desc = ToolDescriptor::normalize(
                                     &format!("mcp__{}__{}", server, tool),
-                                    &format!("{} {}", server, tool),
+                                    Some(server),
+                                    Some(tool),
                                 );
                                 let is_err = status == "failed" || !err_msg.is_empty();
                                 let base_summary = if is_err {

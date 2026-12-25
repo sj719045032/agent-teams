@@ -4,17 +4,91 @@ use crate::models::{
 use anyhow::{anyhow, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const GH_CLI_TIMEOUT: Duration = Duration::from_secs(45);
+const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Executes a child command with bounded wall-clock timeout and concurrent stdout/stderr draining
+/// so stuck network/credential prompts can never hang a thread or deadlock pipe buffers.
+pub(crate) fn run_cmd_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    crate::worker::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{} 执行超时（超过 {} 秒）", label, timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn git_cmd(dir: &str, args: &[&str]) -> Result<std::process::Output> {
-    let out = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .args(args)
-        .output()
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
         .with_context(|| format!("Failed to execute git {:?} in {}", args, dir))?;
     Ok(out)
 }
@@ -976,12 +1050,11 @@ fn extract_github_owner(remote_url: &str) -> Option<(String, String)> {
 /// NEVER runs `gh auth switch` or mutates global `gh` active account state.
 fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) -> Option<String> {
     let (host, owner) = extract_github_owner(remote_url)?;
-    let out = Command::new("gh")
-        .args(["auth", "token", "--hostname", &host, "--user", &owner])
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token", "--hostname", &host, "--user", &owner])
         .current_dir(repo_dir)
-        .env("PATH", crate::worker::enriched_path_env())
-        .output()
-        .ok()?;
+        .env("PATH", crate::worker::enriched_path_env());
+    let out = run_cmd_with_timeout(cmd, GH_AUTH_TIMEOUT, "gh auth token").ok()?;
     if !out.status.success() {
         return None;
     }
@@ -1018,7 +1091,7 @@ fn git_push_with_auto_auth(
             .env("AT_GH_PUSH_TOKEN", token);
     }
 
-    cmd.output()
+    run_cmd_with_timeout(cmd, GIT_PUSH_TIMEOUT, "git push")
 }
 
 fn run_gh_cmd(
@@ -1033,12 +1106,18 @@ fn run_gh_cmd(
     if let Some(token) = gh_token {
         cmd.env("GH_TOKEN", token);
     }
-    cmd.output()
+    run_cmd_with_timeout(cmd, GH_CLI_TIMEOUT, "gh")
 }
 
-/// Pushes the currently checked-out branch of `repo_dir` to `origin` without `--force`.
-/// Auto-matches local `gh` multi-account tokens per-subprocess without mutating global `gh` state.
-pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
+/// Result of fast local git validation/commit before releasing `project_git_lock` for network push.
+pub struct PreparedBranchPush {
+    pub branch: String,
+    pub remote_url: String,
+    pub ahead: Option<u64>,
+}
+
+/// Local validation before network `git push` on `repo_dir` (safe to run under short `project_git_lock`).
+pub fn prepare_current_branch_push(repo_dir: &str) -> Result<PreparedBranchPush> {
     if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
         return Err(anyhow!("目标目录不存在或不是有效的 Git 仓库。"));
     }
@@ -1066,6 +1145,24 @@ pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
 
+    Ok(PreparedBranchPush {
+        branch,
+        remote_url,
+        ahead,
+    })
+}
+
+/// Network push step for `push_current_branch` (runs WITHOUT holding `project_git_lock`).
+pub fn execute_current_branch_push(
+    repo_dir: &str,
+    prepared: PreparedBranchPush,
+) -> Result<PushBranchResult> {
+    let PreparedBranchPush {
+        branch,
+        remote_url,
+        ahead,
+    } = prepared;
+
     if ahead == Some(0) {
         return Ok(PushBranchResult {
             branch_name: branch.clone(),
@@ -1092,6 +1189,13 @@ pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
         pushed_commits: count,
         message,
     })
+}
+
+/// Pushes the currently checked-out branch of `repo_dir` to `origin` without `--force`.
+/// Auto-matches local `gh` multi-account tokens per-subprocess without mutating global `gh` state.
+pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
+    let prepared = prepare_current_branch_push(repo_dir)?;
+    execute_current_branch_push(repo_dir, prepared)
 }
 
 fn extract_http_url_from_text(text: &str) -> Option<String> {
@@ -1277,14 +1381,21 @@ pub fn inspect_git_context(
     }
 }
 
-/// Commits any uncommitted changes inside ONLY `worktree_dir` (if dirty) and pushes ONLY that
-/// feature branch to `origin` without `--force` (auto-matching multi-account GitHub tokens).
-pub fn push_worktree_branch_update(
+/// Prepared local state for pushing a worktree branch update (network push runs lock-free).
+pub struct PreparedWorktreeUpdate {
+    pub branch: String,
+    pub base: String,
+    pub remote_url: String,
+    pub ahead: Option<u64>,
+}
+
+/// Validates and auto-commits dirty worktree changes locally (safe under short `project_git_lock`).
+pub fn prepare_worktree_branch_update(
     worktree_dir: &str,
     base_branch: &str,
     branch_name: &str,
     commit_message: Option<&str>,
-) -> Result<PushBranchResult> {
+) -> Result<PreparedWorktreeUpdate> {
     let branch = branch_name.trim();
     let base = base_branch.trim();
 
@@ -1350,9 +1461,29 @@ pub fn push_worktree_branch_update(
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
 
+    Ok(PreparedWorktreeUpdate {
+        branch: branch.to_string(),
+        base: base.to_string(),
+        remote_url,
+        ahead,
+    })
+}
+
+/// Network push step for worktree branch update (runs WITHOUT holding `project_git_lock`).
+pub fn execute_worktree_branch_update_push(
+    worktree_dir: &str,
+    prepared: PreparedWorktreeUpdate,
+) -> Result<PushBranchResult> {
+    let PreparedWorktreeUpdate {
+        branch,
+        base,
+        remote_url,
+        ahead,
+    } = prepared;
+
     if ahead == Some(0) {
         return Ok(PushBranchResult {
-            branch_name: branch.to_string(),
+            branch_name: branch.clone(),
             remote_name: "origin".to_string(),
             pushed_commits: 0,
             message: format!("分支 {} 已与远端 origin 同步，无需重复推送。", branch),
@@ -1361,7 +1492,7 @@ pub fn push_worktree_branch_update(
 
     let push = git_push_with_auto_auth(
         worktree_dir,
-        &["push", "-u", "origin", branch],
+        &["push", "-u", "origin", &branch],
         &remote_url,
     )?;
     if !push.status.success() {
@@ -1369,35 +1500,48 @@ pub fn push_worktree_branch_update(
         return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
     }
 
-    let count = ahead.unwrap_or_else(|| count_commits_ahead(worktree_dir, base).unwrap_or(1));
+    let count = ahead.unwrap_or_else(|| count_commits_ahead(worktree_dir, &base).unwrap_or(1));
     let message = match ahead {
         Some(n) => format!("已推送分支 {} 的最新更新至 origin（{} 个新提交）。", branch, n),
         None => format!("已推送分支 {} 的更新至 origin。", branch),
     };
     Ok(PushBranchResult {
-        branch_name: branch.to_string(),
+        branch_name: branch,
         remote_name: "origin".to_string(),
         pushed_commits: count,
         message,
     })
 }
 
-/// Pushes a task's isolated feature branch (auto-committing dirty files inside ONLY `worktree_dir`)
-/// and creates or reuses a GitHub PR via `gh`, or gracefully falls back to a browser PR URL
-/// for GitHub / GitLab / Bitbucket.
-///
-/// Security invariants:
-/// - Never pushes `main`, `master`, or `base_branch`.
-/// - Never runs `git push --force`.
-/// - Never runs `gh auth switch` or mutates global `gh` config.
-pub fn push_branch_and_create_pr(
+/// Commits any uncommitted changes inside ONLY `worktree_dir` (if dirty) and pushes ONLY that
+/// feature branch to `origin` without `--force` (auto-matching multi-account GitHub tokens).
+pub fn push_worktree_branch_update(
+    worktree_dir: &str,
+    base_branch: &str,
+    branch_name: &str,
+    commit_message: Option<&str>,
+) -> Result<PushBranchResult> {
+    let prepared =
+        prepare_worktree_branch_update(worktree_dir, base_branch, branch_name, commit_message)?;
+    execute_worktree_branch_update_push(worktree_dir, prepared)
+}
+
+/// Prepared local state for creating a PR (network push + `gh pr create` run lock-free).
+pub struct PreparedPrPush {
+    pub branch: String,
+    pub base: String,
+    pub resolved_title: String,
+    pub remote_url: String,
+}
+
+/// Validates worktree, commits dirty local changes, checks commits ahead of base, and reads
+/// `origin` URL (fast local git operations safe under short `project_git_lock`).
+pub fn prepare_worktree_for_pr(
     worktree_dir: &str,
     base_branch: &str,
     branch_name: &str,
     title: &str,
-    body: &str,
-    draft: bool,
-) -> Result<CreatePrResult> {
+) -> Result<PreparedPrPush> {
     let branch = branch_name.trim();
     let base = base_branch.trim();
 
@@ -1484,6 +1628,32 @@ pub fn push_branch_and_create_pr(
         ));
     }
     let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+
+    Ok(PreparedPrPush {
+        branch: branch.to_string(),
+        base: base.to_string(),
+        resolved_title: resolved_title.to_string(),
+        remote_url,
+    })
+}
+
+/// Network push + `gh` PR creation step (runs WITHOUT holding `project_git_lock`).
+pub fn execute_pr_push_and_create(
+    worktree_dir: &str,
+    prepared: PreparedPrPush,
+    body: &str,
+    draft: bool,
+) -> Result<CreatePrResult> {
+    let PreparedPrPush {
+        branch,
+        base,
+        resolved_title,
+        remote_url,
+    } = prepared;
+    let branch = branch.as_str();
+    let base = base.as_str();
+    let resolved_title = resolved_title.as_str();
+
     let is_github = parse_git_remote(&remote_url)
         .map(|p| p.kind == GitHostKind::GitHub)
         .unwrap_or(false);
@@ -1604,6 +1774,21 @@ pub fn push_branch_and_create_pr(
         branch,
         sanitize_remote_for_display(&remote_url)
     ))
+}
+
+/// Pushes a task's isolated feature branch (auto-committing dirty files inside ONLY `worktree_dir`)
+/// and creates or reuses a GitHub PR via `gh`, or gracefully falls back to a browser PR URL
+/// for GitHub / GitLab / Bitbucket.
+pub fn push_branch_and_create_pr(
+    worktree_dir: &str,
+    base_branch: &str,
+    branch_name: &str,
+    title: &str,
+    body: &str,
+    draft: bool,
+) -> Result<CreatePrResult> {
+    let prepared = prepare_worktree_for_pr(worktree_dir, base_branch, branch_name, title)?;
+    execute_pr_push_and_create(worktree_dir, prepared, body, draft)
 }
 
 /// Returns `true` if the worktree has uncommitted working-tree changes (staged, unstaged,
@@ -2356,6 +2541,31 @@ mod tests {
         let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_cmd_with_timeout_kills_hanging_process() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let err = run_cmd_with_timeout(cmd, Duration::from_millis(120), "test-sleep").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_cmd_with_timeout_kills_process_group_including_grandchild() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        // Grandchild inherits stdout/stderr pipes; killing only the parent shell would hang join()
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let err =
+            run_cmd_with_timeout(cmd, Duration::from_millis(150), "test-pgroup-sleep").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "process group kill must not hang waiting on grandchild pipe handles"
+        );
     }
 }
 

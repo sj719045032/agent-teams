@@ -16,7 +16,7 @@ use crate::worker::provider::{
     PermissionModeMapping, ProviderCommandSpec, ProviderRunRequest,
 };
 use anyhow::{anyhow, Result};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -354,22 +354,18 @@ impl AgentCliProvider for ClaudeProvider {
             }
         }
 
+        let mut cleanup_files = Vec::new();
         if let Some(mcp_url) = req
             .mcp_url
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            let cfg = json!({
-                "mcpServers": {
-                    "orchestrator": {
-                        "type": "http",
-                        "url": mcp_url
-                    }
-                }
-            });
+            let cfg_guard = crate::mcp::write_secure_mcp_config_file("orchestrator", mcp_url)?;
+            let cfg_path = cfg_guard.into_path();
             args.push("--mcp-config".to_string());
-            args.push(cfg.to_string());
+            args.push(cfg_path.to_string_lossy().to_string());
+            cleanup_files.push(cfg_path);
             // Isolate Master/MCP runs from unrelated global MCP servers that may hang on startup.
             args.push("--strict-mcp-config".to_string());
         }
@@ -410,6 +406,7 @@ impl AgentCliProvider for ClaudeProvider {
             env: default_provider_env(),
             stdin_payload: None,
             workdir: req.workdir.clone(),
+            cleanup_files,
         })
     }
 
@@ -770,11 +767,22 @@ mod tests {
             .iter()
             .position(|a| a == "--mcp-config")
             .expect("expected --mcp-config");
-        let mcp_val: Value = serde_json::from_str(&spec.args[mcp_idx + 1]).unwrap();
+        let cfg_path = std::path::PathBuf::from(&spec.args[mcp_idx + 1]);
+        assert_eq!(spec.cleanup_files, vec![cfg_path.clone()]);
+        assert!(!spec.args.iter().any(|a| a.contains("http://127.0.0.1:44123/mcp")));
+        let mcp_raw = std::fs::read_to_string(&cfg_path).unwrap();
+        let mcp_val: Value = serde_json::from_str(&mcp_raw).unwrap();
         assert_eq!(
             mcp_val["mcpServers"]["orchestrator"]["url"],
             "http://127.0.0.1:44123/mcp"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_file(&cfg_path);
         assert!(spec.args.contains(&"--strict-mcp-config".to_string()));
         assert!(spec.args.windows(2).any(|w| w == ["--add-dir", "/tmp/shots"]));
         // Must place `--` right before the positional prompt so variadic `--add-dir` / `--mcp-config` cannot swallow it

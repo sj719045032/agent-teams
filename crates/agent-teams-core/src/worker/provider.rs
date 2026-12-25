@@ -126,6 +126,10 @@ pub struct ProviderCommandSpec {
     pub env: HashMap<String, String>,
     pub stdin_payload: Option<String>,
     pub workdir: String,
+    /// Temporary files (e.g. `0600` MCP config files) created for this invocation
+    /// that the runner must remove once the child process exits.
+    #[serde(default)]
+    pub cleanup_files: Vec<PathBuf>,
 }
 
 /// Provider-neutral streaming events aligned with `crate::worker::WorkerEvent`.

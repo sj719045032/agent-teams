@@ -109,9 +109,11 @@ function AppWorkspace({
   }, []);
 
   const inspectedTaskIdRef = useRef<string | null>(null);
+  const taskEventsReqSeqRef = useRef(0);
   useEffect(() => {
     inspectedTaskIdRef.current = inspectedTask?.id ?? null;
-  }, [inspectedTask]);
+    taskEventsReqSeqRef.current += 1;
+  }, [inspectedTask?.id]);
 
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
@@ -242,14 +244,30 @@ function AppWorkspace({
   }, [persistLocaleRef, showToast]);
 
   const loadTaskEvents = useCallback(async (taskId: string) => {
+    const reqSeq = ++taskEventsReqSeqRef.current;
     setInspectedTaskEvents((prev) =>
       prev.length > 0 && prev[0].taskId === taskId ? prev : []
     );
     try {
       const evs = await api.getTaskEvents(taskId);
-      if (inspectedTaskIdRef.current === taskId) {
-        setInspectedTaskEvents(evs);
+      if (
+        inspectedTaskIdRef.current !== taskId ||
+        reqSeq !== taskEventsReqSeqRef.current
+      ) {
+        return;
       }
+      setInspectedTaskEvents((prev) => {
+        const byId = new Map<number, TaskEvent>();
+        for (const item of evs) {
+          byId.set(item.id, item);
+        }
+        for (const live of prev) {
+          if (live.taskId === taskId && !byId.has(live.id)) {
+            byId.set(live.id, live);
+          }
+        }
+        return Array.from(byId.values()).sort((a, b) => a.id - b.id);
+      });
     } catch {
       // ignore
     }

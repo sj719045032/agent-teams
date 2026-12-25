@@ -70,6 +70,10 @@ function parentDirOf(filePath: string): string | undefined {
   return filePath.slice(0, idx);
 }
 
+const INITIAL_VISIBLE_LINES = 800;
+const VISIBLE_LINES_STEP = 1000;
+const MAX_HIGHLIGHT_LINES = 3000;
+
 export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   target,
   onClose,
@@ -80,9 +84,12 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
+  const [visibleLines, setVisibleLines] = useState(INITIAL_VISIBLE_LINES);
   const highlightedLineRef = useRef<HTMLTableRowElement | null>(null);
+  const requestSeqRef = useRef(0);
 
   const loadPreview = useCallback(async () => {
+    const reqSeq = ++requestSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -90,59 +97,55 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
         target.path,
         target.baseDir ?? null
       );
+      if (reqSeq !== requestSeqRef.current) return;
       setPreview(res);
       // If a markdown link explicitly targets a line range, jump straight to source view
       setViewMode(res.isMarkdown && res.lineStart === null ? "rendered" : "source");
+      const targetLine = res.lineEnd ?? res.lineStart ?? 0;
+      setVisibleLines(
+        Math.max(INITIAL_VISIBLE_LINES, targetLine > 0 ? targetLine + 200 : INITIAL_VISIBLE_LINES)
+      );
     } catch (e) {
+      if (reqSeq !== requestSeqRef.current) return;
       setPreview(null);
       setError(String(e));
     } finally {
-      setLoading(false);
+      if (reqSeq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [target.path, target.baseDir]);
 
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(null);
-    api
-      .readLocalFilePreview(target.path, target.baseDir ?? null)
-      .then((res) => {
-        if (!active) return;
-        setPreview(res);
-        setViewMode(
-          res.isMarkdown && res.lineStart === null ? "rendered" : "source"
-        );
-      })
-      .catch((e) => {
-        if (!active) return;
-        setPreview(null);
-        setError(String(e));
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
+    void loadPreview();
     return () => {
-      active = false;
+      requestSeqRef.current += 1;
     };
-  }, [target.path, target.baseDir]);
+  }, [loadPreview]);
 
   const rawLines = useMemo(() => {
     if (!preview) return [];
     return preview.content.replace(/\r\n/g, "\n").split("\n");
   }, [preview]);
 
+  const renderedLines = useMemo(
+    () => rawLines.slice(0, visibleLines),
+    [rawLines, visibleLines]
+  );
+
   const showCodeView = Boolean(
     preview && (!preview.isMarkdown || viewMode === "source")
   );
 
   const highlightedLines = useMemo(() => {
-    if (!preview || !showCodeView) return null;
+    if (!preview || !showCodeView || rawLines.length > MAX_HIGHLIGHT_LINES) {
+      return null;
+    }
     return highlightCodeToLines(
       preview.content.replace(/\r\n/g, "\n"),
       preview.language
     );
-  }, [preview, showCodeView]);
+  }, [preview, showCodeView, rawLines.length]);
 
   useEffect(() => {
     if (!showCodeView || !preview?.lineStart) return;
@@ -368,7 +371,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
               <div className="min-w-max py-2">
                 <table className="w-full border-collapse font-mono text-[12px] leading-[1.65]">
                   <tbody>
-                    {rawLines.map((lineText, idx) => {
+                    {renderedLines.map((lineText, idx) => {
                       const lineNo = idx + 1;
                       const isHighlighted =
                         rangeStart !== null &&
@@ -415,6 +418,31 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                     })}
                   </tbody>
                 </table>
+                {rawLines.length > visibleLines && (
+                  <div className="px-4 py-3 border-t border-white/[0.06] flex items-center gap-3 text-[11.5px] text-slate-400">
+                    <span className="font-mono tabular-nums">
+                      {visibleLines} / {rawLines.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVisibleLines((n) =>
+                          Math.min(rawLines.length, n + VISIBLE_LINES_STEP)
+                        )
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                    >
+                      +{Math.min(VISIBLE_LINES_STEP, rawLines.length - visibleLines)}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleLines(rawLines.length)}
+                      className="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 transition-colors cursor-pointer"
+                    >
+                      All ({rawLines.length})
+                    </button>
+                  </div>
+                )}
               </div>
             ) : null}
           </div>

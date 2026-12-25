@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -284,6 +284,9 @@ interface TaskChangesPanelProps {
   isolationType?: string;
 }
 
+const RAW_DIFF_INITIAL_LINES = 1000;
+const RAW_DIFF_LINES_STEP = 1000;
+
 export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   diff,
   loading,
@@ -293,7 +296,22 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 }) => {
   const { t } = useI18n();
   const [rawOpen, setRawOpen] = useState(false);
+  const [visibleRawLines, setVisibleRawLines] = useState(RAW_DIFF_INITIAL_LINES);
   const diffBaseline = resolveDiffBaseline(isolationType, baseBranch);
+
+  const rawDiff = diff?.rawDiff ?? "";
+  const rawDiffLines = useMemo(
+    () => (rawOpen && rawDiff ? rawDiff.split("\n") : []),
+    [rawOpen, rawDiff]
+  );
+  const renderedRawDiffLines = useMemo(
+    () => rawDiffLines.slice(0, visibleRawLines),
+    [rawDiffLines, visibleRawLines]
+  );
+
+  useEffect(() => {
+    setVisibleRawLines(RAW_DIFF_INITIAL_LINES);
+  }, [rawDiff, rawOpen]);
 
   const files = useMemo(
     () => (diff ? buildDisplayFiles(diff) : []),
@@ -373,7 +391,6 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
     );
   }
 
-  const rawDiff = diff.rawDiff ?? "";
   const isTruncated = isRawDiffTruncated(rawDiff);
 
   return (
@@ -511,7 +528,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
                   </div>
                 )}
                 <pre className="p-3 text-[11.5px] leading-[1.55] font-mono bg-[#080a10] overflow-x-auto max-h-[420px] overflow-y-auto whitespace-pre">
-                  {rawDiff.split("\n").map((line, idx) => {
+                  {renderedRawDiffLines.map((line, idx) => {
                     const cls = line.startsWith("@@")
                       ? "text-sky-300 bg-sky-500/10 block px-1 -mx-1"
                       : line.startsWith("+") && !line.startsWith("+++")
@@ -531,6 +548,31 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
                     );
                   })}
                 </pre>
+                {rawDiffLines.length > visibleRawLines && (
+                  <div className="px-3 py-2 border-t border-white/[0.06] bg-[#0b0e16] flex items-center gap-2.5 text-[11px] text-slate-400">
+                    <span className="font-mono tabular-nums">
+                      {visibleRawLines} / {rawDiffLines.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setVisibleRawLines((n) =>
+                          Math.min(rawDiffLines.length, n + RAW_DIFF_LINES_STEP)
+                        )
+                      }
+                      className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                    >
+                      +{Math.min(RAW_DIFF_LINES_STEP, rawDiffLines.length - visibleRawLines)}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setVisibleRawLines(rawDiffLines.length)}
+                      className="px-2 py-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-200 transition-colors cursor-pointer"
+                    >
+                      All ({rawDiffLines.length})
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>

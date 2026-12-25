@@ -386,6 +386,52 @@ impl Database {
         Ok(())
     }
 
+    /// Compare-and-swap team status transition; returns `true` only if the row was in `expected_status`.
+    pub fn update_team_status_if(
+        &self,
+        team_id: &str,
+        expected_status: &str,
+        new_status: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE teams SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status = ?4",
+            params![new_status, now, team_id, expected_status],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_team(&self, team_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM team_messages WHERE team_id = ?1", params![team_id])?;
+        conn.execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
+        Ok(())
+    }
+
+    /// Atomically increments `handoff_rounds_used` only while the team is `active`
+    /// and strictly below `max_handoff_rounds`. Returns `Ok(Some((used, max)))` if incremented,
+    /// or `Ok(None)` if the fuse was already reached or the team is no longer active.
+    pub fn try_increment_team_handoff_rounds(&self, team_id: &str) -> Result<Option<(i64, i64)>> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE teams
+             SET handoff_rounds_used = handoff_rounds_used + 1, updated_at = ?1
+             WHERE id = ?2 AND status = 'active' AND handoff_rounds_used < max_handoff_rounds",
+            params![now, team_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let pair: (i64, i64) = conn.query_row(
+            "SELECT handoff_rounds_used, max_handoff_rounds FROM teams WHERE id = ?1",
+            params![team_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Some(pair))
+    }
+
     pub fn increment_team_handoff_rounds(&self, team_id: &str) -> Result<i64> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
@@ -532,7 +578,7 @@ impl Database {
     pub fn count_running_tasks_for_project(&self, project_id: &str) -> Result<i64> {
         let conn = self.lock_conn();
         let count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND status IN ('running', 'queued')",
+            "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND status IN ('running', 'queued', 'waiting_input')",
             params![project_id],
             |r| r.get(0),
         )?;
@@ -949,34 +995,91 @@ impl Database {
 
     /// Updates the latest message in place if it is already a `system_event` covering the same
     /// task(s), avoiding stacked duplicate background reports when a task is retried repeatedly.
+    /// Executes atomically under a single DB lock.
     /// Returns `Ok(true)` when updated in place, `Ok(false)` when appended as a new message.
     pub fn upsert_or_append_system_event(&self, msg: &MasterMessage) -> Result<bool> {
+        let conn = self.lock_conn();
+        let active_session_id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'active_master_session_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let active_sid_clean = active_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         if msg.role == "system_event" && !msg.related_task_ids.is_empty() {
-            if let Ok(mut latest_list) = self.list_master_messages(1) {
-                if let Some(latest) = latest_list.pop() {
-                    let all_covered = latest.role == "system_event"
-                        && msg
-                            .related_task_ids
-                            .iter()
-                            .all(|id| latest.related_task_ids.contains(id));
-                    if all_covered {
-                        let conn = self.lock_conn();
-                        conn.execute(
-                            "UPDATE master_messages SET content = ?1, created_at = ?2 WHERE id = ?3",
-                            params![msg.content, msg.created_at, latest.id],
-                        )?;
-                        return Ok(true);
-                    }
+            let latest_opt: Option<(String, String, String)> = if let Some(sid) = active_sid_clean {
+                conn.query_row(
+                    "SELECT id, role, related_task_ids
+                     FROM master_messages
+                     WHERE session_id = ?1
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT 1",
+                    params![sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+            } else {
+                conn.query_row(
+                    "SELECT id, role, related_task_ids
+                     FROM master_messages
+                     ORDER BY created_at DESC, rowid DESC
+                     LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+            };
+
+            if let Some((latest_id, latest_role, related_raw)) = latest_opt {
+                let latest_related: Vec<String> =
+                    serde_json::from_str(&related_raw).unwrap_or_default();
+                let all_covered = latest_role == "system_event"
+                    && msg
+                        .related_task_ids
+                        .iter()
+                        .all(|id| latest_related.contains(id));
+                if all_covered {
+                    conn.execute(
+                        "UPDATE master_messages SET content = ?1, created_at = ?2 WHERE id = ?3",
+                        params![msg.content, msg.created_at, latest_id],
+                    )?;
+                    return Ok(true);
                 }
             }
         }
-        self.append_master_message(msg)?;
+
+        let related_json = serde_json::to_string(&msg.related_task_ids)?;
+        let att_json = serde_json::to_string(&msg.attachments)?;
+        conn.execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                msg.id,
+                msg.role,
+                msg.content,
+                related_json,
+                att_json,
+                active_session_id,
+                msg.created_at
+            ],
+        )?;
         Ok(false)
     }
 
     pub fn list_master_messages(&self, limit: i64) -> Result<Vec<MasterMessage>> {
-        let active_session_id = self.get_setting("active_master_session_id")?;
         let conn = self.lock_conn();
+        let active_session_id: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'active_master_session_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
         let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<MasterMessage> {
             let related_raw: String = row.get(3)?;
             let related: Vec<String> = serde_json::from_str(&related_raw).unwrap_or_default();
@@ -996,13 +1099,13 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT id, role, content, related_task_ids, attachments_json, created_at
                  FROM (
-                   SELECT id, role, content, related_task_ids, attachments_json, created_at
+                   SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, created_at
                    FROM master_messages
                    WHERE session_id = ?1
-                   ORDER BY created_at DESC
+                   ORDER BY created_at DESC, rowid DESC
                    LIMIT ?2
                  )
-                 ORDER BY created_at ASC",
+                 ORDER BY created_at ASC, _rid ASC",
             )?;
             let rows = stmt.query_map(params![sid, limit], map_row)?;
             return Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?);
@@ -1011,12 +1114,12 @@ impl Database {
         let mut stmt = conn.prepare(
             "SELECT id, role, content, related_task_ids, attachments_json, created_at
              FROM (
-               SELECT id, role, content, related_task_ids, attachments_json, created_at
+               SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, created_at
                FROM master_messages
-               ORDER BY created_at DESC
+               ORDER BY created_at DESC, rowid DESC
                LIMIT ?1
              )
-             ORDER BY created_at ASC",
+             ORDER BY created_at ASC, _rid ASC",
         )?;
         let rows = stmt.query_map(params![limit], map_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1215,69 +1318,81 @@ impl Database {
     }
 
     pub fn load_settings(&self) -> Result<AppSettings> {
+        let kv: std::collections::HashMap<String, String> = {
+            let conn = self.lock_conn();
+            let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
+            let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            let mut map = std::collections::HashMap::new();
+            for item in rows {
+                let (k, v) = item?;
+                map.insert(k, v);
+            }
+            map
+        };
+
         let mut s = AppSettings::default();
-        if let Some(v) = self.get_setting("master_conversation_id")? {
+        if let Some(v) = kv.get("master_conversation_id") {
             if !v.is_empty() {
-                s.master_conversation_id = Some(v);
+                s.master_conversation_id = Some(v.clone());
             }
         }
-        if let Some(v) = self.get_setting("stall_timeout_minutes")? {
+        if let Some(v) = kv.get("stall_timeout_minutes") {
             if let Ok(n) = v.parse::<i64>() {
                 s.stall_timeout_minutes = n.max(1);
             }
         }
-        if let Some(v) = self.get_setting("notifications_enabled")? {
+        if let Some(v) = kv.get("notifications_enabled") {
             s.notifications_enabled = v != "false";
         }
-        if let Some(v) = self.get_setting("auto_resume_interrupted")? {
+        if let Some(v) = kv.get("auto_resume_interrupted") {
             s.auto_resume_interrupted = v == "true";
         }
-        if let Some(v) = self.get_setting("ide_command")? {
+        if let Some(v) = kv.get("ide_command") {
             if !v.is_empty() {
-                s.ide_command = v;
+                s.ide_command = v.clone();
             }
         }
-        if let Some(v) = self.get_setting("agy_path")? {
+        if let Some(v) = kv.get("agy_path") {
             if !v.is_empty() {
-                s.agy_path = v;
+                s.agy_path = v.clone();
             }
         }
-        if let Some(v) = self.get_setting("default_worker_mode")? {
+        if let Some(v) = kv.get("default_worker_mode") {
             if !v.is_empty() {
-                s.default_worker_mode = crate::models::normalize_mode(&v).to_string();
+                s.default_worker_mode = crate::models::normalize_mode(v).to_string();
             }
         }
-        let stored_master_model = self.get_setting("master_model")?;
+        let stored_master_model = kv.get("master_model").cloned();
         if let Some(v) = stored_master_model.clone() {
             s.master_model = v;
         }
-        if let Some(v) = self.get_setting("worker_model")? {
-            s.worker_model = v;
+        if let Some(v) = kv.get("worker_model") {
+            s.worker_model = v.clone();
         }
-        if let Some(v) = self.get_setting("language")? {
+        if let Some(v) = kv.get("language") {
             if !v.trim().is_empty() {
-                s.language = crate::i18n::normalize_locale(&v).as_code().to_string();
+                s.language = crate::i18n::normalize_locale(v).as_code().to_string();
             }
         }
-        if let Some(v) = self.get_setting("default_worker_provider")? {
+        if let Some(v) = kv.get("default_worker_provider") {
             if !v.trim().is_empty() {
-                s.default_worker_provider = crate::models::normalize_provider_id(&v);
+                s.default_worker_provider = crate::models::normalize_provider_id(v);
             }
         }
-        if let Some(v) = self.get_setting("master_provider")? {
+        if let Some(v) = kv.get("master_provider") {
             if !v.trim().is_empty() {
-                s.master_provider = crate::models::normalize_provider_id(&v);
+                s.master_provider = crate::models::normalize_provider_id(v);
             }
         }
         if s.master_provider != "agy" && stored_master_model.is_none() {
             s.master_model.clear();
         }
-        if let Some(v) = self.get_setting("provider_paths")? {
-            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(&v) {
+        if let Some(v) = kv.get("provider_paths") {
+            if let Ok(map) = serde_json::from_str::<std::collections::HashMap<String, String>>(v) {
                 s.provider_paths = map;
             }
         }
-        if let Some(v) = self.get_setting("max_concurrent_workers")? {
+        if let Some(v) = kv.get("max_concurrent_workers") {
             if let Ok(n) = v.trim().parse::<usize>() {
                 s.max_concurrent_workers = n.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
             }
@@ -1286,46 +1401,85 @@ impl Database {
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<()> {
-        match &s.master_conversation_id {
-            Some(cid) if !cid.is_empty() => self.set_setting("master_conversation_id", cid)?,
-            _ => self.delete_setting("master_conversation_id")?,
-        }
-        self.set_setting("stall_timeout_minutes", &s.stall_timeout_minutes.to_string())?;
-        self.set_setting(
-            "notifications_enabled",
-            if s.notifications_enabled { "true" } else { "false" },
-        )?;
-        self.set_setting(
-            "auto_resume_interrupted",
-            if s.auto_resume_interrupted { "true" } else { "false" },
-        )?;
-        self.set_setting("ide_command", &s.ide_command)?;
-        self.set_setting("agy_path", &s.agy_path)?;
-        self.set_setting(
-            "default_worker_mode",
-            crate::models::normalize_mode(&s.default_worker_mode),
-        )?;
-        self.set_setting("master_model", &s.master_model)?;
-        self.set_setting("worker_model", &s.worker_model)?;
-        self.set_setting(
-            "language",
-            crate::i18n::normalize_locale(&s.language).as_code(),
-        )?;
-        self.set_setting(
-            "default_worker_provider",
-            &crate::models::normalize_provider_id(&s.default_worker_provider),
-        )?;
-        self.set_setting(
-            "master_provider",
-            &crate::models::normalize_provider_id(&s.master_provider),
-        )?;
         let paths_json = serde_json::to_string(&s.provider_paths)?;
-        self.set_setting("provider_paths", &paths_json)?;
         let clamped_workers = s
             .max_concurrent_workers
             .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
-        self.set_setting("max_concurrent_workers", &clamped_workers.to_string())?;
-        Ok(())
+        let default_mode = crate::models::normalize_mode(&s.default_worker_mode).to_string();
+        let lang = crate::i18n::normalize_locale(&s.language)
+            .as_code()
+            .to_string();
+        let default_worker_provider =
+            crate::models::normalize_provider_id(&s.default_worker_provider);
+        let master_provider = crate::models::normalize_provider_id(&s.master_provider);
+
+        let conn = self.lock_conn();
+        conn.execute_batch("SAVEPOINT save_settings_sp;")?;
+        let res: Result<()> = (|| {
+            let mut upsert = conn.prepare(
+                "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?;
+            match &s.master_conversation_id {
+                Some(cid) if !cid.is_empty() => {
+                    upsert.execute(params!["master_conversation_id", cid])?;
+                }
+                _ => {
+                    conn.execute(
+                        "DELETE FROM app_settings WHERE key = 'master_conversation_id'",
+                        [],
+                    )?;
+                }
+            }
+            let pairs: [(&str, String); 13] = [
+                ("stall_timeout_minutes", s.stall_timeout_minutes.to_string()),
+                (
+                    "notifications_enabled",
+                    if s.notifications_enabled {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_string(),
+                ),
+                (
+                    "auto_resume_interrupted",
+                    if s.auto_resume_interrupted {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_string(),
+                ),
+                ("ide_command", s.ide_command.clone()),
+                ("agy_path", s.agy_path.clone()),
+                ("default_worker_mode", default_mode),
+                ("master_model", s.master_model.clone()),
+                ("worker_model", s.worker_model.clone()),
+                ("language", lang),
+                ("default_worker_provider", default_worker_provider),
+                ("master_provider", master_provider),
+                ("provider_paths", paths_json),
+                ("max_concurrent_workers", clamped_workers.to_string()),
+            ];
+            for (k, v) in pairs {
+                upsert.execute(params![k, v])?;
+            }
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT save_settings_sp;")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT save_settings_sp; RELEASE SAVEPOINT save_settings_sp;",
+                );
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1749,6 +1903,137 @@ mod tests {
         // Blank string clears pr_url to None
         db.update_task_pr_url("task-pr-1", Some("   ")).unwrap();
         assert_eq!(db.get_task("task-pr-1").unwrap().unwrap().pr_url, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_waiting_input_recovery_and_running_count_and_team_cas_and_settings_tx() {
+        let dir = std::env::temp_dir().join(format!("agent-teams-audit-db-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let proj = Project {
+            id: "p1".to_string(),
+            name: "demo".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let team = Team {
+            id: "team-1".to_string(),
+            title: "Audit Team".to_string(),
+            goal: "Verify CAS".to_string(),
+            status: "active".to_string(),
+            max_handoff_rounds: 2,
+            handoff_rounds_used: 0,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_team(&team).unwrap();
+
+        // P1-5: atomic handoff_rounds CAS respects max_handoff_rounds
+        assert_eq!(db.try_increment_team_handoff_rounds("team-1").unwrap(), Some((1, 2)));
+        assert_eq!(db.try_increment_team_handoff_rounds("team-1").unwrap(), Some((2, 2)));
+        assert_eq!(db.try_increment_team_handoff_rounds("team-1").unwrap(), None);
+
+        // P1-6: waiting_input counts as active running task for project isolation
+        let task = Task {
+            id: "t-wait".to_string(),
+            project_id: "p1".to_string(),
+            project_name: "demo".to_string(),
+            title: "Waiting task".to_string(),
+            prompt: "check".to_string(),
+            status: "waiting_input".to_string(),
+            mode: "accept-edits".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "waiting approval".to_string(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: Some("approval".to_string()),
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-1".to_string()),
+            member_name: "coder".to_string(),
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&task).unwrap();
+        assert_eq!(db.count_running_tasks_for_project("p1").unwrap(), 1);
+
+        // P1-3: crash recovery recovers waiting_input task -> stopped and converges active team -> paused
+        let report = db
+            .reconcile_interrupted_tasks(&std::collections::HashSet::new())
+            .unwrap();
+        assert_eq!(report.recovered_task_ids, vec!["t-wait".to_string()]);
+        assert_eq!(report.recovered_paused_team_ids, vec!["team-1".to_string()]);
+        assert_eq!(db.get_task("t-wait").unwrap().unwrap().status, "stopped");
+        assert_eq!(db.get_team("team-1").unwrap().unwrap().status, "paused");
+
+        // P1-5: update_team_status_if CAS rejects mismatched expected_status
+        assert!(!db.update_team_status_if("team-1", "active", "completed").unwrap());
+        assert!(db.update_team_status_if("team-1", "paused", "active").unwrap());
+
+        // P1-7: save_settings + load_settings atomic roundtrip
+        let mut settings = AppSettings::default();
+        settings.master_provider = "claude".to_string();
+        settings.default_worker_mode = "accept-edits".to_string();
+        settings.max_concurrent_workers = 6;
+        settings.language = "en-US".to_string();
+        db.save_settings(&settings).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.master_provider, "claude");
+        assert_eq!(loaded.default_worker_mode, "accept-edits");
+        assert_eq!(loaded.max_concurrent_workers, 6);
+        assert_eq!(loaded.language, "en-US");
+
+        // P2-7: master_messages deterministic rowid ordering on identical created_at + atomic upsert
+        let m1 = MasterMessage {
+            id: "m1".to_string(),
+            role: "system_event".to_string(),
+            content: "first".to_string(),
+            related_task_ids: vec!["t-wait".to_string()],
+            attachments: vec![],
+            created_at: 5000,
+        };
+        let m2 = MasterMessage {
+            id: "m2".to_string(),
+            role: "system_event".to_string(),
+            content: "updated".to_string(),
+            related_task_ids: vec!["t-wait".to_string()],
+            attachments: vec![],
+            created_at: 5000,
+        };
+        let m3 = MasterMessage {
+            id: "m3".to_string(),
+            role: "user".to_string(),
+            content: "hello".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at: 5000,
+        };
+        assert!(!db.upsert_or_append_system_event(&m1).unwrap());
+        assert!(db.upsert_or_append_system_event(&m2).unwrap());
+        db.append_master_message(&m3).unwrap();
+        let msgs = db.list_master_messages(10).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(msgs[0].content, "updated");
+        assert_eq!(msgs[1].id, "m3");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
