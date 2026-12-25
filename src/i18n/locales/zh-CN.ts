@@ -538,13 +538,13 @@ export const zhCN = {
       skills: {
         label: "自定义技能",
         loadedSummary:
-          "已加载 {total} 个自定义技能（个人 {user} · 项目 {workspace}）",
+          "已从 ~/.agent-teams/skills/ 加载 {count} 个自定义技能",
         emptyHint:
-          "未发现自定义技能，可在 ~/.agent-teams/skills/ 或 <repo>/.agents/skills/ 添加 SKILL.md",
+          "~/.agent-teams/skills/ 暂无自定义技能，点「打开技能目录」按 _README.md 添加",
         openDirBtn: "打开技能目录",
         reloadBtn: "重新扫描",
         reloadingBtn: "扫描中...",
-        reloadedToast: "已重新扫描技能（共 {total} 个，其中自定义 {custom} 个）",
+        reloadedToast: "已刷新技能：内置 {builtin} 个 · 自定义 {custom} 个",
         reloadFailedToast: "重新扫描技能失败：{error}",
         openDirFailedToast: "打开技能目录失败：{error}",
       },

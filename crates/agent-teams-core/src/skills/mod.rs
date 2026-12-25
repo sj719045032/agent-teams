@@ -2,9 +2,9 @@
 //!
 //! Single source of truth for Agent Teams slash skills across both the pure-Rust core
 //! and any GUI shell. Merges built-in flagship skills with user (`~/.agent-teams/skills/`)
-//! and workspace (`<repo>/.agents/skills/`) `SKILL.md` definitions (`Workspace > User > Builtin`),
-//! keeps persisted chat messages clean, and dynamically injects structured `<SKILL_PLAYBOOK>`
-//! blocks only when dispatching to the Master CLI.
+//! `SKILL.md` definitions (`User > Builtin`), keeps persisted chat messages clean, and
+//! dynamically injects structured `<SKILL_PLAYBOOK>` blocks only when dispatching to the
+//! Master CLI.
 
 pub mod builtin;
 pub mod loader;
@@ -527,17 +527,18 @@ mod tests {
         assert_eq!(custom_user.target, SkillTarget::Worker);
         assert!(custom_user.playbook.contains("handler/service/repo"));
 
-        let custom_ws = resolve_playbook_with_user_dir(
-            Some("release"),
-            "ship v2",
-            Locale::EnUs,
-            Some(&user_dir),
-            &projects,
-        )
-        .expect("workspace custom skill should resolve by explicit id");
-        assert_eq!(custom_ws.id, "release");
-        assert_eq!(custom_ws.target, SkillTarget::Both);
-        assert!(custom_ws.playbook.contains("full release checklist"));
+        // Repo-level `.agents/skills/` is intentionally not loaded into global Agent Teams skills
+        assert!(
+            resolve_playbook_with_user_dir(
+                Some("release"),
+                "ship v2",
+                Locale::EnUs,
+                Some(&user_dir),
+                &projects,
+            )
+            .is_none(),
+            "repo-level .agents/skills/ should not resolve as a global Master skill"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

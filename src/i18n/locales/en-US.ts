@@ -547,13 +547,13 @@ export const enUS = {
       skills: {
         label: "Custom Skills",
         loadedSummary:
-          "Loaded {total} custom skills ({user} user · {workspace} repo)",
+          "Loaded {count} custom skills from ~/.agent-teams/skills/",
         emptyHint:
-          "No custom skills yet. Add SKILL.md in ~/.agent-teams/skills/ or <repo>/.agents/skills/",
+          "No custom skills in ~/.agent-teams/skills/ yet. Click Open Skills Folder to add SKILL.md",
         openDirBtn: "Open Skills Folder",
         reloadBtn: "Reload Skills",
         reloadingBtn: "Reloading...",
-        reloadedToast: "Reloaded skills ({total} total, {custom} custom)",
+        reloadedToast: "Skills reloaded: {builtin} built-in · {custom} custom",
         reloadFailedToast: "Failed to reload skills: {error}",
         openDirFailedToast: "Failed to open skills folder: {error}",
       },

@@ -1,9 +1,12 @@
-//! Filesystem loader & merger for custom `SKILL.md` skills (User + Workspace).
+//! Filesystem loader & merger for user custom `SKILL.md` skills.
 //!
-//! Discovery layers & override precedence (`Workspace > User > Builtin`):
+//! Discovery layers & override precedence (`User > Builtin`):
 //! 1. Built-in flagship skills (`builtin.rs`)
 //! 2. User global skills: `~/.agent-teams/skills/<dir>/SKILL.md`
-//! 3. Workspace skills: `<project.path>/.agents/skills/<dir>/SKILL.md`
+//!
+//! Note: Repository-level `.agents/skills/` directories are intentionally NOT scanned
+//! into Agent Teams' global `/` palette—each worker CLI (`agy` / `claude` / `codex`)
+//! already discovers repo-scoped skills natively inside its working directory.
 //!
 //! Security boundaries (enforced per `AGENTS.md` §1.4 & §3):
 //! - Canonical path containment check prevents symlink escapes outside each skills root.
@@ -62,8 +65,8 @@ pub const STARTER_README_CONTENT: &str = r#"# Agent Teams Custom Skills / 自定
 Place each custom skill in its own subdirectory as `SKILL.md` (click **Reload Skills** in Settings to refresh):
 
 - **个人全局 / User global**: `~/.agent-teams/skills/<skill-id>/SKILL.md`
-- **项目专属 / Repo-scoped**: `<repo>/.agents/skills/<skill-id>/SKILL.md`
-- **覆盖优先级 / Precedence**: 项目（Workspace） > 个人（User） > 内置（Builtin）
+- **覆盖优先级 / Precedence**: 个人（User） > 内置（Builtin）
+- 提示：各代码仓库自身的 `.agents/skills/` 由底层 CLI 在对应仓库内自动识别，不混入 Agent Teams 全局 `/` 技能菜单。
 
 ---
 
@@ -119,12 +122,15 @@ pub fn ensure_skills_dir_with_readme(dir: &Path) -> Result<PathBuf> {
     Ok(dir.to_path_buf())
 }
 
-/// Loads and merges Builtin + User + Workspace skills with strict precedence
-/// `Workspace > User > Builtin` (by both `id` and `cmd`).
+/// Loads and merges Builtin + User global skills with strict precedence
+/// `User > Builtin` (by both `id` and `cmd`).
+///
+/// Repo-level `.agents/skills/` directories are intentionally not scanned here so
+/// project-specific CLI skills never pollute the global Master `/` palette.
 pub(crate) fn load_merged_skills(
     locale: Locale,
     user_dir: Option<&Path>,
-    projects: &[Project],
+    _projects: &[Project],
 ) -> Vec<LoadedSkill> {
     let builtin: Vec<LoadedSkill> = BUILTIN_SKILLS
         .iter()
@@ -139,43 +145,18 @@ pub(crate) fn load_merged_skills(
         None => Vec::new(),
     };
 
-    let mut workspace_skills = Vec::new();
-    for project in projects {
-        let project_root = expand_tilde(&project.path);
-        let skills_dir = project_root.join(".agents").join("skills");
-        let found = scan_skills_root(
-            &skills_dir,
-            SkillSource::Workspace,
-            Some(project.name.as_str()),
-            locale,
-        );
-        workspace_skills.extend(found);
-    }
-
-    merge_skill_layers(builtin, user_skills, workspace_skills)
+    merge_skill_layers(builtin, user_skills)
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(trimmed)
-}
-
-/// Merges layers in ascending priority: Builtin < User < Workspace.
-/// Within each custom tier, first entry wins deterministically; across tiers,
-/// higher priority overrides lower on either `id` or `cmd` (case-insensitive).
+/// Merges layers in ascending priority: Builtin < User.
+/// Within the user tier, first entry wins deterministically; across tiers,
+/// user skills override built-in skills on either `id` or `cmd` (case-insensitive).
 pub(crate) fn merge_skill_layers(
     builtin: Vec<LoadedSkill>,
     user: Vec<LoadedSkill>,
-    workspace: Vec<LoadedSkill>,
 ) -> Vec<LoadedSkill> {
     let mut merged = builtin;
     apply_tier(&mut merged, dedupe_tier(user));
-    apply_tier(&mut merged, dedupe_tier(workspace));
     merged
 }
 
@@ -951,17 +932,17 @@ Always wrap IO errors with context using `anyhow::Context`.
     }
 
     #[test]
-    fn precedence_workspace_overrides_user_overrides_builtin_by_id_and_cmd() {
+    fn precedence_user_overrides_builtin_and_ignores_repo_skills() {
         let root = temp_test_dir("precedence");
         let user_dir = root.join("user-skills");
         let repo_dir = root.join("my-repo");
 
-        // User overrides built-in `team` by id AND adds a custom `deploy`
+        // User overrides built-in `team` by id, collides on `/audit` cmd, and adds custom `deploy`
         let user_team = user_dir.join("team");
         fs::create_dir_all(&user_team).unwrap();
         fs::write(
             user_team.join("SKILL.md"),
-            "---\nid: team\ncmd: /team\nname: User Team\ndescription: User team desc\n---\nUser team playbook\n",
+            "---\nid: team\ncmd: /team\nname: User Team\ndescription: User team desc\ntarget: both\n---\nUser team playbook\n",
         )
         .unwrap();
 
@@ -973,48 +954,54 @@ Always wrap IO errors with context using `anyhow::Context`.
         )
         .unwrap();
 
-        // Workspace overrides `team` (wins over User & Builtin), AND collides on `/audit` cmd with different id
-        let ws_skills = repo_dir.join(".agents").join("skills");
-        let ws_team = ws_skills.join("team");
-        fs::create_dir_all(&ws_team).unwrap();
+        let user_audit = user_dir.join("my-audit");
+        fs::create_dir_all(&user_audit).unwrap();
         fs::write(
-            ws_team.join("SKILL.md"),
-            "---\nid: team\ncmd: /team\nname: Repo Team\ndescription: Repo team desc\ntarget: both\n---\nRepo team playbook\n",
+            user_audit.join("SKILL.md"),
+            "---\nid: my-audit\ncmd: /audit\nname: User Audit\ndescription: User audit override\n---\nUser audit playbook\n",
         )
         .unwrap();
 
-        let ws_audit = ws_skills.join("repo-audit");
-        fs::create_dir_all(&ws_audit).unwrap();
+        // Repo-level `.agents/skills/` must NOT be loaded into global Master `/` skills
+        let ws_skills = repo_dir.join(".agents").join("skills");
+        let ws_release = ws_skills.join("release-repo");
+        fs::create_dir_all(&ws_release).unwrap();
         fs::write(
-            ws_audit.join("SKILL.md"),
-            "---\nid: repo-audit\ncmd: /audit\nname: Repo Audit\ndescription: Repo audit override\n---\nRepo audit playbook\n",
+            ws_release.join("SKILL.md"),
+            "---\nid: release-repo\ncmd: /release-repo\nname: Repo Release\ndescription: Should not leak\n---\nRepo release playbook\n",
         )
         .unwrap();
 
         let projects = vec![make_project("demo-repo", &repo_dir)];
         let merged = load_merged_skills(Locale::EnUs, Some(&user_dir), &projects);
 
-        // `team` comes from Workspace and keeps its slot
+        // `team` comes from User and keeps its slot
         let team = merged.iter().find(|s| s.def.id == "team").expect("team exists");
-        assert_eq!(team.def.source, SkillSource::Workspace);
-        assert_eq!(team.def.project_name.as_deref(), Some("demo-repo"));
-        assert_eq!(team.def.label, "Repo Team");
+        assert_eq!(team.def.source, SkillSource::User);
+        assert_eq!(team.def.project_name, None);
+        assert_eq!(team.def.label, "User Team");
         assert_eq!(team.def.target, SkillTarget::Both);
-        assert_eq!(team.playbook.as_deref(), Some("Repo team playbook"));
+        assert_eq!(team.playbook.as_deref(), Some("User team playbook"));
 
         // `deploy` comes from User
         let deploy = merged.iter().find(|s| s.def.id == "deploy").expect("deploy exists");
         assert_eq!(deploy.def.source, SkillSource::User);
         assert_eq!(deploy.def.project_name, None);
 
-        // `/audit` cmd collision: workspace `repo-audit` replaced builtin `audit` cleanly (no duplicate `/audit`)
+        // `/audit` cmd collision: user `my-audit` replaced builtin `audit` cleanly (no duplicate `/audit`)
         let audit_cmds: Vec<_> = merged
             .iter()
             .filter(|s| s.def.cmd.eq_ignore_ascii_case("/audit"))
             .collect();
         assert_eq!(audit_cmds.len(), 1);
-        assert_eq!(audit_cmds[0].def.id, "repo-audit");
-        assert_eq!(audit_cmds[0].def.source, SkillSource::Workspace);
+        assert_eq!(audit_cmds[0].def.id, "my-audit");
+        assert_eq!(audit_cmds[0].def.source, SkillSource::User);
+
+        // Repo `.agents/skills/release-repo` must NOT appear in merged global skills
+        assert!(
+            !merged.iter().any(|s| s.def.id == "release-repo"),
+            "repo-level .agents/skills/ must not be scanned into global skills"
+        );
 
         // All ids & cmds remain unique
         let ids: HashSet<_> = merged.iter().map(|s| s.def.id.as_str()).collect();

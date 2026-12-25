@@ -121,13 +121,20 @@ function AppWorkspace({
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
-      const id = appStoreActions.pushToast({ type, text });
-      setTimeout(() => {
-        appStoreActions.dismissToast(id);
-      }, 4200);
+      appStoreActions.pushToast({ type, text });
     },
     []
   );
+
+  // Centralized auto-dismiss lifecycle for ALL toasts (including direct appStoreActions.pushToast callers).
+  useEffect(() => {
+    if (!toast) return;
+    const id = toast.id;
+    const timer = setTimeout(() => {
+      appStoreActions.dismissToast(id);
+    }, 4200);
+    return () => clearTimeout(timer);
+  }, [toast?.id]);
 
   // Persist instant UI language switches to backend SQLite settings.
   useEffect(() => {
@@ -1046,8 +1053,12 @@ function AppWorkspace({
 
       {/* Subtle Floating Toast */}
       {toast && (
-        <div
-          className={`fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-xl text-[12.5px] font-medium shadow-xl border transition-all ${
+        <button
+          type="button"
+          role="status"
+          aria-live="polite"
+          onClick={() => appStoreActions.dismissToast(toast.id)}
+          className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-[12.5px] font-medium shadow-xl border transition-all cursor-pointer hover:brightness-110 text-left max-w-[420px] ${
             toast.type === "success"
               ? "bg-emerald-950/95 text-emerald-200 border-emerald-500/35"
               : toast.type === "error"
@@ -1055,8 +1066,14 @@ function AppWorkspace({
               : "bg-[#151a28] text-slate-200 border-indigo-400/30"
           }`}
         >
-          {toast.text}
-        </div>
+          <span className="leading-snug">{toast.text}</span>
+          <span
+            aria-hidden="true"
+            className="text-[14px] leading-none opacity-60 hover:opacity-100 shrink-0"
+          >
+            ×
+          </span>
+        </button>
       )}
     </div>
   );
