@@ -12,6 +12,7 @@ import type {
   ProviderBinaryStatus,
   Task,
   TaskEvent,
+  TeamDetail,
 } from "./types";
 import { appStoreActions, useAppStore } from "./store/appStore";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
@@ -37,6 +38,12 @@ const LazyTaskArtifactDrawer = lazy(() =>
 const LazyDirectDiffDrawer = lazy(() =>
   import("./components/DirectDiffDrawer").then((m) => ({
     default: m.DirectDiffDrawer,
+  }))
+);
+
+const LazyTeamBoardDrawer = lazy(() =>
+  import("./components/TeamBoardDrawer").then((m) => ({
+    default: m.TeamBoardDrawer,
   }))
 );
 
@@ -75,6 +82,11 @@ function AppWorkspace({
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
     []
   );
+  const [teams, setTeams] = useState<TeamDetail[]>([]);
+  const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
+    open: boolean;
+    teamId: string | null;
+  }>({ open: false, teamId: null });
 
   // Extreme Single-Canvas UI State: Master Console + Optional Read-Only Artifact Drawer + Settings Overview
   const [compact, setCompact] = useState(false);
@@ -164,6 +176,7 @@ function AppWorkspace({
       api.detectProviders().then(setProviders).catch(() => {});
       api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
       api.listPendingApprovals().then(setPendingApprovals).catch(() => {});
+      api.listTeams().then(setTeams).catch(() => {});
     } catch (e) {
       showToast(
         "error",
@@ -259,6 +272,7 @@ function AppWorkspace({
         );
       })
     );
+    register(api.onTeamsUpdated(setTeams));
     register(
       api.onTaskEvent((ev) => {
         if (inspectedTaskIdRef.current !== ev.taskId) return;
@@ -599,15 +613,81 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleOpenTeamBoard = useCallback((teamId?: string) => {
+    if (compactRef.current) {
+      setCompact(false);
+      void api.setCompactMode(false);
+    }
+    setInspectedTask(null);
+    setDirectDiffTarget(null);
+    setTeamBoardDrawer({ open: true, teamId: teamId ?? null });
+    api.listTeams().then(setTeams).catch(() => {});
+  }, []);
+
+  const handlePostTeamMessage = useCallback(
+    async (teamId: string, content: string) => {
+      try {
+        await api.postTeamMessage(teamId, content);
+        const refreshed = await api.listTeams();
+        setTeams(refreshed);
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
+  const handleDisbandTeam = useCallback(
+    async (teamId: string) => {
+      try {
+        await api.disbandTeam(teamId);
+        const refreshed = await api.listTeams();
+        setTeams(refreshed);
+        showToast("info", tRef.current("team.statusDisbanded"));
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleResumeTask = useCallback(
     async (task: Task) => {
       try {
-        const hasPriorProgress =
-          Boolean(task.agyConversationId) &&
-          (Boolean(task.finalSummary?.trim()) || task.status !== "error");
-        const msg = hasPriorProgress
-          ? "上次执行被中断，请从中断处继续完成剩余任务。"
-          : task.prompt;
+        const hasSession = Boolean(task.agyConversationId);
+        let msg: string;
+        if (hasSession && (Boolean(task.finalSummary?.trim()) || task.status !== "error")) {
+          msg = "上次执行被中断，请从中断处继续完成剩余任务。";
+        } else {
+          // Cross-engine retry or fresh recovery: carry over prior progress, error, and workspace diff context
+          const sections: string[] = [
+            `[任务接力恢复上下文]\n原始任务目标：${task.prompt}`,
+          ];
+          if (task.latestStepText?.trim()) {
+            sections.push(`上一任最后进展：${task.latestStepText.trim()}`);
+          }
+          if (task.finalSummary?.trim()) {
+            sections.push(
+              `上一任已输出摘要：\n${task.finalSummary.trim().slice(0, 1200)}`
+            );
+          }
+          if (task.errorMessage?.trim()) {
+            sections.push(
+              `上次中断/报错信息：${task.errorMessage.trim().slice(0, 600)}`
+            );
+          }
+          if (
+            task.diffFilesCount > 0 ||
+            task.diffAdditions > 0 ||
+            task.diffDeletions > 0
+          ) {
+            sections.push(
+              `当前工作区已有未提交改动：${task.diffFilesCount} 个文件 (+${task.diffAdditions} -${task.diffDeletions})，请先检查现有改动再继续完成剩余工作，不要重复返工。`
+            );
+          }
+          sections.push("请基于当前工作区现状继续完成任务并汇报结果。");
+          msg = sections.join("\n\n");
+        }
         await api.sendToTask(
           task.id,
           msg,
@@ -909,7 +989,7 @@ function AppWorkspace({
     : null;
 
   const nativeDropEnabled =
-    !activeArtifactTask && !directDiffTarget && !settingsOpen;
+    !activeArtifactTask && !directDiffTarget && !teamBoardDrawer.open && !settingsOpen;
 
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
@@ -987,12 +1067,14 @@ function AppWorkspace({
       <TopBar
         tasks={tasks}
         projects={projects}
+        teams={teams}
         runningCount={runningCount}
         attentionCount={attentionCount}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
         onOpenOnboarding={handleOpenOnboardingGuide}
+        onOpenTeamBoard={handleOpenTeamBoard}
         onInspectTask={handleInspectTask}
         onStopTask={handleStopTask}
         onResumeTask={handleResumeTask}
@@ -1060,6 +1142,7 @@ function AppWorkspace({
           onCancelMaster={handleCancelMaster}
           onReset={handleResetMaster}
           onInspectTask={handleInspectTask}
+          onOpenTeamBoard={handleOpenTeamBoard}
           onStopTask={handleStopTask}
           onResumeTask={handleResumeTask}
           onQuickApprove={handleQuickApprove}
@@ -1105,6 +1188,7 @@ function AppWorkspace({
             onStopTask={handleStopTask}
             onResumeTask={handleResumeTask}
             onChangeTaskProvider={handleChangeTaskProvider}
+            onOpenTeamBoard={handleOpenTeamBoard}
             onQuickApprove={handleQuickApprove}
             onQuickMerge={handleQuickMerge}
             onArchiveTask={handleArchiveTask}
@@ -1123,6 +1207,28 @@ function AppWorkspace({
             target={directDiffTarget}
             onClose={() => setDirectDiffTarget(null)}
             onQuoteToMaster={handleQuoteTextToMaster}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy Team Collaboration Board Drawer */}
+      {teamBoardDrawer.open && (
+        <Suspense fallback={null}>
+          <LazyTeamBoardDrawer
+            teams={teams}
+            activeTeamId={teamBoardDrawer.teamId}
+            onSelectTeam={(tid) =>
+              setTeamBoardDrawer({ open: true, teamId: tid })
+            }
+            onClose={() =>
+              setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
+            }
+            onInspectTask={(taskId, tab) => {
+              setTeamBoardDrawer((prev) => ({ ...prev, open: false }));
+              handleInspectTask(taskId, tab);
+            }}
+            onPostMessage={handlePostTeamMessage}
+            onDisbandTeam={handleDisbandTeam}
           />
         </Suspense>
       )}

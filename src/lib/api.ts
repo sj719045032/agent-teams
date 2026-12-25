@@ -26,6 +26,9 @@ import type {
   Task,
   TaskEvent,
   TaskStreamEvent,
+  Team,
+  TeamDetail,
+  TeamMessage,
   TelemetrySummary,
   UiActionEvent,
   WorktreeGcReport,
@@ -108,6 +111,21 @@ export const api = {
       reason: reason ?? null,
       answers: answers ?? null,
     }),
+  listTeams: () => invoke<TeamDetail[]>("list_teams"),
+  getTeamDetail: (teamId: string) =>
+    invoke<TeamDetail>("get_team_detail", { teamId }),
+  postTeamMessage: (
+    teamId: string,
+    content: string,
+    mentions?: string[] | null
+  ) =>
+    invoke<TeamMessage>("post_team_message", {
+      teamId,
+      content,
+      mentions: mentions ?? null,
+    }),
+  disbandTeam: (teamId: string) =>
+    invoke<Team>("disband_team", { teamId }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),
   updateTaskModel: (taskId: string, model: string) =>
@@ -273,6 +291,8 @@ export const api = {
     cb: (evt: ApprovalResolvedEvent) => void
   ): Promise<UnlistenFn> =>
     listen<ApprovalResolvedEvent>("approval-resolved", (e) => cb(e.payload)),
+  onTeamsUpdated: (cb: (teams: TeamDetail[]) => void): Promise<UnlistenFn> =>
+    listen<TeamDetail[]>("teams-updated", (e) => cb(e.payload)),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
     listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

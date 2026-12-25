@@ -24,9 +24,10 @@ import {
   Square,
   Terminal,
   Trash2,
+  Users,
   XCircle,
 } from "lucide-react";
-import type { Project, Task } from "../types";
+import type { Project, Task, TeamDetail } from "../types";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
@@ -38,12 +39,14 @@ import { ProviderBadge } from "./ProviderBadge";
 interface TopBarProps {
   tasks: Task[];
   projects: Project[];
+  teams?: TeamDetail[];
   runningCount: number;
   attentionCount: number;
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
   onOpenOnboarding?: () => void;
+  onOpenTeamBoard?: (teamId?: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -67,12 +70,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
   ({
     tasks,
     projects,
+    teams = [],
     runningCount,
     attentionCount,
     compact,
     onToggleCompact,
     onOpenSettings,
     onOpenOnboarding,
+    onOpenTeamBoard,
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -537,6 +542,39 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   </div>
                 )}
               </div>
+
+              {/* Capsule 1.5: Team Collaboration Board Trigger (only shown when teams exist) */}
+              {!compact && teams.length > 0 && onOpenTeamBoard && (() => {
+                const activeTeams = teams.filter((x) => x.team.status !== "disbanded");
+                const hasRunning = activeTeams.some((x) =>
+                  x.members.some((m) => m.status === "running" || m.status === "queued")
+                );
+                const hasPaused = activeTeams.some((x) => x.team.status === "paused");
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onOpenTeamBoard(activeTeams[0]?.team.id ?? teams[0]?.team.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
+                      hasPaused
+                        ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
+                        : hasRunning
+                        ? "bg-violet-500/15 text-violet-200 border-violet-400/35 hover:bg-violet-500/25"
+                        : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
+                    }`}
+                  >
+                    {hasRunning ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-violet-400 status-pulse shrink-0" />
+                    ) : (
+                      <Users className="w-3 h-3 text-violet-400 shrink-0" />
+                    )}
+                    <span className="tabular-nums">
+                      {t("team.topBarCapsule", {
+                        count: activeTeams.length > 0 ? activeTeams.length : teams.length,
+                      })}
+                    </span>
+                  </button>
+                );
+              })()}
 
               {/* Capsule 2: Transparent Projects Popover */}
               {!compact && (

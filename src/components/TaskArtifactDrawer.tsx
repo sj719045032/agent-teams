@@ -22,6 +22,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Users,
   X,
   XCircle,
 } from "lucide-react";
@@ -54,6 +55,7 @@ interface TaskArtifactDrawerProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onChangeTaskProvider?: (taskId: string, provider: string) => Promise<void> | void;
+  onOpenTeamBoard?: (teamId: string) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string) => void;
@@ -73,6 +75,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   onStopTask,
   onResumeTask,
   onChangeTaskProvider,
+  onOpenTeamBoard,
   onQuickApprove,
   onQuickMerge,
   onArchiveTask,
@@ -101,7 +104,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [merging, setMerging] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
-  const [justSwitchedProvider, setJustSwitchedProvider] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
     text: string;
@@ -255,22 +257,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </button>
             )}
 
-            {(isStopped || isError || (isDone && justSwitchedProvider)) && (
+            {(isStopped || isError) && (
               <button
-                onClick={() => {
-                  setJustSwitchedProvider(false);
-                  onResumeTask(task);
-                }}
+                onClick={() => onResumeTask(task)}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
               >
                 <Play className="w-3 h-3 fill-current" />
-                {isDone && justSwitchedProvider
-                  ? t("artifactDrawer.handoffContinue", {
-                      provider: normalizeProviderId(task.provider),
-                    })
-                  : isError
-                  ? t("common.actions.retry")
-                  : t("common.actions.resume")}
+                {isError ? t("common.actions.retry") : t("common.actions.resume")}
               </button>
             )}
 
@@ -333,10 +326,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         </div>
 
-        {/* Compact Task Metadata Bar: CLI Switcher + Branch + Elapsed (Zero Header Overflow) */}
+        {/* Compact Task Metadata Bar: Read-only ProviderBadge (switcher only when error/stopped) + Team + Branch + Elapsed */}
         <div className="px-4 py-1.5 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-2 flex-wrap shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
-            {!isRunning && !isArchived && onChangeTaskProvider ? (
+            {(isError || isStopped) && onChangeTaskProvider ? (
               <div
                 title={t("artifactDrawer.switchCliTitle")}
                 className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
@@ -365,7 +358,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                         setSwitchingProvider(true);
                         try {
                           await onChangeTaskProvider(task.id, pid);
-                          setJustSwitchedProvider(true);
                         } finally {
                           setSwitchingProvider(false);
                         }
@@ -392,6 +384,21 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </div>
             ) : (
               <ProviderBadge provider={task.provider} />
+            )}
+
+            {task.teamId && onOpenTeamBoard && (
+              <button
+                type="button"
+                onClick={() => onOpenTeamBoard(task.teamId!)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 text-indigo-200 text-[10.5px] font-medium cursor-pointer shrink-0"
+              >
+                <Users className="w-3 h-3" />
+                <span>
+                  {task.memberName
+                    ? `@${task.memberName} · ${t("team.openBoard")}`
+                    : t("team.openBoard")}
+                </span>
+              </button>
             )}
 
             {task.isolationType === "worktree" && task.branchName && (

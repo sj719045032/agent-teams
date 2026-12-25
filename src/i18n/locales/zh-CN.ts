@@ -605,6 +605,27 @@ export const zhCN = {
     toastAnswered: "已提交你的选择，任务继续执行",
     toastDenied: "已拒绝该操作，等待子 Agent 调整",
   },
+
+  team: {
+    topBarCapsule: "小队 ({count})",
+    drawerTitle: "协作小队留言板",
+    empty: "暂无协作小队，输入 /team 即可组建跨引擎或跨仓库小队。",
+    rounds: "互唤 {used}/{max} 轮",
+    statusActive: "协作中",
+    statusPaused: "已熔断暂停",
+    statusDisbanded: "已解散",
+    membersTitle: "小队花名册",
+    boardTitle: "实时留言板",
+    noMessages: "暂无留言记录",
+    artifactToggle: "附带改动摘要",
+    inputPlaceholder: "输入 @成员名 直接插话或恢复协作（Enter 发送）...",
+    send: "发送",
+    disband: "解散小队",
+    disbandConfirmTitle: "解散该协作小队？",
+    disbandConfirmDesc: "将停止该小队内仍在运行的成员，但不会删除已产生的代码改动。",
+    mentionHint: "点 @ 插入提及",
+    openBoard: "团队留言板",
+  },
 } as const satisfies TranslationDict;
 
 export type ZhCNDict = typeof zhCN;

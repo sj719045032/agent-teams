@@ -32,6 +32,7 @@ import {
   ChevronDown,
   ChevronUp,
   Terminal,
+  Users,
 } from "lucide-react";
 import type {
   ApprovalDecisionAction,
@@ -95,6 +96,7 @@ interface MasterChatProps {
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
@@ -290,6 +292,7 @@ interface MessageRowProps {
   taskMap: Map<string, Task>;
   widgetContext: WidgetContext;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
@@ -304,6 +307,7 @@ const MasterMessageRow = React.memo<MessageRowProps>(
     taskMap,
     widgetContext,
     onInspectTask,
+    onOpenTeamBoard,
     onStopTask,
     onResumeTask,
     onQuickApprove,
@@ -525,6 +529,7 @@ const MasterMessageRow = React.memo<MessageRowProps>(
                       task={t}
                       variant="row"
                       onInspectTask={onInspectTask}
+                      onOpenTeamBoard={onOpenTeamBoard}
                       onStopTask={onStopTask}
                       onResumeTask={onResumeTask}
                       onQuickApprove={onQuickApprove}
@@ -777,6 +782,22 @@ const MasterComposer = React.memo<MasterComposerProps>(
           icon: <HelpCircle className="w-3.5 h-3.5 text-cyan-400" />,
           template: "",
           action: "open_onboarding",
+        },
+        {
+          cmd: "/team",
+          label:
+            locale === "en-US"
+              ? "Cross-CLI Agent Team"
+              : "跨引擎协作小队",
+          desc:
+            locale === "en-US"
+              ? "Spin up a multi-CLI / multi-repo team with shared board & @mention wake-up"
+              : "拉起跨引擎/跨仓库小队（共享留言板 @互唤 · 异构写-审-修闭环）",
+          icon: <Users className="w-3.5 h-3.5 text-emerald-400" />,
+          template:
+            locale === "en-US"
+              ? "Create a cross-CLI agent team (create_team) for project @ with coder-codex implementing and reviewer-claude reviewing in the same worktree: "
+              : "使用 create_team 组建跨引擎协作小队（coder-codex 负责实现，reviewer-claude 共享同一 worktree 只读审查，完成后用 team_post 互相 @交接），目标项目 @",
         },
         {
           cmd: "/swarm",
@@ -1486,6 +1507,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onCancelMaster,
     onReset,
     onInspectTask,
+    onOpenTeamBoard,
     onStopTask,
     onResumeTask,
     onQuickApprove,
@@ -1772,6 +1794,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     taskMap={taskMap}
                     widgetContext={widgetContext}
                     onInspectTask={onInspectTask}
+                    onOpenTeamBoard={onOpenTeamBoard}
                     onStopTask={onStopTask}
                     onResumeTask={onResumeTask}
                     onQuickApprove={onQuickApprove}

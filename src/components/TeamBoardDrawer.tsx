@@ -1,0 +1,448 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AtSign,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  FileDiff,
+  Loader2,
+  MessageSquare,
+  Power,
+  Send,
+  Users,
+  X,
+} from "lucide-react";
+import type { TeamDetail } from "../types";
+import type { ArtifactTab } from "./TaskArtifactDrawer";
+import { ProviderBadge } from "./ProviderBadge";
+import { MarkdownBlock } from "./MarkdownBlock";
+import { ConfirmPopover } from "./ConfirmPopover";
+import { useI18n } from "../i18n";
+
+interface TeamBoardDrawerProps {
+  teams: TeamDetail[];
+  activeTeamId: string | null;
+  onSelectTeam: (teamId: string) => void;
+  onClose: () => void;
+  onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onPostMessage: (teamId: string, content: string) => Promise<void>;
+  onDisbandTeam: (teamId: string) => Promise<void>;
+}
+
+export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
+  teams,
+  activeTeamId,
+  onSelectTeam,
+  onClose,
+  onInspectTask,
+  onPostMessage,
+  onDisbandTeam,
+}) => {
+  const { t, formatRelativeTime } = useI18n();
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [expandedArtifacts, setExpandedArtifacts] = useState<
+    Record<number, boolean>
+  >({});
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const current = useMemo(() => {
+    if (teams.length === 0) return null;
+    if (activeTeamId) {
+      const found = teams.find((x) => x.team.id === activeTeamId);
+      if (found) return found;
+    }
+    return teams[0];
+  }, [teams, activeTeamId]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [current?.team.id, current?.messages.length]);
+
+  const handleSubmit = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!current || sending || !input.trim()) return;
+    const text = input.trim();
+    setSending(true);
+    try {
+      await onPostMessage(current.team.id, text);
+      setInput("");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const insertMention = (memberName: string) => {
+    const tag = `@${memberName} `;
+    setInput((prev) =>
+      prev.includes(tag) ? prev : prev ? `${prev.trimEnd()} ${tag}` : tag
+    );
+    inputRef.current?.focus();
+  };
+
+  const statusBadge = (status: string) => {
+    switch (status) {
+      case "paused":
+        return {
+          label: t("team.statusPaused"),
+          cls: "bg-amber-500/18 text-amber-200 border-amber-400/35",
+        };
+      case "disbanded":
+        return {
+          label: t("team.statusDisbanded"),
+          cls: "bg-slate-500/20 text-slate-400 border-white/[0.1]",
+        };
+      default:
+        return {
+          label: t("team.statusActive"),
+          cls: "bg-emerald-500/18 text-emerald-200 border-emerald-400/35",
+        };
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex justify-end bg-black/45"
+      onClick={onClose}
+    >
+      <aside
+        onClick={(e) => e.stopPropagation()}
+        style={{ width: "min(760px, 60vw)" }}
+        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)] flex flex-col"
+      >
+        {/* Header */}
+        <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <Users className="w-4 h-4 text-indigo-400 shrink-0" />
+            <h3 className="text-[13.5px] font-semibold text-white truncate">
+              {current ? current.team.title : t("team.drawerTitle")}
+            </h3>
+            {current && (
+              <>
+                <span
+                  className={`px-1.5 py-0.2 rounded-full text-[10.5px] font-medium border shrink-0 ${
+                    statusBadge(current.team.status).cls
+                  }`}
+                >
+                  {statusBadge(current.team.status).label}
+                </span>
+                <span className="px-1.5 py-0.2 rounded bg-white/[0.05] text-[10.5px] font-mono text-slate-400 shrink-0">
+                  {t("team.rounds", {
+                    used: current.team.handoffRoundsUsed,
+                    max: current.team.maxHandoffRounds,
+                  })}
+                </span>
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {current && current.team.status !== "disbanded" && (
+              <ConfirmPopover
+                title={t("team.disbandConfirmTitle")}
+                description={t("team.disbandConfirmDesc")}
+                okText={t("team.disband")}
+                cancelText={t("common.actions.cancel")}
+                onConfirm={() => onDisbandTeam(current.team.id)}
+              >
+                <button
+                  type="button"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 transition-colors cursor-pointer"
+                >
+                  <Power className="w-3 h-3" />
+                  <span>{t("team.disband")}</span>
+                </button>
+              </ConfirmPopover>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              title={t("common.actions.closeEsc")}
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Team switcher tabs if multiple teams exist */}
+        {teams.length > 1 && (
+          <div className="px-3 py-1.5 border-b border-white/[0.06] bg-[#0b0e17] flex items-center gap-1.5 overflow-x-auto shrink-0">
+            {teams.map((item) => {
+              const selected = item.team.id === current?.team.id;
+              const running = item.members.some(
+                (m) => m.status === "running" || m.status === "queued"
+              );
+              return (
+                <button
+                  key={item.team.id}
+                  type="button"
+                  onClick={() => onSelectTeam(item.team.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] border shrink-0 transition-colors cursor-pointer ${
+                    selected
+                      ? "bg-indigo-500/22 border-indigo-400/45 text-indigo-100 font-medium"
+                      : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.07] text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      running
+                        ? "bg-sky-400 status-pulse"
+                        : item.team.status === "paused"
+                        ? "bg-amber-400"
+                        : item.team.status === "disbanded"
+                        ? "bg-slate-600"
+                        : "bg-emerald-400"
+                    }`}
+                  />
+                  <span className="max-w-[160px] truncate">
+                    {item.team.title}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {!current ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-[13px] px-6 text-center gap-2">
+            <Users className="w-8 h-8 text-slate-600" />
+            <p>{t("team.empty")}</p>
+          </div>
+        ) : (
+          <>
+            {/* Roster Strip */}
+            <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#0e121e] shrink-0 space-y-2">
+              {current.team.goal && (
+                <p className="text-[11.5px] text-slate-400 line-clamp-2">
+                  {current.team.goal}
+                </p>
+              )}
+              <div className="flex items-center justify-between text-[11px] text-slate-500">
+                <span>
+                  {t("team.membersTitle")} ({current.members.length})
+                </span>
+                <span>{t("team.mentionHint")}</span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {current.members.map((m) => {
+                  const isRunning =
+                    m.status === "running" || m.status === "queued";
+                  const isWaiting = m.status === "waiting_input";
+                  const isError = m.status === "error";
+                  const hasDiff =
+                    m.diffFilesCount > 0 ||
+                    m.diffAdditions > 0 ||
+                    m.diffDeletions > 0;
+                  const roleName = m.memberName || m.id.slice(0, 8);
+                  return (
+                    <div
+                      key={m.id}
+                      className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg bg-white/[0.035] border border-white/[0.08] text-[11.5px]"
+                    >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          isRunning
+                            ? "bg-sky-400 status-pulse"
+                            : isWaiting
+                            ? "bg-amber-400"
+                            : isError
+                            ? "bg-rose-400"
+                            : m.status === "done"
+                            ? "bg-emerald-400"
+                            : "bg-slate-500"
+                        }`}
+                      />
+                      <span className="font-mono text-indigo-200 font-medium">
+                        @{roleName}
+                      </span>
+                      <ProviderBadge provider={m.provider} />
+                      <span className="text-[10.5px] text-slate-400">
+                        {m.projectName}
+                      </span>
+                      {m.mode === "plan" && (
+                        <span className="px-1 py-0.2 rounded bg-violet-500/15 text-violet-300 text-[10px]">
+                          plan
+                        </span>
+                      )}
+                      {hasDiff && (
+                        <button
+                          type="button"
+                          onClick={() => onInspectTask(m.id, "diff")}
+                          className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10px] font-mono text-indigo-200 cursor-pointer"
+                        >
+                          <FileDiff className="w-2.5 h-2.5" />+{m.diffAdditions}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => insertMention(roleName)}
+                        title={`@${roleName}`}
+                        className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
+                      >
+                        <AtSign className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onInspectTask(m.id, isRunning ? "timeline" : "summary")
+                        }
+                        title={m.title}
+                        className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Message Board Stream */}
+            <div
+              ref={scrollRef}
+              className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5"
+            >
+              <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                <MessageSquare className="w-3 h-3" />
+                <span>
+                  {t("team.boardTitle")} ({current.messages.length})
+                </span>
+              </div>
+
+              {current.messages.length === 0 ? (
+                <p className="text-[12px] text-slate-500 py-8 text-center">
+                  {t("team.noMessages")}
+                </p>
+              ) : (
+                current.messages.map((msg) => {
+                  const isSystem = msg.senderName === "system";
+                  const isUser = msg.senderName === "user";
+                  const isMaster = msg.senderName === "master";
+                  const artOpen = Boolean(expandedArtifacts[msg.seq]);
+
+                  return (
+                    <div
+                      key={msg.seq}
+                      className={`rounded-xl px-3 py-2 border ${
+                        isSystem
+                          ? "bg-white/[0.02] border-white/[0.06] text-slate-400"
+                          : isUser
+                          ? "bg-indigo-500/12 border-indigo-400/30"
+                          : "bg-[#131826] border-white/[0.08]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1 text-[11px]">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono text-[10px] text-slate-500">
+                            #{msg.seq}
+                          </span>
+                          <span
+                            className={`font-semibold ${
+                              isSystem
+                                ? "text-slate-400"
+                                : isUser
+                                ? "text-indigo-200"
+                                : isMaster
+                                ? "text-violet-300"
+                                : "text-emerald-300 font-mono"
+                            }`}
+                          >
+                            {isSystem || isUser || isMaster
+                              ? msg.senderName
+                              : `@${msg.senderName}`}
+                          </span>
+                          {msg.mentions.length > 0 && (
+                            <span className="text-[10.5px] text-slate-500">
+                              →{" "}
+                              {msg.mentions.map((m) => `@${m}`).join(" ")}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[10.5px] text-slate-500 shrink-0">
+                          {formatRelativeTime(msg.createdAt)}
+                        </span>
+                      </div>
+
+                      <div className="text-[12.5px] text-slate-200">
+                        <MarkdownBlock content={msg.content} />
+                      </div>
+
+                      {msg.artifactSummary && (
+                        <div className="mt-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedArtifacts((prev) => ({
+                                ...prev,
+                                [msg.seq]: !prev[msg.seq],
+                              }))
+                            }
+                            className="inline-flex items-center gap-1 text-[11px] text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                          >
+                            {artOpen ? (
+                              <ChevronDown className="w-3 h-3" />
+                            ) : (
+                              <ChevronRight className="w-3 h-3" />
+                            )}
+                            <span>{t("team.artifactToggle")}</span>
+                          </button>
+                          {artOpen && (
+                            <pre className="mt-1.5 rounded-lg bg-[#080b12] border border-white/[0.07] p-2.5 text-[11px] font-mono text-slate-300 max-h-56 overflow-y-auto whitespace-pre-wrap break-all">
+                              {msg.artifactSummary}
+                            </pre>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* User Steering Input */}
+            {current.team.status !== "disbanded" && (
+              <form
+                onSubmit={(e) => void handleSubmit(e)}
+                className="px-4 py-2.5 border-t border-white/[0.07] bg-[#101421] flex items-center gap-2 shrink-0"
+              >
+                <input
+                  ref={inputRef}
+                  type="text"
+                  value={input}
+                  onChange={(e) => setInput(e.target.value)}
+                  disabled={sending}
+                  placeholder={t("team.inputPlaceholder")}
+                  className="flex-1 rounded-xl bg-[#090c13] border border-white/[0.09] focus:border-indigo-400/55 px-3 py-2 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !input.trim()}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-[12px] font-medium bg-indigo-500 hover:bg-indigo-400 text-white disabled:opacity-40 transition-colors cursor-pointer shrink-0"
+                >
+                  {sending ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Send className="w-3.5 h-3.5" />
+                  )}
+                  <span>{t("team.send")}</span>
+                </button>
+              </form>
+            )}
+          </>
+        )}
+      </aside>
+    </div>
+  );
+};

@@ -12,6 +12,7 @@ import {
   Play,
   ShieldCheck,
   Square,
+  Users,
   XCircle,
 } from "lucide-react";
 import type { Task } from "../types";
@@ -22,6 +23,7 @@ interface InlineTaskCardProps {
   task: Task;
   variant?: "card" | "row";
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
@@ -35,6 +37,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     task,
     variant = "card",
     onInspectTask,
+    onOpenTeamBoard,
     onStopTask,
     onResumeTask,
     onQuickApprove,
@@ -104,6 +107,20 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             </span>
 
             <ProviderBadge provider={task.provider} />
+
+            {task.teamId && task.memberName && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenTeamBoard?.(task.teamId!);
+                }}
+                title="打开协作小队留言板"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-violet-500/18 hover:bg-violet-500/28 border border-violet-400/25 text-[10.5px] font-mono text-violet-200 shrink-0 cursor-pointer"
+              >
+                <Users className="w-2.5 h-2.5" />@{task.memberName}
+              </button>
+            )}
 
             <span className="text-[12.5px] font-medium text-slate-100 truncate">
               {task.title}

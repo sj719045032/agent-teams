@@ -618,6 +618,27 @@ export const enUS = {
     toastAnswered: "Submitted your choice; worker resumed",
     toastDenied: "Denied action; waiting for worker to adjust",
   },
+
+  team: {
+    topBarCapsule: "Teams ({count})",
+    drawerTitle: "Team Collaboration Board",
+    empty: "No active teams yet. Type /team to spin up a cross-CLI or multi-repo team.",
+    rounds: "Handoffs {used}/{max}",
+    statusActive: "Active",
+    statusPaused: "Paused (Limit)",
+    statusDisbanded: "Disbanded",
+    membersTitle: "Team Roster",
+    boardTitle: "Live Message Board",
+    noMessages: "No messages yet",
+    artifactToggle: "Attached diff summary",
+    inputPlaceholder: "Type @member to steer or resume the team (Enter to send)...",
+    send: "Send",
+    disband: "Disband",
+    disbandConfirmTitle: "Disband this team?",
+    disbandConfirmDesc: "Stops running members in this team without deleting any code changes.",
+    mentionHint: "Click @ to mention",
+    openBoard: "Team Board",
+  },
 } as const satisfies TranslationDict;
 
 export type EnUSDict = typeof enUS;

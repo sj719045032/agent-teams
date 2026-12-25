@@ -562,6 +562,27 @@ export interface TranslationDict {
     toastAnswered: string;
     toastDenied: string;
   };
+
+  team: {
+    topBarCapsule: string;
+    drawerTitle: string;
+    empty: string;
+    rounds: string;
+    statusActive: string;
+    statusPaused: string;
+    statusDisbanded: string;
+    membersTitle: string;
+    boardTitle: string;
+    noMessages: string;
+    artifactToggle: string;
+    inputPlaceholder: string;
+    send: string;
+    disband: string;
+    disbandConfirmTitle: string;
+    disbandConfirmDesc: string;
+    mentionHint: string;
+    openBoard: string;
+  };
 }
 
 /**

@@ -65,6 +65,8 @@ export interface Task {
   diffFilesCount: number;
   diffAdditions: number;
   diffDeletions: number;
+  teamId?: string | null;
+  memberName?: string;
   lastActivityAt: number;
   createdAt: number;
   updatedAt: number;
@@ -256,6 +258,34 @@ export interface ApprovalResolvedEvent {
   taskId: string;
   allowed: boolean;
   allowTask: boolean;
+}
+
+export interface Team {
+  id: string;
+  title: string;
+  goal: string;
+  status: "active" | "paused" | "completed" | "disbanded" | string;
+  maxHandoffRounds: number;
+  handoffRoundsUsed: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface TeamMessage {
+  seq: number;
+  teamId: string;
+  senderTaskId: string | null;
+  senderName: string;
+  mentions: string[];
+  content: string;
+  artifactSummary: string;
+  createdAt: number;
+}
+
+export interface TeamDetail {
+  team: Team;
+  members: Task[];
+  messages: TeamMessage[];
 }
 
 export interface SchedulerConfig {
