@@ -25,6 +25,7 @@ import type {
   ProjectGitLog,
   ProviderBinaryStatus,
   SchedulerSnapshot,
+  SkillDef,
   Task,
   TaskEvent,
   TaskStreamEvent,
@@ -189,10 +190,16 @@ export const api = {
     invoke<string>("cleanup_task_worktree", { taskId, deleteBranch }),
 
   listMasterMessages: () => invoke<MasterMessage[]>("list_master_messages"),
-  sendMasterMessage: (content: string, attachmentIds?: string[]) =>
+  listSkills: () => invoke<SkillDef[]>("list_skills"),
+  sendMasterMessage: (
+    content: string,
+    attachmentIds?: string[],
+    skillId?: string | null
+  ) =>
     invoke<MasterMessage>("send_master_message", {
       content,
       attachmentIds: attachmentIds ?? [],
+      skillId: skillId ?? null,
     }),
   cancelMasterTurn: () => invoke<boolean>("cancel_master_turn"),
   resetMasterContext: () => invoke<void>("reset_master_context"),

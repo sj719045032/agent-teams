@@ -38,6 +38,7 @@ import {
 } from "./masterChatUtils";
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
 import { MasterComposer } from "./MasterComposer";
+import type { DirectDiffResolution } from "./composer/skillHelpers";
 
 interface MasterChatProps {
   messages: MasterMessage[];
@@ -57,7 +58,11 @@ interface MasterChatProps {
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
-  onSend: (text: string, attachmentIds: string[]) => Promise<void>;
+  onSend: (
+    text: string,
+    attachmentIds: string[],
+    skillId?: string | null
+  ) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
@@ -79,6 +84,8 @@ interface MasterChatProps {
   onClearPrefill?: () => void;
   onboardingSlot?: React.ReactNode;
   onOpenOnboarding?: () => void;
+  onOpenSettings?: () => void;
+  onDirectOpenDiff?: (target: DirectDiffResolution) => void;
 }
 
 /* ============================================================================
@@ -150,6 +157,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onClearPrefill,
     onboardingSlot,
     onOpenOnboarding,
+    onOpenSettings,
+    onDirectOpenDiff,
   }) => {
     const { t, locale } = useI18n();
     const masterBusy = useAppStore((s) => s.masterBusy);
@@ -402,7 +411,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                   <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       onClick={() =>
-                        setLocalPrefill(t("composer.slash.add.template"))
+                        setLocalPrefill(t("composer.scanReposTemplate"))
                       }
                       className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-white bg-gradient-to-r from-indigo-500 to-violet-500 hover:from-indigo-400 hover:to-violet-400 shadow-[0_6px_24px_rgba(99,102,241,0.35)] transition-all cursor-pointer"
                     >
@@ -542,6 +551,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onBeforeSendScroll={handleBeforeSendScroll}
           onDragOverChange={setDragOver}
           onOpenOnboarding={onOpenOnboarding}
+          onOpenSettings={onOpenSettings}
+          onDirectOpenDiff={onDirectOpenDiff}
         />
       </section>
     );

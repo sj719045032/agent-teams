@@ -10,6 +10,7 @@ import type {
   PendingApproval,
   Project,
   ProviderBinaryStatus,
+  SkillDef,
   Task,
   TaskStreamEvent,
   TeamDetail,
@@ -45,6 +46,7 @@ export interface AppState {
   health: HealthStatus | null;
   availableModels: ModelInfo[];
   providers: ProviderBinaryStatus[];
+  skills: SkillDef[];
   masterBusy: boolean;
   masterStatusText: string;
   masterStream: MasterStreamEvent;
@@ -89,6 +91,7 @@ export function createInitialAppState(): AppState {
     health: null,
     availableModels: [],
     providers: [],
+    skills: [],
     masterBusy: false,
     masterStatusText: "",
     masterStream: {
@@ -197,6 +200,7 @@ export interface AppStoreActions {
   setHealth: (health: HealthStatus | null) => void;
   setAvailableModels: (models: ModelInfo[]) => void;
   setProviders: (providers: ProviderBinaryStatus[]) => void;
+  setSkills: (skills: SkillDef[]) => void;
   setMasterBusy: (busyOrEvent: boolean | MasterBusyEvent, statusText?: string) => void;
   setMasterStream: (stream: MasterStreamEvent) => void;
   setMasterTrace: (trace: MasterTraceEvent) => void;
@@ -386,6 +390,12 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     );
   };
 
+  const setSkills = (skills: SkillDef[]) => {
+    setState((prev) =>
+      Object.is(prev.skills, skills) ? prev : { ...prev, skills }
+    );
+  };
+
   const setTeams = (teams: TeamDetail[]) => {
     setState((prev) => (Object.is(prev.teams, teams) ? prev : { ...prev, teams }));
   };
@@ -555,6 +565,7 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setHealth,
     setAvailableModels,
     setProviders,
+    setSkills,
     setMasterBusy,
     setMasterStream,
     setMasterTrace,
@@ -590,6 +601,7 @@ export const appStoreActions: AppStoreActions = {
   setHealth: appStore.setHealth,
   setAvailableModels: appStore.setAvailableModels,
   setProviders: appStore.setProviders,
+  setSkills: appStore.setSkills,
   setMasterBusy: appStore.setMasterBusy,
   setMasterStream: appStore.setMasterStream,
   setMasterTrace: appStore.setMasterTrace,

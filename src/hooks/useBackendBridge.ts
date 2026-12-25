@@ -23,6 +23,7 @@ export type BackendBridgeApi = Pick<
   | "getSettings"
   | "listAvailableModels"
   | "detectProviders"
+  | "listSkills"
   | "checkHealth"
   | "listPendingApprovals"
   | "listTeams"
@@ -155,6 +156,15 @@ export function createBackendBridge(
       .then((providers) => {
         if (isCurrentEpoch()) {
           store.setProviders(providers);
+        }
+      })
+      .catch(() => {});
+
+    bridgeApi
+      .listSkills()
+      .then((skills) => {
+        if (isCurrentEpoch()) {
+          store.setSkills(skills);
         }
       })
       .catch(() => {});
@@ -310,9 +320,20 @@ export function createBackendBridge(
           bridgeApi.onSettingsUpdated((settings) => {
             if (cancelled) return;
             sliceVersions.settings += 1;
+            const prevLang = store.getState().settings.language;
             store.setSettings(settings);
             if (settings.language) {
               options.onSyncBackendLocale(settings.language);
+              if (settings.language !== prevLang) {
+                bridgeApi
+                  .listSkills()
+                  .then((skills) => {
+                    if (!cancelled) {
+                      store.setSkills(skills);
+                    }
+                  })
+                  .catch(() => {});
+              }
             }
           })
         ),

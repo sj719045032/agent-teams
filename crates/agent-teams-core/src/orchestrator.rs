@@ -430,12 +430,27 @@ impl Orchestrator {
         false
     }
 
+    // ---------- Skills Registry ----------
+
+    pub fn list_skills(&self) -> Vec<crate::skills::SkillDef> {
+        let locale = i18n::normalize_locale(
+            &self
+                .db
+                .load_settings()
+                .map(|s| s.language)
+                .unwrap_or_default(),
+        );
+        let installed = self.get_installed_provider_ids();
+        crate::skills::list_skills(locale, &installed)
+    }
+
     // ---------- Master Console Coordination ----------
 
     pub async fn send_master_user_message(
         self: &Arc<Self>,
         content: String,
         attachment_ids: Vec<String>,
+        skill_id: Option<String>,
     ) -> Result<MasterMessage> {
         let resolved_attachments = self.db.get_attachments_by_ids(
             &attachment_ids
@@ -444,15 +459,28 @@ impl Orchestrator {
                 .collect::<Vec<_>>(),
         )?;
 
-        let trimmed = content.trim().to_string();
-        if trimmed.is_empty() && resolved_attachments.is_empty() {
+        let locale = i18n::normalize_locale(
+            &self
+                .db
+                .load_settings()
+                .map(|s| s.language)
+                .unwrap_or_default(),
+        );
+        let normalized_skill_id = skill_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let formatted_text =
+            crate::skills::format_user_display_text(normalized_skill_id, &content, locale);
+        if formatted_text.is_none() && resolved_attachments.is_empty() {
             return Err(anyhow!("消息不能为空"));
         }
-        let display_text = if trimmed.is_empty() {
-            "请查看附带的图片".to_string()
-        } else {
-            trimmed
-        };
+        let display_text = formatted_text.unwrap_or_else(|| match locale {
+            i18n::Locale::EnUs => "Please review the attached image(s).".to_string(),
+            i18n::Locale::ZhCn => "请查看附带的图片".to_string(),
+        });
+        let resolved_playbook =
+            crate::skills::resolve_playbook(normalized_skill_id, &display_text, locale);
 
         let user_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
@@ -475,8 +503,14 @@ impl Orchestrator {
             .begin_turn_batch();
         self.emit_master_busy(true, "总控大管家正在调度...");
 
-        let reply_res =
-            master::run_master_turn(self, &display_text, &resolved_attachments, false).await;
+        let reply_res = master::run_master_turn(
+            self,
+            &display_text,
+            &resolved_attachments,
+            false,
+            resolved_playbook.as_ref(),
+        )
+        .await;
         let was_cancelled = self.master_cancel_requested.swap(false, Ordering::SeqCst);
 
         let reply_text = match reply_res {
@@ -1150,7 +1184,7 @@ impl Orchestrator {
             let _guard = self.master_lock.lock().await;
             self.master_cancel_requested.store(false, Ordering::SeqCst);
             self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
-            let summary = match master::run_master_turn(&self, &prompt, &[], true).await {
+            let summary = match master::run_master_turn(&self, &prompt, &[], true, None).await {
                 Ok(text) if !text.trim().is_empty() => text,
                 _ => batch
                     .iter()

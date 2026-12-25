@@ -17,6 +17,7 @@ import { useBackendBridge } from "./hooks/useBackendBridge";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
+import type { DirectDiffResolution } from "./components/composer/skillHelpers";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   OnboardingQuickstart,
@@ -316,9 +317,13 @@ function AppWorkspace({
   }, []);
 
   const handleSendMaster = useCallback(
-    async (text: string, attachmentIds: string[]) => {
+    async (
+      text: string,
+      attachmentIds: string[],
+      skillId?: string | null
+    ) => {
       try {
-        await api.sendMasterMessage(text, attachmentIds);
+        await api.sendMasterMessage(text, attachmentIds, skillId);
       } catch (e) {
         showToast(
           "error",
@@ -514,6 +519,17 @@ function AppWorkspace({
       });
     },
     []
+  );
+
+  const handleDirectOpenDiff = useCallback(
+    (target: DirectDiffResolution) => {
+      if (target.kind === "project") {
+        handleOpenProjectDiff(target.projectId, "auto", null);
+      } else {
+        handleInspectTask(target.taskId, "diff");
+      }
+    },
+    [handleOpenProjectDiff, handleInspectTask]
   );
 
   const handleStopTask = useCallback(
@@ -1050,6 +1066,8 @@ function AppWorkspace({
           onClearPrefill={handleClearPrefill}
           onboardingSlot={onboardingSlot}
           onOpenOnboarding={handleOpenOnboardingGuide}
+          onOpenSettings={handleOpenSettings}
+          onDirectOpenDiff={handleDirectOpenDiff}
         />
       </main>
 

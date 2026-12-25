@@ -489,3 +489,36 @@ export interface WorktreeGcReport {
   reclaimedBytes: number;
   errors: string[];
 }
+
+export type SkillCategory = "orchestrate" | "inspect" | "ship" | "workspace";
+
+export type SkillExecutionMode =
+  | "playbook"
+  | "direct_action"
+  | "direct_or_playbook"
+  | "prompt_seed";
+
+export type SkillSource = "builtin" | "user" | "workspace";
+
+export type DirectActionKind =
+  | "open_onboarding"
+  | "open_settings"
+  | "open_diff_view";
+
+export interface SkillDef {
+  id: string;
+  cmd: string;
+  category: SkillCategory;
+  categoryLabel: string;
+  label: string;
+  desc: string;
+  placeholder: string;
+  icon: string;
+  executionMode: SkillExecutionMode;
+  source: SkillSource;
+  requiresTarget: boolean;
+  autoSend: boolean;
+  directAction: DirectActionKind | null;
+  promptSeed: string | null;
+  aliases: string[];
+}

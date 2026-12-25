@@ -140,6 +140,9 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      `<next_actions>[{"label":"按钮短文案(4~12字)","prompt":"点击后发给总控的自然语言指令","send":true}]</next_actions>`
      - **严禁在 `prompt` 或 `label` 中出现原始 UUID（如 `2048725d-e2c6-...`）、内部字段名或英文术语**！引用具体任务或小队时必须使用人类可读的项目名与任务/小队标题（例如「清理《并行调研状态层》的临时工作区并归档」），你自身已可通过 `<LIVE_WORKSPACE_STATE>` 精确反查 ID。
      - 若动作需要用户补充参数（例如指定要改什么），将 `"send"` 设为 `false`，前端会自动填入输入框等用户补全。
+6. **技能剧本（`<SKILL_PLAYBOOK>`）执行铁律**：
+   - 当用户消息前动态附带 `<SKILL_PLAYBOOK ...>...</SKILL_PLAYBOOK>` 块时，必须严格遵守其中的只读红线、小队/原生多 Agent 模式或直出卡片约束。
+   - 向用户回复时始终使用简洁自然语言，严禁复述或暴露 `<SKILL_PLAYBOOK>` 标签原文。
 "#;
 
 pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
@@ -1407,6 +1410,7 @@ pub async fn run_master_turn(
     prompt: &str,
     att_list: &[Attachment],
     is_system_callback: bool,
+    skill_playbook: Option<&crate::skills::ResolvedSkillPlaybook>,
 ) -> Result<String> {
     let mcp_url = orch.get_mcp_url();
     if mcp_url.is_empty() {
@@ -1431,9 +1435,14 @@ pub async fn run_master_turn(
         )
     };
 
+    let playbook_prefix = skill_playbook
+        .map(crate::skills::format_playbook_block)
+        .unwrap_or_default();
+
     let full_prompt = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         build_live_state_prefix(orch),
+        playbook_prefix,
         att_manifest,
         prompt
     );

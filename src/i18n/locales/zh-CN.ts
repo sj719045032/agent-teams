@@ -169,17 +169,18 @@ export const zhCN = {
     scanLocalReposBtn: "让总控扫描本地仓库",
     pickFolderBtn: "选文件夹接入",
     quickStartHint: "快速开始（输入 / 查看全部总控能力）",
-    starterReadonlyTitle: "只读体检 {project}",
+    starterReadonlyTitle: "并行只读体检 {project}",
     starterReadonlyPrompt:
-      "帮我看下 @{project} 当前有哪些待优化的地方（只读分析出方案，不改代码）",
-    starterParallelTitle: "并发巡检 {projectA} & {projectB}",
+      "[/audit] @{project} 并行排查核心架构、安全与并发风险，按 P0/P1/P2 输出只读清单",
+    starterParallelTitle: "跨仓联动 {projectA} & {projectB}",
     starterParallelPrompt:
-      "同时在 @{projectA} 和 @{projectB} 各开一个任务检查最新测试状态",
-    starterArchTitle: "给 {project} 梳理核心架构",
-    starterArchPrompt: "在 @{project} 里梳理一份核心架构与目录说明",
-    starterOverviewTitle: "查看全部配置与状态",
+      "[/team] 联动 @{projectA} 和 @{projectB}，梳理跨仓接口契约并检查最新测试状态",
+    starterArchTitle: "拉起 {project} 开发 + 审查小队",
+    starterArchPrompt:
+      "[/team] @{project} 组建开发 + 异构只读审查小队处理接下来的任务：",
+    starterOverviewTitle: "全局状态与小队巡检",
     starterOverviewPrompt:
-      "请列出当前全部全局配置、已接入项目和活跃任务状态。",
+      "[/status] 巡检当前全部活跃任务、协作小队进度与待审批事项",
     roleMaster: "总控大管家",
     roleSystem: "后台任务自动汇报",
     streaming: "输出中…",
@@ -248,55 +249,8 @@ export const zhCN = {
       addMore: "继续加图 ({current}/{max})",
       lightboxHint: "{name} · 点击空白处或按 Esc 关闭",
     },
-    slash: {
-      add: {
-        label: "扫描或接入本地项目",
-        desc: "自动扫描本地 git 仓库或按路径接入项目",
-        template:
-          "请扫描以下目录中的 Git 仓库并列出可接入项目：~/",
-      },
-      config: {
-        label: "查看与调整全局配置",
-        desc: "列出默认权限、模型、IDE、通知与超时设置",
-        template:
-          "请列出当前全局偏好配置（默认权限模式、总控与工作模型、IDE 命令、桌面通知、超时提醒），方便我直接对话调整。",
-      },
-      status: {
-        label: "全局进度巡检",
-        desc: "汇总所有项目与活跃任务状态",
-        template:
-          "汇总当前所有已接入项目与活跃任务的最新进度，指出需要我决策或验收的事项。",
-      },
-      fix: {
-        label: "Turbo 修复并验证",
-        desc: "自动修改代码并运行测试验证",
-        template:
-          "使用 turbo 模式派发任务修复以下问题，完成后自动跑通构建与测试：",
-      },
-      plan: {
-        label: "只读分析方案",
-        desc: "只读调研并输出方案，严禁修改代码",
-        template: "做只读代码分析并输出优化方案（严禁修改任何代码）：",
-      },
-      review: {
-        label: "深度 Code Review",
-        desc: "按 P0/P1/P2 输出只读评审清单",
-        template:
-          "对以下分支或 PR 做深度只读 Code Review（不改代码），按 P0/P1/P2 输出问题清单：",
-      },
-      merge: {
-        label: "合并 Worktree",
-        desc: "检查已完成的 Worktree 分支并合回主分支",
-        template:
-          "检查当前所有已完成的 Worktree 任务，列出 Diff 概况并帮我合回主分支。",
-      },
-      clean: {
-        label: "归档与清理工作区",
-        desc: "一键归档已完成任务，检查可清理的 Worktree",
-        template:
-          "帮我把所有已完成的任务归档，并检查有哪些可清理的旧 Worktree 分支。",
-      },
-    },
+    scanReposTemplate:
+      "请扫描以下目录中的 Git 仓库并列出可接入项目：~/",
   },
 
   artifactDrawer: {

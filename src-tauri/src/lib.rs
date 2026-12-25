@@ -380,14 +380,20 @@ fn list_master_messages(state: State<'_, AppState>) -> Result<Vec<MasterMessage>
 }
 
 #[tauri::command]
+fn list_skills(state: State<'_, AppState>) -> Vec<agent_teams_core::skills::SkillDef> {
+    state.orch.list_skills()
+}
+
+#[tauri::command]
 async fn send_master_message(
     state: State<'_, AppState>,
     content: String,
     attachment_ids: Option<Vec<String>>,
+    skill_id: Option<String>,
 ) -> Result<MasterMessage, String> {
     state
         .orch
-        .send_master_user_message(content, attachment_ids.unwrap_or_default())
+        .send_master_user_message(content, attachment_ids.unwrap_or_default(), skill_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -698,6 +704,7 @@ pub fn run() {
             merge_task_worktree,
             cleanup_task_worktree,
             list_master_messages,
+            list_skills,
             send_master_message,
             cancel_master_turn,
             reset_master_context,

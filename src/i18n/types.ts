@@ -7,12 +7,6 @@ export interface LocaleOption {
   shortLabel: string;
 }
 
-export interface SlashCommandCopy {
-  label: string;
-  desc: string;
-  template: string;
-}
-
 export interface ProviderCopy {
   name: string;
   desc: string;
@@ -261,16 +255,7 @@ export interface TranslationDict {
       addMore: string;
       lightboxHint: string;
     };
-    slash: {
-      add: SlashCommandCopy;
-      config: SlashCommandCopy;
-      status: SlashCommandCopy;
-      fix: SlashCommandCopy;
-      plan: SlashCommandCopy;
-      review: SlashCommandCopy;
-      merge: SlashCommandCopy;
-      clean: SlashCommandCopy;
-    };
+    scanReposTemplate: string;
   };
 
   artifactDrawer: {

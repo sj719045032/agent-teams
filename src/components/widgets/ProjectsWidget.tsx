@@ -44,7 +44,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         <button
           type="button"
           onClick={() =>
-            ctx.onPromptMaster(t("composer.slash.add.template"), false)
+            ctx.onPromptMaster(t("composer.scanReposTemplate"), false)
           }
           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-indigo-300 hover:text-indigo-100 bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 cursor-pointer"
         >

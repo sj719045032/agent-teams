@@ -208,6 +208,10 @@ function createMockBridgeHarness(options?: {
       callLog.push("fetch:detectProviders");
       return [];
     }),
+    listSkills: vi.fn(async () => {
+      callLog.push("fetch:listSkills");
+      return [];
+    }),
     checkHealth: vi.fn(async () => {
       callLog.push("fetch:checkHealth");
       return makeHealth();
@@ -565,5 +569,57 @@ describe("backendBridge", () => {
     // Any stray event fired after dispose must be ignored
     harness.handlers.projectsUpdated!([makeProject("p-after-dispose")]);
     expect(harness.store.getState().projects).toEqual([]);
+  });
+
+  it("hydrates skills on start and reloads localized skills when settings language changes", async () => {
+    const harness = createMockBridgeHarness();
+    const zhSkill = {
+      id: "audit",
+      cmd: "/audit",
+      category: "orchestrate" as const,
+      categoryLabel: "派活与协作",
+      label: "并行只读深度审计",
+      desc: "只读排查",
+      placeholder: "",
+      icon: "shield-check",
+      executionMode: "playbook" as const,
+      source: "builtin" as const,
+      requiresTarget: true,
+      autoSend: false,
+      directAction: null,
+      promptSeed: null,
+      aliases: ["audit"],
+    };
+    const enSkill = {
+      ...zhSkill,
+      categoryLabel: "Orchestrate & Collaborate",
+      label: "Parallel Read-Only Audit",
+    };
+
+    vi.mocked(harness.api.listSkills)
+      .mockResolvedValueOnce([zhSkill])
+      .mockResolvedValueOnce([enSkill]);
+
+    const bridge = createBackendBridge(harness.callbacks, {
+      api: harness.api,
+      store: harness.store,
+    });
+
+    await bridge.start();
+    await flushMicrotasks();
+    expect(harness.store.getState().skills[0]?.label).toBe("并行只读深度审计");
+
+    harness.handlers.settingsUpdated?.({
+      ...DEFAULT_SETTINGS,
+      language: "en-US",
+    });
+    await flushMicrotasks();
+
+    expect(harness.api.listSkills).toHaveBeenCalledTimes(2);
+    expect(harness.store.getState().skills[0]?.label).toBe(
+      "Parallel Read-Only Audit"
+    );
+
+    bridge.dispose();
   });
 });

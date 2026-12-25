@@ -23,6 +23,7 @@ import { InlineTaskCard } from "./InlineTaskCard";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { parseMessageDirectives } from "./widgets/widgetDirectives";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
+import { parseLeadingSkillTag } from "./composer/skillHelpers";
 import { AttachmentGallery } from "./AttachmentStrip";
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
 
@@ -98,6 +99,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     );
 
     if (msg.role === "user") {
+      const parsedSkill = parseLeadingSkillTag(msg.content);
       return (
         <div
           data-msg-id={msg.id}
@@ -105,7 +107,18 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
             <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] text-white border border-indigo-300/20 bg-gradient-to-br from-indigo-600/92 to-violet-600/86 break-words">
-              <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+              {parsedSkill ? (
+                <div className="whitespace-pre-wrap break-words">
+                  <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded-md bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white align-baseline">
+                    {parsedSkill.cmd}
+                  </span>
+                  {parsedSkill.body}
+                </div>
+              ) : (
+                <div className="whitespace-pre-wrap break-words">
+                  {msg.content}
+                </div>
+              )}
               <AttachmentGallery attachments={msg.attachments} />
             </div>
             <div className="mt-1 flex items-center gap-2 pr-0.5">

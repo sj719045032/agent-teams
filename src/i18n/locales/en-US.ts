@@ -175,18 +175,18 @@ export const enUS = {
     scanLocalReposBtn: "Scan Local Git Repos",
     pickFolderBtn: "Pick Folder",
     quickStartHint: "Quick start (type / to browse all Master commands)",
-    starterReadonlyTitle: "Read-only audit of {project}",
+    starterReadonlyTitle: "Parallel read-only audit of {project}",
     starterReadonlyPrompt:
-      "Audit @{project} for improvements and propose a plan (read-only analysis, do not modify code)",
-    starterParallelTitle: "Parallel check {projectA} & {projectB}",
+      "[/audit] @{project} Audit architecture, security & concurrency risks in parallel (read-only, P0/P1/P2)",
+    starterParallelTitle: "Cross-repo team {projectA} & {projectB}",
     starterParallelPrompt:
-      "Dispatch parallel tasks in @{projectA} and @{projectB} to check the latest test status",
-    starterArchTitle: "Map architecture of {project}",
+      "[/team] Coordinate @{projectA} and @{projectB} to verify API contracts and latest test status",
+    starterArchTitle: "Spin up build + review team for {project}",
     starterArchPrompt:
-      "Summarize the core architecture and directory layout of @{project}",
-    starterOverviewTitle: "Inspect settings & status",
+      "[/team] @{project} Spin up a cross-CLI build + read-only review team for: ",
+    starterOverviewTitle: "Global status & teams check",
     starterOverviewPrompt:
-      "Show all current global settings, connected projects, and active task status.",
+      "[/status] Summarize all active tasks, teams, and pending approvals",
     roleMaster: "Master Orchestrator",
     roleSystem: "Background Task Report",
     streaming: "Streaming…",
@@ -256,56 +256,8 @@ export const enUS = {
       addMore: "Add image ({current}/{max})",
       lightboxHint: "{name} · Click outside or press Esc to close",
     },
-    slash: {
-      add: {
-        label: "Scan or connect local projects",
-        desc: "Discover local Git repositories or connect by path",
-        template:
-          "Scan local Git repositories in this directory: ~/",
-      },
-      config: {
-        label: "View & update global settings",
-        desc: "Show default mode, models, IDE, notifications, and timeout",
-        template:
-          "List all current global settings (default worker mode, Master & worker models, IDE command, notifications, stall timeout) so I can update them in chat.",
-      },
-      status: {
-        label: "Global status check",
-        desc: "Summarize all projects and active task progress",
-        template:
-          "Summarize the latest progress across all connected projects and active tasks, highlighting anything needing my decision or review.",
-      },
-      fix: {
-        label: "Turbo fix & verify",
-        desc: "Modify code automatically and run tests to verify",
-        template:
-          "Dispatch a Turbo task to fix the following issue and verify build & tests pass: ",
-      },
-      plan: {
-        label: "Read-only analysis & plan",
-        desc: "Research and propose a plan without modifying code",
-        template:
-          "Perform a read-only code analysis and propose a plan (do not modify any code): ",
-      },
-      review: {
-        label: "Deep Code Review",
-        desc: "Read-only P0/P1/P2 findings checklist",
-        template:
-          "Run a thorough read-only code review (no edits) on the following branch or PR and report findings by P0/P1/P2: ",
-      },
-      merge: {
-        label: "Merge Worktrees",
-        desc: "Review completed worktree diffs and merge into main",
-        template:
-          "Check all completed worktree tasks, summarize their diffs, and help merge them into the main branch.",
-      },
-      clean: {
-        label: "Archive & clean workspaces",
-        desc: "Archive completed tasks and find stale worktrees",
-        template:
-          "Archive all completed tasks and list any stale worktree branches ready for cleanup.",
-      },
-    },
+    scanReposTemplate:
+      "Scan local Git repositories in this directory: ~/",
   },
 
   artifactDrawer: {
