@@ -27,6 +27,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Upload,
   Users,
   X,
   XCircle,
@@ -131,6 +132,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [creatingPr, setCreatingPr] = useState(false);
   const [prResult, setPrResult] = useState<CreatePrResult | null>(null);
   const [merging, setMerging] = useState(false);
+  const [pushing, setPushing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [switchingProvider, setSwitchingProvider] = useState(false);
   const [feedback, setFeedback] = useState<{
@@ -244,6 +246,25 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     (hasAnyChanges || isDone);
   const canMerge =
     task.isolationType === "worktree" && !isRunning && hasAnyChanges;
+  const canDirectPush =
+    !isRunning &&
+    !isStandby &&
+    !canCreatePr &&
+    task.isolationType === "direct";
+  const pushTargetBranch = task.branchName || task.baseBranch || "main";
+
+  const handleDirectPush = async () => {
+    setPushing(true);
+    setFeedback(null);
+    try {
+      const res = await api.pushTaskBranch(task.id);
+      setFeedback({ type: "ok", text: res.message });
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    } finally {
+      setPushing(false);
+    }
+  };
 
   const handleCreatePr = async (options: { title: string; draft: boolean }) => {
     setCreatingPr(true);
@@ -438,6 +459,31 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 )}
                 {t("common.actions.mergeToMain")}
               </button>
+            )}
+
+            {canDirectPush && (
+              <ConfirmPopover
+                title={t("artifactDrawer.push.confirmTitle")}
+                description={t("artifactDrawer.push.confirmDesc", {
+                  branch: pushTargetBranch,
+                })}
+                okText={t("artifactDrawer.push.confirmOk")}
+                cancelText={t("common.actions.cancel")}
+                onConfirm={handleDirectPush}
+                disabled={pushing}
+              >
+                <button
+                  disabled={pushing}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-white/[0.05] hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+                >
+                  {pushing ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Upload className="w-3.5 h-3.5" />
+                  )}
+                  {t("artifactDrawer.push.btn")}
+                </button>
+              </ConfirmPopover>
             )}
 
             <button

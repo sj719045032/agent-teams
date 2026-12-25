@@ -7,7 +7,8 @@ use agent_teams_core::mcp;
 use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
     self, data_dir, AppSettings, Attachment, CreatePrResult, DiffResult, DispatchTaskInput,
-    HealthStatus, MasterMessage, MergeResult, ModelInfo, Project, Task, TaskEvent,
+    HealthStatus, MasterMessage, MergeResult, ModelInfo, Project, PushBranchResult, Task,
+    TaskEvent,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -312,6 +313,18 @@ fn get_task_diff(state: State<'_, AppState>, task_id: String) -> Result<DiffResu
     state
         .orch
         .get_task_diff(&task_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn push_task_branch(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<PushBranchResult, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.push_task_branch(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -754,6 +767,7 @@ pub fn run() {
             delete_task,
             get_task_diff,
             create_task_pr,
+            push_task_branch,
             open_external_url,
             merge_task_worktree,
             cleanup_task_worktree,

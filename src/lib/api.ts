@@ -23,6 +23,7 @@ import type {
   PendingApproval,
   Project,
   ProviderBinaryStatus,
+  PushBranchResult,
   SchedulerSnapshot,
   SkillDef,
   Task,
@@ -181,6 +182,8 @@ export const api = {
       body: options?.body ?? null,
       draft: options?.draft ?? false,
     }),
+  pushTaskBranch: (taskId: string) =>
+    invoke<PushBranchResult>("push_task_branch", { taskId }),
   openExternalUrl: (url: string) =>
     invoke<void>("open_external_url", { url }),
   mergeTaskWorktree: (taskId: string) =>

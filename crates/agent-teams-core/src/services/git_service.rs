@@ -1,5 +1,5 @@
 use crate::git;
-use crate::models::{data_dir, CreatePrResult, DiffResult, MergeResult};
+use crate::models::{data_dir, CreatePrResult, DiffResult, MergeResult, PushBranchResult};
 use crate::orchestrator::Orchestrator;
 use crate::recovery::{self, WorktreeGcReport};
 use anyhow::{anyhow, Result};
@@ -127,6 +127,34 @@ impl Orchestrator {
         let _ = self
             .db
             .append_task_event(task_id, "merge", None, None, &res.message);
+        self.emit_task_updated(task_id);
+        Ok(res)
+    }
+
+    pub fn push_task_branch(&self, task_id: &str) -> Result<PushBranchResult> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+
+        let target_dir = if task.isolation_type == "worktree"
+            && std::path::Path::new(&task.workdir).exists()
+        {
+            task.workdir.clone()
+        } else {
+            project.path.clone()
+        };
+
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let res = git::push_current_branch(&target_dir)?;
+        let _ = self
+            .db
+            .append_task_event(task_id, "push", None, None, &res.message);
         self.emit_task_updated(task_id);
         Ok(res)
     }

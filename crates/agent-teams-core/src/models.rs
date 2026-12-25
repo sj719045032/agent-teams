@@ -316,6 +316,15 @@ pub struct CreatePrResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PushBranchResult {
+    pub branch_name: String,
+    pub remote_name: String,
+    pub pushed_commits: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UiActionEvent {
     pub kind: String,
     pub payload: serde_json::Value,

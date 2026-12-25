@@ -290,11 +290,18 @@ export const zhCN = {
       statusModified: "修改",
       statusDeleted: "删除",
       statusRenamed: "重命名",
-      viewRawPatch: "查看原始补丁",
-      hideRawPatch: "收起原始补丁",
-      copyRawPatch: "复制补丁",
+      viewRawPatch: "查看原始 Diff",
+      hideRawPatch: "收起原始 Diff",
+      copyRawPatch: "复制 Diff",
       truncatedNotice:
-        "补丁内容超出 300KB 上限已截断，建议在 IDE 中查看完整改动。",
+        "Diff 内容超出 300KB 上限已截断，建议在 IDE 中查看完整改动。",
+    },
+    push: {
+      btn: "推送远端",
+      confirmTitle: "确认推送到远端？",
+      confirmDesc:
+        "将当前分支 {branch} 的本地提交推送至 origin（自动匹配对应 GitHub 账号，不强制推送、不改动全局 gh 设置）。",
+      confirmOk: "确认推送",
     },
     pr: {
       createBtn: "创建 PR",

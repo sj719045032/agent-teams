@@ -1,4 +1,6 @@
-use crate::models::{data_dir, CreatePrResult, DiffFile, DiffResult, MergeResult};
+use crate::models::{
+    data_dir, CreatePrResult, DiffFile, DiffResult, MergeResult, PushBranchResult,
+};
 use anyhow::{anyhow, Context, Result};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -611,12 +613,146 @@ fn count_commits_ahead(worktree_dir: &str, base_branch: &str) -> Option<u64> {
     None
 }
 
-fn run_gh_cmd(worktree_dir: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
-    Command::new("gh")
-        .args(args)
-        .current_dir(worktree_dir)
+fn extract_github_owner(remote_url: &str) -> Option<(String, String)> {
+    let parsed = parse_git_remote(remote_url)?;
+    if parsed.kind != GitHostKind::GitHub {
+        return None;
+    }
+    let owner = parsed
+        .repo_path
+        .split('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !owner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some((parsed.host, owner.to_string()))
+}
+
+/// Read-only lookup of a matching `gh` token for the remote's GitHub owner.
+/// NEVER runs `gh auth switch` or mutates global `gh` active account state.
+fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) -> Option<String> {
+    let (host, owner) = extract_github_owner(remote_url)?;
+    let out = Command::new("gh")
+        .args(["auth", "token", "--hostname", &host, "--user", &owner])
+        .current_dir(repo_dir)
         .env("PATH", crate::worker::enriched_path_env())
         .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Runs `git push` with per-subprocess GitHub token injection when the repo owner
+/// matches a locally authenticated `gh` user (token lives ONLY in child env, never argv/logs).
+fn git_push_with_auto_auth(
+    repo_dir: &str,
+    args: &[&str],
+    remote_url: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .env("PATH", crate::worker::enriched_path_env())
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    if let Some(token) = resolve_github_token_for_remote(repo_dir, remote_url) {
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "credential.helper")
+            .env(
+                "GIT_CONFIG_VALUE_1",
+                "!f() { [ \"$1\" = get ] && printf \"username=x-access-token\\npassword=%s\\n\" \"$AT_GH_PUSH_TOKEN\"; }; f",
+            )
+            .env("AT_GH_PUSH_TOKEN", token);
+    }
+
+    cmd.output()
+}
+
+fn run_gh_cmd(
+    worktree_dir: &str,
+    args: &[&str],
+    gh_token: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("gh");
+    cmd.args(args)
+        .current_dir(worktree_dir)
+        .env("PATH", crate::worker::enriched_path_env());
+    if let Some(token) = gh_token {
+        cmd.env("GH_TOKEN", token);
+    }
+    cmd.output()
+}
+
+/// Pushes the currently checked-out branch of `repo_dir` to `origin` without `--force`.
+/// Auto-matches local `gh` multi-account tokens per-subprocess without mutating global `gh` state.
+pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return Err(anyhow!("目标目录不存在或不是有效的 Git 仓库。"));
+    }
+    let branch = current_branch(repo_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| anyhow!("当前处于游离 HEAD 状态，无法直接推送分支。"))?;
+
+    if is_dirty(repo_dir) {
+        return Err(anyhow!(
+            "当前工作区存在未提交改动，请先提交后再推送分支 '{}'。",
+            branch
+        ));
+    }
+
+    let remote_out = git_cmd(repo_dir, &["remote", "get-url", "origin"])?;
+    if !remote_out.status.success() {
+        let stderr = String::from_utf8_lossy(&remote_out.stderr).trim().to_string();
+        return Err(anyhow!("未配置 origin 远程仓库: {}", stderr));
+    }
+    let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+
+    let ahead = git_cmd(repo_dir, &["rev-list", "--count", "@{u}..HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
+
+    if ahead == Some(0) {
+        return Ok(PushBranchResult {
+            branch_name: branch.clone(),
+            remote_name: "origin".to_string(),
+            pushed_commits: 0,
+            message: format!("分支 {} 已与远端 origin 同步，无需重复推送。", branch),
+        });
+    }
+
+    let push = git_push_with_auto_auth(repo_dir, &["push", "-u", "origin", &branch], &remote_url)?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
+    }
+
+    let count = ahead.unwrap_or(1);
+    let message = match ahead {
+        Some(n) => format!("已将分支 {} 推送至 origin（{} 个提交）。", branch, n),
+        None => format!("已将新分支 {} 推送至 origin。", branch),
+    };
+    Ok(PushBranchResult {
+        branch_name: branch,
+        remote_name: "origin".to_string(),
+        pushed_commits: count,
+        message,
+    })
 }
 
 fn extract_http_url_from_text(text: &str) -> Option<String> {
@@ -718,19 +854,12 @@ pub fn push_branch_and_create_pr(
         }
     }
 
-    // 3. Push ONLY that feature branch (never --force, never main/master)
-    let push = git_cmd(worktree_dir, &["push", "-u", "origin", branch])?;
-    if !push.status.success() {
-        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
-        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
-    }
-
-    // 4. Inspect `origin` remote URL
+    // 3. Inspect `origin` remote URL first so push & gh can auto-select matching account token
     let remote_out = git_cmd(worktree_dir, &["remote", "get-url", "origin"])?;
     if !remote_out.status.success() {
         let stderr = String::from_utf8_lossy(&remote_out.stderr).trim().to_string();
         return Err(anyhow!(
-            "分支 '{}' 已推送，但读取 origin 远程地址失败: {}",
+            "读取 origin 远程地址失败，无法推送分支 '{}': {}",
             branch,
             stderr
         ));
@@ -739,11 +868,31 @@ pub fn push_branch_and_create_pr(
     let is_github = parse_git_remote(&remote_url)
         .map(|p| p.kind == GitHostKind::GitHub)
         .unwrap_or(false);
+    let matched_gh_token = if is_github {
+        resolve_github_token_for_remote(worktree_dir, &remote_url)
+    } else {
+        None
+    };
+
+    // 4. Push ONLY that feature branch (never --force, never main/master)
+    let push = git_push_with_auto_auth(
+        worktree_dir,
+        &["push", "-u", "origin", branch],
+        &remote_url,
+    )?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
+    }
 
     // 5. If GitHub and `gh` CLI is available: reuse existing PR or create a new one
     let mut gh_fallback_note: Option<String> = None;
     if is_github {
-        match run_gh_cmd(worktree_dir, &["pr", "view", branch, "--json", "url"]) {
+        match run_gh_cmd(
+            worktree_dir,
+            &["pr", "view", branch, "--json", "url"],
+            matched_gh_token.as_deref(),
+        ) {
             Ok(view_out) if view_out.status.success() => {
                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&view_out.stdout) {
                     if let Some(existing_url) = val
@@ -782,7 +931,7 @@ pub fn push_branch_and_create_pr(
             create_args.push("--draft");
         }
 
-        match run_gh_cmd(worktree_dir, &create_args) {
+        match run_gh_cmd(worktree_dir, &create_args, matched_gh_token.as_deref()) {
             Ok(create_out) if create_out.status.success() => {
                 let stdout = String::from_utf8_lossy(&create_out.stdout);
                 if let Some(pr_url) = extract_http_url_from_text(&stdout) {
@@ -1355,6 +1504,59 @@ mod tests {
         assert!(!Path::new(&wt.workdir).exists());
 
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_extract_github_owner_and_push_current_branch_to_local_bare_remote() {
+        assert_eq!(
+            extract_github_owner("https://github.com/sj719045032/agent-teams.git"),
+            Some(("github.com".to_string(), "sj719045032".to_string()))
+        );
+        assert_eq!(
+            extract_github_owner("git@github.com:tinystone007/demo.git"),
+            Some(("github.com".to_string(), "tinystone007".to_string()))
+        );
+        assert_eq!(
+            extract_github_owner("https://gitlab.com/team/repo.git"),
+            None
+        );
+
+        let repo = init_temp_repo("agent-teams-push-local");
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-push-bare-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+
+        // Dirty repo must be rejected safely without silent auto-commit
+        fs::write(repo.join("untracked.txt"), "dirty").unwrap();
+        assert!(push_current_branch(&repo_str).is_err());
+        fs::remove_file(repo.join("untracked.txt")).unwrap();
+
+        // Clean repo pushes cleanly and second call detects already synced (0 commits)
+        let first = push_current_branch(&repo_str).unwrap();
+        assert_eq!(first.remote_name, "origin");
+        assert!(first.pushed_commits >= 1);
+
+        let second = push_current_branch(&repo_str).unwrap();
+        assert_eq!(second.pushed_commits, 0);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
     }
 }
 

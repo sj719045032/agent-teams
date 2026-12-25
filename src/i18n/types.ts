@@ -300,6 +300,12 @@ export interface TranslationDict {
       copyRawPatch: string;
       truncatedNotice: string;
     };
+    push: {
+      btn: string;
+      confirmTitle: string;
+      confirmDesc: string;
+      confirmOk: string;
+    };
     pr: {
       createBtn: string;
       creating: string;

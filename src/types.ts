@@ -152,6 +152,13 @@ export interface CreatePrResult {
   message: string;
 }
 
+export interface PushBranchResult {
+  branchName: string;
+  remoteName: string;
+  pushedCommits: number;
+  message: string;
+}
+
 export interface UiActionEvent {
   kind: "open_task" | "open_settings" | "toast" | string;
   payload: Record<string, unknown>;

@@ -297,11 +297,18 @@ export const enUS = {
       statusModified: "Modified",
       statusDeleted: "Deleted",
       statusRenamed: "Renamed",
-      viewRawPatch: "View raw patch",
-      hideRawPatch: "Hide raw patch",
-      copyRawPatch: "Copy patch",
+      viewRawPatch: "View raw diff",
+      hideRawPatch: "Hide raw diff",
+      copyRawPatch: "Copy diff",
       truncatedNotice:
-        "Patch exceeds 300KB and was truncated. Open in IDE for the full diff.",
+        "Diff exceeds 300KB and was truncated. Open in IDE for the full diff.",
+    },
+    push: {
+      btn: "Push",
+      confirmTitle: "Push branch to origin?",
+      confirmDesc:
+        "Push local commits on branch {branch} to origin (auto-matches GitHub account without --force or changing global gh auth).",
+      confirmOk: "Confirm Push",
     },
     pr: {
       createBtn: "Create PR",
