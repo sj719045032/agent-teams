@@ -226,6 +226,22 @@ export interface TranslationDict {
       archived: string;
       archiveTaskTitle: string;
     };
+    templates: {
+      compactionTitle: string;
+      compactionExpand: string;
+      compactionCollapse: string;
+      reportTeam: string;
+      reportError: string;
+      reportAttention: string;
+      reportDone: string;
+      assistantError: string;
+      assistantCancelled: string;
+      dispatchTeamBadge: string;
+      dispatchTasksBadge: string;
+      dispatchMixedBadge: string;
+      expandDetails: string;
+      collapseDetails: string;
+    };
   };
 
   composer: {

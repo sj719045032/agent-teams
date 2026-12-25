@@ -59,6 +59,34 @@ pub struct MasterTraceEvent {
     pub steps: Vec<MasterTraceStep>,
 }
 
+/// Snapshot of Master's live execution state for frontend hydration on reload / reconnect.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterRuntimeState {
+    pub busy: bool,
+    pub status_text: String,
+    pub stream: MasterStreamEvent,
+    pub trace: MasterTraceEvent,
+}
+
+impl Default for MasterRuntimeState {
+    fn default() -> Self {
+        Self {
+            busy: false,
+            status_text: String::new(),
+            stream: MasterStreamEvent {
+                active: false,
+                role: "assistant".to_string(),
+                text: String::new(),
+            },
+            trace: MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            },
+        }
+    }
+}
+
 fn friendly_master_tool_title(raw: &str, locale: i18n::Locale) -> String {
     i18n::master_tool_title(raw, locale)
 }
@@ -844,21 +872,15 @@ impl PersistentMasterAcp {
             if !emit_live {
                 return;
             }
-            orch.emit_event(
-                "master-stream",
-                MasterStreamEvent {
-                    active: false,
-                    role: stream_role.to_string(),
-                    text: String::new(),
-                },
-            );
-            orch.emit_event(
-                "master-trace",
-                MasterTraceEvent {
-                    active: false,
-                    steps: vec![],
-                },
-            );
+            orch.emit_master_stream(MasterStreamEvent {
+                active: false,
+                role: stream_role.to_string(),
+                text: String::new(),
+            });
+            orch.emit_master_trace(MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            });
         };
 
         loop {
@@ -902,14 +924,11 @@ impl PersistentMasterAcp {
             if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 // Flush final streamed text smoothly (frontend clears stream when saved message arrives)
                 if emit_live && !response_text.trim().is_empty() {
-                    orch.emit_event(
-                        "master-stream",
-                        MasterStreamEvent {
-                            active: true,
-                            role: stream_role.to_string(),
-                            text: response_text.clone(),
-                        },
-                    );
+                    orch.emit_master_stream(MasterStreamEvent {
+                        active: true,
+                        role: stream_role.to_string(),
+                        text: response_text.clone(),
+                    });
                 }
                 if let Some(err) = val.get("error") {
                     clear_live_events();
@@ -996,25 +1015,19 @@ impl PersistentMasterAcp {
                                         }
                                     }
                                     if emit_live && changed {
-                                        orch.emit_event(
-                                            "master-trace",
-                                            MasterTraceEvent {
-                                                active: true,
-                                                steps: trace_steps.clone(),
-                                            },
-                                        );
+                                        orch.emit_master_trace(MasterTraceEvent {
+                                            active: true,
+                                            steps: trace_steps.clone(),
+                                        });
                                     }
                                     response_text.push_str(delta);
                                     if emit_live && last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                         last_stream_emit = Instant::now();
-                                        orch.emit_event(
-                                            "master-stream",
-                                            MasterStreamEvent {
-                                                active: true,
-                                                role: stream_role.to_string(),
-                                                text: response_text.clone(),
-                                            },
-                                        );
+                                        orch.emit_master_stream(MasterStreamEvent {
+                                            active: true,
+                                            role: stream_role.to_string(),
+                                            text: response_text.clone(),
+                                        });
                                     }
                                 }
                             }
@@ -1049,13 +1062,10 @@ impl PersistentMasterAcp {
                                 });
                             }
                             if emit_live {
-                                orch.emit_event(
-                                    "master-trace",
-                                    MasterTraceEvent {
-                                        active: true,
-                                        steps: trace_steps.clone(),
-                                    },
-                                );
+                                orch.emit_master_trace(MasterTraceEvent {
+                                    active: true,
+                                    steps: trace_steps.clone(),
+                                });
                                 orch.emit_master_busy(true, &i18n::master_busy_text(&friendly, locale));
                             }
                         }
@@ -1081,13 +1091,10 @@ impl PersistentMasterAcp {
                                 if let Some(step) = target {
                                     step.status = new_status.to_string();
                                     if emit_live {
-                                        orch.emit_event(
-                                            "master-trace",
-                                            MasterTraceEvent {
-                                                active: true,
-                                                steps: trace_steps.clone(),
-                                            },
-                                        );
+                                        orch.emit_master_trace(MasterTraceEvent {
+                                            active: true,
+                                            steps: trace_steps.clone(),
+                                        });
                                     }
                                 }
                             }
@@ -1357,21 +1364,15 @@ async fn run_provider_master_attempt(
         if !emit_live {
             return;
         }
-        orch.emit_event(
-            "master-stream",
-            MasterStreamEvent {
-                active: false,
-                role: stream_role.to_string(),
-                text: String::new(),
-            },
-        );
-        orch.emit_event(
-            "master-trace",
-            MasterTraceEvent {
-                active: false,
-                steps: vec![],
-            },
-        );
+        orch.emit_master_stream(MasterStreamEvent {
+            active: false,
+            role: stream_role.to_string(),
+            text: String::new(),
+        });
+        orch.emit_master_trace(MasterTraceEvent {
+            active: false,
+            steps: vec![],
+        });
     };
 
     loop {
@@ -1441,14 +1442,11 @@ async fn run_provider_master_attempt(
                             }
                             if emit_live && last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                 last_stream_emit = Instant::now();
-                                orch.emit_event(
-                                    "master-stream",
-                                    MasterStreamEvent {
-                                        active: true,
-                                        role: stream_role.to_string(),
-                                        text: accumulated.clone(),
-                                    },
-                                );
+                                orch.emit_master_stream(MasterStreamEvent {
+                                    active: true,
+                                    role: stream_role.to_string(),
+                                    text: accumulated.clone(),
+                                });
                             }
                         }
                         NormalizedStreamEvent::ToolUse {
@@ -1485,13 +1483,10 @@ async fn run_provider_master_attempt(
                                 if step_status == "running" {
                                     orch.emit_master_busy(true, &format!("{}...", title));
                                 }
-                                orch.emit_event(
-                                    "master-trace",
-                                    MasterTraceEvent {
-                                        active: true,
-                                        steps: trace_steps.clone(),
-                                    },
-                                );
+                                orch.emit_master_trace(MasterTraceEvent {
+                                    active: true,
+                                    steps: trace_steps.clone(),
+                                });
                             }
                         }
                         NormalizedStreamEvent::Result {
@@ -1548,14 +1543,11 @@ async fn run_provider_master_attempt(
 
     if !best_text.trim().is_empty() {
         if emit_live {
-            orch.emit_event(
-                "master-stream",
-                MasterStreamEvent {
-                    active: true,
-                    role: stream_role.to_string(),
-                    text: best_text.clone(),
-                },
-            );
+            orch.emit_master_stream(MasterStreamEvent {
+                active: true,
+                role: stream_role.to_string(),
+                text: best_text.clone(),
+            });
         }
         return Ok(PromptOutcome { text: best_text });
     }

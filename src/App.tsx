@@ -32,6 +32,7 @@ import {
   SPLIT_WIDTH_CSS_VAR,
   initSplitWidthCssVar,
 } from "./utils/splitPaneWidth";
+import { createMasterSendGuard } from "./utils/masterSendGuard";
 
 initSplitWidthCssVar();
 
@@ -123,6 +124,7 @@ function AppWorkspace({
   pendingApprovalsRef.current = pendingApprovals;
   const tRef = useRef(t);
   tRef.current = t;
+  const masterSendGuardRef = useRef(createMasterSendGuard());
 
   const onboarding = useOnboarding({
     projects,
@@ -389,13 +391,28 @@ function AppWorkspace({
       attachmentIds: string[],
       skillId?: string | null
     ) => {
+      const attempt = masterSendGuardRef.current.begin(
+        text,
+        attachmentIds,
+        skillId
+      );
+      if (!attempt) return;
+      let succeeded = false;
       try {
-        await api.sendMasterMessage(text, attachmentIds, skillId);
+        await api.sendMasterMessage(
+          text,
+          attachmentIds,
+          skillId,
+          attempt.clientMessageId
+        );
+        succeeded = true;
       } catch (e) {
         showToast(
           "error",
           tRef.current("common.toast.sendFailed", { error: String(e) })
         );
+      } finally {
+        attempt.finish(succeeded);
       }
     },
     [showToast]
@@ -496,6 +513,7 @@ function AppWorkspace({
   const handleResetMaster = useCallback(async () => {
     try {
       await api.resetMasterContext();
+      masterSendGuardRef.current.reset();
       showToast("info", tRef.current("common.toast.masterReset"));
     } catch (e) {
       showToast("error", String(e));

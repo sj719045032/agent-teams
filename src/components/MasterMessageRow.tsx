@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
+  Ban,
   Bell,
   CheckCircle2,
   ChevronDown,
@@ -7,6 +9,8 @@ import {
   ExternalLink,
   GitPullRequest,
   Loader2,
+  Minimize2,
+  ShieldCheck,
   Sparkles,
   User,
   Users,
@@ -18,6 +22,7 @@ import type {
   MasterStreamEvent,
   MasterTraceEvent,
   Project,
+  SkillDef,
   Task,
   TeamDetail,
 } from "../types";
@@ -32,22 +37,88 @@ import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { parseMessageDirectives } from "./widgets/widgetDirectives";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
 import { MentionChip } from "./composer/MentionChip";
+import { SkillIcon } from "./composer/SkillIcon";
 import {
   mentionKey,
   parseUserMessageContent,
+  tokenizeUserMessageBody,
   type ComposerMention,
 } from "./composer/mentionHelpers";
 import { AttachmentGallery } from "./AttachmentStrip";
-import { splitCardLeadAndVerbose } from "./masterChatUtils";
+import {
+  resolveMasterMessageTemplate,
+  type SystemReportTone,
+} from "./masterMessageTemplates";
+
+const SYSTEM_REPORT_TONE_STYLES: Record<
+  SystemReportTone,
+  {
+    avatar: string;
+    label: string;
+    border: string;
+    icon: "error" | "attention" | "team" | "done" | "info";
+  }
+> = {
+  error: {
+    avatar: "bg-rose-500/18 border-rose-400/35 text-rose-300",
+    label: "text-rose-300",
+    border: "border-white/[0.07] border-l-2 border-l-rose-400/75 bg-[#15121c]",
+    icon: "error",
+  },
+  attention: {
+    avatar: "bg-amber-500/18 border-amber-400/35 text-amber-300",
+    label: "text-amber-300",
+    border: "border-white/[0.07] border-l-2 border-l-amber-400/75 bg-[#16151c]",
+    icon: "attention",
+  },
+  team: {
+    avatar: "bg-violet-500/18 border-violet-400/35 text-violet-300",
+    label: "text-violet-300",
+    border: "border-white/[0.07] border-l-2 border-l-violet-400/70 bg-[#131424]",
+    icon: "team",
+  },
+  done: {
+    avatar: "bg-emerald-500/18 border-emerald-400/35 text-emerald-300",
+    label: "text-emerald-300",
+    border: "border-white/[0.07] border-l-2 border-l-emerald-400/70 bg-[#111722]",
+    icon: "done",
+  },
+  info: {
+    avatar: "bg-emerald-500/18 border-emerald-400/30 text-emerald-300",
+    label: "text-emerald-300",
+    border: "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]",
+    icon: "info",
+  },
+};
+
+function SystemToneIcon({
+  kind,
+}: {
+  kind: "error" | "attention" | "team" | "done" | "info";
+}) {
+  switch (kind) {
+    case "error":
+      return <XCircle className="w-3.5 h-3.5 text-rose-300" />;
+    case "attention":
+      return <AlertTriangle className="w-3.5 h-3.5 text-amber-300" />;
+    case "team":
+      return <Users className="w-3.5 h-3.5 text-violet-300" />;
+    case "done":
+      return <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" />;
+    default:
+      return <Bell className="w-3.5 h-3.5 text-emerald-300" />;
+  }
+}
 
 /* ============================================================================
- * Island 1: Pure Tailwind Memoized Message Row
+ * Island 1: Pure Tailwind Memoized Templated Message Row
  * ============================================================================ */
 interface MessageRowProps {
   msg: MasterMessage;
   projects: Project[];
   allTasks: Task[];
   allTeams: TeamDetail[];
+  skills?: SkillDef[];
   taskMap: Map<string, Task>;
   teamMap: Map<string, TeamDetail>;
   widgetContext: WidgetContext;
@@ -69,6 +140,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     projects,
     allTasks,
     allTeams,
+    skills = [],
     taskMap,
     teamMap,
     widgetContext,
@@ -83,8 +155,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     onArchiveTask,
     onQuoteTaskToMaster,
   }) => {
-    const { t, locale, formatRelativeTime } = useI18n();
+    const { t, formatRelativeTime } = useI18n();
     const [proseExpanded, setProseExpanded] = useState(false);
+    const [compactionExpanded, setCompactionExpanded] = useState(false);
 
     const { teams: relatedTeams, tasks: relatedTasks } = useMemo(
       () =>
@@ -96,34 +169,12 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
 
     const handleOpenTeam = onOpenTeamBoard ?? widgetContext.onOpenTeamBoard;
 
-    const { cleanText, cards: rawCards } = useMemo(
+    const template = useMemo(
       () =>
         msg.role === "user"
-          ? { cleanText: msg.content, cards: [] }
-          : parseMessageDirectives(msg.content),
-      [msg.role, msg.content]
-    );
-
-    // Avoid redundant "任务态势" wrapper box when this message already tracks specific dispatched/reported entities
-    const cards = useMemo(() => {
-      if (
-        relatedTasks.length === 0 &&
-        relatedTeams.length === 0 &&
-        msg.role !== "system_event"
-      ) {
-        return rawCards;
-      }
-      return rawCards.filter((c) => c.type !== "tasks");
-    }, [rawCards, relatedTasks.length, relatedTeams.length, msg.role]);
-
-    const hasTasksCard = useMemo(
-      () => cards.some((c) => c.type === "tasks"),
-      [cards]
-    );
-
-    const collapsedCardProse = useMemo(
-      () => (cards.length > 0 ? splitCardLeadAndVerbose(cleanText) : null),
-      [cards.length, cleanText]
+          ? null
+          : resolveMasterMessageTemplate({ msg, relatedTeams, relatedTasks }),
+      [msg, relatedTeams, relatedTasks]
     );
 
     const parsedUser = useMemo(
@@ -138,8 +189,35 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg.role, msg.content, projects, allTeams, allTasks]
     );
 
+    const matchedUserSkill = useMemo(() => {
+      if (!parsedUser?.skillCmd) return null;
+      const target = parsedUser.skillCmd.toLowerCase();
+      return skills.find((s) => s.cmd.toLowerCase() === target) ?? null;
+    }, [parsedUser?.skillCmd, skills]);
+
+    const userBodySegments = useMemo(
+      () =>
+        parsedUser?.body
+          ? tokenizeUserMessageBody(parsedUser.body, {
+              projects,
+              teams: allTeams,
+              tasks: allTasks,
+            })
+          : [],
+      [parsedUser?.body, projects, allTeams, allTasks]
+    );
+
+    // ------------------------------------------------------------------------
+    // Template A: User Message Bubble (Skill Pill + Header Chips + Inline Chips)
+    // ------------------------------------------------------------------------
     if (msg.role === "user") {
-      const hasMentions = Boolean(parsedUser && parsedUser.mentions.length > 0);
+      const hasHeaderMentions = Boolean(
+        parsedUser && parsedUser.mentions.length > 0
+      );
+      const hasInlineMentions = userBodySegments.some(
+        (seg) => seg.kind === "mention"
+      );
+
       const handleBubbleMentionClick = (mention: ComposerMention) => {
         if (mention.kind === "team" && teamMap.has(mention.id)) {
           handleOpenTeam(mention.id);
@@ -148,50 +226,95 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         }
       };
 
+      const renderMentionChip = (mention: ComposerMention, key: string) => {
+        const canInspect =
+          (mention.kind === "team" && teamMap.has(mention.id)) ||
+          (mention.kind === "task" && taskMap.has(mention.id));
+        return (
+          <MentionChip
+            key={key}
+            mention={mention}
+            surface="bubble"
+            onClick={canInspect ? handleBubbleMentionClick : undefined}
+          />
+        );
+      };
+
+      const renderSkillBadge = (cmd: string) => (
+        <span
+          title={
+            matchedUserSkill
+              ? `${matchedUserSkill.cmd} · ${matchedUserSkill.label}`
+              : cmd
+          }
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white leading-tight align-middle"
+        >
+          {matchedUserSkill && (
+            <SkillIcon icon={matchedUserSkill.icon} className="w-3 h-3 text-white/95" />
+          )}
+          <span>{cmd}</span>
+        </span>
+      );
+
+      const renderUserBody = () => {
+        if (!parsedUser?.body) return null;
+        if (!hasInlineMentions) {
+          return (
+            <div className="whitespace-pre-wrap break-words">
+              {parsedUser.body}
+            </div>
+          );
+        }
+        return (
+          <div className="whitespace-pre-wrap break-words">
+            {userBodySegments.map((seg, idx) =>
+              seg.kind === "text" ? (
+                <React.Fragment key={`t-${idx}`}>{seg.text}</React.Fragment>
+              ) : (
+                <span key={`m-${idx}`} className="inline-flex align-middle mx-0.5">
+                  {renderMentionChip(
+                    seg.mention,
+                    `${mentionKey(seg.mention)}-${idx}`
+                  )}
+                </span>
+              )
+            )}
+          </div>
+        );
+      };
+
       return (
         <div
           data-msg-id={msg.id}
+          data-msg-template="user"
           className="cv-auto flex items-start justify-end gap-2.5"
         >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
             <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] text-white border border-indigo-300/20 bg-gradient-to-br from-indigo-600/92 to-violet-600/86 break-words">
-              {hasMentions && parsedUser ? (
+              {hasHeaderMentions && parsedUser ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {parsedUser.skillCmd && (
-                      <span className="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white leading-tight">
-                        {parsedUser.skillCmd}
-                      </span>
+                    {parsedUser.skillCmd && renderSkillBadge(parsedUser.skillCmd)}
+                    {parsedUser.mentions.map((mention) =>
+                      renderMentionChip(mention, mentionKey(mention))
                     )}
-                    {parsedUser.mentions.map((mention) => {
-                      const canInspect =
-                        (mention.kind === "team" && teamMap.has(mention.id)) ||
-                        (mention.kind === "task" && taskMap.has(mention.id));
-                      return (
-                        <MentionChip
-                          key={mentionKey(mention)}
-                          mention={mention}
-                          surface="bubble"
-                          onClick={
-                            canInspect ? handleBubbleMentionClick : undefined
-                          }
-                        />
-                      );
-                    })}
                   </div>
-                  {parsedUser.body && (
-                    <div className="whitespace-pre-wrap break-words">
-                      {parsedUser.body}
-                    </div>
-                  )}
+                  {renderUserBody()}
                 </div>
               ) : parsedUser?.skillCmd ? (
-                <div className="whitespace-pre-wrap break-words">
-                  <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded-md bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white align-baseline">
-                    {parsedUser.skillCmd}
-                  </span>
-                  {parsedUser.body}
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {renderSkillBadge(parsedUser.skillCmd)}
+                    {matchedUserSkill && (
+                      <span className="text-[11px] text-indigo-100/80">
+                        {matchedUserSkill.label}
+                      </span>
+                    )}
+                  </div>
+                  {renderUserBody()}
                 </div>
+              ) : hasInlineMentions ? (
+                renderUserBody()
               ) : (
                 <div className="whitespace-pre-wrap break-words">
                   {msg.content}
@@ -213,55 +336,180 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       );
     }
 
-    const isSystem = msg.role === "system_event";
+    if (!template) return null;
+
+    // ------------------------------------------------------------------------
+    // Template B: Session Compaction Divider (Collapsible Compact Banner)
+    // ------------------------------------------------------------------------
+    if (template.kind === "compaction_divider" && template.compaction) {
+      const { header, summary } = template.compaction;
+      return (
+        <div
+          data-msg-id={msg.id}
+          data-msg-template="compaction_divider"
+          className="cv-auto py-1"
+        >
+          <div className="flex items-center gap-3">
+            <div className="h-px flex-1 bg-white/[0.07]" />
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/[0.08] border border-indigo-400/20 text-[11.5px] text-indigo-200/90 max-w-full">
+              <Minimize2 className="w-3 h-3 text-indigo-300 shrink-0" />
+              <span className="truncate font-medium">
+                {header || t("masterChat.templates.compactionTitle")}
+              </span>
+              <span className="text-[10.5px] text-slate-500 shrink-0">
+                {formatRelativeTime(msg.createdAt)}
+              </span>
+              {summary && (
+                <button
+                  type="button"
+                  onClick={() => setCompactionExpanded((v) => !v)}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded text-[10.5px] text-indigo-300 hover:text-indigo-100 hover:bg-indigo-500/20 transition-colors cursor-pointer shrink-0"
+                >
+                  {compactionExpanded ? (
+                    <>
+                      <ChevronUp className="w-3 h-3" />
+                      <span>{t("masterChat.templates.compactionCollapse")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronDown className="w-3 h-3" />
+                      <span>{t("masterChat.templates.compactionExpand")}</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <div className="h-px flex-1 bg-white/[0.07]" />
+          </div>
+          {compactionExpanded && summary && (
+            <div className="mt-2 mx-auto max-w-2xl rounded-xl border border-indigo-400/18 bg-[#111524] px-4 py-3">
+              <MarkdownBlock content={summary} />
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // Template C: Cancelled Turn Compact Notice
+    // ------------------------------------------------------------------------
+    if (template.kind === "assistant_cancelled") {
+      return (
+        <div
+          data-msg-id={msg.id}
+          data-msg-template="assistant_cancelled"
+          className="cv-auto flex items-center gap-2 pl-9 py-0.5 text-[11.5px] text-slate-400"
+        >
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.03] border border-white/[0.07]">
+            <Ban className="w-3 h-3 text-slate-400 shrink-0" />
+            <span>
+              {template.cleanText || t("masterChat.templates.assistantCancelled")}
+            </span>
+            <span className="text-[10.5px] text-slate-500">
+              · {formatRelativeTime(msg.createdAt)}
+            </span>
+          </span>
+        </div>
+      );
+    }
+
+    const isSystem = template.kind === "system_report";
+    const isError = template.kind === "assistant_error";
+    const systemTone = template.reportTone ?? "info";
+    const systemToneStyle = SYSTEM_REPORT_TONE_STYLES[systemTone];
+
+    const headerLabel = isSystem
+      ? systemTone === "error"
+        ? t("masterChat.templates.reportError")
+        : systemTone === "attention"
+        ? t("masterChat.templates.reportAttention")
+        : systemTone === "team"
+        ? t("masterChat.templates.reportTeam")
+        : systemTone === "done"
+        ? t("masterChat.templates.reportDone")
+        : t("masterChat.roleSystem")
+      : isError
+      ? t("masterChat.templates.assistantError")
+      : t("masterChat.roleMaster");
+
+    const dispatchBadge =
+      template.kind === "assistant_dispatch"
+        ? template.dispatchScope === "mixed"
+          ? t("masterChat.templates.dispatchMixedBadge", {
+              teams: relatedTeams.length,
+              tasks: relatedTasks.length,
+            })
+          : template.dispatchScope === "team"
+          ? t("masterChat.templates.dispatchTeamBadge", {
+              count: relatedTeams.length,
+            })
+          : t("masterChat.templates.dispatchTasksBadge", {
+              count: relatedTasks.length,
+            })
+        : null;
+
+    const bubbleClass = isSystem
+      ? `rounded-2xl px-4 py-3 border ${systemToneStyle.border}`
+      : isError
+      ? "rounded-2xl rounded-tl-sm px-4 py-3 border border-rose-500/30 bg-rose-950/20"
+      : "rounded-2xl rounded-tl-sm px-4 py-3 border border-white/[0.07] bg-[#131724]";
 
     return (
-      <div data-msg-id={msg.id} className="cv-auto flex items-start gap-2.5">
+      <div
+        data-msg-id={msg.id}
+        data-msg-template={template.kind}
+        className="cv-auto flex items-start gap-2.5"
+      >
         <div
           className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border ${
             isSystem
-              ? "bg-emerald-500/18 border-emerald-400/30"
+              ? systemToneStyle.avatar
+              : isError
+              ? "bg-rose-500/18 border-rose-400/35"
               : "bg-indigo-500/18 border-indigo-400/30"
           }`}
         >
           {isSystem ? (
-            <Bell className="w-3.5 h-3.5 text-emerald-300" />
+            <SystemToneIcon kind={systemToneStyle.icon} />
+          ) : isError ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-300" />
           ) : (
             <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
           )}
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-1 text-[11.5px]">
+          <div className="flex items-center gap-2 mb-1 text-[11.5px] flex-wrap">
             <span
               className={`font-medium ${
-                isSystem ? "text-emerald-300" : "text-indigo-300"
+                isSystem
+                  ? systemToneStyle.label
+                  : isError
+                  ? "text-rose-300"
+                  : "text-indigo-300"
               }`}
             >
-              {isSystem
-                ? t("masterChat.roleSystem")
-                : t("masterChat.roleMaster")}
+              {headerLabel}
             </span>
+            {dispatchBadge && (
+              <span className="inline-flex items-center px-1.5 py-0.2 rounded-md text-[10.5px] font-medium bg-indigo-500/14 text-indigo-200 border border-indigo-400/25">
+                {dispatchBadge}
+              </span>
+            )}
             <span className="text-[10.5px] text-slate-500">
               {formatRelativeTime(msg.createdAt)}
             </span>
           </div>
 
-          <div
-            className={`rounded-2xl px-4 py-3 border ${
-              isSystem
-                ? "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]"
-                : "rounded-tl-sm border-white/[0.07] bg-[#131724]"
-            }`}
-          >
-            {cleanText &&
-              (collapsedCardProse ? (
+          <div className={bubbleClass}>
+            {template.cleanText &&
+              (template.collapsedCardProse ? (
                 <div className="space-y-1.5">
                   {proseExpanded ? (
-                    <MarkdownBlock content={cleanText} />
+                    <MarkdownBlock content={template.cleanText} />
                   ) : (
-                    collapsedCardProse.hasLead && (
-                      <MarkdownBlock content={collapsedCardProse.lead} />
+                    template.collapsedCardProse.hasLead && (
+                      <MarkdownBlock content={template.collapsedCardProse.lead} />
                     )
                   )}
                   <button
@@ -272,31 +520,23 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                     {proseExpanded ? (
                       <>
                         <ChevronUp className="w-3 h-3" />
-                        <span>
-                          {locale === "en-US"
-                            ? "Hide text details"
-                            : "收起文字说明"}
-                        </span>
+                        <span>{t("masterChat.templates.collapseDetails")}</span>
                       </>
                     ) : (
                       <>
                         <ChevronDown className="w-3 h-3" />
-                        <span>
-                          {locale === "en-US"
-                            ? "Show text details"
-                            : "展开文字说明"}
-                        </span>
+                        <span>{t("masterChat.templates.expandDetails")}</span>
                       </>
                     )}
                   </button>
                 </div>
               ) : (
-                <MarkdownBlock content={cleanText} />
+                <MarkdownBlock content={template.cleanText} />
               ))}
 
-            {cards.length > 0 && (
+            {template.renderableCards.length > 0 && (
               <WidgetList
-                cards={cards}
+                cards={template.renderableCards}
                 ctx={widgetContext}
                 messageId={msg.id}
                 latestSingletonOwners={latestSingletonOwners}
@@ -304,8 +544,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               />
             )}
 
-            {!hasTasksCard && (relatedTeams.length > 0 || relatedTasks.length > 0) && (
-              isSystem ? (
+            {!template.hasTasksCard &&
+              (relatedTeams.length > 0 || relatedTasks.length > 0) &&
+              (isSystem ? (
                 <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
                   {relatedTeams.map((detail) => {
                     const running = isTeamRunning(detail);
@@ -333,7 +574,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                         key={detail.team.id}
                         className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-violet-500/[0.08] border border-violet-400/25 text-[11.5px] max-w-full"
                       >
-                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`}
+                        />
                         <Users className="w-3 h-3 text-violet-300 shrink-0" />
                         <button
                           type="button"
@@ -393,7 +636,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                         key={task.id}
                         className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white/[0.035] border border-white/[0.07] text-[11.5px] max-w-full"
                       >
-                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`}
+                        />
                         <button
                           type="button"
                           onClick={() => onInspectTask(task.id, "summary")}
@@ -426,11 +671,21 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                             <ExternalLink className="w-2.5 h-2.5 opacity-80" />
                           </button>
                         )}
+                        {task.status === "waiting_input" && (
+                          <button
+                            type="button"
+                            onClick={() => onQuickApprove(task.id)}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/22 hover:bg-amber-500/32 border border-amber-400/30 text-[10.5px] font-medium text-amber-100 cursor-pointer shrink-0"
+                          >
+                            <ShieldCheck className="w-2.5 h-2.5" />
+                            <span>{t("common.actions.quickApprove")}</span>
+                          </button>
+                        )}
                         {task.status === "error" && (
                           <button
                             type="button"
                             onClick={() => onResumeTask(task)}
-                            className="px-1.5 py-0.2 rounded bg-sky-500/18 hover:bg-sky-500/28 text-[10.5px] text-sky-200 cursor-pointer shrink-0"
+                            className="px-1.5 py-0.2 rounded bg-sky-500/18 hover:bg-sky-500/28 text-[10px] text-sky-200 cursor-pointer shrink-0"
                           >
                             {t("common.actions.retry")}
                           </button>
@@ -471,12 +726,11 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                     </div>
                   )}
                 </div>
-              )
-            )}
+              ))}
           </div>
 
           <div className="mt-1 flex items-center gap-2 pl-0.5">
-            <CopyButton text={cleanText} />
+            <CopyButton text={template.cleanText} />
           </div>
         </div>
       </div>
@@ -487,13 +741,16 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     if (prev.msg.role === "user") {
       const mayContainRef =
         prev.msg.content.includes("@") ||
+        prev.msg.content.includes("/") ||
         prev.msg.content.includes("「") ||
+        prev.msg.content.includes("《") ||
         prev.msg.content.includes('"');
       if (!mayContainRef) return true;
       return (
         prev.projects === next.projects &&
         prev.allTeams === next.allTeams &&
-        prev.allTasks === next.allTasks
+        prev.allTasks === next.allTasks &&
+        prev.skills === next.skills
       );
     }
     if (
@@ -533,6 +790,8 @@ export const MasterLiveSection = React.memo<{
   const { t } = useI18n();
   if (!isWorking && !stream.active && !trace.active) return null;
 
+  const isSystemStream = stream.role === "system_event";
+
   return (
     <div className="space-y-3">
       {trace.active && trace.steps.length > 0 && (
@@ -569,13 +828,27 @@ export const MasterLiveSection = React.memo<{
 
       {stream.active && stream.text ? (
         <div className="flex items-start gap-2.5">
-          <div className="w-7 h-7 rounded-full bg-indigo-500/18 border border-indigo-400/30 flex items-center justify-center shrink-0 mt-0.5">
-            <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
+          <div
+            className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border ${
+              isSystemStream
+                ? "bg-emerald-500/18 border-emerald-400/30"
+                : "bg-indigo-500/18 border-indigo-400/30"
+            }`}
+          >
+            {isSystemStream ? (
+              <Bell className="w-3.5 h-3.5 text-emerald-300" />
+            ) : (
+              <Sparkles className="w-3.5 h-3.5 text-indigo-300" />
+            )}
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2 mb-1 text-[11.5px]">
-              <span className="font-medium text-indigo-300">
-                {stream.role === "system_event"
+              <span
+                className={`font-medium ${
+                  isSystemStream ? "text-emerald-300" : "text-indigo-300"
+                }`}
+              >
+                {isSystemStream
                   ? t("masterChat.roleSystem")
                   : t("masterChat.roleMaster")}
               </span>
@@ -583,7 +856,13 @@ export const MasterLiveSection = React.memo<{
                 {t("masterChat.streaming")}
               </span>
             </div>
-            <div className="rounded-2xl rounded-tl-sm px-4 py-3 border border-indigo-400/25 bg-[#131724]">
+            <div
+              className={`rounded-2xl px-4 py-3 border ${
+                isSystemStream
+                  ? "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]"
+                  : "rounded-tl-sm border-indigo-400/25 bg-[#131724]"
+              }`}
+            >
               <MarkdownBlock
                 content={parseMessageDirectives(stream.text).cleanText}
                 isStreaming
@@ -613,4 +892,3 @@ export const MasterLiveSection = React.memo<{
     </div>
   );
 });
-

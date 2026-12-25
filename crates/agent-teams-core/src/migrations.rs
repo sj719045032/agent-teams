@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 7;
+pub const LATEST_SCHEMA_VERSION: u32 = 8;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -144,6 +144,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 7,
         name: "team_message_attachments",
         up: migrate_v7_team_message_attachments,
+    },
+    Migration {
+        version: 8,
+        name: "master_message_client_id",
+        up: migrate_v8_master_message_client_id,
     },
 ];
 
@@ -578,6 +583,18 @@ fn migrate_v7_team_message_attachments(conn: &Connection) -> Result<()> {
         "team_messages",
         "attachments_json",
         "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    Ok(())
+}
+
+fn migrate_v8_master_message_client_id(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "master_messages", "client_message_id", "TEXT")?;
+    conn.execute_batch(
+        "
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_master_messages_client_id
+            ON master_messages(client_message_id)
+            WHERE client_message_id IS NOT NULL AND TRIM(client_message_id) != '';
+        ",
     )?;
     Ok(())
 }

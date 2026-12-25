@@ -81,15 +81,26 @@ export function groupSkills(skills: SkillDef[]): SkillGroup[] {
 }
 
 /**
- * Parses a clean leading skill tag (`[/cmd] ...`) from a persisted user message for badge rendering.
+ * Parses a clean leading skill tag (`[/cmd] ...` or bare `/cmd ...`) from a persisted
+ * user message for badge rendering. Never misparses Unix file paths like `/Users/foo`.
  */
 export function parseLeadingSkillTag(
   content: string
 ): { cmd: string; body: string } | null {
-  const match = content.match(/^\[(\/[a-zA-Z0-9_-]+)\]\s*([\s\S]*)$/);
-  if (!match) return null;
-  return {
-    cmd: match[1],
-    body: match[2],
-  };
+  const trimmed = content.trimStart();
+  const bracketed = trimmed.match(/^\[(\/[a-zA-Z0-9_-]+)\]\s*([\s\S]*)$/);
+  if (bracketed) {
+    return {
+      cmd: bracketed[1],
+      body: bracketed[2],
+    };
+  }
+  const bare = trimmed.match(/^(\/[a-zA-Z][a-zA-Z0-9_-]*)(?:\s+([\s\S]*)|$)/);
+  if (bare) {
+    return {
+      cmd: bare[1],
+      body: bare[2] ?? "",
+    };
+  }
+  return null;
 }

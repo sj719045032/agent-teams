@@ -20,6 +20,7 @@ export type BackendBridgeApi = Pick<
   | "listProjects"
   | "listTasks"
   | "listMasterMessages"
+  | "getMasterRuntimeState"
   | "getSettings"
   | "listAvailableModels"
   | "detectProviders"
@@ -123,6 +124,9 @@ export function createBackendBridge(
     projects: 0,
     tasks: 0,
     masterMessages: 0,
+    masterBusy: 0,
+    masterStream: 0,
+    masterTrace: 0,
     settings: 0,
     health: 0,
     teams: 0,
@@ -214,6 +218,25 @@ export function createBackendBridge(
       })
       .catch(() => {});
 
+    bridgeApi
+      .getMasterRuntimeState()
+      .then((runtime) => {
+        if (!isCurrentEpoch()) return;
+        if (sliceVersions.masterBusy === captured.masterBusy) {
+          store.setMasterBusy({
+            busy: runtime.busy,
+            statusText: runtime.statusText,
+          });
+        }
+        if (sliceVersions.masterStream === captured.masterStream) {
+          store.setMasterStream(runtime.stream);
+        }
+        if (sliceVersions.masterTrace === captured.masterTrace) {
+          store.setMasterTrace(runtime.trace);
+        }
+      })
+      .catch(() => {});
+
     try {
       const [projects, tasks, masterMessages, settings] = await Promise.all([
         bridgeApi.listProjects(),
@@ -291,34 +314,44 @@ export function createBackendBridge(
             if (cancelled) return;
             sliceVersions.masterMessages += 1;
             store.setMasterMessages(msgs);
-            const cur = store.getState();
-            if (cur.masterStream.active) {
-              store.setMasterStream({
-                active: false,
-                role: "assistant",
-                text: "",
-              });
-            }
-            if (cur.masterTrace.active) {
-              store.setMasterTrace({ active: false, steps: [] });
+            const latestRole = msgs.length > 0 ? msgs[msgs.length - 1].role : null;
+            // Clear live stream/trace once an assistant/system reply lands (or chat resets),
+            // without wiping an active stream when a user message is appended.
+            if (latestRole !== "user") {
+              const cur = store.getState();
+              if (cur.masterStream.active) {
+                sliceVersions.masterStream += 1;
+                store.setMasterStream({
+                  active: false,
+                  role: "assistant",
+                  text: "",
+                });
+              }
+              if (cur.masterTrace.active) {
+                sliceVersions.masterTrace += 1;
+                store.setMasterTrace({ active: false, steps: [] });
+              }
             }
           })
         ),
         attach(
           bridgeApi.onMasterBusy((evt) => {
             if (cancelled) return;
+            sliceVersions.masterBusy += 1;
             store.setMasterBusy(evt);
           })
         ),
         attach(
           bridgeApi.onMasterStream((evt) => {
             if (cancelled) return;
+            sliceVersions.masterStream += 1;
             store.setMasterStream(evt);
           })
         ),
         attach(
           bridgeApi.onMasterTrace((evt) => {
             if (cancelled) return;
+            sliceVersions.masterTrace += 1;
             store.setMasterTrace(evt);
           })
         ),

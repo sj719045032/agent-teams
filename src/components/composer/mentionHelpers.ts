@@ -52,6 +52,10 @@ export interface ParsedUserMessage {
   body: string;
 }
 
+export type UserBodySegment =
+  | { kind: "text"; text: string }
+  | { kind: "mention"; mention: ComposerMention; raw: string };
+
 export function mentionKey(
   m: Pick<ComposerMention, "kind" | "id">
 ): string {
@@ -522,4 +526,177 @@ export function parseUserMessageContent(
     mentions,
     body: rest,
   };
+}
+
+function isAtPrefixBoundary(text: string, atIndex: number): boolean {
+  if (atIndex <= 0) return true;
+  const prev = text[atIndex - 1];
+  return !/[a-zA-Z0-9._-]/.test(prev);
+}
+
+function isInlineProjectBoundary(text: string, endIndex: number): boolean {
+  if (endIndex >= text.length) return true;
+  const ch = text[endIndex];
+  return /[\s,，。！？；：、)）\]】}」》"']/.test(ch);
+}
+
+/**
+ * Tokenizes user message body text into plain text spans and inline structured entity chips
+ * so both historical messages (e.g. `联动 @projA 和 @projB`, `针对 demo 的任务「修复」`)
+ * and natural-language new messages render interactive chips without breaking prose grammar.
+ */
+export function tokenizeUserMessageBody(
+  body: string,
+  context: MentionLookupContext
+): UserBodySegment[] {
+  if (!body) return [];
+
+  const sortedProjects = [...context.projects]
+    .filter((p) => p.name.trim().length > 0)
+    .sort((a, b) => b.name.length - a.name.length);
+
+  const segments: UserBodySegment[] = [];
+  let textBuf = "";
+  let i = 0;
+
+  const flushText = () => {
+    if (textBuf) {
+      segments.push({ kind: "text", text: textBuf });
+      textBuf = "";
+    }
+  };
+
+  while (i < body.length) {
+    const slice = body.slice(i);
+    let matched: { mention: ComposerMention; len: number } | null = null;
+
+    // 1. Explicit project token: 项目「...」 or Project "..."
+    const explicitProject = slice.match(
+      /^(?:项目「([^」]+)」|Project\s+"([^"]+)")/i
+    );
+    if (explicitProject) {
+      const rawName = (explicitProject[1] ?? explicitProject[2] ?? "").trim();
+      if (rawName) {
+        const found = findProjectByName(context.projects, rawName);
+        matched = {
+          mention: found
+            ? projectToMention(found)
+            : {
+                kind: "project",
+                id: `project:${rawName.toLowerCase()}`,
+                label: rawName,
+              },
+          len: explicitProject[0].length,
+        };
+      }
+    }
+
+    // 2. Explicit team token: 小队「...」 or Team "..."
+    if (!matched) {
+      const explicitTeam = slice.match(
+        /^(?:小队「([^」]+)」|Team\s+"([^"]+)")/i
+      );
+      if (explicitTeam) {
+        const rawTitle = (explicitTeam[1] ?? explicitTeam[2] ?? "").trim();
+        if (rawTitle) {
+          const found = findTeamByTitle(context.teams, rawTitle);
+          matched = {
+            mention: found
+              ? teamToMention(found)
+              : {
+                  kind: "team",
+                  id: `team:${rawTitle.toLowerCase()}`,
+                  label: rawTitle,
+                },
+            len: explicitTeam[0].length,
+          };
+        }
+      }
+    }
+
+    // 3. Explicit task token: 任务「...」(proj) or Task "..." (proj)
+    if (!matched) {
+      const explicitTask = slice.match(
+        /^(?:任务「([^」]+)」|Task\s+"([^"]+)")(?:\s*\(([^)]+)\))?/i
+      );
+      if (explicitTask) {
+        const rawTitle = (explicitTask[1] ?? explicitTask[2] ?? "").trim();
+        const rawProj = explicitTask[3]?.trim() || undefined;
+        if (rawTitle) {
+          const found = findTaskByTitle(context.tasks, rawTitle, rawProj);
+          matched = {
+            mention: found
+              ? taskToMention(found)
+              : {
+                  kind: "task",
+                  id: `task:${rawTitle.toLowerCase()}:${(rawProj ?? "").toLowerCase()}`,
+                  label: rawTitle,
+                  subtitle: rawProj,
+                },
+            len: explicitTask[0].length,
+          };
+        }
+      }
+    }
+
+    // 4. Inline `@KnownProject` (excluding email-like substrings)
+    if (!matched && slice.startsWith("@") && isAtPrefixBoundary(body, i)) {
+      const afterAt = slice.slice(1);
+      const afterAtLower = afterAt.toLowerCase();
+      for (const project of sortedProjects) {
+        const pName = project.name.trim();
+        if (
+          afterAtLower.startsWith(pName.toLowerCase()) &&
+          isInlineProjectBoundary(afterAt, pName.length)
+        ) {
+          matched = {
+            mention: projectToMention(project),
+            len: 1 + pName.length,
+          };
+          break;
+        }
+      }
+    }
+
+    // 5. Historical quoted title `《Title》` or `「Title」` matching a known live team or task
+    if (!matched && (slice.startsWith("《") || slice.startsWith("「"))) {
+      const quoted = slice.match(/^(?:《([^》]+)》|「([^」]+)」)/);
+      if (quoted) {
+        const rawTitle = (quoted[1] ?? quoted[2] ?? "").trim();
+        if (rawTitle) {
+          const matchedTeam = findTeamByTitle(context.teams, rawTitle);
+          if (matchedTeam) {
+            matched = {
+              mention: teamToMention(matchedTeam),
+              len: quoted[0].length,
+            };
+          } else {
+            const matchedTask = findTaskByTitle(context.tasks, rawTitle);
+            if (matchedTask) {
+              matched = {
+                mention: taskToMention(matchedTask),
+                len: quoted[0].length,
+              };
+            }
+          }
+        }
+      }
+    }
+
+    if (matched) {
+      flushText();
+      segments.push({
+        kind: "mention",
+        mention: matched.mention,
+        raw: slice.slice(0, matched.len),
+      });
+      i += matched.len;
+    } else {
+      textBuf += body[i];
+      i += 1;
+    }
+  }
+
+  flushText();
+  return segments;
 }

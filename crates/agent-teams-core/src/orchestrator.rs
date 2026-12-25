@@ -1,12 +1,12 @@
 use crate::attachments;
-use crate::db::Database;
+use crate::db::{Database, MasterUserMessageInsertOutcome};
 use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::master::{
-    self, MasterBusyEvent, MasterStreamEvent, MasterTraceEvent, PersistentMasterAcp,
-    TaskStreamEvent,
+    self, MasterBusyEvent, MasterRuntimeState, MasterStreamEvent, MasterTraceEvent,
+    PersistentMasterAcp, TaskStreamEvent,
 };
 use crate::models::{MasterMessage, ModelInfo, Project, Task, Team, UiActionEvent};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
@@ -51,6 +51,38 @@ pub(crate) struct QueuedLaunchSpec {
     pub native_team: bool,
 }
 
+const MASTER_USER_DEDUP_WINDOW_MS: i64 = 5_000;
+
+#[derive(Debug, Clone)]
+struct InFlightMasterSend {
+    token: u64,
+    fingerprint: String,
+    client_message_id: Option<String>,
+}
+
+struct InFlightMasterSendGuard {
+    in_flight: Arc<Mutex<Vec<InFlightMasterSend>>>,
+    token: u64,
+}
+
+impl Drop for InFlightMasterSendGuard {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|entry| entry.token != self.token);
+    }
+}
+
+fn build_master_send_fingerprint(content: &str, attachments: &[crate::models::Attachment]) -> String {
+    let mut ids: Vec<&str> = attachments
+        .iter()
+        .map(|a| a.id.trim())
+        .filter(|id| !id.is_empty())
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    format!("{}||{}", content.trim(), ids.join(","))
+}
+
 pub struct Orchestrator {
     pub db: Arc<Database>,
     pub workers: Arc<WorkerPool>,
@@ -65,6 +97,9 @@ pub struct Orchestrator {
     pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
+    master_runtime: Mutex<MasterRuntimeState>,
+    in_flight_master_sends: Arc<Mutex<Vec<InFlightMasterSend>>>,
+    in_flight_send_seq: std::sync::atomic::AtomicU64,
     pub mcp_url: Mutex<String>,
     team_mcp_secret: Mutex<String>,
     pub stalled_notified: Mutex<HashSet<String>>,
@@ -134,6 +169,9 @@ impl Orchestrator {
             master_acp: Arc::new(AsyncMutex::new(None)),
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             master_cancel_requested: Arc::new(AtomicBool::new(false)),
+            master_runtime: Mutex::new(MasterRuntimeState::default()),
+            in_flight_master_sends: Arc::new(Mutex::new(Vec::new())),
+            in_flight_send_seq: std::sync::atomic::AtomicU64::new(1),
             mcp_url: Mutex::new(String::new()),
             team_mcp_secret: Mutex::new(String::new()),
             stalled_notified: Mutex::new(HashSet::new()),
@@ -562,7 +600,33 @@ impl Orchestrator {
         self.emit_event("health-updated", status);
     }
 
+    pub fn get_master_runtime_state(&self) -> MasterRuntimeState {
+        self.master_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn is_master_busy(&self) -> bool {
+        self.master_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .busy
+    }
+
     pub fn emit_master_busy(&self, busy: bool, status_text: &str) {
+        {
+            let mut rt = self
+                .master_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.busy = busy;
+            rt.status_text = if busy {
+                status_text.to_string()
+            } else {
+                String::new()
+            };
+        }
         self.emit_event(
             "master-busy",
             MasterBusyEvent {
@@ -570,6 +634,28 @@ impl Orchestrator {
                 status_text: status_text.to_string(),
             },
         );
+    }
+
+    pub fn emit_master_stream(&self, stream: MasterStreamEvent) {
+        {
+            let mut rt = self
+                .master_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.stream = stream.clone();
+        }
+        self.emit_event("master-stream", stream);
+    }
+
+    pub fn emit_master_trace(&self, trace: MasterTraceEvent) {
+        {
+            let mut rt = self
+                .master_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.trace = trace.clone();
+        }
+        self.emit_event("master-trace", trace);
     }
 
     pub fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
@@ -611,21 +697,15 @@ impl Orchestrator {
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
             kill_process_group(pid);
-            self.emit_event(
-                "master-stream",
-                MasterStreamEvent {
-                    active: false,
-                    role: "assistant".to_string(),
-                    text: String::new(),
-                },
-            );
-            self.emit_event(
-                "master-trace",
-                MasterTraceEvent {
-                    active: false,
-                    steps: vec![],
-                },
-            );
+            self.emit_master_stream(MasterStreamEvent {
+                active: false,
+                role: "assistant".to_string(),
+                text: String::new(),
+            });
+            self.emit_master_trace(MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            });
             self.emit_master_busy(false, "");
             return true;
         }
@@ -660,6 +740,7 @@ impl Orchestrator {
         content: String,
         attachment_ids: Vec<String>,
         skill_id: Option<String>,
+        client_message_id: Option<String>,
     ) -> Result<MasterMessage> {
         let resolved_attachments = self.db.get_attachments_by_ids(
             &attachment_ids
@@ -700,6 +781,13 @@ impl Orchestrator {
             &projects,
         );
 
+        let clean_client_id = client_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let fingerprint = build_master_send_fingerprint(&display_text, &resolved_attachments);
+
         let user_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
@@ -708,8 +796,76 @@ impl Orchestrator {
             attachments: resolved_attachments.clone(),
             created_at: Utc::now().timestamp_millis(),
         };
-        self.db.append_master_message(&user_msg)?;
-        self.emit_master_messages_changed();
+
+        // Atomic in-flight + DB idempotent dedup check (never held across `.await`).
+        let _in_flight_guard: InFlightMasterSendGuard = {
+            let mut in_flight = self
+                .in_flight_master_sends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+
+            let dup_in_flight = in_flight.iter().any(|entry| {
+                entry.fingerprint == fingerprint
+                    || (clean_client_id.is_some() && entry.client_message_id == clean_client_id)
+            });
+            if dup_in_flight {
+                logging::info(
+                    "orchestrator",
+                    "忽略并发重复的总控用户消息（相同请求正在处理中）",
+                );
+                let existing = self
+                    .db
+                    .find_latest_matching_master_user_message(
+                        &display_text,
+                        &resolved_attachments,
+                        clean_client_id.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                    .unwrap_or(user_msg);
+                return Ok(existing);
+            }
+
+            let master_is_busy = !in_flight.is_empty() || self.is_master_busy();
+            match self.db.append_master_user_message_idempotent(
+                &user_msg,
+                clean_client_id.as_deref(),
+                master_is_busy,
+                MASTER_USER_DEDUP_WINDOW_MS,
+            )? {
+                MasterUserMessageInsertOutcome::Inserted(_) => {
+                    self.emit_master_messages_changed();
+                }
+                MasterUserMessageInsertOutcome::ReusedPendingUser(existing) => {
+                    logging::info(
+                        "orchestrator",
+                        &format!(
+                            "复用重启前未回复的同内容用户消息 ({})，避免重复落库",
+                            existing.id
+                        ),
+                    );
+                }
+                MasterUserMessageInsertOutcome::DuplicateByClientId(existing)
+                | MasterUserMessageInsertOutcome::DuplicateRecent(existing) => {
+                    logging::info(
+                        "orchestrator",
+                        &format!("幂等去重命中历史消息 ({})，跳过重复执行", existing.id),
+                    );
+                    return Ok(existing);
+                }
+            }
+
+            let token = self.in_flight_send_seq.fetch_add(1, Ordering::Relaxed);
+            in_flight.push(InFlightMasterSend {
+                token,
+                fingerprint,
+                client_message_id: clean_client_id,
+            });
+            InFlightMasterSendGuard {
+                in_flight: Arc::clone(&self.in_flight_master_sends),
+                token,
+            }
+        };
 
         if is_pure_status_fast_path(
             normalized_skill_id,
@@ -801,21 +957,15 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .seal_turn_batch();
         self.notify_callback_batches_changed();
-        self.emit_event(
-            "master-stream",
-            MasterStreamEvent {
-                active: false,
-                role: "assistant".to_string(),
-                text: String::new(),
-            },
-        );
-        self.emit_event(
-            "master-trace",
-            MasterTraceEvent {
-                active: false,
-                steps: vec![],
-            },
-        );
+        self.emit_master_stream(MasterStreamEvent {
+            active: false,
+            role: "assistant".to_string(),
+            text: String::new(),
+        });
+        self.emit_master_trace(MasterTraceEvent {
+            active: false,
+            steps: vec![],
+        });
         self.emit_master_busy(false, "");
         self.emit_tasks_changed();
         self.emit_projects_changed();
@@ -1566,21 +1716,15 @@ impl Orchestrator {
             };
             let _ = self.db.upsert_or_append_system_event(&msg);
             self.emit_master_messages_changed();
-            self.emit_event(
-                "master-stream",
-                MasterStreamEvent {
-                    active: false,
-                    role: "system_event".to_string(),
-                    text: String::new(),
-                },
-            );
-            self.emit_event(
-                "master-trace",
-                MasterTraceEvent {
-                    active: false,
-                    steps: vec![],
-                },
-            );
+            self.emit_master_stream(MasterStreamEvent {
+                active: false,
+                role: "system_event".to_string(),
+                text: String::new(),
+            });
+            self.emit_master_trace(MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            });
             self.emit_master_busy(false, "");
         }
     }
@@ -2318,7 +2462,7 @@ mod tests {
         );
         // Deliberately leave mcp_url empty: any LLM call would fail immediately!
         let reply = orch
-            .send_master_user_message(String::new(), vec![], Some("status".to_string()))
+            .send_master_user_message(String::new(), vec![], Some("status".to_string()), None)
             .await
             .expect("pure /status should succeed without LLM");
 
@@ -2429,6 +2573,135 @@ mod tests {
             Some("")
         );
         assert!(db.list_master_messages(20).unwrap().is_empty());
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_send_master_user_message_idempotent_dedup_and_runtime_backfill() {
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-idempotent-master-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        // 1. Runtime state snapshot tracks busy/stream/trace accurately for frontend reload backfill
+        assert!(!orch.get_master_runtime_state().busy);
+        orch.emit_master_busy(true, "正在思考...");
+        orch.emit_master_stream(MasterStreamEvent {
+            active: true,
+            role: "assistant".to_string(),
+            text: "半截流式输出".to_string(),
+        });
+        orch.emit_master_trace(MasterTraceEvent {
+            active: true,
+            steps: vec![master::MasterTraceStep {
+                id: "s1".to_string(),
+                title: "检查状态".to_string(),
+                status: "running".to_string(),
+            }],
+        });
+        let snap = orch.get_master_runtime_state();
+        assert!(snap.busy);
+        assert_eq!(snap.status_text, "正在思考...");
+        assert!(snap.stream.active);
+        assert_eq!(snap.stream.text, "半截流式输出");
+        assert!(snap.trace.active);
+        assert_eq!(snap.trace.steps.len(), 1);
+
+        // Reset back to idle
+        orch.emit_master_stream(MasterStreamEvent {
+            active: false,
+            role: "assistant".to_string(),
+            text: String::new(),
+        });
+        orch.emit_master_trace(MasterTraceEvent {
+            active: false,
+            steps: vec![],
+        });
+        orch.emit_master_busy(false, "");
+        assert!(!orch.get_master_runtime_state().busy);
+
+        // 2. First pure /status send with client_message_id succeeds (2 messages: user + assistant)
+        let first = orch
+            .send_master_user_message(
+                String::new(),
+                vec![],
+                Some("status".to_string()),
+                Some("req-status-1".to_string()),
+            )
+            .await
+            .expect("first /status should succeed");
+        assert_eq!(first.role, "assistant");
+        assert_eq!(db.list_master_messages(20).unwrap().len(), 2);
+
+        // 3. Replaying with same client_message_id returns the exact same assistant message
+        let replay_same_cid = orch
+            .send_master_user_message(
+                String::new(),
+                vec![],
+                Some("status".to_string()),
+                Some("req-status-1".to_string()),
+            )
+            .await
+            .expect("idempotent replay should succeed");
+        assert_eq!(replay_same_cid.id, first.id);
+        assert_eq!(db.list_master_messages(20).unwrap().len(), 2);
+
+        // 4. Rapid duplicate with DIFFERENT client_message_id within dedup window is also deduped
+        let replay_fast_dup = orch
+            .send_master_user_message(
+                String::new(),
+                vec![],
+                Some("status".to_string()),
+                Some("req-status-2".to_string()),
+            )
+            .await
+            .expect("short-window dup should be deduplicated");
+        assert_eq!(replay_fast_dup.id, first.id);
+        assert_eq!(db.list_master_messages(20).unwrap().len(), 2);
+
+        // 5. Simulate dev-mode crash leaving a trailing unanswered user message for /status:
+        //    re-sending while idle reuses that user row instead of inserting two identical user bubbles.
+        db.clear_master_messages().unwrap();
+        let default_status_display =
+            crate::skills::format_user_display_text(Some("status"), "", i18n::Locale::ZhCn, &[])
+                .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: "interrupted-user-1".to_string(),
+            role: "user".to_string(),
+            content: default_status_display,
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at: Utc::now().timestamp_millis() - 30_000,
+        })
+        .unwrap();
+
+        let recovered_reply = orch
+            .send_master_user_message(
+                String::new(),
+                vec![],
+                Some("status".to_string()),
+                Some("req-after-restart".to_string()),
+            )
+            .await
+            .expect("should reuse unanswered user message and produce reply");
+        assert_eq!(recovered_reply.role, "assistant");
+        let after_recovery = db.list_master_messages(20).unwrap();
+        assert_eq!(after_recovery.len(), 2);
+        assert_eq!(after_recovery[0].id, "interrupted-user-1");
+        assert_eq!(after_recovery[1].id, recovered_reply.id);
 
         let _ = std::fs::remove_file(&db_path);
     }

@@ -168,6 +168,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const scrollRef = useRef<HTMLDivElement>(null);
     const stickToBottomRef = useRef(true);
     const scrollRafRef = useRef<number | null>(null);
+    const quickSendingRef = useRef(false);
 
     const activeTasks = useMemo(
       () => selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
@@ -180,6 +181,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     }, [tasks]);
 
     const teams = useAppStore((s) => s.teams);
+    const skills = useAppStore((s) => s.skills);
     const activeTeams = useMemo(() => selectActiveTeams(teams), [teams]);
     const teamMap = useMemo(() => {
       const m = new Map<string, (typeof teams)[number]>();
@@ -279,12 +281,14 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
 
     const handleQuickSend = useCallback(
       async (text: string) => {
-        if (sending || masterBusy) return;
+        if (sending || masterBusy || quickSendingRef.current) return;
+        quickSendingRef.current = true;
         stickToBottomRef.current = true;
         setSending(true);
         try {
           await onSend(text, []);
         } finally {
+          quickSendingRef.current = false;
           setSending(false);
         }
       },
@@ -481,6 +485,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     projects={projects}
                     allTasks={tasks}
                     allTeams={teams}
+                    skills={skills}
                     taskMap={taskMap}
                     teamMap={teamMap}
                     widgetContext={widgetContext}
