@@ -25,7 +25,11 @@ import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
-import { parseMessageDirectives, type NextActionChip } from "./widgets/widgetDirectives";
+import {
+  computeLatestSingletonOwners,
+  parseMessageDirectives,
+  type NextActionChip,
+} from "./widgets/widgetDirectives";
 import type { WidgetContext } from "./widgets/WidgetRegistry";
 import {
   INITIAL_VISIBLE_MESSAGES,
@@ -159,6 +163,27 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       () => (hiddenCount > 0 ? messages.slice(hiddenCount) : messages),
       [messages, hiddenCount]
     );
+
+    const latestSingletonOwners = useMemo(
+      () => computeLatestSingletonOwners(messages),
+      [messages]
+    );
+
+    const handleJumpToMessage = useCallback((msgId: string) => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const escaped =
+        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(msgId)
+          : msgId.replace(/["\\]/g, "\\$&");
+      const target = container.querySelector<HTMLElement>(
+        `[data-msg-id="${escaped}"]`
+      );
+      if (target) {
+        stickToBottomRef.current = false;
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, []);
 
     const handleScroll = useCallback(() => {
       const el = scrollRef.current;
@@ -395,6 +420,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     msg={msg}
                     taskMap={taskMap}
                     widgetContext={widgetContext}
+                    latestSingletonOwners={latestSingletonOwners}
+                    onJumpToMessage={handleJumpToMessage}
                     onInspectTask={onInspectTask}
                     onOpenTeamBoard={onOpenTeamBoard}
                     onStopTask={onStopTask}

@@ -11,20 +11,23 @@ import {
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import { ConfirmPopover } from "../ConfirmPopover";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const { t } = useI18n();
+  const tasks = useAppStore((s) => s.tasks);
+  const projects = useAppStore((s) => s.projects);
   const activeCountMap = useMemo(() => {
     const m = new Map<string, number>();
-    for (const t of ctx.tasks) {
+    for (const t of tasks) {
       if (t.status === "running" || t.status === "waiting_input") {
         m.set(t.projectId, (m.get(t.projectId) ?? 0) + 1);
       }
     }
     return m;
-  }, [ctx.tasks]);
+  }, [tasks]);
 
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
@@ -35,7 +38,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
             {t("widgets.projects.title")}
           </span>
           <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-            {ctx.projects.length}
+            {projects.length}
           </span>
         </div>
         <button
@@ -51,12 +54,12 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
       </div>
 
       <div className="p-2 space-y-1.5">
-        {ctx.projects.length === 0 ? (
+        {projects.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
             {t("widgets.projects.empty")}
           </div>
         ) : (
-          ctx.projects.map((p) => {
+          projects.map((p) => {
             const active = activeCountMap.get(p.id) ?? 0;
             return (
               <div

@@ -205,6 +205,7 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
 
     let task_json: Vec<Value> = tasks
         .into_iter()
+        .filter(|t| t.team_id.is_none())
         .take(24)
         .map(|t| {
             json!({

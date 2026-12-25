@@ -1,20 +1,16 @@
 import React from "react";
-import type {
-  AppSettings,
-  ModelInfo,
-  Project,
-  ProviderBinaryStatus,
-  Task,
-} from "../../types";
+import type { AppSettings, Task } from "../../types";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import type { UiCardSpec } from "./widgetDirectives";
 
+/**
+ * Stable action-only context shared across all inline chat widgets.
+ * Live domain slices (`tasks`, `projects`, `settings`, `models`, `providers`)
+ * are deliberately NOT placed here — each live widget subscribes directly to
+ * `useAppStore(...)` so high-frequency task progress never forces historical
+ * message rows or snapshot widgets to re-render.
+ */
 export interface WidgetContext {
-  tasks: Task[];
-  projects: Project[];
-  settings: AppSettings;
-  models: ModelInfo[];
-  providers?: ProviderBinaryStatus[];
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -38,4 +34,3 @@ export type WidgetRenderer = React.FC<{
   card: UiCardSpec;
   ctx: WidgetContext;
 }>;
-

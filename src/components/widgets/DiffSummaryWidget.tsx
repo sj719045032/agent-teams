@@ -2,6 +2,7 @@ import React from "react";
 import { FileDiff, GitBranch } from "lucide-react";
 import type { DiffFile } from "../../types";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
@@ -29,11 +30,13 @@ export const DiffSummaryWidget: WidgetRenderer = ({ card, ctx }) => {
     typeof card.deletions === "number" ? card.deletions : 0;
   const files = Array.isArray(card.files) ? (card.files as DiffFile[]) : [];
 
-  const resolvedProjectId =
-    projectId ||
-    ctx.projects.find(
-      (p) => p.name.toLowerCase() === projectName.toLowerCase()
-    )?.id;
+  const resolvedProjectId = useAppStore(
+    (s) =>
+      projectId ||
+      s.projects.find(
+        (p) => p.name.toLowerCase() === projectName.toLowerCase()
+      )?.id
+  );
 
   const scopeLabel =
     scope === "working"

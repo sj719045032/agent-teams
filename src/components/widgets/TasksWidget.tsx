@@ -1,12 +1,13 @@
 import React, { useMemo, useState } from "react";
 import { Archive, ListChecks } from "lucide-react";
 import { useI18n } from "../../i18n";
-import { selectStandaloneTasks } from "../../store/appStore";
+import { selectStandaloneTasks, useAppStore } from "../../store/appStore";
 import { InlineTaskCard } from "../InlineTaskCard";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t, locale } = useI18n();
+  const tasks = useAppStore((s) => s.tasks);
   const initialFilter =
     typeof card.filter === "string" && card.filter.trim()
       ? card.filter.trim().toLowerCase()
@@ -38,8 +39,8 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
 
     const baseTasks =
       taskIds && taskIds.length > 0
-        ? ctx.tasks
-        : selectStandaloneTasks(ctx.tasks);
+        ? tasks
+        : selectStandaloneTasks(tasks);
 
     return baseTasks
       .filter((t) => {
@@ -64,7 +65,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
         const d = rank(a.status) - rank(b.status);
         return d !== 0 ? d : b.lastActivityAt - a.lastActivityAt;
       });
-  }, [ctx.tasks, filter, projectFilter, taskIds]);
+  }, [tasks, filter, projectFilter, taskIds]);
 
   const doneInView = useMemo(
     () => filteredTasks.filter((t) => t.status === "done"),

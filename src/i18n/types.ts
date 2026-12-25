@@ -354,6 +354,8 @@ export interface TranslationDict {
       itemsCount: string;
       empty: string;
       liveSync: string;
+      supersededHint: string;
+      jumpToLatest: string;
     };
     tasks: {
       title: string;

@@ -115,3 +115,59 @@ export function parseMessageDirectives(raw: string): ParsedMessageDirectives {
   };
 }
 
+/**
+ * Declarative lifecycle policy per widget type:
+ * - `"live-singleton"`: global live state view (`tasks`, `projects`, `settings`).
+ *   Only the most recent occurrence in the conversation mounts the live interactive
+ *   widget; older occurrences collapse into a zero-subscription static stub so
+ *   high-frequency task updates never cause O(N) duplicate re-renders.
+ * - `"snapshot"`: point-in-time immutable payload (`diff`, `git_log`, `repos`).
+ */
+export type WidgetLifecycle = "live-singleton" | "snapshot";
+
+export const WIDGET_LIFECYCLE_BY_TYPE: Record<string, WidgetLifecycle> = {
+  tasks: "live-singleton",
+  projects: "live-singleton",
+  settings: "live-singleton",
+  diff: "snapshot",
+  git_log: "snapshot",
+  repos: "snapshot",
+};
+
+export function getWidgetLifecycle(type: string): WidgetLifecycle {
+  return WIDGET_LIFECYCLE_BY_TYPE[type] ?? "snapshot";
+}
+
+/**
+ * Computes, for every `"live-singleton"` widget type present in `messages`,
+ * the ID of the latest message that actually renders the live mounted view.
+ */
+export function computeLatestSingletonOwners(
+  messages: ReadonlyArray<{
+    id: string;
+    role: string;
+    content: string;
+    relatedTaskIds?: ReadonlyArray<string>;
+  }>
+): Record<string, string> {
+  const owners: Record<string, string> = {};
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "user") continue;
+    if (!m.content.toLowerCase().includes("<ui_cards>")) continue;
+    const { cards } = parseMessageDirectives(m.content);
+    const suppressesTasksCard =
+      m.role === "system_event" || (m.relatedTaskIds?.length ?? 0) > 0;
+    for (const card of cards) {
+      if (card.type === "tasks" && suppressesTasksCard) continue;
+      if (
+        getWidgetLifecycle(card.type) === "live-singleton" &&
+        !(card.type in owners)
+      ) {
+        owners[card.type] = m.id;
+      }
+    }
+  }
+  return owners;
+}
+

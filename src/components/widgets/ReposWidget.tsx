@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 import type { Project } from "../../types";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import type { WidgetRenderer } from "./widgetTypes";
 
 interface ScannedRepoItem {
@@ -23,6 +24,7 @@ interface ScannedRepoItem {
 
 export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t } = useI18n();
+  const projects = useAppStore((s) => s.projects);
   const [addingPath, setAddingPath] = useState<string | null>(null);
   const [filterQuery, setFilterQuery] = useState("");
   const root = typeof card.root === "string" ? card.root : "~";
@@ -49,11 +51,11 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
 
   const registeredByPath = useMemo(() => {
     const map = new Map<string, Project>();
-    for (const p of ctx.projects) {
+    for (const p of projects) {
       map.set(p.path.replace(/\/+$/, ""), p);
     }
     return map;
-  }, [ctx.projects]);
+  }, [projects]);
 
   const handleRegister = async (repo: ScannedRepoItem) => {
     setAddingPath(repo.path);

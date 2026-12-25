@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { AppSettings } from "../../types";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import { normalizeProviderId, useProviderModels } from "../../providers";
 import { EngineModelPairSection } from "../settings/EngineModelPairSection";
 import type { WidgetRenderer } from "./widgetTypes";
@@ -23,39 +24,42 @@ const MODE_OPTIONS = [
 
 export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
   const { t, locale, setLocale, locales } = useI18n();
-  const [ideDraft, setIdeDraft] = useState(ctx.settings.ideCommand);
+  const settings = useAppStore((s) => s.settings);
+  const availableModels = useAppStore((s) => s.availableModels);
+  const providers = useAppStore((s) => s.providers);
+  const [ideDraft, setIdeDraft] = useState(settings.ideCommand);
   const [timeoutDraft, setTimeoutDraft] = useState(
-    String(ctx.settings.stallTimeoutMinutes)
+    String(settings.stallTimeoutMinutes)
   );
   const [concurrencyDraft, setConcurrencyDraft] = useState(
-    String(ctx.settings.maxConcurrentWorkers || 4)
+    String(settings.maxConcurrentWorkers || 4)
   );
   const [savingField, setSavingField] = useState<string | null>(null);
 
-  const activeMasterProvider = normalizeProviderId(ctx.settings.masterProvider);
+  const activeMasterProvider = normalizeProviderId(settings.masterProvider);
   const activeWorkerProvider = normalizeProviderId(
-    ctx.settings.defaultWorkerProvider
+    settings.defaultWorkerProvider
   );
   const { models: masterModels } = useProviderModels(
     activeMasterProvider,
-    ctx.models
+    availableModels
   );
   const { models: workerModels } = useProviderModels(
     activeWorkerProvider,
-    ctx.models
+    availableModels
   );
 
   useEffect(() => {
-    setIdeDraft(ctx.settings.ideCommand);
-  }, [ctx.settings.ideCommand]);
+    setIdeDraft(settings.ideCommand);
+  }, [settings.ideCommand]);
 
   useEffect(() => {
-    setTimeoutDraft(String(ctx.settings.stallTimeoutMinutes));
-  }, [ctx.settings.stallTimeoutMinutes]);
+    setTimeoutDraft(String(settings.stallTimeoutMinutes));
+  }, [settings.stallTimeoutMinutes]);
 
   useEffect(() => {
-    setConcurrencyDraft(String(ctx.settings.maxConcurrentWorkers || 4));
-  }, [ctx.settings.maxConcurrentWorkers]);
+    setConcurrencyDraft(String(settings.maxConcurrentWorkers || 4));
+  }, [settings.maxConcurrentWorkers]);
 
   const patchSettings = async (
     field: string,
@@ -63,7 +67,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
   ) => {
     setSavingField(field);
     try {
-      await ctx.onSaveSettings({ ...ctx.settings, ...patch });
+      await ctx.onSaveSettings({ ...settings, ...patch });
     } finally {
       setSavingField(null);
     }
@@ -89,12 +93,12 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
       <div className="p-3 space-y-3 text-[12px]">
         {/* Shared Engine + Model Pair (single source of truth with SettingsModal) */}
         <EngineModelPairSection
-          providers={ctx.providers ?? []}
+          providers={providers}
           masterProvider={activeMasterProvider}
-          masterModel={ctx.settings.masterModel}
+          masterModel={settings.masterModel}
           masterModels={masterModels}
           workerProvider={activeWorkerProvider}
-          workerModel={ctx.settings.workerModel}
+          workerModel={settings.workerModel}
           workerModels={workerModels}
           disabled={savingField !== null}
           density="compact"
@@ -103,7 +107,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
             void patchSettings("masterProvider", {
               masterProvider: next,
               masterModel:
-                activeMasterProvider === next ? ctx.settings.masterModel : "",
+                activeMasterProvider === next ? settings.masterModel : "",
             });
           }}
           onChangeMasterModel={(val) =>
@@ -114,7 +118,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
             void patchSettings("provider", {
               defaultWorkerProvider: next,
               workerModel:
-                activeWorkerProvider === next ? ctx.settings.workerModel : "",
+                activeWorkerProvider === next ? settings.workerModel : "",
             });
           }}
           onChangeWorkerModel={(val) =>
@@ -130,7 +134,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           </div>
           <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
             {MODE_OPTIONS.map((opt) => {
-              const active = ctx.settings.defaultWorkerMode === opt.value;
+              const active = settings.defaultWorkerMode === opt.value;
               return (
                 <button
                   key={opt.value}
@@ -198,7 +202,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
               onBlur={() => {
                 if (
                   ideDraft.trim() &&
-                  ideDraft.trim() !== ctx.settings.ideCommand
+                  ideDraft.trim() !== settings.ideCommand
                 ) {
                   void patchSettings("ide", { ideCommand: ideDraft.trim() });
                 }
@@ -225,7 +229,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                   Math.min(16, Number(concurrencyDraft) || 4)
                 );
                 setConcurrencyDraft(String(parsed));
-                if (parsed !== ctx.settings.maxConcurrentWorkers) {
+                if (parsed !== settings.maxConcurrentWorkers) {
                   void patchSettings("concurrency", {
                     maxConcurrentWorkers: parsed,
                   });
@@ -245,7 +249,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
             disabled={savingField !== null}
             onClick={() =>
               void patchSettings("notif", {
-                notificationsEnabled: !ctx.settings.notificationsEnabled,
+                notificationsEnabled: !settings.notificationsEnabled,
               })
             }
             className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.07] transition-colors cursor-pointer"
@@ -256,12 +260,12 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
             </span>
             <span
               className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium ${
-                ctx.settings.notificationsEnabled
+                settings.notificationsEnabled
                   ? "bg-emerald-500/20 text-emerald-300"
                   : "bg-white/[0.06] text-slate-400"
               }`}
             >
-              {ctx.settings.notificationsEnabled
+              {settings.notificationsEnabled
                 ? t("widgets.settings.enabled")
                 : t("widgets.settings.disabled")}
             </span>
@@ -285,7 +289,7 @@ export const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                     Math.min(120, Number(timeoutDraft) || 8)
                   );
                   setTimeoutDraft(String(parsed));
-                  if (parsed !== ctx.settings.stallTimeoutMinutes) {
+                  if (parsed !== settings.stallTimeoutMinutes) {
                     void patchSettings("timeout", {
                       stallTimeoutMinutes: parsed,
                     });

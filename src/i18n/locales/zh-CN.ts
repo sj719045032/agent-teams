@@ -381,6 +381,8 @@ export const zhCN = {
       itemsCount: "共 {count} 项",
       empty: "暂无数据",
       liveSync: "实时同步",
+      supersededHint: "已由下方最新实时视图接管",
+      jumpToLatest: "跳转最新",
     },
     tasks: {
       title: "任务态势",

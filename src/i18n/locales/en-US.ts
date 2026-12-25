@@ -391,6 +391,8 @@ export const enUS = {
       itemsCount: "{count} items",
       empty: "No data",
       liveSync: "Live",
+      supersededHint: "Superseded by newer live view below",
+      jumpToLatest: "Jump to latest",
     },
     tasks: {
       title: "Tasks Overview",

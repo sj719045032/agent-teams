@@ -815,11 +815,6 @@ function AppWorkspace({
 
   const widgetContext = useMemo<WidgetContext>(
     () => ({
-      tasks,
-      projects,
-      settings,
-      models,
-      providers,
       onInspectTask: handleInspectTask,
       onStopTask: handleStopTask,
       onResumeTask: handleResumeTask,
@@ -835,11 +830,6 @@ function AppWorkspace({
       onRegisterRepo: handleRegisterRepo,
     }),
     [
-      tasks,
-      projects,
-      settings,
-      models,
-      providers,
       handleInspectTask,
       handleStopTask,
       handleResumeTask,

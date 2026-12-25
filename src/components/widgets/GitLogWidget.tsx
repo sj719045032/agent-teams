@@ -2,6 +2,7 @@ import React from "react";
 import { FileDiff, GitBranch, GitCommitHorizontal, History } from "lucide-react";
 import type { GitCommitInfo } from "../../types";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
@@ -19,12 +20,14 @@ export const GitLogWidget: WidgetRenderer = ({ card, ctx }) => {
     ? (card.commits as GitCommitInfo[])
     : [];
 
-  const resolvedProjectId =
-    projectId ||
-    ctx.projects.find(
-      (p) => p.name.toLowerCase() === projectName.toLowerCase()
-    )?.id ||
-    "";
+  const resolvedProjectId = useAppStore(
+    (s) =>
+      projectId ||
+      s.projects.find(
+        (p) => p.name.toLowerCase() === projectName.toLowerCase()
+      )?.id ||
+      ""
+  );
 
   return (
     <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">

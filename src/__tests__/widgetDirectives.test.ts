@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { parseMessageDirectives } from "../components/widgets/widgetDirectives";
+import {
+  computeLatestSingletonOwners,
+  getWidgetLifecycle,
+  parseMessageDirectives,
+} from "../components/widgets/widgetDirectives";
 import { splitCardLeadAndVerbose } from "../components/masterChatUtils";
 
 describe("parseMessageDirectives", () => {
@@ -160,6 +164,52 @@ describe("splitCardLeadAndVerbose", () => {
     expect(splitCardLeadAndVerbose(text)).toEqual({
       lead: "",
       hasLead: false,
+    });
+  });
+});
+
+describe("computeLatestSingletonOwners", () => {
+  it("tracks only the newest message ID per live-singleton widget and ignores snapshots & user messages", () => {
+    expect(getWidgetLifecycle("tasks")).toBe("live-singleton");
+    expect(getWidgetLifecycle("projects")).toBe("live-singleton");
+    expect(getWidgetLifecycle("settings")).toBe("live-singleton");
+    expect(getWidgetLifecycle("diff")).toBe("snapshot");
+    expect(getWidgetLifecycle("git_log")).toBe("snapshot");
+    expect(getWidgetLifecycle("repos")).toBe("snapshot");
+
+    const owners = computeLatestSingletonOwners([
+      {
+        id: "m1",
+        role: "assistant",
+        content: '旧任务列表<ui_cards>[{"type":"tasks"}]</ui_cards>',
+      },
+      {
+        id: "m2",
+        role: "assistant",
+        content: '项目列表<ui_cards>[{"type":"projects"},{"type":"diff","projectId":"p1"}]</ui_cards>',
+      },
+      {
+        id: "m3",
+        role: "assistant",
+        content: '最新任务列表<ui_cards>[{"type":"tasks"},{"type":"settings"}]</ui_cards>',
+      },
+      {
+        id: "m4",
+        role: "system_event",
+        content: '后台汇报<ui_cards>[{"type":"tasks"}]</ui_cards>',
+        relatedTaskIds: ["t1"],
+      },
+      {
+        id: "m5",
+        role: "user",
+        content: '用户贴了<ui_cards>[{"type":"tasks"},{"type":"settings"}]</ui_cards>',
+      },
+    ]);
+
+    expect(owners).toEqual({
+      tasks: "m3",
+      projects: "m2",
+      settings: "m3",
     });
   });
 });

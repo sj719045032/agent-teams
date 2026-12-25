@@ -33,6 +33,8 @@ interface MessageRowProps {
   msg: MasterMessage;
   taskMap: Map<string, Task>;
   widgetContext: WidgetContext;
+  latestSingletonOwners?: Record<string, string>;
+  onJumpToMessage?: (msgId: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
@@ -48,6 +50,8 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     msg,
     taskMap,
     widgetContext,
+    latestSingletonOwners,
+    onJumpToMessage,
     onInspectTask,
     onOpenTeamBoard,
     onStopTask,
@@ -95,7 +99,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
 
     if (msg.role === "user") {
       return (
-        <div className="cv-auto flex items-start justify-end gap-2.5">
+        <div
+          data-msg-id={msg.id}
+          className="cv-auto flex items-start justify-end gap-2.5"
+        >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
             <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] text-white border border-indigo-300/20 bg-gradient-to-br from-indigo-600/92 to-violet-600/86 break-words">
               <div className="whitespace-pre-wrap break-words">{msg.content}</div>
@@ -118,7 +125,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     const isSystem = msg.role === "system_event";
 
     return (
-      <div className="cv-auto flex items-start gap-2.5">
+      <div data-msg-id={msg.id} className="cv-auto flex items-start gap-2.5">
         <div
           className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border ${
             isSystem
@@ -197,7 +204,13 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               ))}
 
             {cards.length > 0 && (
-              <WidgetList cards={cards} ctx={widgetContext} />
+              <WidgetList
+                cards={cards}
+                ctx={widgetContext}
+                messageId={msg.id}
+                latestSingletonOwners={latestSingletonOwners}
+                onJumpToMessage={onJumpToMessage}
+              />
             )}
 
             {!hasTasksCard && relatedTasks.length > 0 && (
@@ -296,7 +309,8 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     if (prev.msg !== next.msg) return false;
     if (
       prev.msg.content.toLowerCase().includes("<ui_cards>") &&
-      prev.widgetContext !== next.widgetContext
+      (prev.widgetContext !== next.widgetContext ||
+        prev.latestSingletonOwners !== next.latestSingletonOwners)
     ) {
       return false;
     }
