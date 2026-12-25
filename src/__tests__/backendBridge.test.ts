@@ -15,6 +15,7 @@ import type {
   MasterTraceEvent,
   PendingApproval,
   Project,
+  SkillDef,
   Task,
   TaskEvent,
   TaskStreamEvent,
@@ -158,6 +159,7 @@ function createMockBridgeHarness(options?: {
     approvalRequested?: (a: PendingApproval) => void;
     approvalResolved?: (evt: ApprovalResolvedEvent) => void;
     teamsUpdated?: (teams: TeamDetail[]) => void;
+    skillsChanged?: (skills: SkillDef[]) => void;
     taskEvent?: (ev: TaskEvent) => void;
     uiAction?: (evt: UiActionEvent) => void;
   } = {};
@@ -264,6 +266,9 @@ function createMockBridgeHarness(options?: {
     onTeamsUpdated: registerListener("teams-updated", (cb) => {
       handlers.teamsUpdated = cb;
     }),
+    onSkillsChanged: registerListener("skills-changed", (cb) => {
+      handlers.skillsChanged = cb;
+    }),
     onTaskEvent: registerListener("task-event", (cb) => {
       handlers.taskEvent = cb;
     }),
@@ -309,8 +314,8 @@ describe("backendBridge", () => {
     const startPromise = bridge.start();
     await flushMicrotasks();
 
-    // All 15 listeners must have been requested, while ZERO hydration calls started yet
-    expect(harness.listenerDeferreds).toHaveLength(15);
+    // All 16 listeners must have been requested, while ZERO hydration calls started yet
+    expect(harness.listenerDeferreds).toHaveLength(16);
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
     expect(harness.api.listMasterMessages).not.toHaveBeenCalled();
@@ -318,16 +323,16 @@ describe("backendBridge", () => {
     expect(harness.api.listTeams).not.toHaveBeenCalled();
     expect(harness.api.listPendingApprovals).not.toHaveBeenCalled();
 
-    // Resolve first 14 listeners — still must NOT call reloadAll yet
-    for (let i = 0; i < 14; i++) {
+    // Resolve first 15 listeners — still must NOT call reloadAll yet
+    for (let i = 0; i < 15; i++) {
       harness.listenerDeferreds[i].resolve(harness.unsubs[i]);
     }
     await flushMicrotasks();
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
 
-    // Resolve the 15th and final listener — now reloadAll runs
-    harness.listenerDeferreds[14].resolve(harness.unsubs[14]);
+    // Resolve the 16th and final listener — now reloadAll runs
+    harness.listenerDeferreds[15].resolve(harness.unsubs[15]);
     await startPromise;
 
     const firstFetchIdx = harness.callLog.findIndex((x) =>
@@ -337,7 +342,7 @@ describe("backendBridge", () => {
       (acc, x, idx) => (x.startsWith("listen:") ? idx : acc),
       -1
     );
-    expect(lastListenIdx).toBeGreaterThanOrEqual(14);
+    expect(lastListenIdx).toBeGreaterThanOrEqual(15);
     expect(firstFetchIdx).toBeGreaterThan(lastListenIdx);
 
     bridge.dispose();
@@ -551,14 +556,14 @@ describe("backendBridge", () => {
       expect(harness.unsubs[i]).toHaveBeenCalledTimes(1);
     }
 
-    // Remaining 10 listeners resolve AFTER unmount -> each must unsubscribe immediately
-    for (let i = 5; i < 15; i++) {
+    // Remaining 11 listeners resolve AFTER unmount -> each must unsubscribe immediately
+    for (let i = 5; i < 16; i++) {
       harness.listenerDeferreds[i].resolve(harness.unsubs[i]);
     }
     await startPromise;
     await flushMicrotasks();
 
-    for (let i = 0; i < 15; i++) {
+    for (let i = 0; i < 16; i++) {
       expect(harness.unsubs[i]).toHaveBeenCalledTimes(1);
     }
 
@@ -622,6 +627,53 @@ describe("backendBridge", () => {
       "Parallel Read-Only Audit"
     );
 
+    bridge.dispose();
+  });
+
+  it("listens to skills-changed and prevents stale listSkills responses from overwriting newer skills", async () => {
+    const harness = createMockBridgeHarness();
+    const slowSkills = createDeferred<SkillDef[]>();
+    harness.api.listSkills = vi.fn(() => slowSkills.promise);
+
+    const makeSkill = (id: string, label: string): SkillDef => ({
+      id,
+      cmd: `/${id}`,
+      category: "orchestrate",
+      categoryLabel: "Orchestrate",
+      label,
+      desc: "desc",
+      placeholder: "",
+      icon: "sparkles",
+      executionMode: "playbook",
+      source: "user",
+      target: "master",
+      projectName: null,
+      requiresTarget: false,
+      autoSend: false,
+      directAction: null,
+      promptSeed: null,
+      aliases: [],
+    });
+
+    const bridge = createBackendBridge(harness.callbacks, {
+      api: harness.api,
+      store: harness.store,
+    });
+
+    const startPromise = bridge.start();
+    await flushMicrotasks();
+
+    // Live skills-changed arrives while initial listSkills() is still in-flight
+    const freshSkills = [makeSkill("fresh", "Fresh Live Skill")];
+    harness.handlers.skillsChanged!(freshSkills);
+    expect(harness.store.getState().skills).toEqual(freshSkills);
+
+    // Slow initial listSkills resolves later -> must be ignored
+    slowSkills.resolve([makeSkill("stale", "Stale Skill")]);
+    await startPromise;
+    await flushMicrotasks();
+
+    expect(harness.store.getState().skills).toEqual(freshSkills);
     bridge.dispose();
   });
 });

@@ -15,9 +15,119 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use uuid::Uuid;
+
+pub const CODEX_MCP_TOKEN_ENV_VAR: &str = "AGENT_TEAMS_MCP_TOKEN";
+
+/// Splits a tokenized embedded MCP URL into `(tokenless_url, token)`:
+/// - `http://127.0.0.1:<port>/mcp/<token>` -> `("http://127.0.0.1:<port>/mcp", "<token>")`
+/// - `http://127.0.0.1:<port>/mcp/team/<token>/<team_id>/<task_id>` ->
+///   `("http://127.0.0.1:<port>/mcp/team/<team_id>/<task_id>", "<token>")`
+pub fn split_mcp_url_and_token(url: &str) -> Option<(String, String)> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some((origin, rest)) = trimmed.split_once("/mcp/team/") {
+        let mut parts = rest.split('/');
+        let token = parts.next()?.trim();
+        let team_id = parts.next()?.trim();
+        let task_id = parts.next()?.trim();
+        if parts.next().is_some()
+            || token.is_empty()
+            || team_id.is_empty()
+            || task_id.is_empty()
+        {
+            return None;
+        }
+        return Some((
+            format!("{}/mcp/team/{}/{}", origin, team_id, task_id),
+            token.to_string(),
+        ));
+    }
+    if let Some((origin, token)) = trimmed.split_once("/mcp/") {
+        let token = token.trim();
+        if !token.is_empty() && !token.contains('/') {
+            return Some((format!("{}/mcp", origin), token.to_string()));
+        }
+    }
+    None
+}
+
+/// RAII guard for a private (`0600`) temporary MCP JSON config file passed via `--mcp-config <path>`.
+#[derive(Debug)]
+pub struct TempMcpConfigGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempMcpConfigGuard {
+    pub fn path(&self) -> &std::path::Path {
+        self.path.as_deref().unwrap_or_else(|| std::path::Path::new(""))
+    }
+
+    /// Consumes the guard without deleting the file, returning its path for caller-managed cleanup.
+    pub fn into_path(mut self) -> PathBuf {
+        self.path.take().unwrap_or_default()
+    }
+}
+
+impl Drop for TempMcpConfigGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Writes a private (`0600` on Unix) temporary MCP JSON config file so tokenized URLs
+/// never appear in child process `argv`.
+pub fn write_secure_mcp_config_file(
+    server_name: &str,
+    mcp_url: &str,
+) -> anyhow::Result<TempMcpConfigGuard> {
+    let cfg = json!({
+        "mcpServers": {
+            server_name: {
+                "type": "http",
+                "url": mcp_url
+            }
+        }
+    });
+    let serialized = serde_json::to_string(&cfg)?;
+    let path = std::env::temp_dir().join(format!("agent-teams-mcp-{}.json", Uuid::new_v4()));
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path)?;
+    file.write_all(serialized.as_bytes())?;
+    file.flush()?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+
+    Ok(TempMcpConfigGuard { path: Some(path) })
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let val = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let (scheme, token) = val.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("Bearer") {
+        let token = token.trim();
+        if !token.is_empty() {
+            return Some(token);
+        }
+    }
+    None
+}
 
 #[derive(Clone)]
 struct McpAppState {
@@ -307,7 +417,12 @@ async fn loopback_guard_middleware(req: Request, next: Next) -> Response {
 
 fn build_mcp_router(state: McpAppState) -> Router {
     Router::new()
+        .route("/mcp", post(handle_mcp_post_bearer))
         .route("/mcp/{token}", post(handle_mcp_post))
+        .route(
+            "/mcp/team/{team_id}/{task_id}",
+            post(handle_team_mcp_post_bearer),
+        )
         .route(
             "/mcp/team/{token}/{team_id}/{task_id}",
             post(handle_team_mcp_post),
@@ -340,11 +455,26 @@ pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String>
     Ok(url)
 }
 
+async fn handle_mcp_post_bearer(
+    State(state): State<McpAppState>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    dispatch_master_mcp_post(state, token, req).await
+}
+
 async fn handle_mcp_post(
     State(state): State<McpAppState>,
     Path(token): Path<String>,
     Json(req): Json<Value>,
 ) -> Response {
+    dispatch_master_mcp_post(state, &token, req).await
+}
+
+async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -> Response {
     if state.master_secret.is_empty()
         || !constant_time_eq(token.as_bytes(), state.master_secret.as_bytes())
     {
@@ -423,7 +553,20 @@ async fn handle_mcp_post(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// Strictly isolated Worker-only MCP endpoint (`/mcp/team/{token}/{team_id}/{task_id}`).
+async fn handle_team_mcp_post_bearer(
+    State(state): State<McpAppState>,
+    Path((team_id, task_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> Response {
+    let Some(token) = extract_bearer_token(&headers) else {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    };
+    dispatch_team_mcp_post(state, token, team_id, task_id, req).await
+}
+
+/// Strictly isolated Worker-only MCP endpoint (`/mcp/team/{token}/{team_id}/{task_id}` or
+/// header-authenticated `/mcp/team/{team_id}/{task_id}`).
 /// Exposes ONLY the 3 team collaboration tools (`team_roster`, `team_read`, `team_post`)
 /// and NEVER exposes control-plane tools (`dispatch_task`, `update_settings`, `delete_project`, etc.).
 /// Token MUST match the HMAC-SHA256 derived token for `(team_signing_secret, team_id, task_id)`.
@@ -431,6 +574,16 @@ async fn handle_team_mcp_post(
     State(state): State<McpAppState>,
     Path((token, team_id, task_id)): Path<(String, String, String)>,
     Json(req): Json<Value>,
+) -> Response {
+    dispatch_team_mcp_post(state, &token, team_id, task_id, req).await
+}
+
+async fn dispatch_team_mcp_post(
+    state: McpAppState,
+    token: &str,
+    team_id: String,
+    task_id: String,
+    req: Value,
 ) -> Response {
     if state.team_signing_secret.is_empty()
         || team_id.trim().is_empty()
@@ -817,6 +970,139 @@ mod tests {
             )
             .await,
             200
+        );
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    async fn send_raw_http_post_with_auth(
+        port: u16,
+        path: &str,
+        host_header: &str,
+        auth_header: Option<&str>,
+        body: &str,
+    ) -> u16 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let auth_line = auth_header
+            .map(|a| format!("Authorization: {}\r\n", a))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            path,
+            host_header,
+            auth_line,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        let status_line = resp.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn test_bearer_header_auth_and_secure_mcp_config_file() {
+        // 1. split_mcp_url_and_token covers both master & team URLs
+        assert_eq!(
+            split_mcp_url_and_token("http://127.0.0.1:9000/mcp/secret123"),
+            Some(("http://127.0.0.1:9000/mcp".to_string(), "secret123".to_string()))
+        );
+        assert_eq!(
+            split_mcp_url_and_token("http://127.0.0.1:9000/mcp/team/hmac999/t1/w1"),
+            Some((
+                "http://127.0.0.1:9000/mcp/team/t1/w1".to_string(),
+                "hmac999".to_string()
+            ))
+        );
+        assert_eq!(split_mcp_url_and_token("http://127.0.0.1:9000/mcp"), None);
+
+        // 2. write_secure_mcp_config_file writes 0600 temp file and removes it on Drop
+        let saved_path = {
+            let guard = write_secure_mcp_config_file(
+                "agent-teams-board",
+                "http://127.0.0.1:9000/mcp/team/tok/t1/w1",
+            )
+            .unwrap();
+            let p = guard.path().to_path_buf();
+            assert!(p.exists());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+            p
+        };
+        assert!(!saved_path.exists());
+
+        // 3. HTTP Bearer header auth on /mcp and /mcp/team/{team_id}/{task_id}
+        let tmp = std::env::temp_dir().join(format!("agent-teams-mcp-bearer-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let master_url = start_mcp_server(Arc::clone(&orch)).await.unwrap();
+        orch.set_mcp_url(master_url.clone());
+
+        let (clean_master, master_secret) = split_mcp_url_and_token(&master_url).unwrap();
+        let port: u16 = clean_master
+            .strip_prefix("http://127.0.0.1:")
+            .unwrap()
+            .strip_suffix("/mcp")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let worker_url = orch.team_mcp_url_for_task("team-b", "task-b").unwrap();
+        let (_clean_worker, worker_token) = split_mcp_url_and_token(&worker_url).unwrap();
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let host = format!("127.0.0.1:{}", port);
+
+        // Valid Bearer master
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, Some(&format!("Bearer {}", master_secret)), ping_body).await,
+            200
+        );
+        // Missing Bearer -> 401
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, None, ping_body).await,
+            401
+        );
+        // Worker token against master plane -> 401
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, Some(&format!("Bearer {}", worker_token)), ping_body).await,
+            401
+        );
+        // Valid Bearer worker
+        assert_eq!(
+            send_raw_http_post_with_auth(
+                port,
+                "/mcp/team/team-b/task-b",
+                &host,
+                Some(&format!("Bearer {}", worker_token)),
+                ping_body
+            )
+            .await,
+            200
+        );
+        // Spoofed task_id with worker Bearer -> 401
+        assert_eq!(
+            send_raw_http_post_with_auth(
+                port,
+                "/mcp/team/team-b/task-other",
+                &host,
+                Some(&format!("Bearer {}", worker_token)),
+                ping_body
+            )
+            .await,
+            401
         );
 
         let _ = std::fs::remove_file(tmp);

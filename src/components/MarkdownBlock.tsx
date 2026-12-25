@@ -4,7 +4,7 @@ import ReactMarkdown, {
   type Components,
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { api } from "../lib/api";
 import { hljs } from "../lib/hljs";
 import { appStoreActions } from "../store/appStore";
 import { ErrorBoundary } from "./ErrorBoundary";
@@ -199,7 +199,7 @@ function buildMarkdownComponents(
           onClick={(e) => {
             e.preventDefault();
             if (safeHref) {
-              openUrl(safeHref).catch(() => {});
+              api.openExternalUrl(safeHref).catch(() => {});
             }
           }}
           rel="noreferrer"

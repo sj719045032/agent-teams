@@ -158,6 +158,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const swarmReqSeqRef = useRef(0);
   const gitCtxReqSeqRef = useRef(0);
+  const diffReqSeqRef = useRef(0);
   const prevTaskIdRef = useRef(task.id);
 
   const imageAttachments = useImageAttachments({
@@ -211,6 +212,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   useEffect(() => {
     if (prevTaskIdRef.current !== task.id) {
       prevTaskIdRef.current = task.id;
+      diffReqSeqRef.current += 1;
+      setDiff(null);
+      setDiffLoading(false);
       setNativeSwarm(null);
       setPrResult(null);
       setGitCtx(null);
@@ -219,7 +223,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       setFollowupInput("");
     }
     void loadNativeSwarm(false);
-  }, [task.id, events.length, loadNativeSwarm]);
+  }, [task.id, loadNativeSwarm]);
 
   useEffect(() => {
     void loadGitContext();
@@ -262,14 +266,19 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   }, [isRunning]);
 
   const loadDiff = useCallback(async () => {
+    const reqSeq = ++diffReqSeqRef.current;
     setDiffLoading(true);
     try {
       const res = await api.getTaskDiff(task.id);
+      if (reqSeq !== diffReqSeqRef.current) return;
       setDiff(res);
     } catch {
+      if (reqSeq !== diffReqSeqRef.current) return;
       setDiff(null);
     } finally {
-      setDiffLoading(false);
+      if (reqSeq === diffReqSeqRef.current) {
+        setDiffLoading(false);
+      }
     }
   }, [task.id]);
 

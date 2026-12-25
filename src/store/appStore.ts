@@ -53,9 +53,6 @@ export interface AppState {
   masterTrace: MasterTraceEvent;
   taskStreams: Record<string, string>;
   toasts: AppToast[];
-  activeTaskId: string | null;
-  settingsOpen: boolean;
-  compactMode: boolean;
   previewFile: PreviewFileTarget | null;
 }
 
@@ -106,9 +103,6 @@ export function createInitialAppState(): AppState {
     },
     taskStreams: {},
     toasts: [],
-    activeTaskId: null,
-    settingsOpen: false,
-    compactMode: false,
     previewFile: null,
   };
 }
@@ -209,10 +203,6 @@ export interface AppStoreActions {
   pushToast: (toast: PushToastInput) => string;
   dismissToast: (id: string) => void;
   clearToasts: () => void;
-  setActiveTaskId: (taskId: string | null) => void;
-  setSettingsOpen: (open: boolean) => void;
-  setCompactMode: (compact: boolean) => void;
-  toggleCompactMode: () => void;
   setPreviewFile: (file: PreviewFileTarget | null) => void;
   resetStore: () => void;
 }
@@ -321,8 +311,7 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setState((prev) => {
       const exists = prev.tasks.some((t) => t.id === taskId);
       const hasStream = taskId in prev.taskStreams;
-      const isActive = prev.activeTaskId === taskId;
-      if (!exists && !hasStream && !isActive) return prev;
+      if (!exists && !hasStream) return prev;
 
       let nextStreams = prev.taskStreams;
       if (hasStream) {
@@ -334,7 +323,6 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
         ...prev,
         tasks: exists ? prev.tasks.filter((t) => t.id !== taskId) : prev.tasks,
         taskStreams: nextStreams,
-        activeTaskId: isActive ? null : prev.activeTaskId,
       };
     });
   };
@@ -509,28 +497,6 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setState((prev) => (prev.toasts.length === 0 ? prev : { ...prev, toasts: [] }));
   };
 
-  const setActiveTaskId = (activeTaskId: string | null) => {
-    setState((prev) =>
-      prev.activeTaskId === activeTaskId ? prev : { ...prev, activeTaskId }
-    );
-  };
-
-  const setSettingsOpen = (settingsOpen: boolean) => {
-    setState((prev) =>
-      prev.settingsOpen === settingsOpen ? prev : { ...prev, settingsOpen }
-    );
-  };
-
-  const setCompactMode = (compactMode: boolean) => {
-    setState((prev) =>
-      prev.compactMode === compactMode ? prev : { ...prev, compactMode }
-    );
-  };
-
-  const toggleCompactMode = () => {
-    setState((prev) => ({ ...prev, compactMode: !prev.compactMode }));
-  };
-
   const setPreviewFile = (previewFile: PreviewFileTarget | null) => {
     setState((prev) =>
       shallowEqual(prev.previewFile, previewFile)
@@ -574,10 +540,6 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     pushToast,
     dismissToast,
     clearToasts,
-    setActiveTaskId,
-    setSettingsOpen,
-    setCompactMode,
-    toggleCompactMode,
     setPreviewFile,
     resetStore,
   };
@@ -610,10 +572,6 @@ export const appStoreActions: AppStoreActions = {
   pushToast: appStore.pushToast,
   dismissToast: appStore.dismissToast,
   clearToasts: appStore.clearToasts,
-  setActiveTaskId: appStore.setActiveTaskId,
-  setSettingsOpen: appStore.setSettingsOpen,
-  setCompactMode: appStore.setCompactMode,
-  toggleCompactMode: appStore.toggleCompactMode,
   setPreviewFile: appStore.setPreviewFile,
   resetStore: appStore.resetStore,
 };

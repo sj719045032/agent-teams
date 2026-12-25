@@ -121,16 +121,14 @@ impl Orchestrator {
             },
         };
 
-        let git_lock = self.project_git_lock(&task.project_id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let res = git::push_branch_and_create_pr(
-            &task.workdir,
-            &base,
-            branch,
-            resolved_title,
-            &resolved_body,
-            draft,
-        )?;
+        // Hold project_git_lock ONLY during fast local worktree commit/validation;
+        // release BEFORE slow network `git push` / `gh pr create`.
+        let prepared = {
+            let git_lock = self.project_git_lock(&task.project_id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::prepare_worktree_for_pr(&task.workdir, &base, branch, resolved_title)?
+        };
+        let res = git::execute_pr_push_and_create(&task.workdir, prepared, &resolved_body, draft)?;
         if !res.used_fallback_url
             && (res.pr_url.starts_with("https://") || res.pr_url.starts_with("http://"))
         {
@@ -179,9 +177,13 @@ impl Orchestrator {
             .map(str::to_string)
             .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
 
-        let git_lock = self.project_git_lock(&task.project_id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let res = git::push_worktree_branch_update(&task.workdir, &base, branch, commit_message)?;
+        // Hold project_git_lock ONLY during local commit/validation; release before network push.
+        let prepared = {
+            let git_lock = self.project_git_lock(&task.project_id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::prepare_worktree_branch_update(&task.workdir, &base, branch, commit_message)?
+        };
+        let res = git::execute_worktree_branch_update_push(&task.workdir, prepared)?;
         let _ = self
             .db
             .append_task_event(task_id, "push", None, None, &res.message);
@@ -241,9 +243,13 @@ impl Orchestrator {
             project.path.clone()
         };
 
-        let git_lock = self.project_git_lock(&task.project_id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let res = git::push_current_branch(&target_dir)?;
+        // Hold project_git_lock ONLY for local cleanliness/branch check; release before network push.
+        let prepared = {
+            let git_lock = self.project_git_lock(&task.project_id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::prepare_current_branch_push(&target_dir)?
+        };
+        let res = git::execute_current_branch_push(&target_dir, prepared)?;
         let _ = self
             .db
             .append_task_event(task_id, "push", None, None, &res.message);
@@ -263,6 +269,9 @@ impl Orchestrator {
             .db
             .get_project(&task.project_id)?
             .ok_or_else(|| anyhow!("找不到所属项目"))?;
+
+        let git_lock = self.project_git_lock(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let target_key = git::normalize_workdir_key(&task.workdir);
         let project_tasks = self
@@ -284,9 +293,8 @@ impl Orchestrator {
             ));
         }
 
+        self.cancel_task_approvals(task_id);
         self.workers.detach_and_stop(task_id);
-        let git_lock = self.project_git_lock(&task.project_id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
         let msg = git::cleanup_worktree(
             &project.path,
             &task.workdir,

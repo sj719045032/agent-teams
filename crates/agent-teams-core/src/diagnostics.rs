@@ -511,6 +511,8 @@ fn collect_db_stats(conn: &Connection) -> Result<DbDiagnosticStats> {
         "projects",
         "tasks",
         "task_events",
+        "teams",
+        "team_messages",
         "master_messages",
         "master_sessions",
         "attachments",

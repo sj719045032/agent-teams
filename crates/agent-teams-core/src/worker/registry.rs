@@ -222,6 +222,7 @@ mod tests {
                 env: HashMap::new(),
                 stdin_payload: None,
                 workdir: req.workdir.clone(),
+                cleanup_files: vec![],
             })
         }
         fn parse_stream_line(&self, _line: &str) -> Vec<NormalizedStreamEvent> {

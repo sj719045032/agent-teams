@@ -281,6 +281,80 @@ impl Orchestrator {
             ));
         }
 
+        // Deduplicate member names while preserving order
+        let mut used_names: HashSet<String> = HashSet::new();
+        let mut normalized_names: Vec<String> = Vec::with_capacity(input.members.len());
+        for m in &input.members {
+            let base = sanitize_member_name(&m.member_name);
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while !used_names.insert(candidate.clone()) {
+                candidate = format!("{}-{}", base, suffix);
+                suffix += 1;
+            }
+            normalized_names.push(candidate);
+        }
+
+        // Pre-validate ALL members BEFORE inserting the team or dispatching any worker
+        // so invalid projects / empty prompts / invalid references fail fast with zero partial state.
+        let mut seen_prior_names: HashSet<String> = HashSet::new();
+        for (idx, (m, norm_name)) in input.members.iter().zip(normalized_names.iter()).enumerate() {
+            if m.prompt.trim().is_empty() {
+                return Err(anyhow!(
+                    "成员 @{} (第 {} 位) 的任务指令不能为空",
+                    norm_name,
+                    idx + 1
+                ));
+            }
+            let project = self
+                .db
+                .find_project_by_name_or_id(&m.project)?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "成员 @{} 指定的项目不存在: {}",
+                        norm_name,
+                        m.project
+                    )
+                })?;
+            if !std::path::Path::new(&project.path).exists() {
+                return Err(anyhow!(
+                    "成员 @{} 指定的项目目录不存在: {}",
+                    norm_name,
+                    project.path
+                ));
+            }
+            if let Some(target) = m
+                .share_workdir_with
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = sanitize_member_name(target);
+                if !seen_prior_names.contains(&key) {
+                    return Err(anyhow!(
+                        "成员 @{} 的 share_workdir_with 引用的前置成员 '{}' 不存在或排序在其后",
+                        norm_name,
+                        target
+                    ));
+                }
+            }
+            for dep in &m.depends_on_members {
+                let dep_trim = dep.trim();
+                if dep_trim.is_empty() {
+                    continue;
+                }
+                let key = sanitize_member_name(dep_trim);
+                if !seen_prior_names.contains(&key) {
+                    return Err(anyhow!(
+                        "成员 @{} 的 depends_on_members 引用的前置成员 '{}' 不存在或排序在其后",
+                        norm_name,
+                        dep_trim
+                    ));
+                }
+            }
+            seen_prior_names.insert(norm_name.clone());
+        }
+
         let now = Utc::now().timestamp_millis();
         let team = Team {
             id: Uuid::new_v4().to_string(),
@@ -296,20 +370,6 @@ impl Orchestrator {
             updated_at: now,
         };
         self.db.insert_team(&team)?;
-
-        // Deduplicate member names while preserving order
-        let mut used_names: HashSet<String> = HashSet::new();
-        let mut normalized_names: Vec<String> = Vec::with_capacity(input.members.len());
-        for m in &input.members {
-            let base = sanitize_member_name(&m.member_name);
-            let mut candidate = base.clone();
-            let mut suffix = 2usize;
-            while !used_names.insert(candidate.clone()) {
-                candidate = format!("{}-{}", base, suffix);
-                suffix += 1;
-            }
-            normalized_names.push(candidate);
-        }
 
         let roster_summary: Vec<String> = input
             .members
@@ -372,7 +432,7 @@ impl Orchestrator {
                 .map(str::to_string)
                 .unwrap_or_else(|| title.clone());
 
-            let task = self.dispatch_task(DispatchTaskInput {
+            match self.dispatch_task(DispatchTaskInput {
                 project_id: member.project,
                 title: task_title,
                 prompt: member.prompt,
@@ -389,10 +449,57 @@ impl Orchestrator {
                 share_workdir_from_task_id: share_task_id,
                 extra_dirs: vec![],
                 start_immediately: member.start_immediately,
-            })?;
+            }) {
+                Ok(task) => {
+                    name_to_task_id.insert(norm_name, task.id.clone());
+                    created_tasks.push(task);
+                }
+                Err(e) => {
+                    // Rollback all already-created member tasks & the team row so no orphan state remains,
+                    // while promoting any unrelated queued tasks that acquired freed scheduler slots.
+                    let created_ids: HashSet<String> =
+                        created_tasks.iter().map(|t| t.id.clone()).collect();
+                    let mut promoted_other: Vec<String> = Vec::new();
+                    let mut seen_promoted: HashSet<String> = HashSet::new();
 
-            name_to_task_id.insert(norm_name, task.id.clone());
-            created_tasks.push(task);
+                    for created in created_tasks.iter().rev() {
+                        self.cancel_task_approvals(&created.id);
+                        self.workers.detach_and_stop(&created.id);
+                        self.queued_launches
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&created.id);
+                        let cancel_res = self.scheduler.cancel(&created.id);
+                        for promoted in cancel_res.promoted {
+                            if !created_ids.contains(&promoted.task_id)
+                                && seen_promoted.insert(promoted.task_id.clone())
+                            {
+                                promoted_other.push(promoted.task_id);
+                            }
+                        }
+                        if created.isolation_type == "worktree" {
+                            let git_lock = self.project_git_lock(&created.project_id);
+                            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Ok(Some(proj)) = self.db.get_project(&created.project_id) {
+                                let _ = git::cleanup_worktree(
+                                    &proj.path,
+                                    &created.workdir,
+                                    created.branch_name.as_deref(),
+                                    true,
+                                );
+                            }
+                        }
+                        let _ = self.db.delete_task(&created.id);
+                    }
+                    let _ = self.db.delete_team(&team.id);
+                    for promoted_id in promoted_other {
+                        self.launch_promoted_task(&promoted_id);
+                    }
+                    self.emit_tasks_changed();
+                    self.emit_teams_changed();
+                    return Err(anyhow!("创建协作小队失败（已回滚已建成员）: {}", e));
+                }
+            }
         }
 
         self.emit_teams_changed();
@@ -444,22 +551,7 @@ impl Orchestrator {
             trimmed.to_string()
         };
 
-        let team = self
-            .db
-            .get_team(team_id)?
-            .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
-        if team.status == "disbanded" {
-            return Err(anyhow!("该协作小队已解散，无法继续发言"));
-        }
-
-        let members = self.db.list_tasks_for_team(team_id)?;
-        let valid_names: Vec<String> = members
-            .iter()
-            .filter(|m| !m.member_name.is_empty())
-            .map(|m| m.member_name.clone())
-            .collect();
-        let mentions = extract_mentions(&effective_content, explicit_mentions, &valid_names);
-
+        // Compute optional diff snapshot outside team_lock to avoid holding the team mutex during git diff.
         let artifact_summary = if include_diff {
             if let Some(tid) = sender_task_id {
                 match self.get_task_diff(tid) {
@@ -491,32 +583,134 @@ impl Orchestrator {
             String::new()
         };
 
-        // User or Master intervention with @mentions automatically resumes a
-        // settled (`completed` | `paused`) team back to `active` and resets
-        // the handoff fuse for the new round (AGENTS.md §1.2).
-        if (
-            matches!(sender_name, "user" | "master")
-            && matches!(team.status.as_str(), "paused" | "completed")
-            && !mentions.is_empty()
-        ) {
-            let _ = self.db.reset_team_handoff_rounds(team_id);
-        }
+        let (msg, wake_targets, fuse_tripped_title) = {
+            let t_lock = self.team_lock(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let msg = self.db.append_team_message_with_attachments(
-            team_id,
-            sender_task_id,
-            sender_name,
-            &mentions,
-            &effective_content,
-            &artifact_summary,
-            &resolved_attachments,
-        )?;
-        if let Some(tid) = sender_task_id {
-            let _ = self.db.update_task_last_read_team_seq(tid, msg.seq);
-        }
+            let team = self
+                .db
+                .get_team(team_id)?
+                .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+            if team.status == "disbanded" {
+                return Err(anyhow!("该协作小队已解散，无法继续发言"));
+            }
 
+            let members = self.db.list_tasks_for_team(team_id)?;
+            let valid_names: Vec<String> = members
+                .iter()
+                .filter(|m| !m.member_name.is_empty())
+                .map(|m| m.member_name.clone())
+                .collect();
+            let mentions = extract_mentions(&effective_content, explicit_mentions, &valid_names);
+
+            // User or Master intervention with @mentions automatically resumes a
+            // settled (`completed` | `paused`) team back to `active` and resets
+            // the handoff fuse for the new round (AGENTS.md §1.2).
+            let mut effective_status = team.status.clone();
+            if matches!(sender_name, "user" | "master")
+                && matches!(team.status.as_str(), "paused" | "completed")
+                && !mentions.is_empty()
+            {
+                let _ = self.db.reset_team_handoff_rounds(team_id);
+                effective_status = "active".to_string();
+            }
+
+            let msg = self.db.append_team_message_with_attachments(
+                team_id,
+                sender_task_id,
+                sender_name,
+                &mentions,
+                &effective_content,
+                &artifact_summary,
+                &resolved_attachments,
+            )?;
+            if let Some(tid) = sender_task_id {
+                let _ = self.db.update_task_last_read_team_seq(tid, msg.seq);
+            }
+
+            let mut wake_targets: Vec<Task> = Vec::new();
+            let mut fuse_tripped_title: Option<String> = None;
+
+            if !msg.mentions.is_empty() && effective_status == "active" {
+                let mention_all = msg
+                    .mentions
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case("all"));
+                let candidates: Vec<Task> = members
+                    .into_iter()
+                    .filter(|m| {
+                        if msg.sender_task_id.as_deref() == Some(m.id.as_str()) {
+                            return false;
+                        }
+                        if m.member_name.eq_ignore_ascii_case(&msg.sender_name) {
+                            return false;
+                        }
+                        let matched = mention_all
+                            || msg
+                                .mentions
+                                .iter()
+                                .any(|x| x.eq_ignore_ascii_case(&m.member_name));
+                        matched
+                            && matches!(
+                                m.status.as_str(),
+                                "done" | "stopped" | "standby" | "error"
+                            )
+                    })
+                    .collect();
+
+                if !candidates.is_empty() {
+                    let is_human_or_master = matches!(msg.sender_name.as_str(), "user" | "master");
+                    if is_human_or_master {
+                        wake_targets = candidates;
+                    } else {
+                        match self.db.try_increment_team_handoff_rounds(team_id) {
+                            Ok(Some(_)) => {
+                                wake_targets = candidates;
+                            }
+                            Ok(None) => {
+                                if self
+                                    .db
+                                    .update_team_status_if(team_id, "active", "paused")
+                                    .unwrap_or(false)
+                                {
+                                    let _ = self.db.append_team_message(
+                                        team_id,
+                                        None,
+                                        "system",
+                                        &["user".to_string()],
+                                        &format!(
+                                            "已达到小队自动互唤轮次上限（{}/{}），已触发熔断暂停以防循环消耗额度。请在团队留言板检查进展，发送任意指令即可恢复。",
+                                            team.max_handoff_rounds, team.max_handoff_rounds
+                                        ),
+                                        "",
+                                    );
+                                    fuse_tripped_title = Some(team.title.clone());
+                                }
+                            }
+                            Err(e) => {
+                                logging::warn(
+                                    "team",
+                                    &format!("递增小队 {} 互唤轮次失败: {}", team_id, e),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            (msg, wake_targets, fuse_tripped_title)
+        };
+
+        if let Some(title) = fuse_tripped_title {
+            self.send_native_notification(
+                &format!("小队触发轮次熔断 · {}", title),
+                "已达到自动互唤上限并暂停，请打开团队留言板确认。",
+            );
+        }
+        for target in wake_targets {
+            self.wake_team_member_with_unread(team_id, &target);
+        }
         self.emit_teams_changed();
-        self.trigger_team_mention_wakeups(team_id, &msg);
         Ok(msg)
     }
 
@@ -529,6 +723,9 @@ impl Orchestrator {
     ///   worktrees and notifies the user.
     /// - Finally archives non-error members cleanly while retaining error members for inspection.
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
+        let t_lock = self.team_lock(team_id);
+        let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let _ = self
             .db
             .get_team(team_id)?
@@ -644,6 +841,11 @@ impl Orchestrator {
             let group_label = group.member_labels.join("、");
             let branch_hint = group.branch_name.as_deref().unwrap_or("worktree");
 
+            // Hold project_git_lock across active-ref check, unmerged-change check, and cleanup
+            // so no concurrent task dispatch/edit can race with worktree removal.
+            let git_lock = self.project_git_lock(&group.project_id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
             let project_tasks = self
                 .db
                 .list_tasks_for_project(&group.project_id)
@@ -674,8 +876,6 @@ impl Orchestrator {
                 continue;
             };
 
-            let git_lock = self.project_git_lock(&group.project_id);
-            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
             match git::cleanup_worktree(
                 &project.path,
                 &group.workdir,
@@ -768,53 +968,65 @@ impl Orchestrator {
     /// and continuing any `stopped` / `error` members (or the first `standby` member
     /// when none are stopped/error).
     pub fn resume_team(&self, team_id: &str) -> Result<TeamDetail> {
-        let team = self
-            .db
-            .get_team(team_id)?
-            .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
-        if team.status == "disbanded" {
-            return Err(anyhow!("该小队已解散，无法恢复"));
-        }
+        let targets = {
+            let t_lock = self.team_lock(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let members = self.db.list_tasks_for_team(team_id)?;
-        if members.is_empty() {
-            return Err(anyhow!("该小队没有可恢复的成员"));
-        }
-
-        let mut targets: Vec<Task> = members
-            .iter()
-            .filter(|m| matches!(m.status.as_str(), "stopped" | "error"))
-            .cloned()
-            .collect();
-        if targets.is_empty() {
-            if let Some(first_standby) = members.iter().find(|m| m.status == "standby") {
-                targets.push(first_standby.clone());
+            let team = self
+                .db
+                .get_team(team_id)?
+                .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+            if team.status == "disbanded" {
+                return Err(anyhow!("该小队已解散，无法恢复"));
             }
-        }
-        if targets.is_empty() {
-            return Err(anyhow!("该小队当前没有暂停或待恢复的成员"));
-        }
 
-        self.db.update_team_status(team_id, "active")?;
+            let members = self.db.list_tasks_for_team(team_id)?;
+            if members.is_empty() {
+                return Err(anyhow!("该小队没有可恢复的成员"));
+            }
 
-        let resumed_names: Vec<String> = targets
-            .iter()
-            .map(|m| {
-                if m.member_name.trim().is_empty() {
-                    m.id.chars().take(6).collect()
-                } else {
-                    format!("@{}", m.member_name)
+            let mut targets: Vec<Task> = members
+                .iter()
+                .filter(|m| matches!(m.status.as_str(), "stopped" | "error"))
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                if let Some(first_standby) = members.iter().find(|m| m.status == "standby") {
+                    targets.push(first_standby.clone());
                 }
-            })
-            .collect();
-        let _ = self.db.append_team_message(
-            team_id,
-            None,
-            "system",
-            &[],
-            &format!("已恢复小队协作，正在续跑成员：{}", resumed_names.join("、")),
-            "",
-        );
+            }
+            if targets.is_empty() {
+                return Err(anyhow!("该小队当前没有暂停或待恢复的成员"));
+            }
+
+            if team.status != "active"
+                && !self
+                    .db
+                    .update_team_status_if(team_id, &team.status, "active")?
+            {
+                return Err(anyhow!("小队状态已发生变化，无法恢复"));
+            }
+
+            let resumed_names: Vec<String> = targets
+                .iter()
+                .map(|m| {
+                    if m.member_name.trim().is_empty() {
+                        m.id.chars().take(6).collect()
+                    } else {
+                        format!("@{}", m.member_name)
+                    }
+                })
+                .collect();
+            let _ = self.db.append_team_message(
+                team_id,
+                None,
+                "system",
+                &[],
+                &format!("已恢复小队协作，正在续跑成员：{}", resumed_names.join("、")),
+                "",
+            );
+            targets
+        };
 
         let mut first_err: Option<anyhow::Error> = None;
         let mut resumed_any = false;
@@ -840,7 +1052,9 @@ impl Orchestrator {
         }
 
         if !resumed_any {
-            let _ = self.db.update_team_status(team_id, "paused");
+            let t_lock = self.team_lock(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.db.update_team_status_if(team_id, "active", "paused");
             self.emit_teams_changed();
             return Err(first_err.unwrap_or_else(|| anyhow!("恢复小队成员失败")));
         }
@@ -859,6 +1073,9 @@ impl Orchestrator {
     ///   - Any member in `error`, `stopped`, or still un-woken in `standby` -> `paused`
     ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
     pub fn reconcile_team_lifecycle(&self, team_id: &str) {
+        let t_lock = self.team_lock(team_id);
+        let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+
         let Ok(Some(team)) = self.db.get_team(team_id) else {
             return;
         };
@@ -913,7 +1130,12 @@ impl Orchestrator {
             "paused"
         };
 
-        if self.db.update_team_status(team_id, next_status).is_err() {
+        // Atomic CAS (`WHERE status = 'active'`) guarantees at-most-once phase convergence & callback.
+        if !self
+            .db
+            .update_team_status_if(team_id, "active", next_status)
+            .unwrap_or(false)
+        {
             return;
         }
 
@@ -1050,78 +1272,6 @@ impl Orchestrator {
             }));
     }
 
-    fn trigger_team_mention_wakeups(&self, team_id: &str, msg: &TeamMessage) {
-        if msg.mentions.is_empty() {
-            return;
-        }
-        let Ok(Some(team)) = self.db.get_team(team_id) else {
-            return;
-        };
-        if team.status != "active" {
-            return;
-        }
-
-        let Ok(members) = self.db.list_tasks_for_team(team_id) else {
-            return;
-        };
-        let mention_all = msg
-            .mentions
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("all"));
-
-        let targets: Vec<Task> = members
-            .into_iter()
-            .filter(|m| {
-                if msg.sender_task_id.as_deref() == Some(m.id.as_str()) {
-                    return false;
-                }
-                if m.member_name.eq_ignore_ascii_case(&msg.sender_name) {
-                    return false;
-                }
-                let matched = mention_all
-                    || msg
-                        .mentions
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&m.member_name));
-                matched && matches!(m.status.as_str(), "done" | "stopped" | "standby" | "error")
-            })
-            .collect();
-
-        if targets.is_empty() {
-            return;
-        }
-
-        let is_human_or_master = matches!(msg.sender_name.as_str(), "user" | "master");
-        if !is_human_or_master {
-            if team.handoff_rounds_used >= team.max_handoff_rounds {
-                let _ = self.db.update_team_status(team_id, "paused");
-                let _ = self.db.append_team_message(
-                    team_id,
-                    None,
-                    "system",
-                    &["user".to_string()],
-                    &format!(
-                        "已达到小队自动互唤轮次上限（{}/{}），已触发熔断暂停以防循环消耗额度。请在团队留言板检查进展，发送任意指令即可恢复。",
-                        team.handoff_rounds_used, team.max_handoff_rounds
-                    ),
-                    "",
-                );
-                self.emit_teams_changed();
-                self.send_native_notification(
-                    &format!("小队触发轮次熔断 · {}", team.title),
-                    "已达到自动互唤上限并暂停，请打开团队留言板确认。",
-                );
-                return;
-            }
-            let _ = self.db.increment_team_handoff_rounds(team_id);
-        }
-
-        for target in targets {
-            self.wake_team_member_with_unread(team_id, &target);
-        }
-        self.emit_teams_changed();
-    }
-
     /// Called when a team member finishes a turn (`WorkerEvent::Done`):
     /// if teammates posted `@mentions` addressed to this member while it was busy,
     /// automatically wake it once (subject to the team's fuse) so no handoff is ever dropped.
@@ -1135,50 +1285,65 @@ impl Orchestrator {
         if task.member_name.is_empty() {
             return;
         }
-        let Ok(Some(team)) = self.db.get_team(team_id) else {
-            return;
+
+        let should_wake = {
+            let t_lock = self.team_lock(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            let Ok(Some(team)) = self.db.get_team(team_id) else {
+                return;
+            };
+            if team.status != "active" {
+                return;
+            }
+
+            let cursor = self
+                .db
+                .get_task_last_read_team_seq(&task.id)
+                .unwrap_or(0);
+            let Ok(unread) = self.db.list_team_messages(team_id, Some(cursor), 50) else {
+                return;
+            };
+            let has_mention_for_me = unread.iter().any(|m| {
+                m.sender_task_id.as_deref() != Some(task.id.as_str())
+                    && (m.mentions.iter().any(|x| x.eq_ignore_ascii_case("all"))
+                        || m.mentions
+                            .iter()
+                            .any(|x| x.eq_ignore_ascii_case(&task.member_name)))
+            });
+            if !has_mention_for_me {
+                return;
+            }
+
+            match self.db.try_increment_team_handoff_rounds(team_id) {
+                Ok(Some(_)) => true,
+                Ok(None) => {
+                    if self
+                        .db
+                        .update_team_status_if(team_id, "active", "paused")
+                        .unwrap_or(false)
+                    {
+                        let _ = self.db.append_team_message(
+                            team_id,
+                            None,
+                            "system",
+                            &["user".to_string()],
+                            &format!(
+                                "已达到小队自动互唤轮次上限（{}/{}），暂不继续自动唤醒 @{}。请在团队留言板确认后继续。",
+                                team.max_handoff_rounds, team.max_handoff_rounds, task.member_name
+                            ),
+                            "",
+                        );
+                    }
+                    false
+                }
+                Err(_) => false,
+            }
         };
-        if team.status != "active" {
-            return;
-        }
 
-        let cursor = self
-            .db
-            .get_task_last_read_team_seq(&task.id)
-            .unwrap_or(0);
-        let Ok(unread) = self.db.list_team_messages(team_id, Some(cursor), 50) else {
-            return;
-        };
-        let has_mention_for_me = unread.iter().any(|m| {
-            m.sender_task_id.as_deref() != Some(task.id.as_str())
-                && (m.mentions.iter().any(|x| x.eq_ignore_ascii_case("all"))
-                    || m.mentions
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&task.member_name)))
-        });
-        if !has_mention_for_me {
-            return;
+        if should_wake {
+            self.wake_team_member_with_unread(team_id, &task);
         }
-
-        if team.handoff_rounds_used >= team.max_handoff_rounds {
-            let _ = self.db.update_team_status(team_id, "paused");
-            let _ = self.db.append_team_message(
-                team_id,
-                None,
-                "system",
-                &["user".to_string()],
-                &format!(
-                    "已达到小队自动互唤轮次上限（{}/{}），暂不继续自动唤醒 @{}。请在团队留言板确认后继续。",
-                    team.handoff_rounds_used, team.max_handoff_rounds, task.member_name
-                ),
-                "",
-            );
-            self.emit_teams_changed();
-            return;
-        }
-
-        let _ = self.db.increment_team_handoff_rounds(team_id);
-        self.wake_team_member_with_unread(team_id, &task);
         self.emit_teams_changed();
     }
 
@@ -2226,5 +2391,168 @@ done
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_audit_fixes_team_prevalidation_disbanded_token_archived_guard_and_preview_auth() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{CreateTeamMemberInput, Project};
+        use std::sync::Arc;
+
+        struct AuditNoopHost;
+        impl HostBridge for AuditNoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("agent-teams-audit-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside_dir = std::env::temp_dir().join(format!("agent-teams-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret_notes.md");
+        std::fs::write(&outside_file, "outside secret").unwrap();
+        let inside_file = dir.join("README.md");
+        std::fs::write(&inside_file, "# Authorized\n").unwrap();
+
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(AuditNoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let proj = Project {
+            id: "proj-e2e".to_string(),
+            name: "e2e-proj".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        // P1-2: read_authorized_file_preview allows registered project file and rejects unauthorized outside file
+        assert!(orch
+            .read_authorized_file_preview(&inside_file.to_string_lossy(), None)
+            .is_ok());
+        assert!(orch
+            .read_authorized_file_preview(&outside_file.to_string_lossy(), None)
+            .is_err());
+
+        // P1-5: create_team pre-validation fails cleanly with zero orphan team rows when a member project is invalid
+        let bad_team = orch.create_team(CreateTeamInput {
+            title: "Bad Team".to_string(),
+            goal: "Should fail before insert".to_string(),
+            max_handoff_rounds: Some(4),
+            members: vec![
+                CreateTeamMemberInput {
+                    member_name: "coder".to_string(),
+                    project: "proj-e2e".to_string(),
+                    title: None,
+                    prompt: "do work".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    read_only: false,
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                },
+                CreateTeamMemberInput {
+                    member_name: "reviewer".to_string(),
+                    project: "nonexistent-project-xyz".to_string(),
+                    title: None,
+                    prompt: "review".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    read_only: true,
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                },
+            ],
+        });
+        assert!(bad_team.is_err());
+        assert!(db.list_teams(20).unwrap().is_empty());
+        assert!(db.list_tasks(true).unwrap().is_empty());
+
+        // P1-5 + P1-4 + P2-8: create standby team, disband -> team_roster/team_read rejected, archived task rejected
+        let created = orch
+            .create_team(CreateTeamInput {
+                title: "Good Team".to_string(),
+                goal: "Verify disband".to_string(),
+                max_handoff_rounds: Some(4),
+                members: vec![CreateTeamMemberInput {
+                    member_name: "coder".to_string(),
+                    project: "proj-e2e".to_string(),
+                    title: None,
+                    prompt: "do work".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    read_only: false,
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                }],
+            })
+            .unwrap();
+        let tid = created.team.id.clone();
+        let mid = created.members[0].id.clone();
+
+        // Register a pending approval on member task and verify archive_task cancels it (P2-8)
+        let (pending, _rx) = orch.approvals.register(
+            mid.clone(),
+            "e2e-proj".into(),
+            "Good Team".into(),
+            "agy".into(),
+            "accept-edits".into(),
+            "Bash".into(),
+            "command".into(),
+            "ls".into(),
+            "ls".into(),
+        );
+        assert_eq!(orch.approvals.list_pending().len(), 1);
+        assert_eq!(pending.task_id, mid);
+        orch.archive_task(&mid).unwrap();
+        assert!(orch.approvals.list_pending().is_empty());
+
+        // P1-4: archived task rejected by send_to_task, resume_task, and wake_task_for_team_handoff
+        assert!(orch
+            .send_to_task(&mid, "hi".into(), None, None, None, false, vec![])
+            .is_err());
+        assert!(orch.resume_task(&mid, None, None, None).is_err());
+        assert!(orch
+            .wake_task_for_team_handoff(&mid, "msg".into(), "msg".into())
+            .is_err());
+
+        // P1-5: disband team -> team_roster and team_read both rejected
+        orch.disband_team(&tid).unwrap();
+        assert!(crate::mcp::team_tools::execute_team_worker_tool(
+            &orch,
+            &tid,
+            &mid,
+            "team_roster",
+            &serde_json::json!({})
+        )
+        .is_err());
+        assert!(crate::mcp::team_tools::execute_team_worker_tool(
+            &orch,
+            &tid,
+            &mid,
+            "team_read",
+            &serde_json::json!({})
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
     }
 }

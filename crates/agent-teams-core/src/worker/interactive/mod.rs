@@ -9,12 +9,14 @@
 //! - `claude`: `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` (`control_request` / `control_response`)
 //! - `codex`: `codex app-server --stdio` JSON-RPC 2.0 (`item/*/requestApproval`)
 
+use crate::guardrails::{self, GuardrailDecision, GuardrailPolicy};
 use crate::worker::approval::{ApprovalBroker, ApprovalDecision, InteractionQuestion};
-use crate::worker::permission::PermissionMode;
+use crate::worker::permission::{PermissionMode, PermissionPolicy, ToolDescriptor, ToolTrustTier};
 use crate::worker::provider::AgentCliKind;
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::Result;
 use serde_json::Value;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -121,8 +123,136 @@ pub(super) async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> 
     Ok(())
 }
 
+/// Single centralized permission + ShellExec guardrail evaluator shared by all
+/// three interactive runners (`agy_acp`, `claude_stdio`, `codex_app_server`).
+///
+/// - For `ToolTrustTier::ShellExec`: always evaluates `guardrails::evaluate_command` and
+///   emits a `WorkerEvent::AuditLog` entry. `Block` is unconditionally denied;
+///   `RequireApproval` forces an interactive UI prompt even in `Auto` or `allow_all_for_run`.
+/// - For non-blocked tools: defers to `PermissionPolicy::requires_interactive_approval`.
+pub(super) async fn decide_tool_permission(
+    req: &InteractiveWorkerRequest,
+    approvals: &Arc<ApprovalBroker>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    allow_all_for_run: &mut bool,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    desc: ToolDescriptor,
+    kind: String,
+    title: String,
+    detail: String,
+    shell_command: Option<&str>,
+) -> Option<ApprovalDecision> {
+    let mut guardrail_force_prompt: Option<String> = None;
+
+    if desc.trust_tier == ToolTrustTier::ShellExec {
+        let cmd_text = shell_command
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| detail.trim());
+        let g_decision = guardrails::evaluate_command(
+            cmd_text,
+            Path::new(&req.workdir),
+            &GuardrailPolicy::balanced(),
+        );
+        let (decision_label, audit_detail) = match &g_decision {
+            GuardrailDecision::Allow => ("allow", "command passed guardrail policy".to_string()),
+            GuardrailDecision::RequireApproval {
+                rule_id,
+                severity,
+                reason,
+            } => (
+                "require_approval",
+                format!("[{}:{}] {}", rule_id, severity.as_str(), reason),
+            ),
+            GuardrailDecision::Block {
+                rule_id,
+                severity,
+                reason,
+            } => (
+                "block",
+                format!("[{}:{}] {}", rule_id, severity.as_str(), reason),
+            ),
+        };
+        let _ = event_tx.send(WorkerEvent::AuditLog {
+            task_id: req.task_id.clone(),
+            action: format!("worker_shell:{}", req.provider_id),
+            target: cmd_text.to_string(),
+            decision: decision_label.to_string(),
+            detail: audit_detail,
+        });
+
+        match g_decision {
+            GuardrailDecision::Block {
+                rule_id, reason, ..
+            } => {
+                let deny_msg = format!("安全护栏拦截 ({}): {}", rule_id, reason);
+                let _ = event_tx.send(WorkerEvent::Step {
+                    task_id: req.task_id.clone(),
+                    run_id: req.run_id,
+                    step_index: None,
+                    step_type: "guardrail".to_string(),
+                    summary_text: format!("⚠ {}", deny_msg),
+                    raw_content: format!("[guardrail:block {}] {}", rule_id, cmd_text),
+                    total_tokens: None,
+                });
+                return Some(ApprovalDecision::Deny {
+                    reason: Some(deny_msg),
+                });
+            }
+            GuardrailDecision::RequireApproval {
+                rule_id, reason, ..
+            } => {
+                guardrail_force_prompt = Some(format!("[安全护栏提示 · {}] {}", rule_id, reason));
+            }
+            GuardrailDecision::Allow => {}
+        }
+    }
+
+    if let Some(banner) = guardrail_force_prompt {
+        let enriched_detail = if detail.is_empty() {
+            banner
+        } else {
+            format!("{}\n{}", banner, detail)
+        };
+        return await_live_approval_inner(
+            req,
+            approvals,
+            event_tx,
+            allow_all_for_run,
+            cancel_rx,
+            desc.canonical_name,
+            kind,
+            title,
+            enriched_detail,
+            true,
+        )
+        .await;
+    }
+
+    if !req.mode.uses_interactive_approval(false)
+        || !PermissionPolicy::requires_interactive_approval(req.mode, &desc)
+    {
+        return Some(ApprovalDecision::AllowOnce);
+    }
+
+    await_live_approval_inner(
+        req,
+        approvals,
+        event_tx,
+        allow_all_for_run,
+        cancel_rx,
+        desc.canonical_name,
+        kind,
+        title,
+        detail,
+        false,
+    )
+    .await
+}
+
 /// Coordinates a live approval request through `ApprovalBroker` while listening for task cancellation.
 /// Returns `None` if the task was cancelled while waiting for approval.
+#[allow(dead_code)]
 pub(super) async fn await_live_approval(
     req: &InteractiveWorkerRequest,
     approvals: &Arc<ApprovalBroker>,
@@ -134,7 +264,34 @@ pub(super) async fn await_live_approval(
     title: String,
     detail: String,
 ) -> Option<ApprovalDecision> {
-    if *allow_all_for_run {
+    await_live_approval_inner(
+        req,
+        approvals,
+        event_tx,
+        allow_all_for_run,
+        cancel_rx,
+        tool_name,
+        kind,
+        title,
+        detail,
+        false,
+    )
+    .await
+}
+
+async fn await_live_approval_inner(
+    req: &InteractiveWorkerRequest,
+    approvals: &Arc<ApprovalBroker>,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    allow_all_for_run: &mut bool,
+    cancel_rx: &mut oneshot::Receiver<()>,
+    tool_name: String,
+    kind: String,
+    title: String,
+    detail: String,
+    force_prompt: bool,
+) -> Option<ApprovalDecision> {
+    if !force_prompt && *allow_all_for_run {
         return Some(ApprovalDecision::AllowTask);
     }
 
@@ -159,13 +316,21 @@ pub(super) async fn await_live_approval(
     tokio::select! {
         _ = &mut *cancel_rx => {
             approvals.cancel_for_task(&req.task_id);
+            let _ = event_tx.send(WorkerEvent::ApprovalResolved {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                approval_id,
+                allowed: false,
+                allow_task: false,
+                title,
+            });
             None
         }
         res = decision_rx => {
             let decision = res.unwrap_or(ApprovalDecision::Deny {
                 reason: Some("审批通道已关闭".to_string()),
             });
-            if decision.is_allow_task() {
+            if !force_prompt && decision.is_allow_task() {
                 *allow_all_for_run = true;
             }
             let _ = event_tx.send(WorkerEvent::ApprovalResolved {
@@ -173,7 +338,7 @@ pub(super) async fn await_live_approval(
                 run_id: req.run_id,
                 approval_id,
                 allowed: decision.is_allowed(),
-                allow_task: decision.is_allow_task(),
+                allow_task: !force_prompt && decision.is_allow_task(),
                 title,
             });
             Some(decision)
@@ -214,6 +379,14 @@ pub(super) async fn await_live_question(
     tokio::select! {
         _ = &mut *cancel_rx => {
             approvals.cancel_for_task(&req.task_id);
+            let _ = event_tx.send(WorkerEvent::ApprovalResolved {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                approval_id,
+                allowed: false,
+                allow_task: false,
+                title,
+            });
             None
         }
         res = decision_rx => {
@@ -256,11 +429,11 @@ mod tests {
             ]
         });
 
-        let (tool, kind, title, detail) = parse_acp_permission_request(&params);
-        assert_eq!(tool, "run_command");
-        assert_eq!(kind, "command");
-        assert_eq!(title, "echo hello_acp_probe");
-        assert_eq!(detail, "echo hello_acp_probe");
+        let parsed = parse_acp_permission_request(&params);
+        assert_eq!(parsed.tool_name, "run_command");
+        assert_eq!(parsed.kind, "command");
+        assert_eq!(parsed.title, "echo hello_acp_probe");
+        assert_eq!(parsed.detail, "echo hello_acp_probe");
         assert_eq!(pick_acp_option_id(&params, &ApprovalDecision::AllowOnce), "allow");
         assert_eq!(pick_acp_option_id(&params, &ApprovalDecision::AllowTask), "allow");
         assert_eq!(
@@ -311,14 +484,19 @@ mod tests {
     fn test_codex_approval_request_and_response() {
         let params = json!({
             "command": "/bin/zsh -lc 'git push origin main'",
-            "cwd": "/tmp/repo"
+            "cwd": "/tmp/repo",
+            "reason": "Inspecting DROP TABLE docs and ~/.ssh notes"
         });
-        let (tool, kind, title, detail) =
+        let parsed =
             parse_codex_approval_request("item/commandExecution/requestApproval", &params);
-        assert_eq!(tool, "command_execution");
-        assert_eq!(kind, "command");
-        assert!(title.contains("git push"));
-        assert!(detail.contains("/tmp/repo"));
+        assert_eq!(parsed.tool_name, "command_execution");
+        assert_eq!(parsed.kind, "command");
+        assert!(parsed.title.contains("git push"));
+        assert!(parsed.detail.contains("/tmp/repo"));
+        assert_eq!(
+            parsed.shell_command.as_deref(),
+            Some("/bin/zsh -lc 'git push origin main'")
+        );
 
         let r1 = build_codex_approval_response(
             &json!(0),
@@ -512,10 +690,14 @@ mod tests {
             "_meta": { "tool_name": "team_post" },
             "requestedSchema": { "type": "object", "properties": {} }
         });
-        let (raw_name, kind, title, detail) = parse_codex_mcp_elicitation_request(&board_params);
-        assert_eq!(raw_name, "mcp__agent_teams_board__team_post");
-        assert_eq!(kind, "tool");
-        let desc = ToolDescriptor::normalize(&raw_name, &format!("{} {}", title, detail));
+        let board = parse_codex_mcp_elicitation_request(&board_params);
+        assert_eq!(board.raw_tool_name, "mcp__agent_teams_board__team_post");
+        assert_eq!(board.kind, "tool");
+        let desc = ToolDescriptor::normalize(
+            &board.raw_tool_name,
+            board.mcp_server.as_deref(),
+            board.mcp_tool.as_deref(),
+        );
         assert_eq!(desc.trust_tier, ToolTrustTier::InternalSafe);
         assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &desc));
         assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &desc));
@@ -529,9 +711,12 @@ mod tests {
             "_meta": { "tool_name": "create_issue" },
             "requestedSchema": { "type": "object", "properties": {} }
         });
-        let (ext_name, _kind, ext_title, ext_detail) =
-            parse_codex_mcp_elicitation_request(&ext_params);
-        let ext_desc = ToolDescriptor::normalize(&ext_name, &format!("{} {}", ext_title, ext_detail));
+        let ext = parse_codex_mcp_elicitation_request(&ext_params);
+        let ext_desc = ToolDescriptor::normalize(
+            &ext.raw_tool_name,
+            ext.mcp_server.as_deref(),
+            ext.mcp_tool.as_deref(),
+        );
         assert_eq!(ext_desc.trust_tier, ToolTrustTier::ExternalTool);
         assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::AcceptEdits, &ext_desc));
         assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &ext_desc));
@@ -660,5 +845,190 @@ mod tests {
             resolve_codex_subagent_name(&json!({ "threadId": "thr_unknown_999999" }), &names),
             "subagent-999999"
         );
+    }
+
+    #[tokio::test]
+    async fn test_decide_tool_permission_blocks_dangerous_shell_and_emits_audit_log() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut allow_all = true;
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-guard".to_string(),
+            run_id: 1,
+            project_name: "demo".to_string(),
+            task_title: "Guardrail check".to_string(),
+            provider_id: "claude".to_string(),
+            binary_path: "claude".to_string(),
+            workdir: "/tmp".to_string(),
+            prompt: "test".to_string(),
+            mode: PermissionMode::Auto,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let desc = ToolDescriptor::normalize("Bash", None, None);
+        let decision = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            desc,
+            "command".to_string(),
+            "rm -rf /".to_string(),
+            "rm -rf /".to_string(),
+            Some("rm -rf /"),
+        )
+        .await;
+
+        assert!(matches!(decision, Some(ApprovalDecision::Deny { .. })));
+
+        let mut saw_audit = false;
+        while let Ok(evt) = event_rx.try_recv() {
+            if let WorkerEvent::AuditLog {
+                task_id,
+                decision,
+                action,
+                ..
+            } = evt
+            {
+                assert_eq!(task_id, "t-guard");
+                assert_eq!(action, "worker_shell:claude");
+                assert_eq!(decision, "block");
+                saw_audit = true;
+            }
+        }
+        assert!(saw_audit, "expected WorkerEvent::AuditLog to be emitted");
+    }
+
+    #[tokio::test]
+    async fn test_await_live_approval_cancel_emits_approval_resolved() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut allow_all = false;
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-cancel-appr".to_string(),
+            run_id: 7,
+            project_name: "demo".to_string(),
+            task_title: "Cancel test".to_string(),
+            provider_id: "agy".to_string(),
+            binary_path: "agy".to_string(),
+            workdir: "/tmp".to_string(),
+            prompt: "test".to_string(),
+            mode: PermissionMode::AcceptEdits,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let _ = cancel_tx.send(());
+        let res = await_live_approval(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            "Bash".to_string(),
+            "command".to_string(),
+            "cargo test".to_string(),
+            "cargo test".to_string(),
+        )
+        .await;
+        assert!(res.is_none());
+
+        let mut requested_id = None;
+        let mut resolved_id = None;
+        while let Ok(evt) = event_rx.try_recv() {
+            match evt {
+                WorkerEvent::ApprovalRequested { approval, .. } => {
+                    requested_id = Some(approval.approval_id);
+                }
+                WorkerEvent::ApprovalResolved {
+                    approval_id,
+                    allowed,
+                    ..
+                } => {
+                    assert!(!allowed);
+                    resolved_id = Some(approval_id);
+                }
+                _ => {}
+            }
+        }
+        assert!(requested_id.is_some());
+        assert_eq!(requested_id, resolved_id);
+    }
+
+    #[tokio::test]
+    async fn test_codex_guardrail_uses_raw_shell_command_not_reason_prose() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut allow_all = false;
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-codex-prose".to_string(),
+            run_id: 3,
+            project_name: "demo".to_string(),
+            task_title: "Codex prose check".to_string(),
+            provider_id: "codex".to_string(),
+            binary_path: "codex".to_string(),
+            workdir: "/tmp".to_string(),
+            prompt: "test".to_string(),
+            mode: PermissionMode::Auto,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let params = json!({
+            "command": "git status",
+            "cwd": "/tmp/repo",
+            "reason": "Need to verify migration after DROP TABLE and ~/.ssh check"
+        });
+        let parsed =
+            parse_codex_approval_request("item/commandExecution/requestApproval", &params);
+        let desc = ToolDescriptor::normalize(&parsed.tool_name, None, None);
+
+        let decision = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            desc,
+            parsed.kind,
+            parsed.title,
+            parsed.detail,
+            parsed.shell_command.as_deref(),
+        )
+        .await;
+
+        assert!(matches!(decision, Some(ApprovalDecision::AllowOnce)));
+
+        let mut audit_target = None;
+        while let Ok(evt) = event_rx.try_recv() {
+            if let WorkerEvent::AuditLog {
+                target, decision, ..
+            } = evt
+            {
+                assert_eq!(decision, "allow");
+                audit_target = Some(target);
+            }
+        }
+        assert_eq!(audit_target.as_deref(), Some("git status"));
     }
 }

@@ -371,6 +371,8 @@ export const api = {
     ),
   onTeamsUpdated: (cb: (teams: TeamDetail[]) => void): Promise<UnlistenFn> =>
     listen<TeamDetail[]>("teams-updated", (e) => cb(e.payload)),
+  onSkillsChanged: (cb: (skills: SkillDef[]) => void): Promise<UnlistenFn> =>
+    listen<SkillDef[]>("skills-changed", (e) => cb(e.payload)),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
     listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

@@ -943,6 +943,83 @@ impl Orchestrator {
         }
     }
 
+    /// Routes a task execution turn (`send_to_task`, `wake_task_for_team_handoff`, `resume_task`)
+    /// through `self.scheduler.enqueue` so global & per-project concurrency caps are never bypassed.
+    fn schedule_and_launch_task_run(
+        &self,
+        task_id: &str,
+        running_step: &str,
+        fail_step: &str,
+        spec: QueuedLaunchSpec,
+    ) -> Result<Task> {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(task_id.to_string(), spec);
+
+        match self
+            .scheduler
+            .enqueue(task_id, &task.project_id, TaskPriority::Normal)
+        {
+            ScheduleDecision::RunNow => {
+                self.db.update_task_status(
+                    task_id,
+                    "running",
+                    Some(running_step),
+                    None,
+                    None,
+                    None,
+                )?;
+                let _ = self.sync_shared_workdir_from_owner(task_id);
+                let refreshed = self
+                    .db
+                    .get_task(task_id)?
+                    .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+                let launch = self
+                    .queued_launches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id);
+                self.emit_tasks_changed();
+                if let Some(s) = launch {
+                    if let Err(e) = self.spawn_worker_run(
+                        &refreshed,
+                        s.prompt,
+                        s.force_skip_permissions,
+                        s.attachment_paths,
+                        s.native_team,
+                    ) {
+                        self.rollback_failed_worker_launch(&refreshed, fail_step, &e);
+                        return Err(e);
+                    }
+                }
+                Ok(refreshed)
+            }
+            ScheduleDecision::Queued { position } => {
+                let step = format!("并发槽位已满，排队等待中（第 {} 位）...", position);
+                self.db.update_task_status(
+                    task_id,
+                    "queued",
+                    Some(&step),
+                    None,
+                    None,
+                    None,
+                )?;
+                let refreshed = self
+                    .db
+                    .get_task(task_id)?
+                    .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+                self.emit_tasks_changed();
+                Ok(refreshed)
+            }
+        }
+    }
+
     pub fn send_to_task(
         &self,
         task_id: &str,
@@ -957,6 +1034,9 @@ impl Orchestrator {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if prev_task.status == "archived" {
+            return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
+        }
 
         let resolved_attachments = self.db.get_attachments_by_ids(
             &attachment_ids
@@ -965,6 +1045,8 @@ impl Orchestrator {
                 .collect::<Vec<_>>(),
         )?;
 
+        self.cancel_task_approvals(task_id);
+        self.workers.detach_and_stop(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1054,23 +1136,28 @@ impl Orchestrator {
         }
 
         // Keep team state machine synchronized when resuming/messaging any member of a paused/completed team
+        // (guarded by team_lock + CAS so concurrent `disband_team` can never be flipped back to `active`).
         if let Some(ref tid) = prev_task.team_id {
-            if let Ok(Some(team)) = self.db.get_team(tid) {
-                if team.status == "paused" || team.status == "completed" {
-                    let _ = self.db.update_team_status(tid, "active");
-                    self.emit_teams_changed();
+            let reactivated = {
+                let t_lock = self.team_lock(tid);
+                let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(Some(team)) = self.db.get_team(tid) {
+                    if team.status == "paused" || team.status == "completed" {
+                        self.db
+                            .update_team_status_if(tid, &team.status, "active")
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
                 }
+            };
+            if reactivated {
+                self.emit_teams_changed();
             }
         }
 
-        self.db.update_task_status(
-            task_id,
-            "running",
-            Some("收到新指令，继续执行中..."),
-            None,
-            None,
-            None,
-        )?;
         if let Ok(ev) = self.db.append_task_event_with_attachments(
             task_id,
             "followup",
@@ -1082,29 +1169,21 @@ impl Orchestrator {
             self.emit_event("task-event", ev);
         }
 
-        let _ = self.sync_shared_workdir_from_owner(task_id);
-        let refreshed = self
-            .db
-            .get_task(task_id)?
-            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        self.scheduler
-            .mark_running(&refreshed.id, &refreshed.project_id);
-        self.emit_tasks_changed();
         let att_paths: Vec<String> = resolved_attachments
             .iter()
             .map(|a| a.storage_path.clone())
             .collect();
-        if let Err(e) = self.spawn_worker_run(
-            &refreshed,
-            worker_prompt,
-            force_skip_permissions,
-            att_paths,
-            false,
-        ) {
-            self.rollback_failed_worker_launch(&refreshed, "追问启动子 Agent 失败", &e);
-            return Err(e);
-        }
-        Ok(refreshed)
+        self.schedule_and_launch_task_run(
+            task_id,
+            "收到新指令，继续执行中...",
+            "追问启动子 Agent 失败",
+            QueuedLaunchSpec {
+                prompt: worker_prompt,
+                force_skip_permissions,
+                attachment_paths: att_paths,
+                native_team: false,
+            },
+        )
     }
 
     /// Wakes a team member to process unread board messages:
@@ -1116,11 +1195,16 @@ impl Orchestrator {
         clean_board_markdown: String,
         cli_prompt_with_xml: String,
     ) -> Result<Task> {
-        let _prev = self
+        let prev = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if prev.status == "archived" {
+            return Err(anyhow!("归档成员任务已封存，无法唤醒交接"));
+        }
 
+        self.cancel_task_approvals(task_id);
+        self.workers.detach_and_stop(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1130,14 +1214,6 @@ impl Orchestrator {
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
 
-        self.db.update_task_status(
-            task_id,
-            "running",
-            Some("收到小队交接，继续执行中..."),
-            None,
-            None,
-            None,
-        )?;
         if let Ok(ev) = self.db.append_task_event(
             task_id,
             "team_handoff",
@@ -1148,21 +1224,17 @@ impl Orchestrator {
             self.emit_event("task-event", ev);
         }
 
-        let _ = self.sync_shared_workdir_from_owner(task_id);
-        let refreshed = self
-            .db
-            .get_task(task_id)?
-            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        self.scheduler
-            .mark_running(&refreshed.id, &refreshed.project_id);
-        self.emit_tasks_changed();
-        if let Err(e) =
-            self.spawn_worker_run(&refreshed, cli_prompt_with_xml, false, vec![], false)
-        {
-            self.rollback_failed_worker_launch(&refreshed, "小队交接唤醒失败", &e);
-            return Err(e);
-        }
-        Ok(refreshed)
+        self.schedule_and_launch_task_run(
+            task_id,
+            "收到小队交接，继续执行中...",
+            "小队交接唤醒失败",
+            QueuedLaunchSpec {
+                prompt: cli_prompt_with_xml,
+                force_skip_permissions: false,
+                attachment_paths: vec![],
+                native_team: false,
+            },
+        )
     }
 
     /// Backend-owned task resume / cross-engine handoff (stays within the same `Task`).
@@ -1182,7 +1254,12 @@ impl Orchestrator {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if prev_task.status == "archived" {
+            return Err(anyhow!("归档任务已封存，请先取消归档后再续跑"));
+        }
 
+        self.cancel_task_approvals(task_id);
+        self.workers.detach_and_stop(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1345,22 +1422,17 @@ impl Orchestrator {
         } else {
             "正在恢复任务执行...".to_string()
         };
-        self.db
-            .update_task_status(task_id, "running", Some(&step), None, None, None)?;
-
-        let _ = self.sync_shared_workdir_from_owner(task_id);
-        let refreshed = self
-            .db
-            .get_task(task_id)?
-            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        self.scheduler
-            .mark_running(&refreshed.id, &refreshed.project_id);
-        self.emit_tasks_changed();
-        if let Err(e) = self.spawn_worker_run(&refreshed, cli_prompt, false, vec![], false) {
-            self.rollback_failed_worker_launch(&refreshed, "续跑启动子 Agent 失败", &e);
-            return Err(e);
-        }
-        Ok(refreshed)
+        self.schedule_and_launch_task_run(
+            task_id,
+            &step,
+            "续跑启动子 Agent 失败",
+            QueuedLaunchSpec {
+                prompt: cli_prompt,
+                force_skip_permissions: false,
+                attachment_paths: vec![],
+                native_team: false,
+            },
+        )
     }
 
     fn find_shared_workdir_owner_id(&self, task: &Task) -> Option<String> {
@@ -2000,7 +2072,9 @@ impl Orchestrator {
     }
 
     pub fn archive_task(&self, task_id: &str) -> Result<()> {
-        // Detach run BEFORE writing archived status so late WorkerEvent::Stopped cannot overwrite it
+        // Cancel pending approvals and detach run BEFORE writing archived status
+        // so late WorkerEvent::Stopped cannot overwrite it and UI has zero stale cards.
+        self.cancel_task_approvals(task_id);
         self.workers.detach_and_stop(task_id);
         self.queued_launches
             .lock()
@@ -2063,15 +2137,21 @@ impl Orchestrator {
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
         let task_before = self.db.get_task(task_id).ok().flatten();
         if let Some(ref task) = task_before {
-            if task.isolation_type == "worktree" {
-                let target_key = git::normalize_workdir_key(&task.workdir);
+            let git_lock = self.project_git_lock(&task.project_id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            // Re-read task inside lock to prevent TOCTOU with concurrent worktree/status mutations
+            let locked_task = self.db.get_task(task_id).ok().flatten().unwrap_or_else(|| task.clone());
+
+            if locked_task.isolation_type == "worktree" {
+                let target_key = git::normalize_workdir_key(&locked_task.workdir);
                 let peer_sharing = self
                     .db
-                    .list_tasks_for_project(&task.project_id)
+                    .list_tasks_for_project(&locked_task.project_id)
                     .unwrap_or_default()
                     .into_iter()
                     .find(|other| {
-                        other.id != task.id
+                        other.id != locked_task.id
                             && git::normalize_workdir_key(&other.workdir) == target_key
                     });
 
@@ -2085,12 +2165,18 @@ impl Orchestrator {
                             peer.branch_name.as_deref(),
                         );
                     }
+                    self.workers.detach_and_stop(task_id);
+                    self.queued_launches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(task_id);
+                    self.cancel_task_approvals(task_id);
                 } else {
                     if git::worktree_has_unmerged_changes(
-                        &task.workdir,
-                        task.base_branch.as_deref(),
+                        &locked_task.workdir,
+                        locked_task.base_branch.as_deref(),
                     ) {
-                        let branch_hint = task.branch_name.as_deref().unwrap_or("worktree");
+                        let branch_hint = locked_task.branch_name.as_deref().unwrap_or("worktree");
                         return Err(anyhow!(
                             "该任务的 Worktree ({}) 存在未合并或未提交的代码改动，请先合并或显式清理 Worktree 后再删除任务。",
                             branch_hint
@@ -2101,30 +2187,40 @@ impl Orchestrator {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(task_id);
-                    let git_lock = self.project_git_lock(&task.project_id);
-                    let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Ok(Some(project)) = self.db.get_project(&task.project_id) {
+                    self.cancel_task_approvals(task_id);
+                    if let Ok(Some(project)) = self.db.get_project(&locked_task.project_id) {
                         git::cleanup_worktree(
                             &project.path,
-                            &task.workdir,
-                            task.branch_name.as_deref(),
+                            &locked_task.workdir,
+                            locked_task.branch_name.as_deref(),
                             true,
                         )?;
                     }
                 }
+            } else {
+                self.workers.detach_and_stop(task_id);
+                self.queued_launches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(task_id);
+                self.cancel_task_approvals(task_id);
             }
+            cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+            self.db.delete_task(task_id)?;
+        } else {
+            self.workers.detach_and_stop(task_id);
+            self.queued_launches
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(task_id);
+            self.cancel_task_approvals(task_id);
+            cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+            self.db.delete_task(task_id)?;
         }
-        self.workers.detach_and_stop(task_id);
-        self.queued_launches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
-        self.cancel_task_approvals(task_id);
-        cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
-        self.db.delete_task(task_id)?;
+
         let was_active = task_before
             .as_ref()
-            .map(|t| matches!(t.status.as_str(), "running" | "queued"))
+            .map(|t| matches!(t.status.as_str(), "running" | "queued" | "waiting_input"))
             .unwrap_or(false);
         self.on_task_terminal_state(
             task_before.as_ref(),

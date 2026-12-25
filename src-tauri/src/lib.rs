@@ -13,7 +13,7 @@ use agent_teams_core::models::{
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
 use agent_teams_core::scheduler::SchedulerSnapshot;
-use agent_teams_core::services::file_preview::{self, LocalFilePreview};
+use agent_teams_core::services::file_preview::LocalFilePreview;
 use agent_teams_core::services::native_swarm::NativeMultiAgentSnapshot;
 use agent_teams_core::worker::approval;
 use agent_teams_core::worker::provider::ProviderBinaryStatus;
@@ -371,10 +371,14 @@ fn delete_task(state: State<'_, AppState>, task_id: String) -> Result<(), String
 }
 
 #[tauri::command]
-fn get_task_diff(state: State<'_, AppState>, task_id: String) -> Result<DiffResult, String> {
-    state
-        .orch
-        .get_task_diff(&task_id)
+async fn get_task_diff(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<DiffResult, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_task_diff(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -799,22 +803,27 @@ fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_task_native_swarm(
+async fn get_task_native_swarm(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<Option<NativeMultiAgentSnapshot>, String> {
-    state
-        .orch
-        .get_task_native_swarm(&task_id)
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_task_native_swarm(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn read_local_file_preview(
+    state: State<'_, AppState>,
     path: String,
     base_dir: Option<String>,
 ) -> Result<LocalFilePreview, String> {
-    file_preview::read_local_file_preview(&path, base_dir.as_deref()).map_err(|e| e.to_string())
+    state
+        .orch
+        .read_authorized_file_preview(&path, base_dir.as_deref())
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

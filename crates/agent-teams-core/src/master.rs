@@ -1258,6 +1258,16 @@ fn build_master_recent_history_block(orch: &Orchestrator) -> String {
     )
 }
 
+struct CleanupFilesGuard(Vec<PathBuf>);
+
+impl Drop for CleanupFilesGuard {
+    fn drop(&mut self) {
+        for p in self.0.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
 async fn run_provider_master_attempt(
     orch: &Orchestrator,
     provider: Arc<dyn crate::worker::provider::AgentCliProvider>,
@@ -1271,6 +1281,7 @@ async fn run_provider_master_attempt(
         saw_tool_call: false,
         cancelled: false,
     })?;
+    let _cleanup_guard = CleanupFilesGuard(spec.cleanup_files);
 
     let mut cmd = Command::new(&spec.program);
     cmd.current_dir(&spec.workdir)

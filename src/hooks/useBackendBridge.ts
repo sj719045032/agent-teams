@@ -40,6 +40,7 @@ export type BackendBridgeApi = Pick<
   | "onApprovalRequested"
   | "onApprovalResolved"
   | "onTeamsUpdated"
+  | "onSkillsChanged"
   | "onTaskEvent"
   | "onUiAction"
 >;
@@ -115,6 +116,7 @@ export function createBackendBridge(
 
   let cancelled = false;
   let syncEpoch = 0;
+  let skillsReqSeq = 0;
   const unsubs: Array<() => void> = [];
 
   const sliceVersions = {
@@ -124,6 +126,24 @@ export function createBackendBridge(
     settings: 0,
     health: 0,
     teams: 0,
+    skills: 0,
+  };
+
+  const fetchSkillsGuarded = () => {
+    const reqSeq = ++skillsReqSeq;
+    const skillsVersion = sliceVersions.skills;
+    bridgeApi
+      .listSkills()
+      .then((skills) => {
+        if (
+          !cancelled &&
+          reqSeq === skillsReqSeq &&
+          sliceVersions.skills === skillsVersion
+        ) {
+          store.setSkills(skills);
+        }
+      })
+      .catch(() => {});
   };
 
   const activeTaskTrackers = new Set<Map<string, Task>>();
@@ -160,14 +180,7 @@ export function createBackendBridge(
       })
       .catch(() => {});
 
-    bridgeApi
-      .listSkills()
-      .then((skills) => {
-        if (isCurrentEpoch()) {
-          store.setSkills(skills);
-        }
-      })
-      .catch(() => {});
+    fetchSkillsGuarded();
 
     bridgeApi
       .checkHealth()
@@ -325,14 +338,7 @@ export function createBackendBridge(
             if (settings.language) {
               options.onSyncBackendLocale(settings.language);
               if (settings.language !== prevLang) {
-                bridgeApi
-                  .listSkills()
-                  .then((skills) => {
-                    if (!cancelled) {
-                      store.setSkills(skills);
-                    }
-                  })
-                  .catch(() => {});
+                fetchSkillsGuarded();
               }
             }
           })
@@ -369,6 +375,14 @@ export function createBackendBridge(
           })
         ),
         attach(
+          bridgeApi.onSkillsChanged((skills) => {
+            if (cancelled) return;
+            skillsReqSeq += 1;
+            sliceVersions.skills += 1;
+            store.setSkills(skills);
+          })
+        ),
+        attach(
           bridgeApi.onTaskEvent((ev) => {
             if (cancelled) return;
             options.onTaskEvent(ev);
@@ -395,6 +409,7 @@ export function createBackendBridge(
   const dispose = () => {
     cancelled = true;
     syncEpoch += 1;
+    skillsReqSeq += 1;
     activeTaskTrackers.clear();
     activeApprovalTrackers.clear();
     const toUnsub = unsubs.splice(0, unsubs.length);

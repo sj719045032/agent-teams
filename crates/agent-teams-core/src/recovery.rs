@@ -30,8 +30,8 @@ pub struct RecoveryReport {
     pub summary: String,
 }
 
-/// Reconciles database tasks left in `running` or `queued` state that are not
-/// present in `active_task_ids` (for example after an app crash or restart).
+/// Reconciles database tasks left in `running`, `queued`, or `waiting_input` state
+/// that are not present in `active_task_ids` (for example after an app crash or restart).
 ///
 /// All orphan tasks are atomically converged to `stopped` inside a SQLite
 /// savepoint, updated with a clear user-facing `latest_step_text`, and recorded
@@ -57,7 +57,7 @@ pub fn reconcile_interrupted_tasks(
             .prepare(
                 "SELECT id, status, team_id
                  FROM tasks
-                 WHERE status IN ('running', 'queued')
+                 WHERE status IN ('running', 'queued', 'waiting_input')
                  ORDER BY created_at ASC, id ASC",
             )
             .context("Failed to query interrupted task candidates")?;
@@ -68,7 +68,7 @@ pub fn reconcile_interrupted_tasks(
             .prepare(
                 "SELECT id, status
                  FROM tasks
-                 WHERE status IN ('running', 'queued')
+                 WHERE status IN ('running', 'queued', 'waiting_input')
                  ORDER BY created_at ASC, id ASC",
             )
             .context("Failed to query interrupted task candidates")?;
@@ -104,7 +104,7 @@ pub fn reconcile_interrupted_tasks(
                      waiting_reason = NULL,
                      last_activity_at = ?2,
                      updated_at = ?2
-                 WHERE id = ?3 AND status IN ('running', 'queued')",
+                 WHERE id = ?3 AND status IN ('running', 'queued', 'waiting_input')",
             )?;
 
             let mut event_stmt = conn.prepare(
@@ -120,7 +120,7 @@ pub fn reconcile_interrupted_tasks(
                 }
 
                 match prev_status.as_str() {
-                    "running" => recovered_from_running += 1,
+                    "running" | "waiting_input" => recovered_from_running += 1,
                     "queued" => recovered_from_queued += 1,
                     _ => {}
                 }

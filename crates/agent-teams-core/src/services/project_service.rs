@@ -40,7 +40,7 @@ impl Orchestrator {
                 home.join(".claude").join("plans"),
                 home.join(".gemini").join("antigravity").join("brain"),
                 home.join(".gemini").join("antigravity-cli").join("brain"),
-                data_dir(),
+                data_dir().join("diagnostics"),
             ];
             for root in artifact_roots {
                 if let Ok(base) = std::fs::canonicalize(&root) {
@@ -51,6 +51,19 @@ impl Orchestrator {
             }
         }
         Err(anyhow!("安全拦截：路径不在任何已登记项目、任务工作区或 Agent 产物目录内"))
+    }
+
+    /// Reads a local file preview after authorizing the resolved target path via `validate_authorized_path`.
+    pub fn read_authorized_file_preview(
+        &self,
+        raw_ref: &str,
+        base_dir: Option<&str>,
+    ) -> Result<crate::services::file_preview::LocalFilePreview> {
+        crate::services::file_preview::read_authorized_local_file_preview(
+            raw_ref,
+            base_dir,
+            |target| self.validate_authorized_path(&target.to_string_lossy()),
+        )
     }
 
     pub fn open_path_in_terminal(&self, raw_path: &str) -> Result<()> {
@@ -78,10 +91,18 @@ impl Orchestrator {
             .env("PATH", crate::worker::enriched_path_env())
             .spawn();
         if res.is_err() {
-            std::process::Command::new("open")
-                .arg(&safe_path)
-                .spawn()
-                .map_err(|e| anyhow!("打开目录失败: {}", e))?;
+            if safe_path.is_file() {
+                std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(&safe_path)
+                    .spawn()
+                    .map_err(|e| anyhow!("无法启动 IDE ({}) 且在 Finder 中显示文件失败: {}", ide_cmd, e))?;
+            } else {
+                std::process::Command::new("open")
+                    .arg(&safe_path)
+                    .spawn()
+                    .map_err(|e| anyhow!("打开目录失败: {}", e))?;
+            }
         }
         Ok(())
     }
@@ -289,7 +310,6 @@ impl Orchestrator {
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
         let proj_opt = self.db.get_project(id)?;
-        let tasks = self.db.list_tasks_for_project(id)?;
         let mut promoted_other_projects: Vec<String> = Vec::new();
         let mut seen_promoted: HashSet<String> = HashSet::new();
 
@@ -297,7 +317,34 @@ impl Orchestrator {
             let git_lock = self.project_git_lock(id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
+            let tasks = self.db.list_tasks_for_project(id)?;
+
+            // Protect unmerged/uncommitted worktree changes BEFORE stopping or deleting anything.
+            let mut dirty_branches: Vec<String> = Vec::new();
             for t in &tasks {
+                if t.isolation_type == "worktree"
+                    && git::worktree_has_unmerged_changes(&t.workdir, t.base_branch.as_deref())
+                {
+                    let label = t
+                        .branch_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&t.title)
+                        .to_string();
+                    if !dirty_branches.contains(&label) {
+                        dirty_branches.push(label);
+                    }
+                }
+            }
+            if !dirty_branches.is_empty() {
+                return Err(anyhow!(
+                    "该项目仍有未合并或未提交的 Worktree 代码改动（{}），请先合并或显式清理对应任务 Worktree 后再删除项目。",
+                    dirty_branches.join("、")
+                ));
+            }
+
+            for t in &tasks {
+                self.cancel_task_approvals(&t.id);
                 self.workers.detach_and_stop(&t.id);
                 self.queued_launches
                     .lock()

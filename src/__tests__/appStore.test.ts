@@ -87,9 +87,6 @@ describe("appStore", () => {
     expect(state.masterTrace).toEqual({ active: false, steps: [] });
     expect(state.taskStreams).toEqual({});
     expect(state.toasts).toEqual([]);
-    expect(state.activeTaskId).toBeNull();
-    expect(state.settingsOpen).toBe(false);
-    expect(state.compactMode).toBe(false);
     expect(state.previewFile).toBeNull();
   });
 
@@ -122,9 +119,7 @@ describe("appStore", () => {
       steps: [{ id: "s1", title: "Dispatch worker", status: "running" }],
     });
     appStore.setTaskStream({ taskId: "task-1", active: true, text: "chunk-1" });
-    appStore.setActiveTaskId("task-1");
-    appStore.setSettingsOpen(true);
-    appStore.toggleCompactMode();
+    appStore.setPreviewFile({ path: "/tmp/a.md", baseDir: "/tmp" });
 
     const state = appStore.getState();
     expect(state.projects).toEqual([proj]);
@@ -138,9 +133,7 @@ describe("appStore", () => {
     expect(state.masterStream.text).toBe("Hello");
     expect(state.masterTrace.steps).toHaveLength(1);
     expect(state.taskStreams["task-1"]).toBe("chunk-1");
-    expect(state.activeTaskId).toBe("task-1");
-    expect(state.settingsOpen).toBe(true);
-    expect(state.compactMode).toBe(true);
+    expect(state.previewFile).toEqual({ path: "/tmp/a.md", baseDir: "/tmp" });
 
     // Turning off task stream cleans up its key
     appStore.setTaskStream({ taskId: "task-1", active: false, text: "" });
@@ -191,10 +184,9 @@ describe("appStore", () => {
       unsub();
     });
 
-    it("supports partial patchTask and cleans up activeTaskId/taskStreams on removeTask", () => {
+    it("supports partial patchTask and cleans up taskStreams on removeTask", () => {
       const t1 = makeTask({ id: "t1", totalTokens: 100, latestStepText: "Step 1" });
       appStore.setTasks([t1]);
-      appStore.setActiveTaskId("t1");
       appStore.setTaskStream({ taskId: "t1", active: true, text: "streaming..." });
 
       appStore.patchTask("t1", { totalTokens: 450, latestStepText: "Step 2" });
@@ -204,7 +196,6 @@ describe("appStore", () => {
 
       appStore.removeTask("t1");
       expect(appStore.getState().tasks).toEqual([]);
-      expect(appStore.getState().activeTaskId).toBeNull();
       expect(appStore.getState().taskStreams).toEqual({});
     });
   });
@@ -255,8 +246,7 @@ describe("appStore", () => {
       );
 
       // Unrelated updates must not fire selector listener
-      store.setCompactMode(true);
-      store.setSettingsOpen(true);
+      store.setPreviewFile({ path: "/tmp/x.md" });
       store.pushToast({ type: "info", text: "unrelated" });
       expect(onBusySlice).not.toHaveBeenCalled();
 
@@ -280,8 +270,8 @@ describe("appStore", () => {
       const getSnapshot = createSelectorSnapshot(
         store.getState,
         (s) => ({
-          compact: s.compactMode,
-          settingsOpen: s.settingsOpen,
+          busy: s.masterBusy,
+          previewPath: s.previewFile?.path ?? null,
         })
       );
 
@@ -290,14 +280,13 @@ describe("appStore", () => {
       const afterUnrelated = getSnapshot();
       expect(afterUnrelated).toBe(first);
 
-      store.setCompactMode(true);
+      store.setPreviewFile({ path: "/tmp/doc.md" });
       const afterRelated = getSnapshot();
       expect(afterRelated).not.toBe(first);
-      expect(afterRelated).toEqual({ compact: true, settingsOpen: false });
+      expect(afterRelated).toEqual({ busy: false, previewPath: "/tmp/doc.md" });
     });
 
     it("useAppStore reads selected slices cleanly inside React 19 components including prop-dependent selectors", () => {
-      appStore.setCompactMode(true);
       appStore.setMasterBusy(true, "Syncing");
       appStore.setTasks([
         makeTask({ id: "t-1", title: "Alpha", status: "running" }),
@@ -306,14 +295,14 @@ describe("appStore", () => {
 
       const Probe: React.FC<{ targetId: string }> = ({ targetId }) => {
         const summary = useAppStore((s) => ({
-          compact: s.compactMode,
+          busy: s.masterBusy,
           statusText: s.masterStatusText,
           taskTitle: s.tasks.find((t) => t.id === targetId)?.title ?? "none",
         }));
         return React.createElement(
           "div",
           null,
-          `${summary.compact}:${summary.statusText}:${summary.taskTitle}`
+          `${summary.busy}:${summary.statusText}:${summary.taskTitle}`
         );
       };
 
@@ -332,9 +321,6 @@ describe("appStore", () => {
       appStore.setTasks([makeTask()]);
       appStore.setMasterBusy(true, "Working");
       appStore.pushToast({ type: "error", text: "Boom" });
-      appStore.setActiveTaskId("task-1");
-      appStore.setSettingsOpen(true);
-      appStore.setCompactMode(true);
       appStore.setPreviewFile({ path: "/tmp/readme.md", baseDir: "/tmp" });
 
       const listener = vi.fn();
@@ -349,9 +335,6 @@ describe("appStore", () => {
       expect(state.masterBusy).toBe(false);
       expect(state.masterStatusText).toBe("");
       expect(state.toasts).toEqual([]);
-      expect(state.activeTaskId).toBeNull();
-      expect(state.settingsOpen).toBe(false);
-      expect(state.compactMode).toBe(false);
       expect(state.previewFile).toBeNull();
       expect(state.settings).toEqual(DEFAULT_SETTINGS);
 

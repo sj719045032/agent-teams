@@ -709,6 +709,10 @@ fn check_sensitive_path_access(
         "/.agent-teams/data.db".to_string(),
         "/.agent-teams/data.db-wal".to_string(),
         "/.agent-teams/data.db-shm".to_string(),
+        "~/.gemini/config/mcp_config.json".to_string(),
+        "$HOME/.gemini/config/mcp_config.json".to_string(),
+        "${HOME}/.gemini/config/mcp_config.json".to_string(),
+        "/.gemini/config/mcp_config.json".to_string(),
     ];
 
     if let Some(home) = dirs::home_dir() {
@@ -719,6 +723,7 @@ fn check_sensitive_path_access(
         sensitive_markers.push(format!("{}/.agent-teams/data.db", h));
         sensitive_markers.push(format!("{}/.agent-teams/data.db-wal", h));
         sensitive_markers.push(format!("{}/.agent-teams/data.db-shm", h));
+        sensitive_markers.push(format!("{}/.gemini/config/mcp_config.json", h));
     }
 
     for extra in &policy.extra_sensitive_paths {
@@ -1387,5 +1392,28 @@ impl InMemoryAuditLog {
 
     pub fn clear(&self) {
         self.lock_entries().clear();
+    }
+}
+
+#[cfg(test)]
+mod p2_tests {
+    use super::*;
+
+    #[test]
+    fn test_mcp_config_json_is_protected_as_sensitive_path() {
+        let policy = GuardrailPolicy::balanced();
+        let workdir = Path::new("/tmp/workspace");
+        for cmd in [
+            "rm ~/.gemini/config/mcp_config.json",
+            "echo '{}' > $HOME/.gemini/config/mcp_config.json",
+            "sed -i '' 's/a/b/' /Users/demo/.gemini/config/mcp_config.json",
+        ] {
+            let dec = evaluate_command(cmd, workdir, &policy);
+            assert!(
+                dec.is_blocked(),
+                "expected mcp_config.json mutation to be blocked: {}",
+                cmd
+            );
+        }
     }
 }

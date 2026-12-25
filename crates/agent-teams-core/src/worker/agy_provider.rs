@@ -288,6 +288,7 @@ impl AgentCliProvider for AgyProvider {
             env: default_provider_env(),
             stdin_payload: None,
             workdir: req.workdir.clone(),
+            cleanup_files: vec![],
         })
     }
 

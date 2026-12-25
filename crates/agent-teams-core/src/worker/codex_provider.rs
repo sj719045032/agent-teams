@@ -512,13 +512,25 @@ impl AgentCliProvider for CodexProvider {
             args.push(format!("model_reasoning_effort=\"{}\"", effort));
         }
 
+        let mut env = default_provider_env();
         if let Some(mcp_url) = req
             .mcp_url
             .as_deref()
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if let Ok(toml_str) = serde_json::to_string(mcp_url) {
+            if let Some((clean_url, token)) = crate::mcp::split_mcp_url_and_token(mcp_url) {
+                if let Ok(toml_str) = serde_json::to_string(&clean_url) {
+                    args.push("-c".to_string());
+                    args.push(format!("mcp_servers.orchestrator.url={}", toml_str));
+                    args.push("-c".to_string());
+                    args.push(format!(
+                        "mcp_servers.orchestrator.bearer_token_env_var=\"{}\"",
+                        crate::mcp::CODEX_MCP_TOKEN_ENV_VAR
+                    ));
+                    env.insert(crate::mcp::CODEX_MCP_TOKEN_ENV_VAR.to_string(), token);
+                }
+            } else if let Ok(toml_str) = serde_json::to_string(mcp_url) {
                 args.push("-c".to_string());
                 args.push(format!("mcp_servers.orchestrator.url={}", toml_str));
             }
@@ -581,9 +593,10 @@ impl AgentCliProvider for CodexProvider {
         Ok(ProviderCommandSpec {
             program,
             args,
-            env: default_provider_env(),
+            env,
             stdin_payload: None,
             workdir: req.workdir.clone(),
+            cleanup_files: vec![],
         })
     }
 
@@ -745,10 +758,10 @@ mod tests {
     fn test_codex_build_worker_command_fresh_and_resume() {
         let provider = CodexProvider::new();
 
-        // Fresh exec
+        // Fresh exec with tokenized MCP URL: token must go via env var, never argv
         let mut req = sample_req();
         req.attachment_paths = vec!["/tmp/img1.png".into()];
-        req.mcp_url = Some("http://127.0.0.1:43210/mcp".into());
+        req.mcp_url = Some("http://127.0.0.1:43210/mcp/super-secret-master-token".into());
         let spec = provider.build_worker_command(&req).unwrap();
 
         assert_eq!(spec.program, "/opt/homebrew/bin/codex");
@@ -766,6 +779,22 @@ mod tests {
             .args
             .windows(2)
             .any(|w| w == ["-c", r#"mcp_servers.orchestrator.url="http://127.0.0.1:43210/mcp""#]));
+        assert!(spec.args.windows(2).any(|w| {
+            w == [
+                "-c",
+                r#"mcp_servers.orchestrator.bearer_token_env_var="AGENT_TEAMS_MCP_TOKEN""#,
+            ]
+        }));
+        assert!(!spec
+            .args
+            .iter()
+            .any(|a| a.contains("super-secret-master-token")));
+        assert_eq!(
+            spec.env
+                .get(crate::mcp::CODEX_MCP_TOKEN_ENV_VAR)
+                .map(String::as_str),
+            Some("super-secret-master-token")
+        );
         assert!(spec.args.contains(&"--json".to_string()));
         assert!(spec.args.windows(2).any(|w| w == ["-C", "/tmp/codex-repo"]));
         assert!(spec.args.windows(2).any(|w| w == ["-m", "gpt-5.4"]));

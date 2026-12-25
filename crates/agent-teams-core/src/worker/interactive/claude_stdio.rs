@@ -2,8 +2,8 @@
 //! interactive bidirectional worker runner.
 
 use super::{
-    await_live_approval, await_live_question, prompt_starts_with_native_team_slash, write_json_line,
-    InteractiveWorkerRequest, STREAM_THROTTLE,
+    await_live_question, decide_tool_permission, prompt_starts_with_native_team_slash,
+    write_json_line, InteractiveWorkerRequest, STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -476,25 +476,30 @@ pub(super) async fn run_claude_interactive_worker(
         args.push("--resume".to_string());
         args.push((*sid).to_string());
     }
-    if let Some(url) = req
+    let _mcp_config_guard = if let Some(url) = req
         .mcp_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let cfg = json!({
-            "mcpServers": {
-                "agent-teams-board": {
-                    "type": "http",
-                    "url": url
-                }
+        match crate::mcp::write_secure_mcp_config_file("agent-teams-board", url) {
+            Ok(guard) => {
+                args.push("--mcp-config".to_string());
+                args.push(guard.path().to_string_lossy().to_string());
+                Some(guard)
             }
-        });
-        if let Ok(cfg_str) = serde_json::to_string(&cfg) {
-            args.push("--mcp-config".to_string());
-            args.push(cfg_str);
+            Err(e) => {
+                let _ = event_tx.send(WorkerEvent::Error {
+                    task_id: req.task_id,
+                    run_id: req.run_id,
+                    message: format!("无法创建临时 MCP 配置文件: {}", e),
+                });
+                return;
+            }
         }
-    }
+    } else {
+        None
+    };
 
     let mut added_dirs: HashSet<String> = HashSet::new();
     if !req.attachment_paths.is_empty() {
@@ -689,38 +694,28 @@ pub(super) async fn run_claude_interactive_worker(
                                     &decision,
                                 )
                             } else {
-                                let decision = if !req.mode.uses_interactive_approval(false) {
-                                    ApprovalDecision::AllowOnce
-                                } else {
-                                    let (tool_name, kind, title, detail) =
-                                        parse_claude_control_request(&req_obj);
-                                    let desc = ToolDescriptor::normalize(
-                                        &tool_name,
-                                        &format!("{} {}", title, detail),
-                                    );
-                                    if !PermissionPolicy::requires_interactive_approval(
-                                        req.mode, &desc,
-                                    ) {
-                                        ApprovalDecision::AllowOnce
-                                    } else {
-                                        let Some(d) = await_live_approval(
-                                            &req,
-                                            &approvals,
-                                            &event_tx,
-                                            &mut allow_all_for_run,
-                                            &mut cancel_rx,
-                                            desc.canonical_name,
-                                            kind,
-                                            title,
-                                            detail,
-                                        )
-                                        .await
-                                        else {
-                                            cancelled = true;
-                                            break;
-                                        };
-                                        d
-                                    }
+                                let (tool_name, kind, title, detail) =
+                                    parse_claude_control_request(&req_obj);
+                                let raw_cmd = original_input
+                                    .get("command")
+                                    .and_then(|v| v.as_str());
+                                let desc = ToolDescriptor::normalize(&tool_name, None, None);
+                                let Some(decision) = decide_tool_permission(
+                                    &req,
+                                    &approvals,
+                                    &event_tx,
+                                    &mut allow_all_for_run,
+                                    &mut cancel_rx,
+                                    desc,
+                                    kind,
+                                    title,
+                                    detail,
+                                    raw_cmd,
+                                )
+                                .await
+                                else {
+                                    cancelled = true;
+                                    break;
                                 };
                                 build_claude_control_response(
                                     &request_id,
