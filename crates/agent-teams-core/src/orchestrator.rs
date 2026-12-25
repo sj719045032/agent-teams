@@ -8,7 +8,7 @@ use crate::master::{
     self, MasterBusyEvent, MasterStreamEvent, MasterTraceEvent, PersistentMasterAcp,
     TaskStreamEvent,
 };
-use crate::models::{MasterMessage, ModelInfo, UiActionEvent};
+use crate::models::{MasterMessage, ModelInfo, Project, Task, Team, UiActionEvent};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
 use crate::services::report_batch::ReportBatchTracker;
 pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
@@ -700,6 +700,38 @@ impl Orchestrator {
         };
         self.db.append_master_message(&user_msg)?;
         self.emit_master_messages_changed();
+
+        if is_pure_status_fast_path(
+            normalized_skill_id,
+            &content,
+            !resolved_attachments.is_empty(),
+            locale,
+            &projects,
+        ) {
+            let tasks = self.db.list_tasks(false).unwrap_or_default();
+            let teams = self.db.list_teams(50).unwrap_or_default();
+            let pending_approvals = self.list_pending_approvals();
+            let fast_reply = build_fast_status_reply(
+                locale,
+                &projects,
+                &tasks,
+                &teams,
+                pending_approvals.len(),
+            );
+            let assistant_msg = MasterMessage {
+                id: Uuid::new_v4().to_string(),
+                role: "assistant".to_string(),
+                content: fast_reply,
+                related_task_ids: vec![],
+                attachments: vec![],
+                created_at: Utc::now().timestamp_millis(),
+            };
+            self.db.append_master_message(&assistant_msg)?;
+            self.emit_master_messages_changed();
+            self.emit_tasks_changed();
+            self.emit_teams_changed();
+            return Ok(assistant_msg);
+        }
 
         let _guard = self.master_lock.lock().await;
         self.master_cancel_requested.store(false, Ordering::SeqCst);
@@ -1620,6 +1652,261 @@ pub fn merge_turn_ui_cards(reply_text: &str, auto_cards: Vec<serde_json::Value>)
     }
 }
 
+fn strip_leading_status_tag(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("[/status]")
+        .or_else(|| trimmed.strip_prefix("[/STATUS]"))
+    {
+        return rest.trim();
+    }
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("/status"))
+    {
+        let rest = &trimmed[7..];
+        if rest.is_empty() || rest.chars().next().is_some_and(|c| c.is_whitespace()) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+/// Returns `true` when the user sent a pure `/status` invocation with no attachments and no
+/// custom follow-up question, eligible for the zero-LLM Rust fast path.
+pub(crate) fn is_pure_status_fast_path(
+    normalized_skill_id: Option<&str>,
+    raw_content: &str,
+    has_attachments: bool,
+    locale: i18n::Locale,
+    projects: &[Project],
+) -> bool {
+    if has_attachments {
+        return false;
+    }
+    if normalized_skill_id.map(|s| s.eq_ignore_ascii_case("status")) != Some(true) {
+        return false;
+    }
+    let remainder = strip_leading_status_tag(raw_content);
+    if remainder.is_empty() {
+        return true;
+    }
+
+    for loc in [locale, i18n::Locale::ZhCn, i18n::Locale::EnUs] {
+        if let Some(default_display) = crate::skills::default_display_text("status", loc, projects)
+        {
+            let seed = strip_leading_status_tag(&default_display);
+            if !seed.is_empty() && remainder == seed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Builds the localized zero-LLM `/status` response with accurate standalone task / team /
+/// project counts, `<ui_cards>`, and natural-language `<next_actions>` (zero UUIDs).
+pub(crate) fn build_fast_status_reply(
+    locale: i18n::Locale,
+    projects: &[Project],
+    tasks: &[Task],
+    teams: &[Team],
+    pending_approvals_count: usize,
+) -> String {
+    let projects_count = projects.len();
+    let standalone: Vec<&Task> = tasks
+        .iter()
+        .filter(|t| t.team_id.is_none() && t.status != "archived")
+        .collect();
+    let active_teams: Vec<&Team> = teams.iter().filter(|t| t.status != "disbanded").collect();
+
+    let standalone_count = standalone.len();
+    let active_teams_count = active_teams.len();
+
+    let running_count = standalone
+        .iter()
+        .filter(|t| matches!(t.status.as_str(), "running" | "queued"))
+        .count();
+    let waiting_count = standalone
+        .iter()
+        .filter(|t| t.status == "waiting_input")
+        .count()
+        .max(pending_approvals_count);
+    let error_tasks: Vec<&Task> = standalone
+        .iter()
+        .copied()
+        .filter(|t| t.status == "error")
+        .collect();
+    let error_count = error_tasks.len();
+    let done_count = standalone.iter().filter(|t| t.status == "done").count();
+    let completed_teams_count = active_teams
+        .iter()
+        .filter(|t| t.status == "completed")
+        .count();
+
+    let summary = match locale {
+        i18n::Locale::ZhCn => {
+            let mut details: Vec<String> = Vec::new();
+            if running_count > 0 {
+                details.push(format!("运行中 {}", running_count));
+            }
+            if waiting_count > 0 {
+                details.push(format!("待处理/审批 {}", waiting_count));
+            }
+            if error_count > 0 {
+                details.push(format!("报错 {}", error_count));
+            }
+            if done_count > 0 {
+                details.push(format!("已完成 {}", done_count));
+            }
+            if details.is_empty() {
+                format!(
+                    "当前已接入 {} 个项目，共 {} 个独立任务、{} 个协作小队，工作台空闲。",
+                    projects_count, standalone_count, active_teams_count
+                )
+            } else {
+                format!(
+                    "当前已接入 {} 个项目，共 {} 个独立任务、{} 个协作小队（{}）。",
+                    projects_count,
+                    standalone_count,
+                    active_teams_count,
+                    details.join("、")
+                )
+            }
+        }
+        i18n::Locale::EnUs => {
+            let p_word = if projects_count == 1 {
+                "project"
+            } else {
+                "projects"
+            };
+            let t_word = if standalone_count == 1 {
+                "task"
+            } else {
+                "tasks"
+            };
+            let team_word = if active_teams_count == 1 {
+                "team"
+            } else {
+                "teams"
+            };
+            let mut details: Vec<String> = Vec::new();
+            if running_count > 0 {
+                details.push(format!("{} running", running_count));
+            }
+            if waiting_count > 0 {
+                details.push(format!("{} needing attention", waiting_count));
+            }
+            if error_count > 0 {
+                details.push(format!("{} failed", error_count));
+            }
+            if done_count > 0 {
+                details.push(format!("{} done", done_count));
+            }
+            if details.is_empty() {
+                format!(
+                    "Workspace has {} {}, {} standalone {}, and {} active {} — currently idle.",
+                    projects_count, p_word, standalone_count, t_word, active_teams_count, team_word
+                )
+            } else {
+                format!(
+                    "Workspace has {} {}, {} standalone {}, and {} active {} ({}).",
+                    projects_count,
+                    p_word,
+                    standalone_count,
+                    t_word,
+                    active_teams_count,
+                    team_word,
+                    details.join(", ")
+                )
+            }
+        }
+    };
+
+    let mut actions: Vec<serde_json::Value> = Vec::new();
+    match locale {
+        i18n::Locale::ZhCn => {
+            if done_count > 0 || completed_teams_count > 0 {
+                actions.push(serde_json::json!({
+                    "label": "归档并清理工作区",
+                    "prompt": "[/clean] 归档已完成任务，并检查可安全清理的临时工作区与已结束协作小队",
+                    "send": true
+                }));
+            }
+            if let Some(err_task) = error_tasks.first() {
+                actions.push(serde_json::json!({
+                    "label": "排查报错任务",
+                    "prompt": format!("查看项目 {} 中《{}》的报错详情并给出修复建议", err_task.project_name, err_task.title),
+                    "send": true
+                }));
+            }
+            if projects_count == 0 {
+                actions.push(serde_json::json!({
+                    "label": "扫描本地仓库",
+                    "prompt": "帮我扫描本地代码仓库目录：~/",
+                    "send": false
+                }));
+            } else {
+                actions.push(serde_json::json!({
+                    "label": "查看已接入项目",
+                    "prompt": "查看所有已接入的项目列表",
+                    "send": true
+                }));
+            }
+            if actions.len() < 3 {
+                actions.push(serde_json::json!({
+                    "label": "派发新任务",
+                    "prompt": "帮我在项目中处理一个新任务：",
+                    "send": false
+                }));
+            }
+        }
+        i18n::Locale::EnUs => {
+            if done_count > 0 || completed_teams_count > 0 {
+                actions.push(serde_json::json!({
+                    "label": "Archive & Clean",
+                    "prompt": "[/clean] Archive completed tasks and list cleanable worktrees and finished teams",
+                    "send": true
+                }));
+            }
+            if let Some(err_task) = error_tasks.first() {
+                actions.push(serde_json::json!({
+                    "label": "Inspect Failed Task",
+                    "prompt": format!("Inspect why \"{}\" in {} failed and suggest a fix", err_task.title, err_task.project_name),
+                    "send": true
+                }));
+            }
+            if projects_count == 0 {
+                actions.push(serde_json::json!({
+                    "label": "Scan Local Repos",
+                    "prompt": "Scan my local code repositories under ~/",
+                    "send": false
+                }));
+            } else {
+                actions.push(serde_json::json!({
+                    "label": "Show Projects",
+                    "prompt": "Show all connected projects",
+                    "send": true
+                }));
+            }
+            if actions.len() < 3 {
+                actions.push(serde_json::json!({
+                    "label": "Dispatch New Task",
+                    "prompt": "Start a new task in a project: ",
+                    "send": false
+                }));
+            }
+        }
+    }
+    actions.truncate(3);
+
+    let actions_json = serde_json::to_string(&actions).unwrap_or_else(|_| "[]".to_string());
+    format!(
+        "{}\n<ui_cards>[{{\"type\":\"tasks\",\"filter\":\"active\"}}]</ui_cards>\n<next_actions>{}</next_actions>",
+        summary, actions_json
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1719,5 +2006,220 @@ mod tests {
         assert_eq!(repos[1]["already_registered"], true);
         assert_eq!(repos[2]["path"], "/Users/dev/dir-b/beta");
         assert_eq!(repos[3]["path"], "/Users/dev/dir-a/gamma");
+    }
+
+    #[test]
+    fn test_is_pure_status_fast_path_detection() {
+        // Pure empty content with skill_id = "status"
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "   ",
+            false,
+            i18n::Locale::EnUs,
+            &[]
+        ));
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "/status",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "[/status]",
+            false,
+            i18n::Locale::EnUs,
+            &[]
+        ));
+        // Matches default zh-CN / en-US prompt seeds
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "巡检当前全局进度：汇总活跃任务、协作小队与待决策/审批事项",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(is_pure_status_fast_path(
+            Some("status"),
+            "[/status] Summarize active tasks, teams, and anything waiting for my approval or review",
+            false,
+            i18n::Locale::EnUs,
+            &[]
+        ));
+
+        // Rejected: attachments present, wrong skill_id, or extra custom question
+        assert!(!is_pure_status_fast_path(
+            Some("status"),
+            "",
+            true,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(!is_pure_status_fast_path(
+            None,
+            "/status",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(!is_pure_status_fast_path(
+            Some("clean"),
+            "",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+        assert!(!is_pure_status_fast_path(
+            Some("status"),
+            "只看 demo 项目的报错任务",
+            false,
+            i18n::Locale::ZhCn,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn test_build_fast_status_reply_counts_separately_and_has_no_uuids() {
+        let proj_uuid = "11111111-2222-3333-4444-555555555555";
+        let task_uuid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let team_uuid = "99999999-8888-7777-6666-555555555555";
+        let projects = vec![Project {
+            id: proj_uuid.to_string(),
+            name: "alpha".to_string(),
+            path: "/tmp/alpha".to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1,
+        }];
+        let make_t = |id: &str, status: &str, team_id: Option<&str>| Task {
+            id: id.to_string(),
+            project_id: proj_uuid.to_string(),
+            project_name: "alpha".to_string(),
+            title: format!("任务{}", id),
+            prompt: String::new(),
+            status: status.to_string(),
+            mode: "auto".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "worktree".to_string(),
+            workdir: "/tmp/alpha".to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: team_id.map(|s| s.to_string()),
+            member_name: String::new(),
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let tasks = vec![
+            make_t(task_uuid, "running", None),
+            make_t("t-err", "error", None),
+            make_t("t-done", "done", None),
+            make_t("t-team-member", "running", Some(team_uuid)),
+        ];
+        let teams = vec![
+            Team {
+                id: team_uuid.to_string(),
+                title: "写审小队".to_string(),
+                goal: String::new(),
+                status: "active".to_string(),
+                max_handoff_rounds: 8,
+                handoff_rounds_used: 1,
+                created_at: 1,
+                updated_at: 1,
+            },
+            Team {
+                id: "t-disbanded".to_string(),
+                title: "旧小队".to_string(),
+                goal: String::new(),
+                status: "disbanded".to_string(),
+                max_handoff_rounds: 8,
+                handoff_rounds_used: 0,
+                created_at: 1,
+                updated_at: 1,
+            },
+        ];
+
+        let zh = build_fast_status_reply(i18n::Locale::ZhCn, &projects, &tasks, &teams, 1);
+        assert!(zh.contains("1 个项目"));
+        assert!(zh.contains("3 个独立任务"));
+        assert!(zh.contains("1 个协作小队"));
+        assert!(zh.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
+        assert!(zh.contains("<next_actions>"));
+        assert!(!zh.contains(proj_uuid));
+        assert!(!zh.contains(task_uuid));
+        assert!(!zh.contains(team_uuid));
+
+        let en = build_fast_status_reply(i18n::Locale::EnUs, &projects, &tasks, &teams, 0);
+        assert!(en.contains("1 project"));
+        assert!(en.contains("3 standalone tasks"));
+        assert!(en.contains("1 active team"));
+        assert!(en.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
+        assert!(!en.contains(proj_uuid));
+        assert!(!en.contains(task_uuid));
+        assert!(!en.contains(team_uuid));
+    }
+
+    #[tokio::test]
+    async fn test_send_master_user_message_pure_status_fast_path_zero_llm() {
+        struct RecordingHost(Mutex<Vec<String>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, _payload: serde_json::Value) {
+                self.0.lock().unwrap().push(event.to_string());
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-status-fast-path-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+        // Deliberately leave mcp_url empty: any LLM call would fail immediately!
+        let reply = orch
+            .send_master_user_message(String::new(), vec![], Some("status".to_string()))
+            .await
+            .expect("pure /status should succeed without LLM");
+
+        assert_eq!(reply.role, "assistant");
+        assert!(reply.content.contains("<ui_cards>[{\"type\":\"tasks\",\"filter\":\"active\"}]</ui_cards>"));
+        assert!(reply.content.contains("<next_actions>"));
+
+        let persisted = db.list_master_messages(10).unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].role, "user");
+        assert_eq!(persisted[1].id, reply.id);
+
+        let emitted = host.0.lock().unwrap().clone();
+        assert!(emitted.iter().any(|e| e == "master-messages-updated"));
+        assert!(emitted.iter().any(|e| e == "tasks-updated"));
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

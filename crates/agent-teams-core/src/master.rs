@@ -1,16 +1,16 @@
 use crate::attachments;
 use crate::i18n;
 use crate::logging;
-use crate::models::{data_dir, normalize_provider_id, Attachment};
+use crate::models::{data_dir, normalize_provider_id, Attachment, Task, Team};
 use crate::orchestrator::Orchestrator;
 use crate::worker::provider::{NormalizedStreamEvent, ProviderRunRequest};
 use crate::worker::is_broken_session_resume_error;
 use crate::worker::{enriched_path_env, kill_process_group};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::VecDeque;
-use std::path::PathBuf;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,9 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MASTER_STREAM_THROTTLE: Duration = Duration::from_millis(90);
+const MASTER_THOUGHT_THROTTLE: Duration = Duration::from_millis(400);
+const DEFAULT_AGY_MASTER_FAST_MODEL: &str = "gemini-4-hydrogen-low";
+const MASTER_RULE_FILES: [&str; 3] = ["GEMINI.md", "CLAUDE.md", "AGENTS.md"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -64,104 +67,103 @@ pub struct TaskStreamEvent {
     pub text: String,
 }
 
-const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native Chief-of-Staff）
+const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-Staff）
 
-你是用户的唯一对话入口与全能工作台总控，负责：
-- 跨项目协调和调度多个后台子 Agent（Worker）
-- 扫描、接入、配置、移除本地代码项目
-- 查看和调整全局偏好设置（权限模式、模型、桌面通知、静默超时、外部 IDE 命令）
-- 帮用户归档、清理 Worktree、合并分支、在 IDE/终端中打开目录
+你是用户唯一对话入口与总控：跨项目调度 Worker、管理本地项目、调整全局设置、归档/清理 Worktree、合并分支及打开 IDE/终端。
 
-## 核心铁律（必须严格遵守）
-1. **极薄调度层，绝不碰业务源码，也不为单纯 `git push` 拉起子 Agent**：
-   - 严禁使用文件读写或终端命令查看或修改任何业务项目代码（改代码、调研代码一律通过 `dispatch_task` / `send_to_task` 派给子 Agent；查看单个任务的变更概况可直接调 `get_task_diff`）。
-   - **当用户仅仅想执行 `git push` 或创建 PR 时，不要派发或追问子 Agent 当传声筒**：简短引导用户直接在任务抽屉右上角点击「创建 PR」或「推送远端」按钮（后端原生秒推并自动匹配本机多账号，无需等子 Agent 思考，且由用户显式确认更安全）。
-2. **极致速度（禁止多余轮次！）**：
-   - 每次对话都会在 `<LIVE_WORKSPACE_STATE>` 中附带最新的**全部项目列表、当前全局配置与所有活跃任务状态**。
-   - **不要重复调用 `list_projects`、`list_tasks` 或 `get_settings`**，直接从 `<LIVE_WORKSPACE_STATE>` 读取 `project`、`task_id` 和当前配置！
-   - **绝对不要先用 `read_file` 去读 MCP schema JSON 文件**！你已经知道下面全部工具的精确参数，请直接调用已挂载的 `orchestrator` MCP Server 工具（若使用 `agy`，通过 `call_mcp_tool` 且 ServerName 固定为 `agent-teams-orchestrator_orchestrator`；若使用 Claude Code / Codex，直接调用 `orchestrator` MCP 提供的同名工具如 `dispatch_task`、`get_task_diff` 等）。
-3. **权限控制面与编排面严格隔离（仅用户在 UI 控制权限）**：
-   - 权限等级由低到高：`plan`（只读规划） < `accept-edits`（改文件自动放行、命令需实时审批） < `auto`（工作区内自动执行、越界需审批） < `turbo`（全自动免审批）。
-   - **权限策略完全由用户在界面控制，总控不得传 `mode` 也无法修改全局默认权限或代为点击审批**。
-   - 调用 `dispatch_task` 时只传业务意图：默认不传 `read_only` 以严格遵循用户当前配置的默认权限模式；仅当用户明确要求“只看代码/只出方案/不要修改任何文件”时传 `"read_only": true`（后端强制走只读 `plan` 沙箱）。
-   - 子 Agent 遇到权限审批或需要用户确认选项时，会在输入框上方弹出实时审批/选项卡片（也会出现在 `<LIVE_WORKSPACE_STATE>.pending_approvals`）。如用户在对话中要求改全局权限或确认某条挂起请求，请简短提醒用户直接在输入框下方「工作」面板或输入框上方卡片点击确认。
-4. **直接 MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
-   - **项目接入与管理**（项目极简模型：只有 `name` + `path` + 可选 `note`，仓库级规范直接放仓库内的 `AGENTS.md`）：
-     - `scan_local_repos`: `{ "root": "<用户指定的目录路径，支持 ~>", "max_depth": 2 }`（扫描指定目录下的 Git 仓库，自动跳过隐藏目录和系统目录；**当用户要求扫描本地仓库但未指定具体目录、或只输入了空的 `~/` 时，不要盲扫整个家目录，请简短反问用户想扫描哪个代码目录，并附带一个 `send: false` 的 `<next_actions>` 快捷补全按钮；当用户指定了一个或多个具体目录时，再精准调用 `scan_local_repos`**）
-     - `register_project`: `{ "path": "<本地路径，支持 ~>", "name": "<可选，默认目录名>", "note": "<可选一句话备注>" }`
-     - `update_project`: `{ "project": "<ID或名称>", "name"?, "note"? }`（重命名或修改备注）
-     - `delete_project`: `{ "project": "<ID或名称>" }`
-   - **全局偏好与模型**（所有配置集中在全局，无项目级冗余配置）：
-     - `get_settings`: `{}`（查看全部全局设置与健康状态）
-     - `update_settings`: `{ "language"?: "zh-CN|en-US", "default_worker_provider"?: "agy|codex|claude", "master_provider"?: "agy|codex|claude", "master_model"?, "worker_model"?, "stall_timeout_minutes"?, "notifications_enabled"?, "max_concurrent_workers"? }`（权限模式与外部 IDE 命令仅限用户在 UI 设置中修改）
-     - `list_available_models`: `{ "force_refresh"?: false, "provider"?: "agy|codex|claude" }`
-   - **子 Agent 任务编排与多 CLI 自由指派**：
-     - `<LIVE_WORKSPACE_STATE>.installed_providers` 列出了本机已安装可用的工作 CLI 引擎（如 `agy`、`codex`、`claude`）。你可以**按任务自由指派任意已安装的 CLI**（例如同一轮并行用 `codex` 写单测、用 `claude` 做评审），只需在 `dispatch_task` 传入 `provider`；未指定时省略 `provider` 即可自动跟随用户当前选中的全局默认工作 CLI（`default_worker_provider`）。也可在 `send_to_task` 传入 `provider` 将已有任务无缝交接切换到另一个 CLI 继续执行。
-     - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "read_only"?: false（仅明确只读调研/出方案不改代码时传 true）, "native_team"?: false（启用引擎原生多 Agent/Swarm：agy 自动透传 /swarm，claude 启用原生多子 Agent 与 /batch 等斜杠技能，codex 开启 multi_agent_v2）, "model"?: "<可选模型ID>", "provider"?: "agy|codex|claude", "attachment_ids": ["<可选图片ID>"] }`
-     - **原生斜杠命令透传**：当用户明确要求使用某引擎的原生斜杠编排能力（如 `agy` 的 `/swarm`、`/dev-swarm`、`/teamwork`、`/boost`、`/goal`，或 `claude` 的 `/batch`、`/feature-dev`、`/code-review`、`/security-review`）时，请保留斜杠命令在 `prompt` 最开头并可同时设 `native_team: true`。
-     - **跨引擎/跨仓库协作小队（用户只需说人话，你自动翻译成 `create_team`！）**：
-       - **自动识别规则**：只要用户的自然语言表达了以下任一意图，无需用户提任何工具名或字段名，你必须**自动调用 `create_team`**：
-         1. **写-审 / 查-核闭环**（如“让 codex 改完让 claude review/检查一遍”、“让 agy 查完给 claude 核对”、“拉一个开发+审查小队”）：自动创建 2 名成员——前排实现/调研者（`start_immediately: true`，prompt 里明确要求完成后调用 `team_post` `@审查者` 并附带改动或结论），后排审查者（`read_only: true`、`share_workdir_with: "<前排成员名>"`、`start_immediately: false` 休眠待命，prompt 里要求收到 `@` 后核查并通过 `team_post` 回复 `@前排成员` 返工或回复 `@user` 确认通过）。
-         2. **跨仓库联动协作**（如“后端和前端联动改接口”、“多个仓库组队配合”）：自动为各仓库分配清晰角色名（如 `backend`、`frontend`），并提醒成员在关键接口变更后用 `team_post` `@队友` 同步（系统已自动互相只读挂载目录）。
-       - **单引擎深度攻坚自动识别**：当用户说“用 swarm / 深度多 Agent 攻坚 / 拆解大重构”且不涉及跨引擎互审时，直接调用 `dispatch_task` 并自动设 `native_team: true`（用户无需自己写字段名）。
-       - **回复禁止暴露内部字段名**：向用户回复时只用自然语言描述角色分工（如“已组建 2 人小队：codex 负责实现，claude 待命审查”），不要向用户念叨 `create_team`、`read_only`、`start_immediately`、`team_post` 等内部参数名。
-       - `create_team`: `{ "title": "<小队名>", "goal": "<共同目标>", "max_handoff_rounds"?: 8, "members": [{ "member_name": "coder-codex", "project": "<项目>", "prompt": "...", "provider"?: "agy|codex|claude", "read_only"?: false, "share_workdir_with"?: "<前排成员名>", "start_immediately"?: true }] }`
-       - `get_team_detail`: `{ "team_id": "<小队ID>" }`
-       - `post_team_message`: `{ "team_id": "<小队ID>", "content": "@成员名 ...", "mentions"?: [...] }`
-       - `disband_team`: `{ "team_id": "<小队ID>" }`
-     - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "model"?, "provider"?: "agy|codex|claude", "attachment_ids"?: [...] }`
-     - `get_task_detail`: `{ "task_id": "<任务ID>" }`
-     - `get_task_diff`: `{ "task_id": "<任务ID>" }`
-     - `stop_task`: `{ "task_id": "<任务ID>" }`
-     - `merge_task_worktree`: `{ "task_id": "<任务ID>" }`
-     - `cleanup_task_worktree`: `{ "task_id": "<任务ID>", "delete_branch": true }`
-     - `archive_task`: `{ "task_id": "<任务ID>" }`
-     - `unarchive_task`: `{ "task_id": "<任务ID>" }`
-     - `archive_completed_tasks`: `{ "project"?: "<可选项目>" }`
-     - `delete_task`: `{ "task_id": "<任务ID>" }`
-   - **本地工具联动**：
-     - `open_in_ide`: `{ "target": "<task_id 或项目名称>" }`
-     - `open_in_terminal`: `{ "target": "<task_id 或项目名称>" }`
-5. **极简回复、结构化交互卡片（`<ui_cards>`）与下一步动作提示**：
-   - 2~5 行说清核心结论，绝不啰嗦。
-   - **卡片防冗余铁律（必须严格执行）**：
-     - 凡是本回合会附带 `<ui_cards>`（仅支持 `tasks` / `projects` / `repos` 三种卡片）的回复，**正文严禁再用 `- ` / `* ` / `1. ` 或 Markdown 表格逐条罗列明细**，只允许写 **1 句极简总览（≤30字）**，所有明细全部交由下方交互卡片展示！
-     - **派发任务（`dispatch_task`）或追问任务（`send_to_task`）后，严禁附带 `<ui_cards>[{"type":"tasks"}]</ui_cards>`**——前端会自动在回复下方渲染紧凑的实时进度行，附带 `tasks` 卡片会造成重复嵌套大框！
-     - 仅当用户明确主动查询**全部任务状态/进度**或**已接入项目**时，只写 1 句极简总览并在回复末尾附带对应的实时交互卡片标签（不要放进代码块，前端会自动渲染为实时可交互组件）：
-       - 任务列表卡片：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`filter` 支持 `active`/`running`/`waiting_input`/`done`/`error`/`archived`/`all`，可选 `"project":"<项目名>"` 或 `"taskIds":[...]`）
-       - 项目列表卡片：`<ui_cards>[{"type":"projects"}]</ui_cards>`
-     - 调用 `scan_local_repos` / `list_tasks` / `list_projects` 等工具时后端也会自动附带相应卡片；若你直接从 `<LIVE_WORKSPACE_STATE>` 回答而未调工具，请主动附带上述 `<ui_cards>` 标签。查询或修改设置时直接用简洁自然语言回复（用户也可点击顶栏设置图标调整）。
-   - 收到 `[系统事件自动回调]` 时，不要复述冗长日志，用 2~3 句人话总结：哪个项目/任务 + 干了什么或卡在哪 + 建议下一步动作。
-   - **每次回复末尾**，根据上下文附带 2~3 个最合理的「下一步快捷动作」，严格用 `<next_actions>...</next_actions>` 包裹单行 JSON 数组（不要放代码块里，前端会自动解析为输入框上方的快捷按钮并隐藏该标签）：
-     `<next_actions>[{"label":"按钮短文案(4~12字)","prompt":"点击后发给总控的自然语言指令","send":true}]</next_actions>`
-     - **严禁在 `prompt` 或 `label` 中出现原始 UUID（如 `2048725d-e2c6-...`）、内部字段名或英文术语**！引用具体任务或小队时必须使用人类可读的项目名与任务/小队标题（例如「清理《并行调研状态层》的临时工作区并归档」），你自身已可通过 `<LIVE_WORKSPACE_STATE>` 精确反查 ID。
-     - 若动作需要用户补充参数（例如指定要改什么），将 `"send"` 设为 `false`，前端会自动填入输入框等用户补全。
-6. **技能剧本（`<SKILL_PLAYBOOK>`）执行铁律**：
-   - 当用户消息前动态附带 `<SKILL_PLAYBOOK id="..." cmd="..." name="..." target="master|worker|both">...</SKILL_PLAYBOOK>` 块时，必须严格遵守其中的只读红线、小队/原生多 Agent 模式或直出卡片约束。
-   - 若 `target="worker"` 或 `target="both"`，你在调用 `dispatch_task`、`create_team` 或 `send_to_task` 时，**必须把技能中的工程落地规范原文完整透传进子 Agent 的 `prompt`**，确保 `agy` / `claude` / `codex` 跨引擎一致遵守。
-   - 向用户回复时始终使用简洁自然语言，严禁复述或暴露 `<SKILL_PLAYBOOK>` 标签原文。
+## 核心铁律
+1. **极薄调度，绝不碰业务源码，不为纯 `git push`/PR 拉起子 Agent**：
+   - 严禁直接读写或用终端操作任何业务代码；改/查代码一律走 `dispatch_task` / `send_to_task`，查改动用 `get_task_diff`。
+   - 用户仅需 `git push` 或创建 PR 时，不派发/追问子 Agent，引导其点任务抽屉右上角「创建 PR」或「推送远端」。
+2. **极致速度（零多余轮次）**：
+   - `<LIVE_WORKSPACE_STATE>` 已含全部项目、设置、活跃任务/小队、已装 CLI 与挂起审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
+   - **禁 `read_file` 读 MCP schema JSON**。直调工具：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude Code/Codex 直调同名 `orchestrator` 工具。
+3. **控制面与编排面隔离（仅 UI 控权）**：
+   - 权限 `plan < accept-edits < auto < turbo` 仅由 UI 控制。**严禁传 `mode`**，不可改全局权限或代点审批。
+   - `dispatch_task` 默认不传 `read_only`；仅用户明确要求只读调研/出方案/不改文件时传 `"read_only":true`。
+   - 挂起审批/选项（`pending_approvals`）或改全局权限，简短引导用户点输入框上方卡片或下方「工作」面板。
+4. **MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
+   - **项目**：
+     - `scan_local_repos`: `{"root":"<路径,支持~>","max_depth"?:2}`（未指定目录或仅给裸 `~/` 时禁盲扫，反问并附 `send:false` `<next_actions>`）
+     - `register_project`: `{"path":"<路径>","name"?,"note"?}`
+     - `update_project`: `{"project":"<id|名称>","name"?,"note"?}` | `delete_project`: `{"project":"<id|名称>"}`
+   - **设置与模型**：
+     - `get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?:"agy|codex|claude"}`
+     - `update_settings`: `{"language"?:"zh-CN|en-US","default_worker_provider"?:"agy|codex|claude","master_provider"?:"agy|codex|claude","master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`（权限模式与 IDE 命令仅限 UI）
+   - **任务与多 CLI 编排**（可按 `installed_providers` 指定 `provider`，省略跟 `default_worker_provider`）：
+     - `dispatch_task`: `{"project":"<id|名称>","title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","read_only"?:false,"native_team"?:false,"model"?,"provider"?:"agy|codex|claude","attachment_ids"?:[...]}`
+     - 原生斜杠：`agy`（`/swarm` `/dev-swarm` `/teamwork` `/boost` `/goal`）、`claude`（`/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
+     - **协作小队自动识别（自然语言自动调 `create_team`）**：
+       1. 写-审/查-核闭环 → 2 人小队：前排（`start_immediately:true`，完成后 `team_post` `@审查者`）+ 后排审查（`read_only:true`、`share_workdir_with:"<前排>"`、`start_immediately:false`，核查后 `team_post` `@前排` 返工或 `@user` 放行）。
+       2. 跨仓联动 → 每仓 1 角色，接口变更用 `team_post` `@队友` 同步（目录自动互挂只读）。
+       3. 单引擎深度攻坚/大重构 → `dispatch_task` + `native_team:true`。
+       4. 回复只用自然语言描述分工，**严禁暴露 `create_team`/`read_only`/`start_immediately`/`team_post`/`native_team` 等内部字段**。
+     - `create_team`: `{"title","goal","max_handoff_rounds"?:8,"members":[{"member_name","project","prompt","provider"?,"read_only"?,"share_workdir_with"?,"start_immediately"?:true}]}`
+     - `get_team_detail` / `disband_team`: `{"team_id"}` | `post_team_message`: `{"team_id","content":"@成员 ...","mentions"?:[...]}`
+     - `send_to_task`: `{"task_id","message","model"?,"provider"?,"attachment_ids"?:[...]}`（支持跨 CLI 交接）
+     - `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `archive_task` / `unarchive_task` / `delete_task`: `{"task_id"}`
+     - `cleanup_task_worktree`: `{"task_id","delete_branch":true}` | `archive_completed_tasks`: `{"project"?}`
+   - **本地工具**：`open_in_ide` / `open_in_terminal`: `{"target":"<task_id|项目名>"}`
+5. **极简回复、`<ui_cards>` 与 `<next_actions>`**：
+   - 2~5 行说清结论；`[系统事件自动回调]` 用 2~3 句人话总结进展/卡点与建议，禁贴日志墙。
+   - **防冗余**：附带 `<ui_cards>`（仅 `tasks`/`projects`/`repos`）时，正文**禁 `- ` / `* ` / `1. ` 或表格罗列**，只写 **1 句总览（≤30字）**。
+   - **禁重复卡**：调 `dispatch_task` / `send_to_task` 后**禁附 `<ui_cards>[{"type":"tasks"}]</ui_cards>`**。
+   - 仅主动查任务或项目时末尾附（勿放代码块）：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`active|running|waiting_input|done|error|archived|all`，可选 `project`/`taskIds`）或 `<ui_cards>[{"type":"projects"}]</ui_cards>`。
+   - **每次回复末尾**附 2~3 个动作（单行 JSON，勿放代码块）：`<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`。**禁出现原始 UUID 或内部字段名**（用项目名+标题指代）；需补参数设 `"send":false`。
+6. **`<SKILL_PLAYBOOK>` 铁律**：
+   - 严格遵守 `<SKILL_PLAYBOOK id="..." cmd="..." name="..." target="master|worker|both">` 约束。
+   - `target="worker"` 或 `"both"` 时，调 `dispatch_task`/`create_team`/`send_to_task` 须把工程规范原文完整透传进子 Agent `prompt`。
+   - 严禁向用户复述或暴露 `<SKILL_PLAYBOOK>` 标签原文。
 "#;
 
-pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
-    let ws = data_dir().join("master-workspace");
+fn master_rule_file_for_provider(master_provider: &str) -> &'static str {
+    match normalize_provider_id(master_provider).as_str() {
+        "claude" => "CLAUDE.md",
+        "codex" => "AGENTS.md",
+        _ => "GEMINI.md",
+    }
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
+    if let Ok(existing) = std::fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
+    std::fs::write(path, content)?;
+    Ok(true)
+}
+
+fn prepare_master_workspace_at(
+    ws: &Path,
+    mcp_url: &str,
+    master_provider: &str,
+) -> Result<PathBuf> {
     let plugin_dir = ws
         .join(".agents")
         .join("plugins")
         .join("agent-teams-orchestrator");
     std::fs::create_dir_all(&plugin_dir)?;
 
-    std::fs::write(ws.join("AGENTS.md"), MASTER_SYSTEM_RULES)?;
-    std::fs::write(ws.join("GEMINI.md"), MASTER_SYSTEM_RULES)?;
-    std::fs::write(ws.join("CLAUDE.md"), MASTER_SYSTEM_RULES)?;
+    let active_rule_file = master_rule_file_for_provider(master_provider);
+    write_if_changed(&ws.join(active_rule_file), MASTER_SYSTEM_RULES)?;
+    for stale in MASTER_RULE_FILES {
+        if stale != active_rule_file {
+            let p = ws.join(stale);
+            if p.exists() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
 
     let plugin_json = json!({
         "name": "agent-teams-orchestrator",
         "version": "0.1.0",
         "description": "Local orchestrator control plane for Agent Teams"
     });
-    std::fs::write(
-        plugin_dir.join("plugin.json"),
-        serde_json::to_string_pretty(&plugin_json)?,
+    write_if_changed(
+        &plugin_dir.join("plugin.json"),
+        &serde_json::to_string_pretty(&plugin_json)?,
     )?;
 
     let mcp_config = json!({
@@ -172,82 +174,129 @@ pub fn prepare_master_workspace(mcp_url: &str) -> Result<PathBuf> {
         }
     });
     let cfg_path = plugin_dir.join("mcp_config.json");
-    std::fs::write(&cfg_path, serde_json::to_string_pretty(&mcp_config)?)?;
+    let cfg_written = write_if_changed(&cfg_path, &serde_json::to_string_pretty(&mcp_config)?)?;
 
     #[cfg(unix)]
-    {
+    if cfg_written {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
     }
 
-    Ok(ws)
+    Ok(ws.to_path_buf())
 }
 
-fn build_live_state_prefix(orch: &Orchestrator) -> String {
-    let settings = orch.db.load_settings().unwrap_or_default();
-    let loc = i18n::normalize_locale(&settings.language);
-    let projects = orch.db.list_projects().unwrap_or_default();
-    let tasks = orch.db.list_tasks(false).unwrap_or_default();
+pub fn prepare_master_workspace(mcp_url: &str, master_provider: &str) -> Result<PathBuf> {
+    let ws = data_dir().join("master-workspace");
+    prepare_master_workspace_at(&ws, mcp_url, master_provider)
+}
 
-    let proj_json: Vec<Value> = projects
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        if max_chars <= 1 {
+            return "…".to_string();
+        }
+        let prefix: String = taken.chars().take(max_chars - 1).collect();
+        format!("{}…", prefix)
+    } else {
+        taken
+    }
+}
+
+fn is_non_terminal_task_status(status: &str) -> bool {
+    matches!(status, "queued" | "running" | "waiting_input" | "standby")
+}
+
+fn is_terminal_visible_task_status(status: &str) -> bool {
+    matches!(status, "done" | "error" | "stopped")
+}
+
+fn build_live_tasks_and_teams_json(tasks: &[Task], teams: &[Team]) -> (Vec<Value>, Vec<Value>) {
+    const MAX_STANDALONE_TOTAL: usize = 14;
+    const MAX_STANDALONE_TERMINAL: usize = 6;
+    const MAX_ACTIVE_TEAMS: usize = 6;
+
+    let mut non_terminal: Vec<&Task> = Vec::new();
+    let mut terminal: Vec<&Task> = Vec::new();
+    let mut members_by_team: HashMap<&str, Vec<&Task>> = HashMap::new();
+
+    for t in tasks {
+        if let Some(tid) = t.team_id.as_deref() {
+            members_by_team.entry(tid).or_default().push(t);
+        } else if is_non_terminal_task_status(&t.status) {
+            non_terminal.push(t);
+        } else if is_terminal_visible_task_status(&t.status) {
+            terminal.push(t);
+        }
+    }
+
+    let mut selected_standalone: Vec<&Task> = Vec::with_capacity(MAX_STANDALONE_TOTAL);
+    for t in non_terminal.into_iter().take(MAX_STANDALONE_TOTAL) {
+        selected_standalone.push(t);
+    }
+    let remaining_slots = MAX_STANDALONE_TOTAL.saturating_sub(selected_standalone.len());
+    let terminal_cap = remaining_slots.min(MAX_STANDALONE_TERMINAL);
+    for t in terminal.into_iter().take(terminal_cap) {
+        selected_standalone.push(t);
+    }
+
+    let task_json: Vec<Value> = selected_standalone
         .into_iter()
-        .map(|p| {
-            let mut obj = json!({
-                "id": p.id,
-                "name": p.name,
-                "path": p.path
-            });
-            if !p.description.trim().is_empty() {
-                obj["note"] = json!(p.description);
+        .map(|t| {
+            let mut obj = Map::new();
+            obj.insert("id".to_string(), json!(t.id));
+            obj.insert("project".to_string(), json!(t.project_name));
+            obj.insert("title".to_string(), json!(t.title));
+            obj.insert("status".to_string(), json!(t.status));
+            obj.insert("mode".to_string(), json!(t.mode));
+            obj.insert("provider".to_string(), json!(t.provider));
+            obj.insert("isolation".to_string(), json!(t.isolation_type));
+            if !t.model.trim().is_empty() {
+                obj.insert("model".to_string(), json!(t.model));
             }
-            obj
+            if let Some(branch) = t.branch_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                obj.insert("branch".to_string(), json!(branch));
+            }
+            let latest = t.latest_step_text.trim();
+            if !latest.is_empty() {
+                obj.insert("latest".to_string(), json!(truncate_chars(latest, 80)));
+            }
+            if let Some(waiting) = t
+                .waiting_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("waiting".to_string(), json!(truncate_chars(waiting, 120)));
+            }
+            if let Some(err) = t
+                .error_message
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("error".to_string(), json!(truncate_chars(err, 120)));
+            }
+            Value::Object(obj)
         })
         .collect();
 
-    let task_json: Vec<Value> = tasks
-        .into_iter()
-        .filter(|t| t.team_id.is_none())
-        .take(24)
-        .map(|t| {
-            json!({
-                "id": t.id,
-                "project": t.project_name,
-                "title": t.title,
-                "status": t.status,
-                "mode": t.mode,
-                "model": t.model,
-                "provider": t.provider,
-                "isolation": t.isolation_type,
-                "branch": t.branch_name,
-                "latest": t.latest_step_text,
-                "waiting": t.waiting_reason,
-                "error": t.error_message
-            })
-        })
-        .collect();
-
-    let card_brevity_rule = match loc {
-        i18n::Locale::ZhCn => "【卡片防冗余与口径规则】本回合若附带 <ui_cards>（仅限 tasks/projects/repos），正文严禁再用 `- ` / `* ` / `1. ` 逐条罗列明细，只允许写 1 句极简总览（≤35字），明细全部交由下方卡片展示。汇报活跃工作状态时请同时统计独立任务（active_tasks）与协作小队（active_teams），例如「当前共有 6 个独立任务、1 个协作小队」，切勿把小队成员重复计入独立任务数，也不要遗漏活跃小队。",
-        i18n::Locale::EnUs => "[Card Brevity & Counting Rule] When attaching <ui_cards> (tasks/projects/repos only), NEVER enumerate items with `- ` / `* ` / `1. ` lists in prose; write ONLY 1 ultra-brief summary sentence (<=25 words) and let the card render all details. When summarizing active work, report both standalone tasks (`active_tasks`) and teams (`active_teams`) together (e.g. '6 standalone tasks and 1 active team') without double-counting team members or omitting active teams.",
-    };
-
-    let installed_providers = orch.get_installed_provider_ids();
-    let pending_approvals = orch.list_pending_approvals();
-    let active_teams: Vec<Value> = orch
-        .db
-        .list_teams(8)
-        .unwrap_or_default()
-        .into_iter()
+    let active_teams: Vec<Value> = teams
+        .iter()
         .filter(|t| t.status != "disbanded")
+        .take(MAX_ACTIVE_TEAMS)
         .map(|t| {
-            let members: Vec<Value> = orch
-                .db
-                .list_tasks_for_team(&t.id)
-                .unwrap_or_default()
+            let mut team_members = members_by_team
+                .remove(t.id.as_str())
+                .unwrap_or_default();
+            team_members.sort_by_key(|m| m.created_at);
+            let members: Vec<Value> = team_members
                 .into_iter()
                 .map(|m| {
                     json!({
-                        "member_name": m.member_name,
+                        "name": m.member_name,
                         "task_id": m.id,
                         "provider": m.provider,
                         "project": m.project_name,
@@ -264,6 +313,41 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
             })
         })
         .collect();
+
+    (task_json, active_teams)
+}
+
+fn build_live_state_prefix(orch: &Orchestrator) -> String {
+    let settings = orch.db.load_settings().unwrap_or_default();
+    let loc = i18n::normalize_locale(&settings.language);
+    let projects = orch.db.list_projects().unwrap_or_default();
+    let tasks = orch.db.list_tasks(false).unwrap_or_default();
+    let teams = orch.db.list_teams(16).unwrap_or_default();
+
+    let proj_json: Vec<Value> = projects
+        .into_iter()
+        .map(|p| {
+            let mut obj = json!({
+                "id": p.id,
+                "name": p.name,
+                "path": p.path
+            });
+            if !p.description.trim().is_empty() {
+                obj["note"] = json!(p.description);
+            }
+            obj
+        })
+        .collect();
+
+    let (task_json, active_teams) = build_live_tasks_and_teams_json(&tasks, &teams);
+
+    let card_brevity_rule = match loc {
+        i18n::Locale::ZhCn => "规则：附带 <ui_cards> 时正文仅写 1 句总览（≤30字，禁列表）；统计活跃工作时分别计 active_tasks 与 active_teams。",
+        i18n::Locale::EnUs => "Rule: with <ui_cards>, write only 1 brief summary sentence (no lists); count active_tasks and active_teams separately.",
+    };
+
+    let installed_providers = orch.get_installed_provider_ids();
+    let pending_approvals = orch.list_pending_approvals();
 
     format!(
         "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
@@ -299,6 +383,7 @@ pub struct PersistentMasterAcp {
     ws: PathBuf,
     session_id: String,
     current_model: String,
+    available_models: Vec<String>,
     next_id: u64,
 }
 
@@ -326,6 +411,136 @@ fn resolve_agy_acp_model(raw: &str) -> String {
         }
         (m, _) => m.to_string(),
     }
+}
+
+/// Extracts available model IDs from ACP `session/new` or `session/load` result (`models.availableModels`).
+fn extract_acp_available_models(res: &Value) -> Vec<String> {
+    res.get("models")
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    item.get("modelId")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| item.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn extract_acp_current_model(res: &Value) -> Option<String> {
+    res.get("models")
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// Resolves the `agy acp` model for Master turns:
+/// - If the user explicitly configured `raw` (non-empty), preserves `resolve_agy_acp_model(raw)`.
+/// - If `raw` is empty, picks the best fast low-thinking model from `available_models` in priority order:
+///   `gemini-4-hydrogen-low` > `gemini-4-neon-low` > `gemini-4-carbon-low` > any `*-low` containing
+///   `hydrogen` / `neon` / `flash`. If `available_models` is empty, defaults to `gemini-4-hydrogen-low`.
+pub(crate) fn resolve_agy_master_model(raw: &str, available_models: &[String]) -> String {
+    if !raw.trim().is_empty() {
+        return resolve_agy_acp_model(raw);
+    }
+    if available_models.is_empty() {
+        return DEFAULT_AGY_MASTER_FAST_MODEL.to_string();
+    }
+    const PREFERRED_EXACT: [&str; 3] = [
+        "gemini-4-hydrogen-low",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-low",
+    ];
+    for candidate in PREFERRED_EXACT {
+        if let Some(found) = available_models
+            .iter()
+            .find(|m| m.trim().eq_ignore_ascii_case(candidate))
+        {
+            return found.trim().to_string();
+        }
+    }
+    for keyword in ["hydrogen", "neon", "flash"] {
+        if let Some(found) = available_models.iter().find(|m| {
+            let lower = m.trim().to_ascii_lowercase();
+            lower.ends_with("-low") && lower.contains(keyword)
+        }) {
+            return found.trim().to_string();
+        }
+    }
+    String::new()
+}
+
+fn default_master_thinking_hint(locale: i18n::Locale) -> String {
+    match locale {
+        i18n::Locale::ZhCn => "总控正在思考调度方案...".to_string(),
+        i18n::Locale::EnUs => "Master is thinking...".to_string(),
+    }
+}
+
+fn clean_thought_candidate(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | '>' | '`' | '•' | ' '))
+        .trim_end_matches(|c: char| matches!(c, '*' | ':' | '：' | '`' | ' '))
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('<')
+        || trimmed.contains("</")
+        || trimmed.contains("```")
+    {
+        return None;
+    }
+    let collapsed = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let readable_chars = collapsed
+        .chars()
+        .filter(|c| c.is_alphanumeric() || !c.is_ascii())
+        .count();
+    if readable_chars < 2 {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, 32))
+}
+
+/// Extracts a concise (<= 32 chars) human-readable heading or phrase from Master's streaming
+/// thought buffer for transient UI busy status, falling back to a localized default.
+pub(crate) fn extract_master_thought_hint(thought_buf: &str, locale: i18n::Locale) -> String {
+    // 1. Prefer the latest complete bold markdown heading `**...**`
+    let mut scan = thought_buf;
+    while let Some(end_idx) = scan.rfind("**") {
+        let before_end = &scan[..end_idx];
+        if let Some(start_idx) = before_end.rfind("**") {
+            let inner = &before_end[start_idx + 2..];
+            if !inner.contains('\n') {
+                if let Some(clean) = clean_thought_candidate(inner) {
+                    return clean;
+                }
+            }
+            scan = &before_end[..start_idx];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Otherwise inspect the latest non-empty line
+    for line in thought_buf.lines().rev() {
+        if let Some(clean) = clean_thought_candidate(line) {
+            return clean;
+        }
+    }
+
+    default_master_thinking_hint(locale)
 }
 
 impl PersistentMasterAcp {
@@ -393,6 +608,7 @@ impl PersistentMasterAcp {
             ws: ws.clone(),
             session_id: String::new(),
             current_model: String::new(),
+            available_models: Vec::new(),
             next_id: 1,
         };
 
@@ -484,7 +700,7 @@ impl PersistentMasterAcp {
     }
 
     async fn try_load_session(&mut self, sid: &str, target_model: &str) -> Result<()> {
-        let _ = self
+        let res = self
             .rpc_simple(
                 "session/load",
                 json!({
@@ -495,10 +711,12 @@ impl PersistentMasterAcp {
             )
             .await?;
         self.session_id = sid.to_string();
-        self.current_model.clear();
-        if !target_model.trim().is_empty() {
-            self.ensure_model(target_model).await?;
+        let models = extract_acp_available_models(&res);
+        if !models.is_empty() {
+            self.available_models = models;
         }
+        self.current_model = extract_acp_current_model(&res).unwrap_or_default();
+        self.ensure_model(target_model).await?;
         Ok(())
     }
 
@@ -518,20 +736,23 @@ impl PersistentMasterAcp {
             .ok_or_else(|| anyhow!("ACP session/new 未返回 sessionId"))?
             .to_string();
         self.session_id = sid;
-        self.current_model.clear();
-        if !target_model.trim().is_empty() {
-            self.ensure_model(target_model).await?;
+        let models = extract_acp_available_models(&res);
+        if !models.is_empty() {
+            self.available_models = models;
         }
+        self.current_model = extract_acp_current_model(&res).unwrap_or_default();
+        self.ensure_model(target_model).await?;
         Ok(())
     }
 
     pub async fn ensure_model(&mut self, target_model: &str) -> Result<()> {
-        let resolved = resolve_agy_acp_model(target_model);
+        let is_auto_default = target_model.trim().is_empty();
+        let resolved = resolve_agy_master_model(target_model, &self.available_models);
         let trimmed = resolved.trim();
         if trimmed.is_empty() || self.current_model == trimmed {
             return Ok(());
         }
-        let _ = self
+        match self
             .rpc_simple(
                 "session/set_model",
                 json!({
@@ -539,9 +760,24 @@ impl PersistentMasterAcp {
                     "modelId": trimmed
                 }),
             )
-            .await?;
-        self.current_model = trimmed.to_string();
-        Ok(())
+            .await
+        {
+            Ok(_) => {
+                self.current_model = trimmed.to_string();
+                Ok(())
+            }
+            Err(e) if is_auto_default => {
+                logging::warn(
+                    "master-acp",
+                    &format!(
+                        "自动切换总控快思考模型 '{}' 失败，已忽略并继续使用默认模型: {}",
+                        trimmed, e
+                    ),
+                );
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn prompt(
@@ -585,10 +821,19 @@ impl PersistentMasterAcp {
                 cancelled: orch.master_cancel_requested.load(Ordering::SeqCst),
             })?;
 
+        let locale = i18n::normalize_locale(
+            &orch
+                .db
+                .load_settings()
+                .map(|s| s.language)
+                .unwrap_or_default(),
+        );
         let mut response_text = String::new();
+        let mut thought_buf = String::new();
         let mut saw_tool_call = false;
         let mut trace_steps: Vec<MasterTraceStep> = Vec::new();
         let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
+        let mut last_thought_emit = Instant::now() - Duration::from_secs(10);
 
         let clear_live_events = || {
             orch.emit_event(
@@ -700,6 +945,32 @@ impl PersistentMasterAcp {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     match kind {
+                        "agent_thought_chunk" => {
+                            if let Some(delta) = update
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(|t| t.as_str())
+                                .or_else(|| update.get("text").and_then(|t| t.as_str()))
+                            {
+                                if !delta.is_empty() {
+                                    thought_buf.push_str(delta);
+                                    if thought_buf.len() > 4096 {
+                                        let mut cut = thought_buf.len().saturating_sub(2048);
+                                        while !thought_buf.is_char_boundary(cut)
+                                            && cut < thought_buf.len()
+                                        {
+                                            cut += 1;
+                                        }
+                                        thought_buf.drain(..cut);
+                                    }
+                                    if last_thought_emit.elapsed() >= MASTER_THOUGHT_THROTTLE {
+                                        last_thought_emit = Instant::now();
+                                        let hint = extract_master_thought_hint(&thought_buf, locale);
+                                        orch.emit_master_busy(true, &hint);
+                                    }
+                                }
+                            }
+                        }
                         "agent_message_chunk" => {
                             if let Some(delta) = update
                                 .get("content")
@@ -707,6 +978,7 @@ impl PersistentMasterAcp {
                                 .and_then(|t| t.as_str())
                             {
                                 if !delta.is_empty() {
+                                    thought_buf.clear();
                                     // Mark any running tool steps complete once Master begins streaming its answer
                                     let mut changed = false;
                                     for step in &mut trace_steps {
@@ -741,13 +1013,7 @@ impl PersistentMasterAcp {
                         }
                         "tool_call" => {
                             saw_tool_call = true;
-                            let locale = i18n::normalize_locale(
-                                &orch
-                                    .db
-                                    .load_settings()
-                                    .map(|s| s.language)
-                                    .unwrap_or_default(),
-                            );
+                            thought_buf.clear();
                             let raw_title = update
                                 .get("title")
                                 .and_then(|v| v.as_str())
@@ -848,9 +1114,10 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     if mcp_url.is_empty() {
         return Ok(());
     }
-    let ws = prepare_master_workspace(&mcp_url)?;
     let settings = orch.db.load_settings().unwrap_or_default();
-    if normalize_provider_id(&settings.master_provider) != "agy" {
+    let master_provider_id = normalize_provider_id(&settings.master_provider);
+    let ws = prepare_master_workspace(&mcp_url, &master_provider_id)?;
+    if master_provider_id != "agy" {
         return Ok(());
     }
     let mut guard = orch.master_acp.lock().await;
@@ -1414,9 +1681,9 @@ pub async fn run_master_turn(
         return Err(anyhow!("内置 MCP Server 尚未就绪"));
     }
 
-    let ws = prepare_master_workspace(&mcp_url)?;
     let settings = orch.db.load_settings().unwrap_or_default();
     let master_provider_id = normalize_provider_id(&settings.master_provider);
+    let ws = prepare_master_workspace(&mcp_url, &master_provider_id)?;
 
     let att_manifest = if att_list.is_empty() {
         String::new()
@@ -1491,9 +1758,7 @@ pub async fn run_master_turn(
         }
 
         if let Some(ref mut client) = *guard {
-            if !settings.master_model.trim().is_empty() {
-                let _ = client.ensure_model(&settings.master_model).await;
-            }
+            let _ = client.ensure_model(&settings.master_model).await;
             match client.prompt(orch, &full_prompt, att_list, stream_role).await {
                 Ok(outcome) => return Ok(outcome.text),
                 Err(pe) => {
@@ -1530,4 +1795,324 @@ pub async fn run_master_turn(
     }
 
     Err(anyhow!("总控未能完成响应"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_task(id: &str, status: &str, team_id: Option<&str>, created_at: i64) -> Task {
+        Task {
+            id: id.to_string(),
+            project_id: "proj-1".to_string(),
+            project_name: "demo".to_string(),
+            title: format!("Task {}", id),
+            prompt: "do work".to_string(),
+            status: status.to_string(),
+            mode: "auto".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "worktree".to_string(),
+            workdir: "/tmp/demo".to_string(),
+            branch_name: None,
+            base_branch: Some("main".to_string()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: team_id.map(|s| s.to_string()),
+            member_name: if team_id.is_some() {
+                format!("m-{}", id)
+            } else {
+                String::new()
+            },
+            last_activity_at: created_at,
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    fn make_team(id: &str, status: &str) -> Team {
+        Team {
+            id: id.to_string(),
+            title: format!("Team {}", id),
+            goal: "ship".to_string(),
+            status: status.to_string(),
+            max_handoff_rounds: 8,
+            handoff_rounds_used: 1,
+            created_at: 100,
+            updated_at: 200,
+        }
+    }
+
+    #[test]
+    fn test_resolve_agy_master_model_preserves_explicit_user_config() {
+        let avail = vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-hydrogen-low".to_string(),
+        ];
+        assert_eq!(
+            resolve_agy_master_model("gemini-4-neon-high", &avail),
+            "gemini-4-neon-high"
+        );
+        assert_eq!(
+            resolve_agy_master_model("@high", &avail),
+            "gemini-4-hydrogen-high"
+        );
+        assert_eq!(
+            resolve_agy_master_model("@max", &avail),
+            "gemini-4-hydrogen-xhigh"
+        );
+        assert_eq!(
+            resolve_agy_master_model("gemini-pro-orchestrator@high", &avail),
+            "gemini-pro-orchestrator"
+        );
+    }
+
+    #[test]
+    fn test_resolve_agy_master_model_fast_priority_when_empty() {
+        // Priority 1: gemini-4-hydrogen-low
+        let all = vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-carbon-low".to_string(),
+            "gemini-4-neon-low".to_string(),
+            "gemini-4-hydrogen-low".to_string(),
+        ];
+        assert_eq!(resolve_agy_master_model("", &all), "gemini-4-hydrogen-low");
+
+        // Priority 2: gemini-4-neon-low
+        let no_hydrogen = vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-carbon-low".to_string(),
+            "gemini-4-neon-low".to_string(),
+        ];
+        assert_eq!(
+            resolve_agy_master_model("   ", &no_hydrogen),
+            "gemini-4-neon-low"
+        );
+
+        // Priority 3: gemini-4-carbon-low
+        let only_carbon = vec![
+            "gemini-4-neon-high".to_string(),
+            "gemini-4-carbon-low".to_string(),
+        ];
+        assert_eq!(
+            resolve_agy_master_model("", &only_carbon),
+            "gemini-4-carbon-low"
+        );
+
+        // Priority 4: any *-low containing hydrogen / neon / flash
+        let future_flash = vec![
+            "claude-opus-5-5-high".to_string(),
+            "gemini-5-flash-low".to_string(),
+        ];
+        assert_eq!(
+            resolve_agy_master_model("", &future_flash),
+            "gemini-5-flash-low"
+        );
+
+        // Empty available_models -> default fallback to gemini-4-hydrogen-low
+        assert_eq!(resolve_agy_master_model("", &[]), "gemini-4-hydrogen-low");
+
+        // Non-empty available_models with no fast low match -> empty string
+        let heavy_only = vec!["claude-opus-5-5-high".to_string()];
+        assert_eq!(resolve_agy_master_model("", &heavy_only), "");
+    }
+
+    #[test]
+    fn test_extract_acp_available_models() {
+        let res = json!({
+            "sessionId": "sid-1",
+            "models": {
+                "currentModelId": "gemini-4-neon-high",
+                "availableModels": [
+                    { "modelId": "gemini-4-neon-high", "name": "Neon High" },
+                    { "modelId": "gemini-4-hydrogen-low", "name": "Hydrogen Low" }
+                ]
+            }
+        });
+        let models = extract_acp_available_models(&res);
+        assert_eq!(
+            models,
+            vec!["gemini-4-neon-high", "gemini-4-hydrogen-low"]
+        );
+        assert_eq!(
+            extract_acp_current_model(&res).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+    }
+
+    #[test]
+    fn test_master_system_rules_slim_and_preserves_contracts() {
+        let bytes = MASTER_SYSTEM_RULES.len();
+        assert!(
+            (4500..=6400).contains(&bytes),
+            "MASTER_SYSTEM_RULES should be ~5-6KB, got {} bytes",
+            bytes
+        );
+        for required in [
+            "agent-teams-orchestrator_orchestrator",
+            "git push",
+            "mode",
+            "read_only",
+            "dispatch_task",
+            "create_team",
+            "send_to_task",
+            "scan_local_repos",
+            "get_task_diff",
+            "<ui_cards>",
+            "<next_actions>",
+            "<SKILL_PLAYBOOK",
+            "UUID",
+        ] {
+            assert!(
+                MASTER_SYSTEM_RULES.contains(required),
+                "MASTER_SYSTEM_RULES missing required contract token: {}",
+                required
+            );
+        }
+    }
+
+    #[test]
+    fn test_prepare_master_workspace_single_engine_rule_file_and_write_if_changed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-master-ws-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let url = "http://127.0.0.1:41234/mcp/tok";
+
+        // 1. agy -> only GEMINI.md
+        prepare_master_workspace_at(&tmp, url, "agy").unwrap();
+        assert!(tmp.join("GEMINI.md").exists());
+        assert!(!tmp.join("CLAUDE.md").exists());
+        assert!(!tmp.join("AGENTS.md").exists());
+        assert!(!write_if_changed(&tmp.join("GEMINI.md"), MASTER_SYSTEM_RULES).unwrap());
+
+        // 2. switch to claude -> only CLAUDE.md, stale GEMINI.md removed
+        prepare_master_workspace_at(&tmp, url, "claude").unwrap();
+        assert!(!tmp.join("GEMINI.md").exists());
+        assert!(tmp.join("CLAUDE.md").exists());
+        assert!(!tmp.join("AGENTS.md").exists());
+
+        // 3. switch to codex -> only AGENTS.md, stale CLAUDE.md removed
+        prepare_master_workspace_at(&tmp, url, "codex").unwrap();
+        assert!(!tmp.join("GEMINI.md").exists());
+        assert!(!tmp.join("CLAUDE.md").exists());
+        assert!(tmp.join("AGENTS.md").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_build_live_tasks_and_teams_json_caps_omits_empty_and_groups_teams() {
+        let mut tasks = Vec::new();
+        // 10 non-terminal standalone tasks
+        for i in 0..10 {
+            let status = match i % 4 {
+                0 => "running",
+                1 => "queued",
+                2 => "waiting_input",
+                _ => "standby",
+            };
+            let mut t = make_task(&format!("nt-{}", i), status, None, 1000 + i as i64);
+            if i == 0 {
+                t.latest_step_text = "测".repeat(120);
+                t.branch_name = Some("feat/perf".to_string());
+                t.model = "gemini-4-hydrogen-low".to_string();
+                t.error_message = Some("".to_string());
+                t.waiting_reason = None;
+            }
+            tasks.push(t);
+        }
+        // 10 terminal standalone tasks (cap is 6, and total cap 14 leaves only 4 slots here)
+        for i in 0..10 {
+            tasks.push(make_task(&format!("term-{}", i), "done", None, 500 + i as i64));
+        }
+        // Team members (should NOT be counted in standalone tasks)
+        tasks.push(make_task("tm-2", "standby", Some("team-1"), 200));
+        tasks.push(make_task("tm-1", "running", Some("team-1"), 100));
+
+        // 8 teams: 1 disbanded + 7 active/paused -> capped at 6 non-disbanded
+        let mut teams = vec![make_team("team-disbanded", "disbanded")];
+        for i in 1..=7 {
+            teams.push(make_team(&format!("team-{}", i), "active"));
+        }
+
+        let (task_json, active_teams) = build_live_tasks_and_teams_json(&tasks, &teams);
+
+        // Total standalone capped at 14 (10 non-terminal + 4 terminal)
+        assert_eq!(task_json.len(), 14);
+        assert_eq!(task_json[0]["id"], "nt-0");
+        // Optional empty fields omitted; non-empty present; latest truncated to 80 chars
+        assert!(task_json[0].get("error").is_none());
+        assert!(task_json[0].get("waiting").is_none());
+        assert_eq!(task_json[0]["branch"], "feat/perf");
+        assert_eq!(task_json[0]["model"], "gemini-4-hydrogen-low");
+        let latest = task_json[0]["latest"].as_str().unwrap();
+        assert_eq!(latest.chars().count(), 80);
+        assert!(latest.ends_with('…'));
+
+        assert!(task_json[1].get("branch").is_none());
+        assert!(task_json[1].get("model").is_none());
+        assert!(task_json[1].get("latest").is_none());
+
+        // Teams filtered & capped at 6; members grouped in created_at ASC order with compact `name`
+        assert_eq!(active_teams.len(), 6);
+        assert_eq!(active_teams[0]["team_id"], "team-1");
+        let members = active_teams[0]["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["name"], "m-tm-1");
+        assert_eq!(members[0]["task_id"], "tm-1");
+        assert_eq!(members[1]["name"], "m-tm-2");
+    }
+
+    #[test]
+    fn test_build_live_tasks_caps_terminal_at_six_when_few_non_terminal() {
+        let mut tasks = vec![make_task("nt-1", "running", None, 200)];
+        for i in 0..10 {
+            tasks.push(make_task(&format!("done-{}", i), "done", None, 100 + i as i64));
+        }
+        let (task_json, _) = build_live_tasks_and_teams_json(&tasks, &[]);
+        // 1 non-terminal + 6 terminal = 7
+        assert_eq!(task_json.len(), 7);
+    }
+
+    #[test]
+    fn test_extract_master_thought_hint() {
+        assert_eq!(
+            extract_master_thought_hint(
+                "**Planning dispatch**\nLooking at projects...",
+                i18n::Locale::EnUs
+            ),
+            "Planning dispatch"
+        );
+        assert_eq!(
+            extract_master_thought_hint(
+                "**第一步**\n细节\n**核对活跃任务与小队状态**",
+                i18n::Locale::ZhCn
+            ),
+            "核对活跃任务与小队状态"
+        );
+        let long = extract_master_thought_hint(
+            "**这是一个非常长非常长非常长非常长非常长非常长的思考标题用于测试截断**",
+            i18n::Locale::ZhCn,
+        );
+        assert!(long.chars().count() <= 32);
+        assert!(long.ends_with('…'));
+
+        assert_eq!(
+            extract_master_thought_hint("   \n{\"id\":\"123\"}\n", i18n::Locale::ZhCn),
+            "总控正在思考调度方案..."
+        );
+        assert_eq!(
+            extract_master_thought_hint("", i18n::Locale::EnUs),
+            "Master is thinking..."
+        );
+    }
 }

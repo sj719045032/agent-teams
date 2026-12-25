@@ -924,7 +924,12 @@ pub fn run() {
                     Ok(url) => {
                         orch_for_mcp.set_mcp_url(url.clone());
                         logging::info("mcp", "内置 MCP Server 已启动");
-                        let _ = master::prepare_master_workspace(&url);
+                        let master_provider = orch_for_mcp
+                            .db
+                            .load_settings()
+                            .map(|s| s.master_provider)
+                            .unwrap_or_default();
+                        let _ = master::prepare_master_workspace(&url, &master_provider);
                         orch_for_mcp.emit_health_changed();
                         orch_for_mcp.maybe_auto_resume_interrupted();
                         let orch_for_prov = Arc::clone(&orch_for_mcp);
