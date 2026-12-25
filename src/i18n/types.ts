@@ -264,7 +264,12 @@ export interface TranslationDict {
     paletteMentionHeader: string;
     paletteKeyHint: string;
     badgeProject: string;
+    badgeTeam: string;
     badgeTask: string;
+    mentionGroupProjects: string;
+    mentionGroupTeams: string;
+    mentionGroupTasks: string;
+    removeMentionTitle: string;
     skillSourceUser: string;
     skillSourceWorkspace: string;
     attachments: {

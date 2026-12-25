@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   ArrowUp,
-  FolderGit2,
   ImagePlus,
   RotateCcw,
   Sparkles,
@@ -15,6 +14,7 @@ import type {
   ProviderBinaryStatus,
   SkillDef,
   Task,
+  TeamDetail,
 } from "../types";
 import { useAppStore } from "../store/appStore";
 import { EngineConfigPopover } from "./EngineConfigPopover";
@@ -36,17 +36,31 @@ import {
   CompactSessionToolbarButton,
   LongSessionHint,
 } from "./composer/LongSessionHint";
+import { MentionChipBar } from "./composer/MentionChip";
+import { MentionPalette } from "./composer/MentionPalette";
+import {
+  addMentionUnique,
+  buildMentionPaletteGroups,
+  flattenMentionGroups,
+  parseUserMessageContent,
+  popLastMention,
+  removeMentionByKey,
+  serializeComposerMentions,
+  stripMentionTrigger,
+  type ComposerMention,
+  type MentionPaletteEntry,
+} from "./composer/mentionHelpers";
 
 type PaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
-  | { kind: "project"; key: string; project: Project }
-  | { kind: "task"; key: string; task: Task };
+  | MentionPaletteEntry;
 
 /* ============================================================================
  * Island 3: Zero-lag Native Composer (Supports Folder & Image Drop + @ + /)
  * ============================================================================ */
 interface MasterComposerProps {
   projects: Project[];
+  activeTeams?: TeamDetail[];
   activeTasks: Task[];
   models: ModelInfo[];
   providers: ProviderBinaryStatus[];
@@ -80,6 +94,7 @@ interface MasterComposerProps {
 export const MasterComposer = React.memo<MasterComposerProps>(
   ({
     projects,
+    activeTeams = [],
     activeTasks,
     models,
     providers,
@@ -109,6 +124,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const skills = useAppStore((s) => s.skills);
     const [input, setInput] = useState("");
     const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
+    const [mentions, setMentions] = useState<ComposerMention[]>([]);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [uploadingImage, setUploadingImage] = useState(false);
     const [compacting, setCompacting] = useState(false);
@@ -120,6 +136,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const textareaRef = useRef<HTMLTextAreaElement>(null);
     const inputRef = useRef(input);
     inputRef.current = input;
+    const mentionsRef = useRef(mentions);
+    mentionsRef.current = mentions;
 
     const selectedSkill = useMemo<SkillDef | null>(
       () =>
@@ -160,12 +178,46 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     }, [focusComposer]);
 
     useEffect(() => {
-      if (prefillInput) {
-        setInput(prefillInput);
-        focusComposer();
-        onClearPrefill?.();
+      if (!prefillInput) return;
+      const parsed = parseUserMessageContent(prefillInput, {
+        projects,
+        teams: activeTeams,
+        tasks: activeTasks,
+      });
+      const matchedSkill = parsed.skillCmd
+        ? skills.find(
+            (s) => s.cmd.toLowerCase() === parsed.skillCmd!.toLowerCase()
+          ) ?? null
+        : null;
+      if (matchedSkill) {
+        setSelectedSkillId(matchedSkill.id);
       }
-    }, [prefillInput, onClearPrefill, focusComposer]);
+      if (parsed.mentions.length > 0 && (!parsed.skillCmd || matchedSkill)) {
+        setMentions((prev) =>
+          parsed.mentions.reduce(
+            (acc, item) => addMentionUnique(acc, item),
+            prev
+          )
+        );
+        if (parsed.body) {
+          setInput(parsed.body);
+        }
+      } else if (matchedSkill) {
+        setInput(parsed.body);
+      } else {
+        setInput(prefillInput);
+      }
+      focusComposer();
+      onClearPrefill?.();
+    }, [
+      prefillInput,
+      projects,
+      activeTeams,
+      activeTasks,
+      skills,
+      onClearPrefill,
+      focusComposer,
+    ]);
 
     const triggerMatch = useMemo(() => {
       if (paletteDismissedFor === input) return null;
@@ -203,9 +255,19 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       return groupSkills(filteredSlashSkills);
     }, [showSkillCategories, filteredSlashSkills]);
 
+    const mentionGroups = useMemo(() => {
+      if (!triggerMatch || triggerMatch.mode !== "mention") return [];
+      return buildMentionPaletteGroups({
+        projects,
+        teams: activeTeams,
+        tasks: activeTasks,
+        query: triggerMatch.query,
+        selectedMentions: mentions,
+      });
+    }, [triggerMatch, projects, activeTeams, activeTasks, mentions]);
+
     const paletteItems = useMemo<PaletteItem[]>(() => {
       if (!triggerMatch) return [];
-      const q = triggerMatch.query;
       if (triggerMatch.mode === "slash") {
         if (!showSkillCategories) {
           return filteredSlashSkills.map((skill) => ({
@@ -222,38 +284,23 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         }
         return flat;
       }
-      const items: PaletteItem[] = [];
-      for (const p of projects) {
-        if (
-          !q ||
-          p.name.toLowerCase().includes(q) ||
-          p.description.toLowerCase().includes(q)
-        ) {
-          items.push({ kind: "project", key: `p:${p.id}`, project: p });
-        }
-      }
-      for (const t of activeTasks.slice(0, 6)) {
-        if (
-          !q ||
-          t.title.toLowerCase().includes(q) ||
-          t.projectName.toLowerCase().includes(q)
-        ) {
-          items.push({ kind: "task", key: `t:${t.id}`, task: t });
-        }
-      }
-      return items.slice(0, 10);
+      return flattenMentionGroups(mentionGroups);
     }, [
       triggerMatch,
       showSkillCategories,
       filteredSlashSkills,
       groupedSlashSkills,
-      projects,
-      activeTasks,
+      mentionGroups,
     ]);
 
     useEffect(() => {
       setPaletteIdx(0);
     }, [triggerMatch?.mode, triggerMatch?.query]);
+
+    const safePaletteIdx =
+      paletteItems.length > 0
+        ? Math.min(paletteIdx, paletteItems.length - 1)
+        : 0;
 
     const runDirectAction = useCallback(
       (action: SkillDef["directAction"]) => {
@@ -272,22 +319,29 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     const handleSubmit = useCallback(
       async (val?: string, explicitSkillId?: string | null) => {
-        const text = (val ?? inputRef.current).trim();
+        const rawText = (val ?? inputRef.current).trim();
+        const activeMentions = val === undefined ? mentionsRef.current : [];
         const activeSkill =
           explicitSkillId !== undefined
             ? skills.find((s) => s.id === explicitSkillId) ?? null
             : selectedSkillRef.current;
 
         // Direct action interception when user manually typed exact `/config` or `/guide`
-        if (!activeSkill && text.startsWith("/") && !/\s/.test(text)) {
+        if (
+          !activeSkill &&
+          activeMentions.length === 0 &&
+          rawText.startsWith("/") &&
+          !/\s/.test(rawText)
+        ) {
           const matchedDirect = skills.find(
             (s) =>
               s.executionMode === "direct_action" &&
-              s.cmd.toLowerCase() === text.toLowerCase()
+              s.cmd.toLowerCase() === rawText.toLowerCase()
           );
           if (matchedDirect && runDirectAction(matchedDirect.directAction)) {
             setInput("");
             setSelectedSkillId(null);
+            setMentions([]);
             setPaletteDismissedFor(null);
             return;
           }
@@ -295,24 +349,32 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
         const attIds = attachments.map((a) => a.meta.id);
         const allowEmptyWithSkill = Boolean(
-          activeSkill && !activeSkill.requiresTarget
+          activeSkill &&
+            (!activeSkill.requiresTarget || activeMentions.length > 0)
         );
         if (
-          (!text && attIds.length === 0 && !allowEmptyWithSkill) ||
+          (!rawText && attIds.length === 0 && !allowEmptyWithSkill) ||
           isWorking
         ) {
           return;
         }
 
+        const payloadText = serializeComposerMentions(
+          activeMentions,
+          rawText,
+          locale
+        );
+
         setInput("");
         setSelectedSkillId(null);
+        setMentions([]);
         setAttachments([]);
         setAttachError(null);
         setPaletteDismissedFor(null);
         onBeforeSendScroll();
         onSendingChange(true);
         try {
-          await onSend(text, attIds, activeSkill?.id ?? null);
+          await onSend(payloadText, attIds, activeSkill?.id ?? null);
         } finally {
           onSendingChange(false);
         }
@@ -320,6 +382,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       [
         attachments,
         isWorking,
+        locale,
         onBeforeSendScroll,
         onSend,
         onSendingChange,
@@ -416,6 +479,9 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     useNativeImageDrop(nativeDropEnabled, handleDropPaths, onDragOverChange, true);
 
+    const hasMentionTargets =
+      projects.length > 0 || activeTeams.length > 0 || activeTasks.length > 0;
+
     const applyPaletteItem = (item: PaletteItem) => {
       if (!triggerMatch) return;
       if (item.kind === "slash") {
@@ -439,9 +505,13 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           void handleSubmit("", skill.id);
           return;
         }
-        // Attach Skill Pill and seamlessly chain `@` target picker if required
+        // Attach Skill Pill and seamlessly chain `@` target picker if required and no mention yet
         setSelectedSkillId(skill.id);
-        if (skill.requiresTarget && projects.length > 0) {
+        if (
+          skill.requiresTarget &&
+          mentionsRef.current.length === 0 &&
+          hasMentionTargets
+        ) {
           setInput("@");
         } else {
           setInput("");
@@ -449,32 +519,34 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         focusComposer();
         return;
       }
-      const prefix = input.slice(0, triggerMatch.start);
-      if (item.kind === "project") {
-        setInput(`${prefix}@${item.project.name} `);
-      } else {
-        const hasDuplicateTitle =
-          activeTasks.filter((t) => t.title === item.task.title).length > 1;
-        const mention =
-          locale === "en-US"
-            ? hasDuplicateTitle
-              ? `"${item.task.title}" (${item.task.projectName})`
-              : `"${item.task.title}"`
-            : hasDuplicateTitle
-            ? `「${item.task.title}」(${item.task.projectName})`
-            : `「${item.task.title}」`;
-        setInput(`${prefix}${mention} `);
-      }
+      setMentions((prev) => addMentionUnique(prev, item.mention));
+      setInput((prev) => stripMentionTrigger(prev, triggerMatch.start));
+      setPaletteDismissedFor(null);
       focusComposer();
     };
+
+    const handleRemoveMention = useCallback(
+      (key: string) => {
+        setMentions((prev) => removeMentionByKey(prev, key));
+        focusComposer();
+      },
+      [focusComposer]
+    );
 
     const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
 
-      if (e.key === "Backspace" && !input && selectedSkill) {
-        e.preventDefault();
-        setSelectedSkillId(null);
-        return;
+      if (e.key === "Backspace" && !input) {
+        if (mentions.length > 0) {
+          e.preventDefault();
+          setMentions((prev) => popLastMention(prev));
+          return;
+        }
+        if (selectedSkill) {
+          e.preventDefault();
+          setSelectedSkillId(null);
+          return;
+        }
       }
 
       if (paletteItems.length > 0) {
@@ -492,7 +564,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         }
         if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
           e.preventDefault();
-          applyPaletteItem(paletteItems[paletteIdx] ?? paletteItems[0]);
+          applyPaletteItem(paletteItems[safePaletteIdx] ?? paletteItems[0]);
           return;
         }
         if (e.key === "Escape") {
@@ -536,7 +608,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const canSend = Boolean(
       input.trim() ||
         attachments.length > 0 ||
-        (selectedSkill && !selectedSkill.requiresTarget)
+        (selectedSkill && (!selectedSkill.requiresTarget || mentions.length > 0))
     );
 
     const renderSlashSkillRow = (skill: SkillDef, idx: number) => {
@@ -633,82 +705,12 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     )
                   )
                 ) : (
-                  paletteItems.map((item, idx) => {
-                    const active = idx === paletteIdx;
-                    if (item.kind === "project") {
-                      return (
-                        <button
-                          key={item.key}
-                          type="button"
-                          onMouseEnter={() => setPaletteIdx(idx)}
-                          onMouseDown={(e) => {
-                            e.preventDefault();
-                            applyPaletteItem(item);
-                          }}
-                          className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                            active
-                              ? "bg-indigo-500/20 text-white"
-                              : "text-slate-300 hover:bg-white/[0.05]"
-                          }`}
-                        >
-                          <div className="flex items-center gap-2 min-w-0">
-                            <FolderGit2 className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                            <span className="text-[12.5px] font-medium text-slate-100 shrink-0">
-                              @{item.project.name}
-                            </span>
-                            {item.project.description && (
-                              <span className="text-[11px] text-slate-400 truncate">
-                                {item.project.description}
-                              </span>
-                            )}
-                          </div>
-                          <span className="text-[10.5px] px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
-                            {t("composer.badgeProject")}
-                          </span>
-                        </button>
-                      );
-                    }
-                    if (item.kind !== "task") return null;
-                    return (
-                      <button
-                        key={item.key}
-                        type="button"
-                        onMouseEnter={() => setPaletteIdx(idx)}
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          applyPaletteItem(item);
-                        }}
-                        className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
-                          active
-                            ? "bg-indigo-500/20 text-white"
-                            : "text-slate-300 hover:bg-white/[0.05]"
-                        }`}
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span
-                            className={`w-2 h-2 rounded-full shrink-0 ${
-                              item.task.status === "running"
-                                ? "bg-sky-400"
-                                : item.task.status === "waiting_input"
-                                ? "bg-amber-400"
-                                : item.task.status === "error"
-                                ? "bg-rose-400"
-                                : "bg-emerald-400"
-                            }`}
-                          />
-                          <span className="text-[11px] text-indigo-300 shrink-0">
-                            [{item.task.projectName}]
-                          </span>
-                          <span className="text-[12.5px] text-slate-200 truncate">
-                            {item.task.title}
-                          </span>
-                        </div>
-                        <span className="text-[10.5px] font-mono text-slate-500 shrink-0">
-                          {t("composer.badgeTask")}
-                        </span>
-                      </button>
-                    );
-                  })
+                  <MentionPalette
+                    groups={mentionGroups}
+                    activeIdx={safePaletteIdx}
+                    onHoverIdx={setPaletteIdx}
+                    onSelect={applyPaletteItem}
+                  />
                 )}
               </div>
             </div>
@@ -719,7 +721,10 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           )}
 
           {/* Contextual Next-Action Suggestions derived from Master's latest reply */}
-          {!isWorking && !input.trim() && nextActions.length > 0 && (
+          {!isWorking &&
+            !input.trim() &&
+            mentions.length === 0 &&
+            nextActions.length > 0 && (
             <div className="flex items-center gap-1.5 flex-wrap pb-1">
               <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 mr-0.5 select-none">
                 <Sparkles className="w-3 h-3 text-indigo-400/80" />
@@ -818,6 +823,20 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               </div>
             )}
 
+            {mentions.length > 0 && (
+              <div
+                className={`px-3 ${
+                  selectedSkill ? "pt-1.5" : "pt-2.5"
+                }`}
+              >
+                <MentionChipBar
+                  mentions={mentions}
+                  surface="composer"
+                  onRemove={handleRemoveMention}
+                />
+              </div>
+            )}
+
             <textarea
               ref={textareaRef}
               rows={2}
@@ -834,7 +853,9 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               placeholder={
                 selectedSkill?.placeholder || t("composer.placeholder")
               }
-              className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-[13.5px] leading-[1.6] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+              className={`w-full resize-none bg-transparent px-3.5 ${
+                selectedSkill || mentions.length > 0 ? "pt-2" : "pt-3"
+              } pb-1.5 text-[13.5px] leading-[1.6] text-slate-100 placeholder:text-slate-500 focus:outline-none`}
             />
 
             <div className="px-2.5 pb-2 pt-1 flex items-center justify-between gap-2">
@@ -856,7 +877,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                 <button
                   type="button"
                   onClick={() => insertTrigger("@")}
-                  disabled={isWorking || projects.length === 0}
+                  disabled={isWorking || !hasMentionTargets}
                   title={t("composer.mentionProjectTitle")}
                   className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >

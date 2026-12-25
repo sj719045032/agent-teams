@@ -20,7 +20,11 @@ import type {
 } from "../types";
 import { ApprovalBanner } from "./ApprovalBanner";
 import { api } from "../lib/api";
-import { useAppStore } from "../store/appStore";
+import {
+  selectActiveTeams,
+  selectStandaloneTasks,
+  useAppStore,
+} from "../store/appStore";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
@@ -166,7 +170,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const scrollRafRef = useRef<number | null>(null);
 
     const activeTasks = useMemo(
-      () => tasks.filter((t) => t.status !== "archived"),
+      () => selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
       [tasks]
     );
     const taskMap = useMemo(() => {
@@ -176,6 +180,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     }, [tasks]);
 
     const teams = useAppStore((s) => s.teams);
+    const activeTeams = useMemo(() => selectActiveTeams(teams), [teams]);
     const teamMap = useMemo(() => {
       const m = new Map<string, (typeof teams)[number]>();
       teams.forEach((d) => m.set(d.team.id, d));
@@ -473,6 +478,9 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                   <MasterMessageRow
                     key={msg.id}
                     msg={msg}
+                    projects={projects}
+                    allTasks={tasks}
+                    allTeams={teams}
                     taskMap={taskMap}
                     teamMap={teamMap}
                     widgetContext={widgetContext}
@@ -522,6 +530,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
         {/* Isolated Zero-Lag Single-Entry Composer */}
         <MasterComposer
           projects={projects}
+          activeTeams={activeTeams}
           activeTasks={activeTasks}
           models={models}
           providers={providers}

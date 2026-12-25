@@ -17,6 +17,7 @@ import type {
   MasterMessage,
   MasterStreamEvent,
   MasterTraceEvent,
+  Project,
   Task,
   TeamDetail,
 } from "../types";
@@ -30,7 +31,12 @@ import { TeamSummaryRow } from "./TeamSummaryRow";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { parseMessageDirectives } from "./widgets/widgetDirectives";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
-import { parseLeadingSkillTag } from "./composer/skillHelpers";
+import { MentionChip } from "./composer/MentionChip";
+import {
+  mentionKey,
+  parseUserMessageContent,
+  type ComposerMention,
+} from "./composer/mentionHelpers";
 import { AttachmentGallery } from "./AttachmentStrip";
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
 
@@ -39,6 +45,9 @@ import { splitCardLeadAndVerbose } from "./masterChatUtils";
  * ============================================================================ */
 interface MessageRowProps {
   msg: MasterMessage;
+  projects: Project[];
+  allTasks: Task[];
+  allTeams: TeamDetail[];
   taskMap: Map<string, Task>;
   teamMap: Map<string, TeamDetail>;
   widgetContext: WidgetContext;
@@ -57,6 +66,9 @@ interface MessageRowProps {
 export const MasterMessageRow = React.memo<MessageRowProps>(
   ({
     msg,
+    projects,
+    allTasks,
+    allTeams,
     taskMap,
     teamMap,
     widgetContext,
@@ -114,8 +126,28 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [cards.length, cleanText]
     );
 
+    const parsedUser = useMemo(
+      () =>
+        msg.role === "user"
+          ? parseUserMessageContent(msg.content, {
+              projects,
+              teams: allTeams,
+              tasks: allTasks,
+            })
+          : null,
+      [msg.role, msg.content, projects, allTeams, allTasks]
+    );
+
     if (msg.role === "user") {
-      const parsedSkill = parseLeadingSkillTag(msg.content);
+      const hasMentions = Boolean(parsedUser && parsedUser.mentions.length > 0);
+      const handleBubbleMentionClick = (mention: ComposerMention) => {
+        if (mention.kind === "team" && teamMap.has(mention.id)) {
+          handleOpenTeam(mention.id);
+        } else if (mention.kind === "task" && taskMap.has(mention.id)) {
+          onInspectTask(mention.id, "summary");
+        }
+      };
+
       return (
         <div
           data-msg-id={msg.id}
@@ -123,12 +155,42 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
             <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] text-white border border-indigo-300/20 bg-gradient-to-br from-indigo-600/92 to-violet-600/86 break-words">
-              {parsedSkill ? (
+              {hasMentions && parsedUser ? (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {parsedUser.skillCmd && (
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded-lg bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white leading-tight">
+                        {parsedUser.skillCmd}
+                      </span>
+                    )}
+                    {parsedUser.mentions.map((mention) => {
+                      const canInspect =
+                        (mention.kind === "team" && teamMap.has(mention.id)) ||
+                        (mention.kind === "task" && taskMap.has(mention.id));
+                      return (
+                        <MentionChip
+                          key={mentionKey(mention)}
+                          mention={mention}
+                          surface="bubble"
+                          onClick={
+                            canInspect ? handleBubbleMentionClick : undefined
+                          }
+                        />
+                      );
+                    })}
+                  </div>
+                  {parsedUser.body && (
+                    <div className="whitespace-pre-wrap break-words">
+                      {parsedUser.body}
+                    </div>
+                  )}
+                </div>
+              ) : parsedUser?.skillCmd ? (
                 <div className="whitespace-pre-wrap break-words">
                   <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded-md bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white align-baseline">
-                    {parsedSkill.cmd}
+                    {parsedUser.skillCmd}
                   </span>
-                  {parsedSkill.body}
+                  {parsedUser.body}
                 </div>
               ) : (
                 <div className="whitespace-pre-wrap break-words">
@@ -422,6 +484,18 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
   },
   (prev, next) => {
     if (prev.msg !== next.msg) return false;
+    if (prev.msg.role === "user") {
+      const mayContainRef =
+        prev.msg.content.includes("@") ||
+        prev.msg.content.includes("「") ||
+        prev.msg.content.includes('"');
+      if (!mayContainRef) return true;
+      return (
+        prev.projects === next.projects &&
+        prev.allTeams === next.allTeams &&
+        prev.allTasks === next.allTasks
+      );
+    }
     if (
       prev.msg.content.toLowerCase().includes("<ui_cards>") &&
       (prev.widgetContext !== next.widgetContext ||

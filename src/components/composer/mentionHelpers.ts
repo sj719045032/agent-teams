@@ -1,0 +1,525 @@
+import type { Locale } from "../../i18n";
+import { selectActiveTeams, selectStandaloneTasks } from "../../store/appStore";
+import type { Project, Task, TeamDetail } from "../../types";
+import { parseLeadingSkillTag } from "./skillHelpers";
+
+export type MentionEntityKind = "project" | "team" | "task";
+
+export interface ComposerMention {
+  kind: MentionEntityKind;
+  /** Entity ID (project.id / team.id / task.id) or deterministic synthetic ID for historical refs. */
+  id: string;
+  /** Primary display name: project.name, team.title, or task.title. */
+  label: string;
+  /** Optional muted secondary label (e.g. task's projectName). */
+  subtitle?: string;
+}
+
+export type MentionPaletteEntry =
+  | {
+      kind: "project";
+      key: string;
+      mention: ComposerMention;
+      project: Project;
+    }
+  | {
+      kind: "team";
+      key: string;
+      mention: ComposerMention;
+      teamDetail: TeamDetail;
+    }
+  | {
+      kind: "task";
+      key: string;
+      mention: ComposerMention;
+      task: Task;
+    };
+
+export interface MentionPaletteGroup {
+  kind: MentionEntityKind;
+  items: MentionPaletteEntry[];
+}
+
+export interface MentionLookupContext {
+  projects: Project[];
+  teams: TeamDetail[];
+  tasks: Task[];
+}
+
+export interface ParsedUserMessage {
+  skillCmd: string | null;
+  mentions: ComposerMention[];
+  body: string;
+}
+
+export function mentionKey(
+  m: Pick<ComposerMention, "kind" | "id">
+): string {
+  return `${m.kind}:${m.id}`;
+}
+
+export function projectToMention(project: Project): ComposerMention {
+  return {
+    kind: "project",
+    id: project.id,
+    label: project.name,
+  };
+}
+
+export function teamToMention(detail: TeamDetail): ComposerMention {
+  return {
+    kind: "team",
+    id: detail.team.id,
+    label: detail.team.title,
+  };
+}
+
+export function taskToMention(task: Task): ComposerMention {
+  return {
+    kind: "task",
+    id: task.id,
+    label: task.title,
+    subtitle: task.projectName || undefined,
+  };
+}
+
+/**
+ * Adds a structured reference chip while deduplicating by `(kind, id)` or exact `(kind, label, subtitle)`.
+ */
+export function addMentionUnique(
+  list: ComposerMention[],
+  item: ComposerMention
+): ComposerMention[] {
+  const key = mentionKey(item);
+  const normLabel = item.label.trim().toLowerCase();
+  const normSub = (item.subtitle ?? "").trim().toLowerCase();
+  const exists = list.some(
+    (m) =>
+      mentionKey(m) === key ||
+      (m.kind === item.kind &&
+        m.label.trim().toLowerCase() === normLabel &&
+        (m.subtitle ?? "").trim().toLowerCase() === normSub)
+  );
+  return exists ? list : [...list, item];
+}
+
+export function removeMentionByKey(
+  list: ComposerMention[],
+  key: string
+): ComposerMention[] {
+  const next = list.filter((m) => mentionKey(m) !== key);
+  return next.length === list.length ? list : next;
+}
+
+export function popLastMention(list: ComposerMention[]): ComposerMention[] {
+  return list.length === 0 ? list : list.slice(0, -1);
+}
+
+/**
+ * Strips the active `@query` trigger token from composer text after mounting a chip.
+ */
+export function stripMentionTrigger(
+  input: string,
+  triggerStart: number
+): string {
+  const prefix = input.slice(0, Math.max(0, triggerStart));
+  if (!prefix.trim()) return "";
+  return prefix.replace(/[ \t]+$/, " ");
+}
+
+function teamSortRank(detail: TeamDetail): number {
+  if (detail.team.status === "paused") return 0;
+  if (
+    detail.members.some((m) => m.status === "running" || m.status === "queued")
+  ) {
+    return 1;
+  }
+  if (detail.team.status === "active") return 2;
+  if (detail.team.status === "completed") return 3;
+  return 4;
+}
+
+function taskSortRank(task: Task): number {
+  switch (task.status) {
+    case "waiting_input":
+      return 0;
+    case "error":
+      return 1;
+    case "running":
+    case "queued":
+      return 2;
+    case "stopped":
+      return 3;
+    case "done":
+      return 4;
+    default:
+      return 5;
+  }
+}
+
+export interface BuildMentionPaletteOptions {
+  projects: Project[];
+  teams: TeamDetail[];
+  tasks: Task[];
+  query: string;
+  selectedMentions?: ComposerMention[];
+  limits?: {
+    projects?: number;
+    teams?: number;
+    tasks?: number;
+  };
+}
+
+/**
+ * Builds grouped `@` candidate sections in canonical order:
+ * Projects -> Active Teams -> Active Standalone Tasks.
+ * Excludes disbanded teams, team-member sub-tasks, archived tasks, and already-selected chips.
+ */
+export function buildMentionPaletteGroups({
+  projects,
+  teams,
+  tasks,
+  query,
+  selectedMentions = [],
+  limits,
+}: BuildMentionPaletteOptions): MentionPaletteGroup[] {
+  const q = query.trim().toLowerCase();
+  const selectedKeys = new Set(selectedMentions.map(mentionKey));
+  const maxProjects = limits?.projects ?? 6;
+  const maxTeams = limits?.teams ?? 5;
+  const maxTasks = limits?.tasks ?? 6;
+
+  const projectItems: MentionPaletteEntry[] = [];
+  for (const project of projects) {
+    const key = `project:${project.id}`;
+    if (selectedKeys.has(key)) continue;
+    if (
+      !q ||
+      project.name.toLowerCase().includes(q) ||
+      project.description.toLowerCase().includes(q)
+    ) {
+      projectItems.push({
+        kind: "project",
+        key,
+        mention: projectToMention(project),
+        project,
+      });
+    }
+    if (projectItems.length >= maxProjects) break;
+  }
+
+  const activeTeams = [...selectActiveTeams(teams)].sort((a, b) => {
+    const rankDiff = teamSortRank(a) - teamSortRank(b);
+    return rankDiff !== 0 ? rankDiff : b.team.updatedAt - a.team.updatedAt;
+  });
+  const teamItems: MentionPaletteEntry[] = [];
+  for (const teamDetail of activeTeams) {
+    const key = `team:${teamDetail.team.id}`;
+    if (selectedKeys.has(key)) continue;
+    const matches =
+      !q ||
+      teamDetail.team.title.toLowerCase().includes(q) ||
+      teamDetail.team.goal.toLowerCase().includes(q) ||
+      teamDetail.members.some(
+        (m) =>
+          (m.memberName ?? "").toLowerCase().includes(q) ||
+          m.projectName.toLowerCase().includes(q)
+      );
+    if (matches) {
+      teamItems.push({
+        kind: "team",
+        key,
+        mention: teamToMention(teamDetail),
+        teamDetail,
+      });
+    }
+    if (teamItems.length >= maxTeams) break;
+  }
+
+  const standaloneActiveTasks = [
+    ...selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
+  ].sort((a, b) => {
+    const rankDiff = taskSortRank(a) - taskSortRank(b);
+    return rankDiff !== 0 ? rankDiff : b.lastActivityAt - a.lastActivityAt;
+  });
+  const taskItems: MentionPaletteEntry[] = [];
+  for (const task of standaloneActiveTasks) {
+    const key = `task:${task.id}`;
+    if (selectedKeys.has(key)) continue;
+    if (
+      !q ||
+      task.title.toLowerCase().includes(q) ||
+      task.projectName.toLowerCase().includes(q)
+    ) {
+      taskItems.push({
+        kind: "task",
+        key,
+        mention: taskToMention(task),
+        task,
+      });
+    }
+    if (taskItems.length >= maxTasks) break;
+  }
+
+  const groups: MentionPaletteGroup[] = [];
+  if (projectItems.length > 0) {
+    groups.push({ kind: "project", items: projectItems });
+  }
+  if (teamItems.length > 0) {
+    groups.push({ kind: "team", items: teamItems });
+  }
+  if (taskItems.length > 0) {
+    groups.push({ kind: "task", items: taskItems });
+  }
+  return groups;
+}
+
+export function flattenMentionGroups(
+  groups: MentionPaletteGroup[]
+): MentionPaletteEntry[] {
+  const flat: MentionPaletteEntry[] = [];
+  for (const group of groups) {
+    for (const item of group.items) {
+      flat.push(item);
+    }
+  }
+  return flat;
+}
+
+function sanitizeBracketText(raw: string): string {
+  return raw.replace(/[「」]/g, (ch) => (ch === "「" ? "『" : "』")).trim();
+}
+
+function sanitizeQuoteText(raw: string): string {
+  return raw.replace(/"/g, "'").trim();
+}
+
+function formatSingleMention(
+  mention: ComposerMention,
+  locale: Locale
+): string {
+  const isEn = locale === "en-US";
+  if (mention.kind === "project") {
+    const clean = mention.label.trim();
+    if (clean && !/[\s「」"()]/.test(clean)) {
+      return `@${clean}`;
+    }
+    return isEn
+      ? `Project "${sanitizeQuoteText(clean)}"`
+      : `项目「${sanitizeBracketText(clean)}」`;
+  }
+
+  if (mention.kind === "team") {
+    const title = mention.label.trim();
+    return isEn
+      ? `Team "${sanitizeQuoteText(title)}"`
+      : `小队「${sanitizeBracketText(title)}」`;
+  }
+
+  const title = mention.label.trim();
+  const projectName = mention.subtitle?.trim();
+  if (isEn) {
+    const base = `Task "${sanitizeQuoteText(title)}"`;
+    return projectName ? `${base} (${projectName})` : base;
+  }
+  const base = `任务「${sanitizeBracketText(title)}」`;
+  return projectName ? `${base}(${projectName})` : base;
+}
+
+/**
+ * Serializes structured composer mentions + user text into a clean, natural-language
+ * payload that the Master orchestrator understands directly and that round-trips cleanly
+ * back into structured chips in user chat bubbles.
+ */
+export function serializeComposerMentions(
+  mentions: ComposerMention[],
+  body: string,
+  locale: Locale
+): string {
+  const trimmedBody = body.trim();
+  if (mentions.length === 0) return trimmedBody;
+  const prefix = mentions.map((m) => formatSingleMention(m, locale)).join(" ");
+  if (!trimmedBody) return prefix;
+  return `${prefix} ${trimmedBody}`;
+}
+
+function isTokenBoundary(text: string, index: number): boolean {
+  if (index >= text.length) return true;
+  return /\s/.test(text[index]);
+}
+
+function findProjectByName(
+  projects: Project[],
+  name: string
+): Project | undefined {
+  const target = name.trim().toLowerCase();
+  return projects.find((p) => p.name.trim().toLowerCase() === target);
+}
+
+function findTeamByTitle(
+  teams: TeamDetail[],
+  title: string
+): TeamDetail | undefined {
+  const target = title.trim().toLowerCase();
+  return teams.find((d) => d.team.title.trim().toLowerCase() === target);
+}
+
+function findTaskByTitle(
+  tasks: Task[],
+  title: string,
+  projectName?: string
+): Task | undefined {
+  const target = title.trim().toLowerCase();
+  const proj = projectName?.trim().toLowerCase();
+  if (proj) {
+    const exact = tasks.find(
+      (t) =>
+        t.title.trim().toLowerCase() === target &&
+        t.projectName.trim().toLowerCase() === proj
+    );
+    if (exact) return exact;
+  }
+  return tasks.find((t) => t.title.trim().toLowerCase() === target);
+}
+
+/**
+ * Parses a persisted user message into:
+ * - optional leading skill badge (`[/cmd]`)
+ * - leading structured mentions (projects, teams, active tasks — including legacy plain text mentions)
+ * - remaining clean prose body
+ */
+export function parseUserMessageContent(
+  content: string,
+  context: MentionLookupContext
+): ParsedUserMessage {
+  const skillParsed = parseLeadingSkillTag(content);
+  const skillCmd = skillParsed?.cmd ?? null;
+  let rest = (skillParsed ? skillParsed.body : content).trimStart();
+
+  const sortedProjects = [...context.projects].sort(
+    (a, b) => b.name.length - a.name.length
+  );
+
+  let mentions: ComposerMention[] = [];
+
+  while (rest.length > 0) {
+    let consumed = 0;
+    let matched: ComposerMention | null = null;
+
+    // 1. Explicit project token: 项目「...」 or Project "..."
+    const explicitProject = rest.match(
+      /^(?:项目「([^」]+)」|Project\s+"([^"]+)")(?=\s|$)/i
+    );
+    if (explicitProject) {
+      const rawName = (explicitProject[1] ?? explicitProject[2] ?? "").trim();
+      const found = findProjectByName(context.projects, rawName);
+      matched = found
+        ? projectToMention(found)
+        : {
+            kind: "project",
+            id: `project:${rawName.toLowerCase()}`,
+            label: rawName,
+          };
+      consumed = explicitProject[0].length;
+    }
+
+    // 2. Explicit team token: 小队「...」 or Team "..."
+    if (!matched) {
+      const explicitTeam = rest.match(
+        /^(?:小队「([^」]+)」|Team\s+"([^"]+)")(?:\s*\(([^)]+)\))?(?=\s|$)/i
+      );
+      if (explicitTeam) {
+        const rawTitle = (explicitTeam[1] ?? explicitTeam[2] ?? "").trim();
+        const found = findTeamByTitle(context.teams, rawTitle);
+        matched = found
+          ? teamToMention(found)
+          : {
+              kind: "team",
+              id: `team:${rawTitle.toLowerCase()}`,
+              label: rawTitle,
+            };
+        consumed = explicitTeam[0].length;
+      }
+    }
+
+    // 3. Explicit task token: 任务「...」(proj) or Task "..." (proj)
+    if (!matched) {
+      const explicitTask = rest.match(
+        /^(?:任务「([^」]+)」|Task\s+"([^"]+)")(?:\s*\(([^)]+)\))?(?=\s|$)/i
+      );
+      if (explicitTask) {
+        const rawTitle = (explicitTask[1] ?? explicitTask[2] ?? "").trim();
+        const rawProj = explicitTask[3]?.trim() || undefined;
+        const found = findTaskByTitle(context.tasks, rawTitle, rawProj);
+        matched = found
+          ? taskToMention(found)
+          : {
+              kind: "task",
+              id: `task:${rawTitle.toLowerCase()}:${(rawProj ?? "").toLowerCase()}`,
+              label: rawTitle,
+              subtitle: rawProj,
+            };
+        consumed = explicitTask[0].length;
+      }
+    }
+
+    // 4. Bare `@ProjectName` matching a known project (longest name first)
+    if (!matched && rest.startsWith("@")) {
+      const afterAt = rest.slice(1);
+      const afterAtLower = afterAt.toLowerCase();
+      for (const project of sortedProjects) {
+        const pName = project.name.trim();
+        if (!pName) continue;
+        if (
+          afterAtLower.startsWith(pName.toLowerCase()) &&
+          isTokenBoundary(afterAt, pName.length)
+        ) {
+          matched = projectToMention(project);
+          consumed = 1 + pName.length;
+          break;
+        }
+      }
+    }
+
+    // 5. Legacy bare quoted mention: 「Title」(proj) / "Title" (proj) — only if matched against live entities
+    if (!matched && (rest.startsWith("「") || rest.startsWith('"'))) {
+      const legacyQuoted = rest.match(
+        /^(?:「([^」]+)」|"([^"]+)")(?:\s*\(([^)]+)\))?(?=\s|$)/
+      );
+      if (legacyQuoted) {
+        const rawTitle = (legacyQuoted[1] ?? legacyQuoted[2] ?? "").trim();
+        const rawProj = legacyQuoted[3]?.trim() || undefined;
+        const matchedTeam = findTeamByTitle(context.teams, rawTitle);
+        if (matchedTeam) {
+          matched = teamToMention(matchedTeam);
+          consumed = legacyQuoted[0].length;
+        } else {
+          const matchedTask = findTaskByTitle(context.tasks, rawTitle, rawProj);
+          if (matchedTask) {
+            matched = taskToMention(matchedTask);
+            consumed = legacyQuoted[0].length;
+          } else if (rawProj && findProjectByName(context.projects, rawProj)) {
+            matched = {
+              kind: "task",
+              id: `task:${rawTitle.toLowerCase()}:${rawProj.toLowerCase()}`,
+              label: rawTitle,
+              subtitle: rawProj,
+            };
+            consumed = legacyQuoted[0].length;
+          }
+        }
+      }
+    }
+
+    if (!matched || consumed <= 0) break;
+
+    mentions = addMentionUnique(mentions, matched);
+    rest = rest.slice(consumed).trimStart();
+  }
+
+  return {
+    skillCmd,
+    mentions,
+    body: rest,
+  };
+}
