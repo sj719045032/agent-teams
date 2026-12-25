@@ -4,6 +4,7 @@ import { appUpdater } from "./lib/appUpdater";
 import type {
   AppSettings,
   ApprovalDecisionAction,
+  Project,
   StartupRecoveryState,
   Task,
   TaskEvent,
@@ -18,6 +19,11 @@ import { useBackendBridge } from "./hooks/useBackendBridge";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
 import { MasterChat } from "./components/MasterChat";
+import {
+  projectToMention,
+  taskToMention,
+  type ComposerPrefill,
+} from "./components/composer/mentionHelpers";
 import { SettingsModal } from "./components/SettingsModal";
 import {
   OnboardingQuickstart,
@@ -93,7 +99,9 @@ function AppWorkspace({
     useState<StartupRecoveryState | null>(null);
   const [resumingInterrupted, setResumingInterrupted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [chatPrefill, setChatPrefill] = useState<string | undefined>(undefined);
+  const [chatPrefill, setChatPrefill] = useState<
+    string | ComposerPrefill | undefined
+  >(undefined);
   const [drawerPinned, setDrawerPinned] = useState(false);
   const [isWideViewport, setIsWideViewport] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1180 : false
@@ -759,14 +767,19 @@ function AppWorkspace({
 
   const handleQuoteTaskToMaster = useCallback(
     (task: Task, hint?: string) => {
-      const prefix =
-        locale === "en-US"
-          ? `Regarding ${task.projectName} task "${task.title}" `
-          : `针对 ${task.projectName} 的任务「${task.title}」`;
-      setChatPrefill(hint ? `${prefix}${hint}` : `${prefix}：`);
+      setChatPrefill({
+        mentions: [taskToMention(task)],
+        text: hint?.trim() ?? "",
+      });
     },
-    [locale]
+    []
   );
+
+  const handleQuoteProjectToMaster = useCallback((project: Project) => {
+    setChatPrefill({
+      mentions: [projectToMention(project)],
+    });
+  }, []);
 
   const handleDeleteProject = useCallback(
     async (projectId: string) => {
@@ -861,6 +874,7 @@ function AppWorkspace({
       onArchiveTask: handleArchiveTask,
       onArchiveAllDone: handleArchiveAllDone,
       onQuoteTaskToMaster: handleQuoteTaskToMaster,
+      onQuoteProjectToMaster: handleQuoteProjectToMaster,
       onDeleteProject: handleDeleteProject,
       onPromptMaster: handlePromptMaster,
       onRegisterRepo: handleRegisterRepo,
@@ -877,6 +891,7 @@ function AppWorkspace({
       handleArchiveTask,
       handleArchiveAllDone,
       handleQuoteTaskToMaster,
+      handleQuoteProjectToMaster,
       handleDeleteProject,
       handlePromptMaster,
       handleRegisterRepo,
@@ -1005,6 +1020,7 @@ function AppWorkspace({
         onUnarchiveTask={handleUnarchiveTask}
         onDeleteTask={handleDeleteTask}
         onQuoteTaskToMaster={handleQuoteTaskToMaster}
+        onQuoteProjectToMaster={handleQuoteProjectToMaster}
         onDeleteProject={handleDeleteProject}
         onPromptMaster={handlePromptMaster}
       />

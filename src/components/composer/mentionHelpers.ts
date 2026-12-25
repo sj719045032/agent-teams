@@ -15,6 +15,76 @@ export interface ComposerMention {
   subtitle?: string;
 }
 
+/** Structured prefill payload passed from UI triggers (e.g. "Quote task/project to Master") without string round-tripping. */
+export interface ComposerPrefill {
+  text?: string;
+  mentions?: ComposerMention[];
+}
+
+export interface ResolvedComposerPrefill {
+  mentions: ComposerMention[];
+  nextInput: string | null;
+  matchedSkillId: string | null;
+}
+
+/**
+ * Single source of truth resolving both structured `ComposerPrefill` payloads (task/project/team quotes)
+ * and plain-text prefill templates into composer chip state + textarea text.
+ */
+export function resolveComposerPrefill(
+  prefill: string | ComposerPrefill,
+  currentMentions: ComposerMention[],
+  context: MentionLookupContext,
+  skills: Array<{ id: string; cmd: string }>
+): ResolvedComposerPrefill {
+  if (typeof prefill !== "string") {
+    const incomingMentions = prefill.mentions ?? [];
+    const nextMentions = incomingMentions.reduce(
+      (acc, item) => addMentionUnique(acc, item),
+      currentMentions
+    );
+    const trimmedText = prefill.text?.trim() ?? "";
+    return {
+      mentions: nextMentions,
+      nextInput: trimmedText ? trimmedText : null,
+      matchedSkillId: null,
+    };
+  }
+
+  const parsed = parseUserMessageContent(prefill, context);
+  const matchedSkill = parsed.skillCmd
+    ? skills.find(
+        (s) => s.cmd.toLowerCase() === parsed.skillCmd!.toLowerCase()
+      ) ?? null
+    : null;
+
+  if (parsed.mentions.length > 0 && (!parsed.skillCmd || matchedSkill)) {
+    const nextMentions = parsed.mentions.reduce(
+      (acc, item) => addMentionUnique(acc, item),
+      currentMentions
+    );
+    return {
+      mentions: nextMentions,
+      nextInput: parsed.body ? parsed.body : null,
+      matchedSkillId: matchedSkill?.id ?? null,
+    };
+  }
+
+  if (matchedSkill) {
+    return {
+      mentions: currentMentions,
+      nextInput: parsed.body,
+      matchedSkillId: matchedSkill.id,
+    };
+  }
+
+  return {
+    mentions: currentMentions,
+    nextInput: prefill,
+    matchedSkillId: null,
+  };
+}
+
 export type MentionPaletteEntry =
   | {
       kind: "project";

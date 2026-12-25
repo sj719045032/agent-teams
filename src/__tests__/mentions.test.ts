@@ -8,6 +8,7 @@ import {
   popLastMention,
   projectToMention,
   removeMentionByKey,
+  resolveComposerPrefill,
   serializeComposerMentions,
   stripMentionTrigger,
   taskToMention,
@@ -308,5 +309,41 @@ describe("mentionHelpers", () => {
     expect(MENTION_VISUAL_CONFIG.project.composerPill).toContain("sky");
     expect(MENTION_VISUAL_CONFIG.team.composerPill).toContain("violet");
     expect(MENTION_VISUAL_CONFIG.task.composerPill).toContain("teal");
+  });
+
+  it("resolves structured ComposerPrefill directly into deduplicated chips without string round-tripping", () => {
+    const ctx = { projects: PROJECTS, teams: TEAMS, tasks: TASKS };
+
+    // Task quote (including archived task + optional diff hint) mounts as structured task chip
+    const quotedArchived = resolveComposerPrefill(
+      { mentions: [taskToMention(TASKS[3])], text: "请总结这次改动" },
+      [],
+      ctx,
+      []
+    );
+    expect(quotedArchived.mentions).toEqual([taskToMention(TASKS[3])]);
+    expect(quotedArchived.nextInput).toBe("请总结这次改动");
+
+    // Project quote with spaces mounts directly as project chip and preserves existing chips without duplicates
+    const quotedSpaceProject = resolveComposerPrefill(
+      { mentions: [projectToMention(PROJECTS[2])] },
+      quotedArchived.mentions,
+      ctx,
+      []
+    );
+    expect(quotedSpaceProject.mentions).toEqual([
+      taskToMention(TASKS[3]),
+      projectToMention(PROJECTS[2]),
+    ]);
+    expect(quotedSpaceProject.nextInput).toBeNull();
+
+    // Duplicate quote does not add a second chip
+    const dup = resolveComposerPrefill(
+      { mentions: [projectToMention(PROJECTS[2])] },
+      quotedSpaceProject.mentions,
+      ctx,
+      []
+    );
+    expect(dup.mentions).toHaveLength(2);
   });
 });

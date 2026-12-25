@@ -41,6 +41,7 @@ import {
   inferFallbackActions,
 } from "./masterChatUtils";
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
+import type { ComposerPrefill } from "./composer/mentionHelpers";
 import { MasterComposer } from "./MasterComposer";
 
 interface MasterChatProps {
@@ -80,7 +81,7 @@ interface MasterChatProps {
   onQuickMerge: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
-  prefillInput?: string;
+  prefillInput?: string | ComposerPrefill;
   onClearPrefill?: () => void;
   onboardingSlot?: React.ReactNode;
   onOpenOnboarding?: () => void;

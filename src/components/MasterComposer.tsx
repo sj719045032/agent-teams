@@ -45,9 +45,11 @@ import {
   parseUserMessageContent,
   popLastMention,
   removeMentionByKey,
+  resolveComposerPrefill,
   serializeComposerMentions,
   stripMentionTrigger,
   type ComposerMention,
+  type ComposerPrefill,
   type MentionPaletteEntry,
 } from "./composer/mentionHelpers";
 
@@ -71,7 +73,7 @@ interface MasterComposerProps {
   isWorking: boolean;
   nativeDropEnabled: boolean;
   nextActions: NextActionChip[];
-  prefillInput?: string;
+  prefillInput?: string | ComposerPrefill;
   onClearPrefill?: () => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
@@ -180,33 +182,24 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     useEffect(() => {
       if (!prefillInput) return;
-      const parsed = parseUserMessageContent(prefillInput, {
-        projects,
-        teams: activeTeams,
-        tasks: activeTasks,
-      });
-      const matchedSkill = parsed.skillCmd
-        ? skills.find(
-            (s) => s.cmd.toLowerCase() === parsed.skillCmd!.toLowerCase()
-          ) ?? null
-        : null;
-      if (matchedSkill) {
-        setSelectedSkillId(matchedSkill.id);
+      const resolved = resolveComposerPrefill(
+        prefillInput,
+        mentionsRef.current,
+        {
+          projects,
+          teams: activeTeams,
+          tasks: activeTasks,
+        },
+        skills
+      );
+      if (resolved.matchedSkillId) {
+        setSelectedSkillId(resolved.matchedSkillId);
       }
-      if (parsed.mentions.length > 0 && (!parsed.skillCmd || matchedSkill)) {
-        setMentions((prev) =>
-          parsed.mentions.reduce(
-            (acc, item) => addMentionUnique(acc, item),
-            prev
-          )
-        );
-        if (parsed.body) {
-          setInput(parsed.body);
-        }
-      } else if (matchedSkill) {
-        setInput(parsed.body);
-      } else {
-        setInput(prefillInput);
+      if (resolved.mentions !== mentionsRef.current) {
+        setMentions(resolved.mentions);
+      }
+      if (resolved.nextInput !== null) {
+        setInput(resolved.nextInput);
       }
       focusComposer();
       onClearPrefill?.();

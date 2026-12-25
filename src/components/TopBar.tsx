@@ -69,6 +69,7 @@ interface TopBarProps {
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
+  onQuoteProjectToMaster: (project: Project) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
 }
@@ -97,6 +98,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onUnarchiveTask,
     onDeleteTask,
     onQuoteTaskToMaster,
+    onQuoteProjectToMaster,
     onDeleteProject,
     onPromptMaster,
   }) => {
@@ -821,7 +823,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                               key={p.id}
                               onClick={() => {
                                 setOpenMenu(null);
-                                onPromptMaster(`@${p.name} `);
+                                onQuoteProjectToMaster(p);
                               }}
                               className="group rounded-xl px-3 py-2 bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] hover:border-indigo-400/30 transition-colors cursor-pointer"
                             >
@@ -846,7 +848,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   <button
                                     onClick={() => {
                                       setOpenMenu(null);
-                                      onPromptMaster(`@${p.name} `);
+                                      onQuoteProjectToMaster(p);
                                     }}
                                     title={t("widgets.projects.dispatch")}
                                     className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium text-emerald-300 hover:text-emerald-100 hover:bg-emerald-500/20 cursor-pointer"

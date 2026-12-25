@@ -134,7 +134,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    onClick={() => ctx.onPromptMaster(`@${p.name} `, false)}
+                    onClick={() => ctx.onQuoteProjectToMaster(p)}
                     title={t("widgets.projects.dispatch")}
                     className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11px] font-medium text-emerald-300 hover:text-emerald-100 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/20 cursor-pointer"
                   >
