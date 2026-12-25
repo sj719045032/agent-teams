@@ -316,8 +316,444 @@ pub struct ResolvedDispatchMode {
     pub requested: Option<PermissionMode>,
 }
 
+/// Policy evaluation outcome returned by `PermissionPolicy::evaluate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyAction {
+    /// Auto-allow the tool invocation silently without prompting the user.
+    AutoAllow,
+    /// Auto-deny the tool invocation silently with an explanatory message back to the agent
+    /// (e.g. file write tools attempted inside read-only `Plan` mode).
+    AutoDeny(String),
+    /// Pause execution and surface a live approval / choice card to the user UI.
+    PromptUser,
+}
+
 /// Central permission policy engine shared by Master MCP dispatch, task service, and workers.
 pub struct PermissionPolicy;
+
+/// Quote-aware shell command tokenizer splitting on unquoted pipeline/compound operators
+/// (`|`, `||`, `&&`, `;`). Returns `None` (fail-closed) on ANY unsafe shell syntax:
+/// newlines, NUL bytes, unclosed quotes, command substitution (`` ` `` / `$(`),
+/// process substitution (`<(` / `>(`), subshell grouping (`(` / `)`), backgrounding (`&`),
+/// or any redirection (`>` / `<`) other than exact harmless `2>/dev/null` or `2>&1`.
+fn split_safe_shell_segments(cmd: &str) -> Option<Vec<Vec<String>>> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return None;
+    }
+
+    let chars: Vec<char> = trimmed.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_tok = String::new();
+    let mut tok_started = false;
+
+    let flush_token = |tok: &mut String, started: &mut bool, tokens: &mut Vec<String>| {
+        if *started {
+            tokens.push(std::mem::take(tok));
+            *started = false;
+        }
+    };
+
+    while i < len {
+        let ch = chars[i];
+        match ch {
+            ' ' | '\t' => {
+                flush_token(&mut current_tok, &mut tok_started, &mut current_tokens);
+                i += 1;
+            }
+            '\'' => {
+                tok_started = true;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    if chars[i] == '\'' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    current_tok.push(chars[i]);
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '"' => {
+                tok_started = true;
+                i += 1;
+                let mut closed = false;
+                while i < len {
+                    let c = chars[i];
+                    if c == '"' {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    if c == '`' {
+                        return None;
+                    }
+                    if c == '$' && i + 1 < len && chars[i + 1] == '(' {
+                        return None;
+                    }
+                    if c == '\\' {
+                        if i + 1 >= len {
+                            return None;
+                        }
+                        let next = chars[i + 1];
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current_tok.push(next);
+                        } else {
+                            current_tok.push('\\');
+                            current_tok.push(next);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    current_tok.push(c);
+                    i += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            '\\' => {
+                if i + 1 >= len {
+                    return None;
+                }
+                tok_started = true;
+                current_tok.push(chars[i + 1]);
+                i += 2;
+            }
+            '`' | '(' | ')' => return None,
+            '$' if i + 1 < len && chars[i + 1] == '(' => return None,
+            '|' => {
+                flush_token(&mut current_tok, &mut tok_started, &mut current_tokens);
+                if current_tokens.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current_tokens));
+                if i + 1 < len && chars[i + 1] == '|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            ';' => {
+                flush_token(&mut current_tok, &mut tok_started, &mut current_tokens);
+                if current_tokens.is_empty() {
+                    return None;
+                }
+                segments.push(std::mem::take(&mut current_tokens));
+                i += 1;
+            }
+            '&' => {
+                if i + 1 < len && chars[i + 1] == '&' {
+                    flush_token(&mut current_tok, &mut tok_started, &mut current_tokens);
+                    if current_tokens.is_empty() {
+                        return None;
+                    }
+                    segments.push(std::mem::take(&mut current_tokens));
+                    i += 2;
+                } else {
+                    // Single `&` (backgrounding or `&>` redirection) is forbidden
+                    return None;
+                }
+            }
+            '<' | '>' => {
+                // Allow ONLY exact harmless stderr discard/merge tokens: `2>/dev/null` or `2>&1`
+                let rest: String = chars[i..].iter().collect();
+                if ch == '>'
+                    && tok_started
+                    && current_tok == "2"
+                    && (rest.starts_with(">/dev/null")
+                        && rest
+                            .chars()
+                            .nth(">/dev/null".len())
+                            .map_or(true, |c| matches!(c, ' ' | '\t' | '|' | ';' | '&'))
+                        || rest.starts_with(">&1")
+                            && rest
+                                .chars()
+                                .nth(">&1".len())
+                                .map_or(true, |c| matches!(c, ' ' | '\t' | '|' | ';' | '&')))
+                {
+                    let skip = if rest.starts_with(">/dev/null") {
+                        ">/dev/null".len()
+                    } else {
+                        ">&1".len()
+                    };
+                    current_tok.clear();
+                    tok_started = false;
+                    i += skip;
+                    continue;
+                }
+                return None;
+            }
+            _ => {
+                tok_started = true;
+                current_tok.push(ch);
+                i += 1;
+            }
+        }
+    }
+
+    flush_token(&mut current_tok, &mut tok_started, &mut current_tokens);
+    if current_tokens.is_empty() {
+        return None;
+    }
+    segments.push(current_tokens);
+
+    if segments.len() > 12 {
+        return None;
+    }
+    Some(segments)
+}
+
+fn is_safe_env_assignment(tok: &str) -> bool {
+    let Some((key, _val)) = tok.split_once('=') else {
+        return false;
+    };
+    matches!(key, "LC_ALL" | "LANG" | "NO_COLOR" | "GIT_PAGER" | "PAGER")
+}
+
+fn resolve_safe_command_name(raw: &str) -> Option<&str> {
+    if raw.is_empty() {
+        return None;
+    }
+    if !raw.contains('/') {
+        return Some(raw);
+    }
+    for prefix in [
+        "/usr/bin/",
+        "/bin/",
+        "/usr/local/bin/",
+        "/opt/homebrew/bin/",
+    ] {
+        if let Some(name) = raw.strip_prefix(prefix) {
+            if !name.is_empty() && !name.contains('/') {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn is_read_only_git_command(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--no-pager"
+            || a == "--literal-pathspecs"
+            || a == "--no-optional-locks"
+            || a == "--bare"
+        {
+            idx += 1;
+        } else if a == "-C" || a == "--git-dir" || a == "--work-tree" {
+            if idx + 1 >= args.len() {
+                return false;
+            }
+            idx += 2;
+        } else if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") {
+            idx += 1;
+        } else if a.starts_with('-') {
+            // Reject `-c`, `--config-env`, etc. because git config overrides can execute commands
+            return false;
+        } else {
+            break;
+        }
+    }
+
+    let Some(sub) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+
+    match sub {
+        "status" | "log" | "show" | "grep" | "ls-files" | "ls-tree" | "rev-parse"
+        | "merge-base" | "blame" | "describe" | "shortlog" | "rev-list" | "name-rev"
+        | "cat-file" | "show-ref" | "for-each-ref" | "check-ignore" | "ls-remote" => {
+            // Disallow `--output` / `--ext-diff` / `--textconv` hooks on diff/show/log
+            !rest.iter().any(|a| {
+                a == "--output"
+                    || a.starts_with("--output=")
+                    || a == "--ext-diff"
+                    || a == "-o"
+            })
+        }
+        "diff" => !rest.iter().any(|a| {
+            a == "--output"
+                || a.starts_with("--output=")
+                || a == "--ext-diff"
+                || a == "-o"
+        }),
+        "branch" => {
+            // Only allow read-only listing/inspection flags and zero branch-creation args
+            let mut has_list_flag = false;
+            let mut positional = 0usize;
+            for a in rest {
+                match a.as_str() {
+                    "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose"
+                    | "--list" | "-l" | "--show-current" | "--merged" | "--no-merged"
+                    | "--contains" | "--no-contains" | "--sort" | "--format" => {
+                        has_list_flag = true;
+                    }
+                    s if s.starts_with("--sort=")
+                        || s.starts_with("--format=")
+                        || s.starts_with("--contains=")
+                        || s.starts_with("--merged=")
+                        || s.starts_with("--no-merged=") =>
+                    {
+                        has_list_flag = true;
+                    }
+                    s if s.starts_with('-') => return false,
+                    _ => positional += 1,
+                }
+            }
+            positional == 0 || has_list_flag
+        }
+        "tag" => {
+            rest.is_empty()
+                || rest
+                    .iter()
+                    .all(|a| matches!(a.as_str(), "-l" | "--list" | "-n") || !a.starts_with('-'))
+                    && rest.iter().any(|a| matches!(a.as_str(), "-l" | "--list"))
+        }
+        "worktree" => matches!(rest.first().map(String::as_str), Some("list")),
+        "stash" => matches!(rest.first().map(String::as_str), Some("list" | "show")),
+        "remote" => match rest.first().map(String::as_str) {
+            None => true,
+            Some("-v" | "--verbose" | "show" | "get-url") => true,
+            _ => false,
+        },
+        "config" => rest
+            .iter()
+            .any(|a| matches!(a.as_str(), "--get" | "--get-all" | "--list" | "-l"))
+            && !rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--unset"
+                        | "--unset-all"
+                        | "--replace-all"
+                        | "--add"
+                        | "--remove-section"
+                        | "--rename-section"
+                        | "--edit"
+                        | "-e"
+                )
+            }),
+        _ => false,
+    }
+}
+
+fn is_read_only_find_command(args: &[String]) -> bool {
+    !args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower == "-delete"
+            || lower.starts_with("-exec")
+            || lower.starts_with("-ok")
+            || lower == "-fls"
+            || lower.starts_with("-fprint")
+    })
+}
+
+fn is_read_only_sed_command(args: &[String]) -> bool {
+    // Allow strictly read-only line-slice printing: `sed -n '<addr>p' [file...]`
+    if args.len() < 2 || args[0] != "-n" {
+        return false;
+    }
+    let expr = args[1].as_str();
+    if expr.is_empty() {
+        return false;
+    }
+    // Only allow safe address/print expressions (digits, ',', '$', ';', 'p', 'q', whitespace)
+    let expr_safe = expr
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | ';' | 'p' | 'q' | ' ' | '\t'))
+        && expr.contains('p');
+    if !expr_safe {
+        return false;
+    }
+    // Reject any flags after `-n <expr>` (such as `-i` or `-e` with arbitrary script)
+    !args[2..].iter().any(|a| a.starts_with('-'))
+}
+
+fn is_read_only_sqlite3_command(args: &[String]) -> bool {
+    if !args.iter().any(|a| a == "-readonly") {
+        return false;
+    }
+    // Reject interactive dot-commands that can execute shell commands or write output files
+    !args.iter().any(|a| {
+        let lower = a.to_ascii_lowercase();
+        lower.contains(".shell")
+            || lower.contains(".system")
+            || lower.contains(".output")
+            || lower.contains(".once")
+            || lower.contains(".save")
+            || lower.contains(".backup")
+            || lower.contains(".import")
+            || lower.contains(".read")
+    })
+}
+
+fn is_read_only_simple_command(tokens: &[String]) -> bool {
+    let mut start = 0usize;
+    while start < tokens.len() && is_safe_env_assignment(&tokens[start]) {
+        start += 1;
+    }
+    let Some(cmd_raw) = tokens.get(start) else {
+        return false;
+    };
+    let Some(cmd) = resolve_safe_command_name(cmd_raw) else {
+        return false;
+    };
+    let args = &tokens[start + 1..];
+
+    match cmd {
+        "ls" | "pwd" | "stat" | "file" | "wc" | "du" | "df" | "cat" | "head" | "tail" | "cut"
+        | "tr" | "nl" | "rev" | "fold" | "column" | "paste" | "comm" | "diff" | "cmp"
+        | "realpath" | "readlink" | "dirname" | "basename" | "which" | "uname" | "date"
+        | "whoami" | "id" | "echo" | "printf" | "true" | "false" | "md5" | "md5sum" | "shasum"
+        | "sha256sum" | "strings" | "hexdump" | "xxd" | "od" | "jq" => true,
+        "grep" | "egrep" | "fgrep" | "ag" => true,
+        "rg" => !args
+            .iter()
+            .any(|a| a == "--pre" || a.starts_with("--pre=")),
+        "fd" | "fdfind" => !args.iter().any(|a| {
+            matches!(a.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
+                || a.starts_with("--exec=")
+                || a.starts_with("--exec-batch=")
+        }),
+        "sort" => !args
+            .iter()
+            .any(|a| a == "-o" || a.starts_with("-o") && a.len() > 2 || a == "--output" || a.starts_with("--output=")),
+        "tree" => !args.iter().any(|a| a == "-o" || a.starts_with("-o")),
+        "uniq" => {
+            // `uniq [opts] [input [output]]`: allow at most 1 positional arg (never an output file)
+            let positional = args.iter().filter(|a| !a.starts_with('-')).count();
+            positional <= 1
+        }
+        "find" => is_read_only_find_command(args),
+        "sed" => is_read_only_sed_command(args),
+        "git" => is_read_only_git_command(args),
+        "sqlite3" => is_read_only_sqlite3_command(args),
+        "cargo" | "rustc" | "node" | "pnpm" | "npm" | "python3" | "go" => {
+            args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V" | "-v" | "version")
+        }
+        _ => false,
+    }
+}
+
+/// Fail-closed classifier determining whether a shell command string is strictly read-only
+/// (zero filesystem writes, zero redirections/command substitutions, every pipeline/compound
+/// segment independently whitelisted).
+pub fn is_strictly_read_only_shell_command(cmd: &str) -> bool {
+    let Some(segments) = split_safe_shell_segments(cmd) else {
+        return false;
+    };
+    segments.iter().all(|seg| is_read_only_simple_command(seg))
+}
 
 impl PermissionPolicy {
     /// Resolves the effective permission mode for a task dispatch.
@@ -365,23 +801,62 @@ impl PermissionPolicy {
         }
     }
 
-    /// Single centralized decision point: determines whether invoking `desc` under `mode`
-    /// requires pausing for an interactive user approval / choice prompt.
+    /// Single centralized policy decision point across all CLI engines (`agy`, `claude`, `codex`):
     ///
-    /// Strict matrix (see `docs/ARCHITECTURE.md` §2):
-    /// - `InteractiveQuestion` -> ALWAYS `true` (all modes including Turbo)
-    /// - `InternalSafe` / `ReadOnly` -> ALWAYS `false` (auto-allowed in all modes)
-    /// - `WorkspaceWrite` -> `true` only in `Plan`, auto-allowed in `AcceptEdits / Auto / Turbo`
-    /// - `ExternalTool` / `ShellExec` -> `true` in `Plan / AcceptEdits`, auto-allowed in `Auto / Turbo`
-    pub fn requires_interactive_approval(mode: PermissionMode, desc: &ToolDescriptor) -> bool {
+    /// Strict matrix:
+    /// - `InteractiveQuestion` -> ALWAYS `PromptUser` (all modes including Turbo)
+    /// - `InternalSafe` / `ReadOnly` -> ALWAYS `AutoAllow` (all modes)
+    /// - `WorkspaceWrite`:
+    ///   - `Plan` -> `AutoDeny` (read-only tasks automatically block file edits without interrupting the user)
+    ///   - `AcceptEdits / Auto / Turbo` -> `AutoAllow`
+    /// - `ShellExec`:
+    ///   - If `shell_command` passes the fail-closed `is_strictly_read_only_shell_command` check -> `AutoAllow`
+    ///   - Otherwise: `PromptUser` in `Plan / AcceptEdits`, `AutoAllow` in `Auto / Turbo`
+    /// - `ExternalTool` -> `PromptUser` in `Plan / AcceptEdits`, `AutoAllow` in `Auto / Turbo`
+    pub fn evaluate(
+        mode: PermissionMode,
+        desc: &ToolDescriptor,
+        shell_command: Option<&str>,
+    ) -> PolicyAction {
         match desc.trust_tier {
-            ToolTrustTier::InteractiveQuestion => true,
-            ToolTrustTier::InternalSafe | ToolTrustTier::ReadOnly => false,
-            ToolTrustTier::WorkspaceWrite => matches!(mode, PermissionMode::Plan),
-            ToolTrustTier::ExternalTool | ToolTrustTier::ShellExec => {
-                matches!(mode, PermissionMode::Plan | PermissionMode::AcceptEdits)
+            ToolTrustTier::InteractiveQuestion => PolicyAction::PromptUser,
+            ToolTrustTier::InternalSafe | ToolTrustTier::ReadOnly => PolicyAction::AutoAllow,
+            ToolTrustTier::WorkspaceWrite => {
+                if matches!(mode, PermissionMode::Plan) {
+                    PolicyAction::AutoDeny(
+                        "当前任务处于只读模式（Plan），已自动拦截文件写入/修改操作。请仅执行只读分析与汇报。"
+                            .to_string(),
+                    )
+                } else {
+                    PolicyAction::AutoAllow
+                }
+            }
+            ToolTrustTier::ShellExec => {
+                if shell_command
+                    .map(is_strictly_read_only_shell_command)
+                    .unwrap_or(false)
+                {
+                    PolicyAction::AutoAllow
+                } else if matches!(mode, PermissionMode::Plan | PermissionMode::AcceptEdits) {
+                    PolicyAction::PromptUser
+                } else {
+                    PolicyAction::AutoAllow
+                }
+            }
+            ToolTrustTier::ExternalTool => {
+                if matches!(mode, PermissionMode::Plan | PermissionMode::AcceptEdits) {
+                    PolicyAction::PromptUser
+                } else {
+                    PolicyAction::AutoAllow
+                }
             }
         }
+    }
+
+    /// Convenience helper returning `true` when invoking `desc` under `mode` requires
+    /// pausing for an interactive user approval / choice prompt (or is not auto-allowed).
+    pub fn requires_interactive_approval(mode: PermissionMode, desc: &ToolDescriptor) -> bool {
+        !matches!(Self::evaluate(mode, desc, None), PolicyAction::AutoAllow)
     }
 
     /// Maps `PermissionMode` to `agy acp` `session/set_mode` modeId.
@@ -624,5 +1099,163 @@ mod tests {
             PermissionMode::Plan,
             &edit_bypass
         ));
+    }
+
+    #[test]
+    fn test_read_only_shell_classifier_allows_real_world_inspection_commands() {
+        let allowed = [
+            "git status",
+            "git status --short",
+            "git show --stat c2afc22",
+            "git log -n 5 --oneline",
+            "git log main..agent/permission-rs-d95338f1 --oneline && echo \"---\" && git log -n 3",
+            "git diff main...HEAD",
+            "git -C /tmp/repo --no-pager diff --stat",
+            "git grep -n -E \"MentionChip|TeamSummaryRow\"",
+            "git branch --show-current",
+            "git branch -a",
+            "git worktree list",
+            "git stash list",
+            "git remote -v",
+            "git config --get user.name",
+            "grep -rn \"master_messages\" crates/agent-teams-core/src/ src-tauri/src/",
+            "rg -n \"PermissionPolicy\" crates/ 2>/dev/null | head -n 50",
+            "ls -la docs/",
+            "find crates src-tauri/src src docs -maxdepth 4 -type f | sort",
+            "find src -name '*.ts' 2>/dev/null | wc -l",
+            "sed -n '1,120p' crates/agent-teams-core/src/master.rs",
+            "cat Cargo.toml | grep -n version | head -n 20",
+            "LC_ALL=C sort Cargo.toml | uniq -c",
+            "sqlite3 -readonly ~/.agent-teams/data.db \"SELECT COUNT(*) FROM tasks;\"",
+            "cargo --version",
+            "node -v",
+        ];
+        for cmd in allowed {
+            assert!(
+                is_strictly_read_only_shell_command(cmd),
+                "expected read-only command to be auto-allowed: {}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_only_shell_classifier_fails_closed_on_writes_and_bypasses() {
+        let denied = [
+            "",
+            "   ",
+            // Writes / mutations
+            "rm -rf /tmp/foo",
+            "touch a.txt",
+            "mkdir foo",
+            "cargo test",
+            "pnpm build",
+            "curl https://example.com",
+            "python3 -c 'import os'",
+            // Git mutations & config command-execution vectors
+            "git commit -m 'msg'",
+            "git checkout -b evil",
+            "git push origin main",
+            "git reset --hard",
+            "git branch new-branch",
+            "git branch -D old-branch",
+            "git -c core.pager='sh -c id' log",
+            "git diff --output=/tmp/out.patch",
+            "git diff --ext-diff",
+            "git config user.name evil",
+            "git worktree remove foo",
+            "git stash drop",
+            "git tag v1.0.0",
+            // Find / fd / rg / sed / sort / uniq / tree write flags
+            "find . -delete",
+            "find . -exec rm {} \\;",
+            "find . -execdir sh -c id \\;",
+            "find . -ok rm {} \\;",
+            "find . -fprint /tmp/out",
+            "fd -x rm",
+            "fd --exec=rm",
+            "rg --pre sh pattern",
+            "sed -i 's/a/b/g' file.txt",
+            "sed 'w /tmp/out' file.txt",
+            "sed -n '1,10p' -i file.txt",
+            "sort -o out.txt in.txt",
+            "sort --output=out.txt in.txt",
+            "uniq in.txt out.txt",
+            "tree -o out.txt",
+            // Redirections, command/process substitution, subshells, backgrounding, multiline
+            "ls > out.txt",
+            "ls >> out.txt",
+            "echo hi 1>/tmp/x",
+            "cat < /etc/passwd",
+            "echo $(whoami)",
+            "echo `id`",
+            "grep \"$(id)\" Cargo.toml",
+            "ls | tee out.txt",
+            "ls && rm -rf /tmp/x",
+            "ls; touch hacked",
+            "(ls)",
+            "ls &",
+            "ls\nrm -rf /tmp/x",
+            // Untrusted executable path & dangerous env overrides
+            "./ls",
+            "/tmp/git status",
+            "LD_PRELOAD=/tmp/evil.so ls",
+            // Sqlite3 write / shell escape
+            "sqlite3 data.db \"DELETE FROM tasks\"",
+            "sqlite3 -readonly data.db \".shell id\"",
+            "sqlite3 -readonly data.db \".output /tmp/x\"",
+        ];
+        for cmd in denied {
+            assert!(
+                !is_strictly_read_only_shell_command(cmd),
+                "expected potentially mutating/unsafe command to NOT be auto-allowed: {}",
+                cmd
+            );
+        }
+    }
+
+    #[test]
+    fn test_policy_evaluate_plan_mode_read_only_shell_and_write_auto_deny() {
+        let shell = ToolDescriptor::normalize("run_command", None, None);
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Plan, &shell, Some("git show --stat HEAD")),
+            PolicyAction::AutoAllow
+        );
+        assert_eq!(
+            PermissionPolicy::evaluate(
+                PermissionMode::AcceptEdits,
+                &shell,
+                Some("find src -maxdepth 3 -type f | sort")
+            ),
+            PolicyAction::AutoAllow
+        );
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Plan, &shell, Some("cargo test")),
+            PolicyAction::PromptUser
+        );
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Plan, &shell, None),
+            PolicyAction::PromptUser
+        );
+
+        let edit = ToolDescriptor::normalize("edit_file", None, None);
+        assert!(matches!(
+            PermissionPolicy::evaluate(PermissionMode::Plan, &edit, None),
+            PolicyAction::AutoDeny(_)
+        ));
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::AcceptEdits, &edit, None),
+            PolicyAction::AutoAllow
+        );
+
+        let ask = ToolDescriptor::normalize("ask_question", None, None);
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Plan, &ask, None),
+            PolicyAction::PromptUser
+        );
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Turbo, &ask, None),
+            PolicyAction::PromptUser
+        );
     }
 }

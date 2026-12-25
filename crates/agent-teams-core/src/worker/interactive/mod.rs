@@ -229,10 +229,29 @@ pub(super) async fn decide_tool_permission(
         .await;
     }
 
-    if !req.mode.uses_interactive_approval(false)
-        || !PermissionPolicy::requires_interactive_approval(req.mode, &desc)
-    {
+    if !req.mode.uses_interactive_approval(false) {
         return Some(ApprovalDecision::AllowOnce);
+    }
+
+    match PermissionPolicy::evaluate(req.mode, &desc, shell_command) {
+        crate::worker::permission::PolicyAction::AutoAllow => {
+            return Some(ApprovalDecision::AllowOnce);
+        }
+        crate::worker::permission::PolicyAction::AutoDeny(reason) => {
+            let _ = event_tx.send(WorkerEvent::Step {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                step_index: None,
+                step_type: "policy".to_string(),
+                summary_text: format!("🛡 {}", reason),
+                raw_content: format!("[policy:auto_deny {}] {}", desc.canonical_name, title),
+                total_tokens: None,
+            });
+            return Some(ApprovalDecision::Deny {
+                reason: Some(reason),
+            });
+        }
+        crate::worker::permission::PolicyAction::PromptUser => {}
     }
 
     await_live_approval_inner(
@@ -1030,5 +1049,79 @@ mod tests {
             }
         }
         assert_eq!(audit_target.as_deref(), Some("git status"));
+    }
+
+    #[tokio::test]
+    async fn test_decide_tool_permission_plan_mode_auto_allows_readonly_shell_and_auto_denies_write() {
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut allow_all = false;
+        let req = InteractiveWorkerRequest {
+            task_id: "task-plan-ro".to_string(),
+            run_id: 11,
+            project_name: "demo".to_string(),
+            task_title: "只读代码审计".to_string(),
+            provider_id: "agy".to_string(),
+            binary_path: "/bin/echo".to_string(),
+            workdir: "/tmp".to_string(),
+            prompt: "audit".to_string(),
+            mode: PermissionMode::Plan,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        // 1. Strictly read-only shell command auto-allows without prompting user
+        let shell_desc = ToolDescriptor::normalize("run_command", None, None);
+        let ro_decision = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            shell_desc,
+            "command".to_string(),
+            "git show --stat HEAD".to_string(),
+            "git show --stat HEAD".to_string(),
+            Some("git show --stat HEAD"),
+        )
+        .await;
+        assert!(matches!(ro_decision, Some(ApprovalDecision::AllowOnce)));
+        assert!(approvals.list_pending().is_empty());
+
+        // 2. WorkspaceWrite in Plan mode auto-denies cleanly without prompting user
+        let edit_desc = ToolDescriptor::normalize("edit_file", None, None);
+        let write_decision = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            edit_desc,
+            "file_edit".to_string(),
+            "src/App.tsx".to_string(),
+            "src/App.tsx".to_string(),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            write_decision,
+            Some(ApprovalDecision::Deny { reason: Some(ref r) }) if r.contains("只读模式")
+        ));
+        assert!(approvals.list_pending().is_empty());
+
+        let mut saw_policy_step = false;
+        while let Ok(evt) = event_rx.try_recv() {
+            if let WorkerEvent::Step { step_type, .. } = evt {
+                if step_type == "policy" {
+                    saw_policy_step = true;
+                }
+            }
+        }
+        assert!(saw_policy_step);
     }
 }
