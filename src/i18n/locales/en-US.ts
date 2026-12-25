@@ -346,6 +346,7 @@ export const enUS = {
       workerRunning: "Worker running",
       toolSteps: "Ran {count} tool calls",
       commandNonZeroExit: "Command exited non-zero",
+      subagentReported: "Subagent @{agent} reported results",
       tools: {
         readFile: "Read file",
         writeFile: "Write file",
@@ -376,6 +377,13 @@ export const enUS = {
       kindBrief: "Brief",
       kindMessage: "Message",
       kindSystem: "System",
+      stepsCount: "{count} steps",
+      memberDetailHint: "Click a member card to inspect steps and report",
+      memberOutputTitle: "Output / Report",
+      memberStepsTitle: "Execution Steps",
+      memberEmptyHint:
+        "No per-agent execution steps or report captured yet (historical run or no tool calls yet).",
+      closeDetail: "Close detail",
     },
   },
 

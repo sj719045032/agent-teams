@@ -385,6 +385,148 @@ pub(crate) fn is_root_codex_thread(params: &Value, root_thread_id: &str) -> bool
         .unwrap_or(true)
 }
 
+/// Normalizes a Codex `multi_agent_v2` `agentPath` (e.g. `"/root/db_audit"`) to a clean
+/// subagent name (`"db_audit"`), returning `None` for the root coordinator itself.
+pub(crate) fn normalize_codex_subagent_name(agent_path: &str) -> Option<String> {
+    let trimmed = agent_path.trim();
+    if trimmed.is_empty() || trimmed == "/root" || trimmed == "root" {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix("/root/")
+        .or_else(|| trimmed.strip_prefix('/'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() || stripped == "root" {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+/// Extracts `agentThreadId -> normalized subagent name` mappings from `subAgentActivity`
+/// and `collabAgentToolCall` items so subsequent child-thread tool calls can be attributed.
+pub(crate) fn record_codex_subagent_names_from_item(
+    item_type: &str,
+    item: &Value,
+    names: &mut std::collections::HashMap<String, String>,
+) {
+    match item_type {
+        "subAgentActivity" | "sub_agent_activity" => {
+            let thread_id = item
+                .get("agentThreadId")
+                .or_else(|| item.get("agent_thread_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let agent_path = item
+                .get("agentPath")
+                .or_else(|| item.get("agent_path"))
+                .and_then(|v| v.as_str());
+            if let (Some(tid), Some(path)) = (thread_id, agent_path) {
+                if let Some(norm) = normalize_codex_subagent_name(path) {
+                    names.insert(tid.to_string(), norm);
+                }
+            }
+        }
+        "collabAgentToolCall" | "collab_agent_tool_call" => {
+            if let (Some(tid), Some(path)) = (
+                item.get("agentThreadId")
+                    .or_else(|| item.get("agent_thread_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                item.get("agentPath")
+                    .or_else(|| item.get("agent_path"))
+                    .or_else(|| item.get("agentName"))
+                    .or_else(|| item.get("nickname"))
+                    .and_then(|v| v.as_str()),
+            ) {
+                if let Some(norm) = normalize_codex_subagent_name(path) {
+                    names.insert(tid.to_string(), norm);
+                }
+            }
+            if let Some(states) = item
+                .get("agentsStates")
+                .or_else(|| item.get("agents_states"))
+                .and_then(|v| v.as_object())
+            {
+                for (tid, st) in states {
+                    if let Some(path) = st
+                        .get("agentPath")
+                        .or_else(|| st.get("agent_path"))
+                        .or_else(|| st.get("agentName"))
+                        .or_else(|| st.get("name"))
+                        .or_else(|| st.get("nickname"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Some(norm) = normalize_codex_subagent_name(path) {
+                            names.insert(tid.clone(), norm);
+                        }
+                    }
+                }
+            }
+            if let Some(receivers) = item
+                .get("receiverThreadIds")
+                .or_else(|| item.get("receiver_thread_ids"))
+                .and_then(|v| v.as_array())
+            {
+                if receivers.len() == 1 {
+                    if let (Some(tid), Some(path)) = (
+                        receivers[0]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        item.get("agentPath")
+                            .or_else(|| item.get("agent_path"))
+                            .or_else(|| item.get("agentName"))
+                            .or_else(|| item.get("name"))
+                            .or_else(|| item.get("nickname"))
+                            .and_then(|v| v.as_str()),
+                    ) {
+                        if let Some(norm) = normalize_codex_subagent_name(path) {
+                            names.entry(tid.to_string()).or_insert(norm);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves the display name for a child Codex thread ID from `names`, falling back
+/// to a short deterministic suffix if no `agentPath` has been observed yet.
+pub(crate) fn resolve_codex_subagent_name(
+    params: &Value,
+    names: &std::collections::HashMap<String, String>,
+) -> String {
+    let Some(tid) = params
+        .get("threadId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return "subagent".to_string();
+    };
+    if let Some(name) = names.get(tid) {
+        return name.clone();
+    }
+    let suffix: String = tid
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if suffix.is_empty() {
+        "subagent".to_string()
+    } else {
+        format!("subagent-{}", suffix)
+    }
+}
+
 pub(super) async fn run_codex_app_server_worker(
     req: InteractiveWorkerRequest,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -668,6 +810,10 @@ pub(super) async fn run_codex_app_server_worker(
     let mut allow_all_for_run = false;
     let mut cancelled = false;
     let mut saw_terminal = false;
+    let mut subagent_thread_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut subagent_last_text: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
 
     loop {
         tokio::select! {
@@ -875,6 +1021,11 @@ pub(super) async fn run_codex_app_server_worker(
                             continue;
                         };
                         let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        record_codex_subagent_names_from_item(
+                            item_type,
+                            item,
+                            &mut subagent_thread_names,
+                        );
                         match item_type {
                             "agentMessage" | "agent_message" => {
                                 if is_root_thread && method == "item/completed" {
@@ -892,6 +1043,19 @@ pub(super) async fn run_codex_app_server_worker(
                                             }
                                         }
                                     }
+                                } else if !is_root_thread && method == "item/completed" {
+                                    if let (Some(child_tid), Some(txt)) = (
+                                        params.get("threadId").and_then(|v| v.as_str()),
+                                        item.get("text").and_then(|v| v.as_str()),
+                                    ) {
+                                        let trimmed_txt = txt.trim();
+                                        if !trimmed_txt.is_empty() {
+                                            subagent_last_text.insert(
+                                                child_tid.to_string(),
+                                                trimmed_txt.to_string(),
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             "commandExecution" | "command_execution" => {
@@ -904,12 +1068,25 @@ pub(super) async fn run_codex_app_server_worker(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(if method == "item/completed" { "completed" } else { "running" });
                                 let is_err = status == "failed" || status == "declined";
-                                let summary = if cmd_str.is_empty() {
+                                let base_summary = if cmd_str.is_empty() {
                                     format!("执行命令 ({})", status)
                                 } else if is_err {
                                     format!("⚠ 执行命令 失败: {}", truncate_hint(cmd_str, 64))
                                 } else {
                                     format!("执行命令: {}", truncate_hint(cmd_str, 64))
+                                };
+                                let base_raw = format!("[tool:command_execution {}] {}", status, cmd_str);
+                                let (summary, raw_content) = if !is_root_thread {
+                                    let subagent_name = resolve_codex_subagent_name(
+                                        &params,
+                                        &subagent_thread_names,
+                                    );
+                                    (
+                                        format!("@{} · {}", subagent_name, base_summary),
+                                        format!("[@{}] {}", subagent_name, base_raw),
+                                    )
+                                } else {
+                                    (base_summary, base_raw)
                                 };
                                 let _ = event_tx.send(WorkerEvent::Step {
                                     task_id: req.task_id.clone(),
@@ -917,7 +1094,7 @@ pub(super) async fn run_codex_app_server_worker(
                                     step_index: None,
                                     step_type: "tool".to_string(),
                                     summary_text: summary,
-                                    raw_content: format!("[tool:command_execution {}] {}", status, cmd_str),
+                                    raw_content,
                                     total_tokens: last_tokens,
                                 });
                             }
@@ -926,14 +1103,27 @@ pub(super) async fn run_codex_app_server_worker(
                                     .get("status")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(if method == "item/completed" { "completed" } else { "running" });
-                                let summary = format!("修改代码 ({})", status);
+                                let base_summary = format!("修改代码 ({})", status);
+                                let base_raw = format!("[tool:file_change {}]", status);
+                                let (summary, raw_content) = if !is_root_thread {
+                                    let subagent_name = resolve_codex_subagent_name(
+                                        &params,
+                                        &subagent_thread_names,
+                                    );
+                                    (
+                                        format!("@{} · {}", subagent_name, base_summary),
+                                        format!("[@{}] {}", subagent_name, base_raw),
+                                    )
+                                } else {
+                                    (base_summary, base_raw)
+                                };
                                 let _ = event_tx.send(WorkerEvent::Step {
                                     task_id: req.task_id.clone(),
                                     run_id: req.run_id,
                                     step_index: None,
                                     step_type: "tool".to_string(),
                                     summary_text: summary,
-                                    raw_content: format!("[tool:file_change {}]", status),
+                                    raw_content,
                                     total_tokens: last_tokens,
                                 });
                             }
@@ -963,7 +1153,7 @@ pub(super) async fn run_codex_app_server_worker(
                                     &format!("{} {}", server, tool),
                                 );
                                 let is_err = status == "failed" || !err_msg.is_empty();
-                                let summary = if is_err {
+                                let base_summary = if is_err {
                                     format!(
                                         "⚠ {} 失败{}",
                                         desc.display_label,
@@ -976,23 +1166,36 @@ pub(super) async fn run_codex_app_server_worker(
                                 } else {
                                     format!("{} ({})", desc.display_label, status)
                                 };
+                                let base_raw = format!(
+                                    "[tool:mcp/{}/{} {}]{}",
+                                    server,
+                                    tool,
+                                    status,
+                                    if err_msg.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" {}", err_msg)
+                                    }
+                                );
+                                let (summary, raw_content) = if !is_root_thread {
+                                    let subagent_name = resolve_codex_subagent_name(
+                                        &params,
+                                        &subagent_thread_names,
+                                    );
+                                    (
+                                        format!("@{} · {}", subagent_name, base_summary),
+                                        format!("[@{}] {}", subagent_name, base_raw),
+                                    )
+                                } else {
+                                    (base_summary, base_raw)
+                                };
                                 let _ = event_tx.send(WorkerEvent::Step {
                                     task_id: req.task_id.clone(),
                                     run_id: req.run_id,
                                     step_index: None,
                                     step_type: "tool".to_string(),
                                     summary_text: summary,
-                                    raw_content: format!(
-                                        "[tool:mcp/{}/{} {}]{}",
-                                        server,
-                                        tool,
-                                        status,
-                                        if err_msg.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" {}", err_msg)
-                                        }
-                                    ),
+                                    raw_content,
                                     total_tokens: last_tokens,
                                 });
                             }
@@ -1063,7 +1266,56 @@ pub(super) async fn run_codex_app_server_worker(
                     }
                     "turn/completed" => {
                         if !is_root_thread {
-                            // Child subagent turn finished; keep listening until the root thread finishes!
+                            // Child subagent turn finished: emit its final report if captured,
+                            // and keep listening until the root thread finishes!
+                            let child_tid = params
+                                .get("threadId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let report_text = subagent_last_text
+                                .remove(child_tid)
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| {
+                                    let turn = params.get("turn").unwrap_or(&params);
+                                    turn.get("items")
+                                        .and_then(|v| v.as_array())
+                                        .and_then(|items| {
+                                            items.iter().rev().find_map(|it| {
+                                                let ty = it
+                                                    .get("type")
+                                                    .and_then(|v| v.as_str())
+                                                    .unwrap_or("");
+                                                if ty == "agentMessage" || ty == "agent_message" {
+                                                    it.get("text")
+                                                        .and_then(|v| v.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .map(str::to_string)
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                        })
+                                });
+                            if let Some(txt) = report_text {
+                                let subagent_name = resolve_codex_subagent_name(
+                                    &params,
+                                    &subagent_thread_names,
+                                );
+                                let _ = event_tx.send(WorkerEvent::Step {
+                                    task_id: req.task_id.clone(),
+                                    run_id: req.run_id,
+                                    step_index: None,
+                                    step_type: "subagent_report".to_string(),
+                                    summary_text: format!("子 Agent @{} 已回报结果", subagent_name),
+                                    raw_content: format!(
+                                        "[subagent_report:{}] {}",
+                                        subagent_name,
+                                        truncate_hint(&txt, 4000)
+                                    ),
+                                    total_tokens: last_tokens,
+                                });
+                            }
                             continue;
                         }
                         saw_terminal = true;

@@ -304,12 +304,20 @@ export type NativeSubAgentStatus =
   | "stopped"
   | string;
 
+export interface NativeSubAgentStep {
+  label: string;
+  detail: string;
+  status: "running" | "done" | "error" | string;
+}
+
 export interface NativeSubAgentInfo {
   name: string;
   role: NativeSubAgentRole;
   model: string;
   status: NativeSubAgentStatus;
   detail: string;
+  steps: NativeSubAgentStep[];
+  output: string;
 }
 
 export interface NativeBoardMessage {

@@ -337,6 +337,7 @@ export const zhCN = {
       workerRunning: "子 Agent 执行中",
       toolSteps: "执行了 {count} 步工具调用",
       commandNonZeroExit: "命令返回非 0",
+      subagentReported: "子 Agent @{agent} 已回报结果",
       tools: {
         readFile: "读取文件",
         writeFile: "写入文件",
@@ -367,6 +368,13 @@ export const zhCN = {
       kindBrief: "任务书",
       kindMessage: "消息",
       kindSystem: "系统",
+      stepsCount: "{count} 步",
+      memberDetailHint: "点击成员卡片查看执行步骤与汇报",
+      memberOutputTitle: "汇报 / 产出",
+      memberStepsTitle: "执行步骤",
+      memberEmptyHint:
+        "暂未捕获该成员的独立执行步骤或汇报（历史任务或尚未触发工具调用）。",
+      closeDetail: "关闭详情",
     },
   },
 

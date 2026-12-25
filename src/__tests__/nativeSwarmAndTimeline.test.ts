@@ -141,6 +141,48 @@ describe("AgentTimeline parseToolEvent severity classification", () => {
     );
     expect(htmlWithError).toContain("text-rose-400");
   });
+
+  it("extracts leading [@agent] attribution badge and renders subagent_report as concise milestone", () => {
+    const parsed = parseToolEvent(
+      "[@subagent-1] [tool:Bash ACTIVE] pnpm test"
+    );
+    expect(parsed.agentName).toBe("subagent-1");
+    expect(parsed.toolName).toBe("Bash");
+    expect(parsed.label).toBe("执行命令");
+    expect(parsed.detail).toBe("pnpm test");
+    expect(parsed.severity).toBe("normal");
+
+    const codexParsed = parseToolEvent(
+      "[@db_audit] [tool:command_execution completed] cargo test"
+    );
+    expect(codexParsed.agentName).toBe("db_audit");
+    expect(codexParsed.toolName).toBe("command_execution");
+    expect(codexParsed.label).toBe("执行命令");
+
+    const task = makeTask({ status: "done" });
+    const events: TaskEvent[] = [
+      makeToolEvent(1, "[@db_audit] [tool:command_execution completed] git status"),
+      {
+        id: 2,
+        taskId: "task-1",
+        eventType: "step",
+        stepIndex: null,
+        stepType: "subagent_report",
+        content: "[subagent_report:db_audit] SECRET_RAW_REPORT_BODY_SHOULD_NOT_LEAK",
+        createdAt: 1_700_000_002_000,
+      },
+    ];
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, { task, events }),
+      })
+    );
+    expect(html).toContain("@db_audit");
+    expect(html).toContain("子 Agent @db_audit 已回报结果");
+    expect(html).not.toContain("[subagent_report:db_audit]");
+    expect(html).not.toContain("SECRET_RAW_REPORT_BODY_SHOULD_NOT_LEAK");
+  });
 });
 
 describe("NativeSwarmPanel", () => {
@@ -155,6 +197,8 @@ describe("NativeSwarmPanel", () => {
           model: "gemini-4-neon-high",
           status: "waiting",
           detail: "",
+          steps: [],
+          output: "",
         },
         {
           name: "backend-mcp",
@@ -162,6 +206,11 @@ describe("NativeSwarmPanel", () => {
           model: "gemini-4-neon-high",
           status: "running",
           detail: "workspace: share",
+          steps: [
+            { label: "read_file", detail: "src/mcp/mod.rs", status: "done" },
+            { label: "run_command", detail: "cargo test", status: "running" },
+          ],
+          output: "@coordinator [done] finished",
         },
         {
           name: "qa-runner",
@@ -169,6 +218,8 @@ describe("NativeSwarmPanel", () => {
           model: "",
           status: "completed",
           detail: "",
+          steps: [],
+          output: "",
         },
         {
           name: "monitor",
@@ -176,6 +227,8 @@ describe("NativeSwarmPanel", () => {
           model: "",
           status: "stopped",
           detail: "",
+          steps: [],
+          output: "",
         },
       ],
       boardMessages: [
@@ -210,6 +263,7 @@ describe("NativeSwarmPanel", () => {
     expect(html).toContain("Architecture Audit");
     expect(html).toContain("@coordinator");
     expect(html).toContain("@backend-mcp");
+    expect(html).toContain("2 步");
     expect(html).toContain("workspace: share");
     expect(html).toContain("status-pulse");
     expect(html).toContain("bg-amber-400");
@@ -233,6 +287,8 @@ describe("NativeSwarmPanel", () => {
           model: "claude-sonnet-4-6",
           status: "completed",
           detail: "Frontend event bridge check",
+          steps: [],
+          output: "",
         },
       ],
       boardMessages: [],
@@ -248,5 +304,66 @@ describe("NativeSwarmPanel", () => {
     expect(html).toContain("Claude Subagents");
     expect(html).toContain("Frontend event bridge check");
     expect(html).toContain("parent-child subagent delegation");
+  });
+
+  it("renders selected member detail drilldown with output, steps, and empty historical hint", () => {
+    const snapshot: NativeMultiAgentSnapshot = {
+      engine: "codex_multi_agent",
+      title: "DB & UI Audit",
+      agents: [
+        {
+          name: "db_audit",
+          role: "subagent",
+          model: "gpt-5.4",
+          status: "completed",
+          detail: "/root/db_audit",
+          steps: [
+            { label: "command_execution", detail: "cargo test --workspace", status: "done" },
+            { label: "file_change", detail: "crates/agent-teams-core/src/db.rs", status: "error" },
+          ],
+          output: "## Audit Report\n\nAll **migrations** verified.",
+        },
+        {
+          name: "legacy_agent",
+          role: "subagent",
+          model: "gpt-5.4",
+          status: "completed",
+          detail: "/root/legacy_agent",
+          steps: [],
+          output: "",
+        },
+      ],
+      boardMessages: [],
+    };
+
+    const htmlSelected = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(NativeSwarmPanel, {
+          snapshot,
+          initialSelectedAgent: "db_audit",
+        }),
+      })
+    );
+    expect(htmlSelected).toContain("ring-violet-400");
+    expect(htmlSelected).toContain("2 steps");
+    expect(htmlSelected).toContain("Output / Report");
+    expect(htmlSelected).toContain(">migrations</strong>");
+    expect(htmlSelected).toContain("Execution Steps");
+    expect(htmlSelected).toContain("Run command");
+    expect(htmlSelected).toContain("cargo test --workspace");
+    expect(htmlSelected).toContain("Edit code");
+    expect(htmlSelected).toContain("text-rose-400");
+
+    const htmlEmpty = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(NativeSwarmPanel, {
+          snapshot,
+          initialSelectedAgent: "legacy_agent",
+        }),
+      })
+    );
+    expect(htmlEmpty).toContain("暂未捕获该成员的独立执行步骤或汇报");
   });
 });

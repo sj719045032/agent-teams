@@ -37,6 +37,7 @@ type ToolEntry = {
   toolName: string;
   detail: string;
   severity: ToolSeverity;
+  agentName?: string;
   createdAt: number;
 };
 
@@ -101,11 +102,20 @@ export function parseToolEvent(
   label: string;
   detail: string;
   severity: ToolSeverity;
+  agentName?: string;
 } {
-  const m = raw.match(/^\[tool:([^\s\]]+)\s+([^\]]+)\]\s*(.*)$/s);
+  let agentName: string | undefined;
+  let normalizedRaw = raw;
+  const agentMatch = normalizedRaw.match(/^\[@([^\s\]]+)\]\s*(.*)$/s);
+  if (agentMatch) {
+    agentName = agentMatch[1];
+    normalizedRaw = agentMatch[2];
+  }
+
+  const m = normalizedRaw.match(/^\[tool:([^\s\]]+)\s+([^\]]+)\]\s*(.*)$/s);
   const toolName = m?.[1] ?? "tool";
   const state = m?.[2] ?? "";
-  const detail = (m?.[3] ?? raw).trim();
+  const detail = (m?.[3] ?? normalizedRaw).trim();
   const rawError = state.toUpperCase() === "ERROR";
 
   if (rawError && isBenignShellNonZeroExit(toolName, detail)) {
@@ -114,6 +124,7 @@ export function parseToolEvent(
       label: nonZeroExitLabel,
       detail,
       severity: "warn",
+      ...(agentName ? { agentName } : {}),
     };
   }
 
@@ -122,15 +133,25 @@ export function parseToolEvent(
   const labelMap: Record<string, string> = {
     read_file: "读取文件",
     view_file: "读取文件",
+    Read: "读取文件",
     write_file: "写入文件",
     write_to_file: "写入文件",
+    Write: "写入文件",
     edit_file: "修改代码",
     replace_file_content: "修改代码",
+    Edit: "修改代码",
+    file_change: "修改代码",
     multi_replace_file_content: "批量修改",
+    MultiEdit: "批量修改",
     run_command: "执行命令",
+    Bash: "执行命令",
+    command_execution: "执行命令",
     grep_search: "搜索代码",
+    Grep: "搜索代码",
     find_by_name: "查找文件",
+    Glob: "查找文件",
     list_dir: "查看目录",
+    LS: "查看目录",
     team_roster: "查看小队花名册",
     team_read: "读取小队留言板",
     team_post: "小队留言板发言",
@@ -150,6 +171,7 @@ export function parseToolEvent(
     label: normalizedLabel || toolName,
     detail,
     severity,
+    ...(agentName ? { agentName } : {}),
   };
 }
 
@@ -162,19 +184,29 @@ function toolIcon(toolName: string, severity: ToolSeverity) {
   }
   switch (toolName) {
     case "run_command":
+    case "Bash":
+    case "command_execution":
       return <Terminal className="w-3.5 h-3.5 text-amber-300 shrink-0" />;
     case "read_file":
     case "view_file":
+    case "Read":
     case "list_dir":
+    case "LS":
       return <FileText className="w-3.5 h-3.5 text-sky-300 shrink-0" />;
     case "write_file":
     case "write_to_file":
+    case "Write":
     case "edit_file":
     case "replace_file_content":
+    case "Edit":
+    case "file_change":
     case "multi_replace_file_content":
+    case "MultiEdit":
       return <FilePen className="w-3.5 h-3.5 text-emerald-300 shrink-0" />;
     case "grep_search":
+    case "Grep":
     case "find_by_name":
+    case "Glob":
       return <Search className="w-3.5 h-3.5 text-violet-300 shrink-0" />;
     default:
       return <Wrench className="w-3.5 h-3.5 text-slate-400 shrink-0" />;
@@ -239,6 +271,11 @@ const ToolGroupCard: React.FC<{
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
+                    {t.agentName && (
+                      <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded bg-violet-500/18 border border-violet-400/30 font-mono text-[10.5px] font-medium text-violet-200 align-middle">
+                        @{t.agentName}
+                      </span>
+                    )}
                     <span
                       className={`font-medium mr-2 ${
                         t.severity === "warn"
@@ -313,6 +350,22 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           continue;
         }
 
+        const subagentReportMatch = ev.content
+          .trim()
+          .match(/^\[subagent_report:([^\s\]]+)\]/);
+        if (ev.stepType === "subagent_report" || subagentReportMatch) {
+          const agentName = subagentReportMatch?.[1] ?? "subagent";
+          result.push({
+            kind: "milestone",
+            id: `sr-${ev.id}`,
+            text: t("artifactDrawer.timeline.subagentReported", {
+              agent: agentName,
+            }),
+            createdAt: ev.createdAt,
+          });
+          continue;
+        }
+
         if (ev.stepType === "tool") {
           const parsed = parseToolEvent(ev.content, nonZeroExitLabel);
           const last = result[result.length - 1];
@@ -322,6 +375,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
               prev &&
               prev.toolName === parsed.toolName &&
               prev.detail === parsed.detail &&
+              prev.agentName === parsed.agentName &&
               parsed.severity === "normal"
             ) {
               continue;
@@ -413,7 +467,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
       }
 
       return result;
-    }, [events, task.prompt, task.createdAt, nonZeroExitLabel]);
+    }, [events, task.prompt, task.createdAt, nonZeroExitLabel, t]);
 
     const lastAssistantIdx = useMemo(() => {
       for (let i = items.length - 1; i >= 0; i--) {
