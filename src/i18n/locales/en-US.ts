@@ -336,6 +336,17 @@ export const enUS = {
       memberEmptyHint:
         "No per-agent execution steps or report captured yet (historical run or no tool calls yet).",
       closeDetail: "Close detail",
+      backToBoard: "Back to Board",
+      boardTab: "Shared Board",
+      boardEmptyHint: "No board messages yet — waiting for agents to report…",
+      toolSwarm: "Orchestrate Swarm",
+      toolPostMessage: "Post to Board",
+      toolReadBoard: "Read Board",
+      toolSwarmWait: "Wait for Swarm",
+      toolDispatchSubagent: "Dispatch Subagent",
+      toolSendMessage: "Send Message",
+      toolUpdateProgress: "Update Progress",
+      toolSearchWeb: "Web Search",
     },
   },
 

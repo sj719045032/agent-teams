@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
+  ArrowLeft,
   CheckCircle2,
   FileText,
   Info,
@@ -8,8 +9,6 @@ import {
   MessageSquare,
   Network,
   RefreshCw,
-  Users,
-  X,
   XCircle,
 } from "lucide-react";
 import type {
@@ -66,6 +65,26 @@ function localizeStepLabel(
     case "list_dir":
     case "LS":
       return t("artifactDrawer.timeline.tools.listDir");
+    case "swarm":
+      return t("artifactDrawer.swarm.toolSwarm");
+    case "post_message":
+      return t("artifactDrawer.swarm.toolPostMessage");
+    case "read_board":
+      return t("artifactDrawer.swarm.toolReadBoard");
+    case "swarm_wait":
+      return t("artifactDrawer.swarm.toolSwarmWait");
+    case "invoke_subagent":
+    case "Agent":
+    case "Task":
+      return t("artifactDrawer.swarm.toolDispatchSubagent");
+    case "send_message":
+    case "SendMessage":
+      return t("artifactDrawer.swarm.toolSendMessage");
+    case "update_focus":
+    case "update_steps":
+      return t("artifactDrawer.swarm.toolUpdateProgress");
+    case "search_web":
+      return t("artifactDrawer.swarm.toolSearchWeb");
     default:
       return rawLabel;
   }
@@ -212,20 +231,41 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
 }) => {
   const { t } = useI18n();
   const engineMeta = getEngineMeta(snapshot.engine, t);
+  const hasBoard =
+    snapshot.boardMessages.length > 0 || snapshot.engine === "agy_swarm";
+
+  // `null` represents the global Shared Board view; a string selects that specific agent.
   const [selectedName, setSelectedName] = useState<string | null>(
     initialSelectedAgent
   );
 
+  const defaultAgentName = useMemo(() => {
+    if (snapshot.agents.length === 0) return null;
+    const withContent = snapshot.agents.find(
+      (a) => (a.steps?.length ?? 0) > 0 || Boolean(a.output?.trim())
+    );
+    return (withContent ?? snapshot.agents[0]).name;
+  }, [snapshot.agents]);
+
+  const effectiveSelectedName = useMemo(() => {
+    if (selectedName !== null) {
+      if (snapshot.agents.some((a) => a.name === selectedName)) {
+        return selectedName;
+      }
+    }
+    return hasBoard ? null : defaultAgentName;
+  }, [selectedName, snapshot.agents, hasBoard, defaultAgentName]);
+
   const selectedAgent =
-    selectedName !== null
-      ? snapshot.agents.find((a) => a.name === selectedName) ?? null
+    effectiveSelectedName !== null
+      ? snapshot.agents.find((a) => a.name === effectiveSelectedName) ?? null
       : null;
 
   return (
-    <div className="flex-1 overflow-y-auto px-5 py-4 min-h-0">
-      <div className="max-w-[820px] mx-auto space-y-4 pb-4">
-        {/* Top Summary Header */}
-        <div className="rounded-2xl border border-white/[0.07] bg-[#101421] px-4 py-3 flex items-center justify-between gap-3">
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+      {/* Sticky Header + Compact Perspective Switcher Strip */}
+      <div className="shrink-0 border-b border-white/[0.07] bg-[#0e121e]/95 px-5 py-3 space-y-2.5">
+        <div className="max-w-[860px] mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <span
               className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium border shrink-0 ${engineMeta.badgeClass}`}
@@ -256,273 +296,277 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
           )}
         </div>
 
-        {/* Member Roster */}
-        <div className="rounded-2xl border border-white/[0.07] bg-[#0e121e] p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2 text-[11.5px] text-slate-400">
-            <span className="inline-flex items-center gap-1.5 font-medium text-slate-300">
-              <Users className="w-3.5 h-3.5 text-indigo-400" />
-              <span>{t("artifactDrawer.swarm.rosterTitle")}</span>
-              <span className="font-mono text-[11px] text-slate-500">
-                ({snapshot.agents.length})
-              </span>
-            </span>
-            {!selectedAgent && snapshot.agents.length > 0 && (
-              <span className="text-[11px] text-slate-500 truncate">
-                {t("artifactDrawer.swarm.memberDetailHint")}
-              </span>
-            )}
-          </div>
+        {/* Single-Row / Wrapping Compact Switcher: Global Board | @member pills */}
+        <div className="max-w-[860px] mx-auto flex items-center gap-1.5 flex-wrap">
+          {hasBoard && (
+            <>
+              <button
+                type="button"
+                aria-pressed={selectedAgent === null}
+                onClick={() => setSelectedName(null)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium border transition-colors cursor-pointer shrink-0 ${
+                  selectedAgent === null
+                    ? "bg-indigo-500/20 text-indigo-100 border-indigo-400/50 ring-1 ring-indigo-400/35"
+                    : "bg-white/[0.03] text-slate-300 border-white/[0.08] hover:bg-white/[0.07] hover:text-white"
+                }`}
+              >
+                <MessageSquare className="w-3 h-3 text-indigo-300" />
+                <span>{t("artifactDrawer.swarm.boardTab")}</span>
+                <span className="font-mono text-[10.5px] text-indigo-200/80">
+                  {snapshot.boardMessages.length}
+                </span>
+              </button>
+              <span
+                aria-hidden="true"
+                className="h-4 w-px bg-white/[0.09] mx-0.5 shrink-0"
+              />
+            </>
+          )}
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-            {snapshot.agents.map((agent) => {
-              const statusMeta = getStatusMeta(agent.status, t);
-              const roleMeta = getRoleMeta(agent.role, t);
-              const isSelected = selectedAgent?.name === agent.name;
-              const stepCount = agent.steps?.length ?? 0;
+          {snapshot.agents.map((agent) => {
+            const statusMeta = getStatusMeta(agent.status, t);
+            const roleMeta = getRoleMeta(agent.role, t);
+            const isSelected = selectedAgent?.name === agent.name;
+            const stepCount = agent.steps?.length ?? 0;
+            const tooltipParts = [
+              `@${agent.name}`,
+              roleMeta.label,
+              statusMeta.label,
+              agent.model,
+              agent.detail,
+            ].filter(Boolean);
 
-              return (
-                <button
-                  key={`${agent.role}-${agent.name}`}
-                  type="button"
-                  aria-pressed={isSelected}
-                  onClick={() =>
-                    setSelectedName((prev) =>
-                      prev === agent.name ? null : agent.name
-                    )
-                  }
-                  className={`text-left rounded-xl px-3 py-2.5 border flex flex-col gap-1.5 min-w-0 transition-colors cursor-pointer ${
-                    isSelected
-                      ? "bg-violet-500/[0.11] border-violet-400/60 ring-1 ring-violet-400/50"
-                      : "bg-white/[0.03] border-white/[0.07] hover:bg-white/[0.06] hover:border-white/[0.14]"
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 min-w-0 w-full">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dotClass}`}
-                      />
-                      <span
-                        className="font-mono text-[12px] font-medium text-indigo-200 truncate"
-                        title={agent.name}
-                      >
-                        @{agent.name}
-                      </span>
-                      <span
-                        className={`px-1.5 py-0.2 rounded text-[10px] font-medium border shrink-0 ${roleMeta.cls}`}
-                      >
-                        {roleMeta.label}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {stepCount > 0 && (
-                        <span className="px-1.5 py-0.2 rounded bg-violet-500/15 border border-violet-400/30 font-mono text-[10px] text-violet-200">
-                          {t("artifactDrawer.swarm.stepsCount", {
-                            count: stepCount,
-                          })}
-                        </span>
-                      )}
-                      <span
-                        className={`text-[10.5px] font-medium ${statusMeta.textClass}`}
-                      >
-                        {statusMeta.label}
-                      </span>
-                    </div>
-                  </div>
-
-                  {(agent.model || agent.detail) && (
-                    <div className="flex items-center gap-2 flex-wrap text-[11px] min-w-0 w-full">
-                      {agent.model && (
-                        <span
-                          className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-300 truncate max-w-full"
-                          title={agent.model}
-                        >
-                          {agent.model}
-                        </span>
-                      )}
-                      {agent.detail && (
-                        <span
-                          className="text-slate-400 truncate min-w-0"
-                          title={agent.detail}
-                        >
-                          {agent.detail}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+            return (
+              <button
+                key={`${agent.role}-${agent.name}`}
+                type="button"
+                aria-pressed={isSelected}
+                title={tooltipParts.join(" · ")}
+                onClick={() => setSelectedName(agent.name)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] border transition-colors cursor-pointer max-w-full ${
+                  isSelected
+                    ? "bg-violet-500/18 text-violet-100 border-violet-400/55 ring-1 ring-violet-400/40"
+                    : "bg-white/[0.03] text-slate-300 border-white/[0.07] hover:bg-white/[0.07] hover:border-white/[0.14]"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusMeta.dotClass}`}
+                />
+                <span className="font-mono font-medium truncate">
+                  @{agent.name}
+                </span>
+                {stepCount > 0 && (
+                  <span className="px-1 py-0.2 rounded bg-violet-500/15 border border-violet-400/25 font-mono text-[10px] text-violet-200 shrink-0">
+                    {t("artifactDrawer.swarm.stepsCount", { count: stepCount })}
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
+      </div>
 
-        {/* Selected Member Detail Drilldown */}
-        {selectedAgent && (() => {
-          const detailStatusMeta = getStatusMeta(selectedAgent.status, t);
-          const detailRoleMeta = getRoleMeta(selectedAgent.role, t);
-          const hasOutput = Boolean(selectedAgent.output?.trim());
-          const steps = selectedAgent.steps ?? [];
-          const hasSteps = steps.length > 0;
-
-          return (
-            <div className="rounded-2xl border border-violet-400/30 bg-[#101424] p-4 space-y-3.5">
-              {/* Detail Header */}
-              <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-white/[0.07]">
-                <div className="flex items-center gap-2 min-w-0 flex-wrap">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${detailStatusMeta.dotClass}`}
-                  />
-                  <span className="font-mono text-[13px] font-semibold text-violet-200 truncate">
-                    @{selectedAgent.name}
-                  </span>
-                  <span
-                    className={`px-1.5 py-0.2 rounded text-[10px] font-medium border shrink-0 ${detailRoleMeta.cls}`}
-                  >
-                    {detailRoleMeta.label}
-                  </span>
-                  <span
-                    className={`text-[11px] font-medium shrink-0 ${detailStatusMeta.textClass}`}
-                  >
-                    {detailStatusMeta.label}
-                  </span>
-                  {selectedAgent.model && (
-                    <span className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-400 truncate max-w-[200px]">
-                      {selectedAgent.model}
-                    </span>
-                  )}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => setSelectedName(null)}
-                  title={t("artifactDrawer.swarm.closeDetail")}
-                  aria-label={t("artifactDrawer.swarm.closeDetail")}
-                  className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer shrink-0"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-
-              {/* Output / Report */}
-              {hasOutput && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300">
-                    <FileText className="w-3.5 h-3.5 text-emerald-400" />
-                    <span>{t("artifactDrawer.swarm.memberOutputTitle")}</span>
-                  </div>
-                  <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-3.5 py-2.5 text-[12.5px] text-slate-200 overflow-x-auto">
-                    <MarkdownBlock content={selectedAgent.output} />
-                  </div>
-                </div>
-              )}
-
-              {/* Execution Steps */}
-              {hasSteps && (
-                <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300">
-                    <ListChecks className="w-3.5 h-3.5 text-violet-400" />
-                    <span>{t("artifactDrawer.swarm.memberStepsTitle")}</span>
-                    <span className="font-mono text-[11px] text-slate-500">
-                      ({steps.length})
-                    </span>
-                  </div>
-                  <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-3 py-2 max-h-[300px] overflow-y-auto space-y-1.5">
-                    {steps.map((step, idx) => (
-                      <div
-                        key={`${idx}-${step.label}-${step.detail}`}
-                        className="flex items-center gap-2 text-[12px] leading-snug min-w-0"
-                      >
-                        {renderStepStatusIcon(step.status)}
-                        <span className="font-medium text-slate-200 shrink-0">
-                          {localizeStepLabel(step.label, t)}
-                        </span>
-                        {step.detail && (
-                          <span
-                            className="font-mono text-[11px] text-slate-400 truncate min-w-0 flex-1"
-                            title={step.detail}
-                          >
-                            {step.detail}
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              {/* Empty hint for historical or pre-tool subagents */}
-              {!hasOutput && !hasSteps && (
-                <div className="rounded-xl px-3.5 py-2.5 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
-                  <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
-                  <span>{t("artifactDrawer.swarm.memberEmptyHint")}</span>
-                </div>
-              )}
-            </div>
-          );
-        })()}
-
-        {/* Shared Board Messages OR Delegation Note */}
-        {snapshot.boardMessages.length > 0 ? (
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-1.5 text-[11.5px] text-slate-400 px-1">
-              <MessageSquare className="w-3.5 h-3.5 text-indigo-400" />
-              <span className="font-medium text-slate-300">
-                {t("artifactDrawer.swarm.boardTitle")}
-              </span>
-              <span className="font-mono text-[11px] text-slate-500">
-                ({snapshot.boardMessages.length})
-              </span>
-            </div>
-
-            {snapshot.boardMessages.map((msg) => {
-              const kindMeta = getMessageKindMeta(msg.kind, t);
-              const isCoordinator =
-                msg.agent.trim().toLowerCase() === "coordinator";
+      {/* Dedicated Full-Height Viewport: EITHER Global Board OR Selected Member */}
+      <div className="flex-1 overflow-y-auto px-5 py-4 min-h-0">
+        <div className="max-w-[860px] mx-auto pb-4">
+          {selectedAgent ? (
+            (() => {
+              const detailStatusMeta = getStatusMeta(selectedAgent.status, t);
+              const detailRoleMeta = getRoleMeta(selectedAgent.role, t);
+              const hasOutput = Boolean(selectedAgent.output?.trim());
+              const steps = selectedAgent.steps ?? [];
+              const hasSteps = steps.length > 0;
 
               return (
-                <div
-                  key={`${msg.seq}-${msg.agent}-${msg.time}`}
-                  className={`rounded-xl px-3.5 py-2.5 border ${kindMeta.cardClass}`}
-                >
-                  <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px]">
-                    <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                      <span className="font-mono text-[10.5px] text-slate-500">
-                        #{msg.seq}
+                <div className="space-y-4">
+                  {/* Member Metadata Header */}
+                  <div className="rounded-xl border border-violet-400/25 bg-[#101424] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0 flex-wrap">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${detailStatusMeta.dotClass}`}
+                      />
+                      <span className="font-mono text-[13px] font-semibold text-violet-200 truncate">
+                        @{selectedAgent.name}
                       </span>
                       <span
-                        className={`font-mono font-semibold ${
-                          isCoordinator
-                            ? "text-violet-300"
-                            : "text-emerald-300"
-                        }`}
+                        className={`px-1.5 py-0.2 rounded text-[10px] font-medium border shrink-0 ${detailRoleMeta.cls}`}
                       >
-                        @{msg.agent}
+                        {detailRoleMeta.label}
                       </span>
                       <span
-                        className={`px-1.5 py-0.2 rounded text-[10px] font-medium border ${kindMeta.badgeClass}`}
+                        className={`text-[11px] font-medium shrink-0 ${detailStatusMeta.textClass}`}
                       >
-                        {kindMeta.label}
+                        {detailStatusMeta.label}
                       </span>
+                      {selectedAgent.model && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-400 truncate max-w-[220px]">
+                          {selectedAgent.model}
+                        </span>
+                      )}
+                      {selectedAgent.detail && (
+                        <span
+                          className="text-[11px] text-slate-400 truncate max-w-[280px]"
+                          title={selectedAgent.detail}
+                        >
+                          {selectedAgent.detail}
+                        </span>
+                      )}
                     </div>
-                    {msg.time && (
-                      <span className="font-mono text-[10.5px] text-slate-500 tabular-nums shrink-0">
-                        {msg.time}
-                      </span>
+
+                    {hasBoard && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedName(null)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-indigo-200 hover:text-white bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 transition-colors cursor-pointer shrink-0"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                        <span>{t("artifactDrawer.swarm.backToBoard")}</span>
+                      </button>
                     )}
                   </div>
 
-                  <div className="text-[12.5px] text-slate-200 overflow-x-auto">
-                    <MarkdownBlock content={msg.text} />
-                  </div>
+                  {/* Output / Report */}
+                  {hasOutput && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300 px-0.5">
+                        <FileText className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>
+                          {t("artifactDrawer.swarm.memberOutputTitle")}
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-4 py-3 text-[12.5px] text-slate-200 overflow-x-auto">
+                        <MarkdownBlock content={selectedAgent.output} />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Full-Height Execution Steps (no cramped inner scroll box) */}
+                  {hasSteps && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-300 px-0.5">
+                        <ListChecks className="w-3.5 h-3.5 text-violet-400" />
+                        <span>
+                          {t("artifactDrawer.swarm.memberStepsTitle")}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-500">
+                          ({steps.length})
+                        </span>
+                      </div>
+                      <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] divide-y divide-white/[0.04]">
+                        {steps.map((step, idx) => (
+                          <div
+                            key={`${idx}-${step.label}-${step.detail}`}
+                            className="flex items-center gap-2.5 px-3.5 py-2 text-[12px] leading-snug min-w-0"
+                          >
+                            {renderStepStatusIcon(step.status)}
+                            <span className="font-medium text-slate-200 shrink-0">
+                              {localizeStepLabel(step.label, t)}
+                            </span>
+                            {step.detail && (
+                              <span
+                                className="font-mono text-[11px] text-slate-400 truncate min-w-0 flex-1"
+                                title={step.detail}
+                              >
+                                {step.detail}
+                              </span>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Empty hint for historical or pre-tool subagents */}
+                  {!hasOutput && !hasSteps && (
+                    <div className="rounded-xl px-4 py-3 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
+                      <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                      <span>{t("artifactDrawer.swarm.memberEmptyHint")}</span>
+                    </div>
+                  )}
+
+                  {!hasBoard && (
+                    <div className="rounded-xl px-3.5 py-2 bg-white/[0.02] border border-white/[0.05] flex items-start gap-2 text-[11.5px] text-slate-500">
+                      <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+                      <span>{t("artifactDrawer.swarm.noBoardNote")}</span>
+                    </div>
+                  )}
                 </div>
               );
-            })}
-          </div>
-        ) : (
-          <div className="rounded-xl px-3.5 py-2.5 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
-            <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
-            <span>{t("artifactDrawer.swarm.noBoardNote")}</span>
-          </div>
-        )}
+            })()
+          ) : snapshot.boardMessages.length > 0 ? (
+            <div className="space-y-2.5">
+              {snapshot.boardMessages.map((msg) => {
+                const kindMeta = getMessageKindMeta(msg.kind, t);
+                const isCoordinator =
+                  msg.agent.trim().toLowerCase() === "coordinator";
+                const agentExists = snapshot.agents.some(
+                  (a) => a.name === msg.agent
+                );
+
+                return (
+                  <div
+                    key={`${msg.seq}-${msg.agent}-${msg.time}`}
+                    className={`rounded-xl px-4 py-3 border ${kindMeta.cardClass}`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5 text-[11px]">
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <span className="font-mono text-[10.5px] text-slate-500">
+                          #{msg.seq}
+                        </span>
+                        {agentExists ? (
+                          <button
+                            type="button"
+                            onClick={() => setSelectedName(msg.agent)}
+                            className={`font-mono font-semibold hover:underline cursor-pointer ${
+                              isCoordinator
+                                ? "text-violet-300"
+                                : "text-emerald-300"
+                            }`}
+                          >
+                            @{msg.agent}
+                          </button>
+                        ) : (
+                          <span
+                            className={`font-mono font-semibold ${
+                              isCoordinator
+                                ? "text-violet-300"
+                                : "text-emerald-300"
+                            }`}
+                          >
+                            @{msg.agent}
+                          </span>
+                        )}
+                        <span
+                          className={`px-1.5 py-0.2 rounded text-[10px] font-medium border ${kindMeta.badgeClass}`}
+                        >
+                          {kindMeta.label}
+                        </span>
+                      </div>
+                      {msg.time && (
+                        <span className="font-mono text-[10.5px] text-slate-500 tabular-nums shrink-0">
+                          {msg.time}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="text-[12.5px] text-slate-200 overflow-x-auto">
+                      <MarkdownBlock content={msg.text} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="rounded-xl px-4 py-3 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
+              <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
+              <span>
+                {hasBoard
+                  ? t("artifactDrawer.swarm.boardEmptyHint")
+                  : t("artifactDrawer.swarm.noBoardNote")}
+              </span>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

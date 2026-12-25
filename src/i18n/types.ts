@@ -332,6 +332,17 @@ export interface TranslationDict {
       memberStepsTitle: string;
       memberEmptyHint: string;
       closeDetail: string;
+      backToBoard: string;
+      boardTab: string;
+      boardEmptyHint: string;
+      toolSwarm: string;
+      toolPostMessage: string;
+      toolReadBoard: string;
+      toolSwarmWait: string;
+      toolDispatchSubagent: string;
+      toolSendMessage: string;
+      toolUpdateProgress: string;
+      toolSearchWeb: string;
     };
   };
 

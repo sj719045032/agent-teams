@@ -261,10 +261,10 @@ describe("NativeSwarmPanel", () => {
 
     expect(html).toContain("AGY Swarm");
     expect(html).toContain("Architecture Audit");
+    expect(html).toContain("全局留言板");
     expect(html).toContain("@coordinator");
     expect(html).toContain("@backend-mcp");
     expect(html).toContain("2 步");
-    expect(html).toContain("workspace: share");
     expect(html).toContain("status-pulse");
     expect(html).toContain("bg-amber-400");
     expect(html).toContain("bg-emerald-400");
@@ -274,6 +274,22 @@ describe("NativeSwarmPanel", () => {
     expect(html).toContain("16:24:00");
     expect(html).toContain(">audit</strong>");
     expect(html).not.toContain("无独立共享留言板");
+
+    // Selecting a member switches the dedicated viewport to that member and shows Back to Board
+    const htmlMember = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(NativeSwarmPanel, {
+          snapshot,
+          initialSelectedAgent: "backend-mcp",
+        }),
+      })
+    );
+    expect(htmlMember).toContain("返回留言板");
+    expect(htmlMember).toContain("workspace: share");
+    expect(htmlMember).toContain("src/mcp/mod.rs");
+    expect(htmlMember).not.toContain("16:24:00");
+    expect(htmlMember).not.toContain(">audit</strong>");
   });
 
   it("renders compact delegation note when boardMessages is empty", () => {

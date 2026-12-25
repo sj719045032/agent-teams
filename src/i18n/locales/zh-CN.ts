@@ -329,6 +329,17 @@ export const zhCN = {
       memberEmptyHint:
         "暂未捕获该成员的独立执行步骤或汇报（历史任务或尚未触发工具调用）。",
       closeDetail: "关闭详情",
+      backToBoard: "返回留言板",
+      boardTab: "全局留言板",
+      boardEmptyHint: "共享留言板暂无消息，等待成员汇报中…",
+      toolSwarm: "调度 Swarm",
+      toolPostMessage: "发布留言",
+      toolReadBoard: "读取留言板",
+      toolSwarmWait: "等待协作",
+      toolDispatchSubagent: "派发子 Agent",
+      toolSendMessage: "发送消息",
+      toolUpdateProgress: "更新进度",
+      toolSearchWeb: "网页搜索",
     },
   },
 
