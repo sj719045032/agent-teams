@@ -817,11 +817,98 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
+        let _ = self.db.set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, "");
         let _ = master::reset_warm_master(self).await;
         self.db.clear_master_messages()?;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(())
+    }
+
+    pub async fn compact_master_context(self: &Arc<Self>) -> Result<MasterMessage> {
+        let _guard = self.master_lock.lock().await;
+        self.master_cancel_requested.store(false, Ordering::SeqCst);
+
+        let locale = i18n::normalize_locale(
+            &self
+                .db
+                .load_settings()
+                .map(|s| s.language)
+                .unwrap_or_default(),
+        );
+        let busy_text = match locale {
+            i18n::Locale::ZhCn => "正在压缩总控会话上下文...",
+            i18n::Locale::EnUs => "Compacting Master context...",
+        };
+        self.emit_master_busy(true, busy_text);
+
+        struct BusyResetGuard<'a>(&'a Orchestrator);
+        impl Drop for BusyResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.emit_master_busy(false, "");
+            }
+        }
+        let _busy_guard = BusyResetGuard(self);
+
+        let all_recent = self.db.list_master_messages(100)?;
+        let (uncompacted, prior_divider_summary) =
+            master::slice_uncompacted_messages(&all_recent, 36);
+        if uncompacted.is_empty() {
+            return Err(anyhow!(match locale {
+                i18n::Locale::ZhCn => "当前没有需要压缩的新对话上下文",
+                i18n::Locale::EnUs => "No new conversation messages to compact",
+            }));
+        }
+
+        let stored_prior = self
+            .db
+            .get_setting(master::MASTER_COMPACTED_SUMMARY_KEY)
+            .ok()
+            .flatten()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let prior_summary = stored_prior.or(prior_divider_summary);
+
+        let summary = master::distill_master_session_summary(
+            self,
+            uncompacted,
+            prior_summary.as_deref(),
+            locale,
+        )
+        .await;
+
+        // Reset underlying CLI session to a brand-new 0-history lightweight session
+        let mut settings = self.db.load_settings()?;
+        settings.master_conversation_id = None;
+        self.db.save_settings(&settings)?;
+        let _ = master::reset_warm_master(self).await;
+
+        // Persist distilled summary for transient injection on the next Master turn
+        self.db
+            .set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, &summary)?;
+
+        // Keep visible chat history intact and append 1 clean compaction divider message
+        let header = match locale {
+            i18n::Locale::ZhCn => {
+                "📦 已压缩会话上下文（底层会话已重建，后续对话更轻快）"
+            }
+            i18n::Locale::EnUs => {
+                "📦 Session context compacted (fresh lightweight session started)"
+            }
+        };
+        let divider_msg = MasterMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "system_event".to_string(),
+            content: format!("{}\n\n{}", header, summary),
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at: Utc::now().timestamp_millis(),
+        };
+        self.db.append_master_message(&divider_msg)?;
+        self.emit_settings_changed();
+        self.emit_master_messages_changed();
+
+        Ok(divider_msg)
     }
 
     // ---------- Background Loops ----------
@@ -2219,6 +2306,101 @@ mod tests {
         let emitted = host.0.lock().unwrap().clone();
         assert!(emitted.iter().any(|e| e == "master-messages-updated"));
         assert!(emitted.iter().any(|e| e == "tasks-updated"));
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_compact_and_reset_master_context_lifecycle() {
+        struct RecordingHost(Mutex<Vec<(String, serde_json::Value)>>);
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, payload: serde_json::Value) {
+                self.0.lock().unwrap().push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-compact-lifecycle-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+
+        // Seed existing session id + conversation turns (leave mcp_url empty -> deterministic fallback)
+        db.set_setting("master_conversation_id", "old-cli-session-123")
+            .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "user".to_string(),
+            content: "帮我优化 Master 调度延迟".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at: 1000,
+        })
+        .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: Uuid::new_v4().to_string(),
+            role: "assistant".to_string(),
+            content: "已切换默认快模型并精简规则文件。".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at: 2000,
+        })
+        .unwrap();
+
+        let divider = orch
+            .compact_master_context()
+            .await
+            .expect("compaction should succeed with deterministic fallback");
+        assert_eq!(divider.role, "system_event");
+        assert!(divider.content.starts_with("📦 已压缩会话上下文"));
+        assert!(divider.content.contains("优化 Master 调度延迟"));
+
+        // Visible chat history stays intact (2 original + 1 divider = 3)
+        let persisted = db.list_master_messages(20).unwrap();
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[2].id, divider.id);
+
+        // Underlying CLI conversation id cleared & summary persisted
+        let settings = db.load_settings().unwrap();
+        assert!(settings.master_conversation_id.is_none());
+        let saved_summary = db
+            .get_setting(master::MASTER_COMPACTED_SUMMARY_KEY)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(!saved_summary.is_empty());
+        assert!(!saved_summary.contains("<COMPACTED_SESSION_SUMMARY>"));
+
+        // Emitted busy(true), settings-updated, master-messages-updated, and busy(false)
+        let events = host.0.lock().unwrap().clone();
+        assert!(events
+            .iter()
+            .any(|(e, p)| e == "master-busy" && p["busy"] == true));
+        assert!(events
+            .iter()
+            .any(|(e, p)| e == "master-busy" && p["busy"] == false));
+        assert!(events.iter().any(|(e, _)| e == "settings-updated"));
+        assert!(events.iter().any(|(e, _)| e == "master-messages-updated"));
+
+        // Second immediate compaction with no new messages returns error cleanly
+        let err = orch.compact_master_context().await.unwrap_err();
+        assert!(err.to_string().contains("没有需要压缩"));
+
+        // reset_master_context clears master_compacted_summary and visible messages
+        orch.reset_master_context().await.unwrap();
+        assert_eq!(
+            db.get_setting(master::MASTER_COMPACTED_SUMMARY_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert!(db.list_master_messages(20).unwrap().is_empty());
 
         let _ = std::fs::remove_file(&db_path);
     }

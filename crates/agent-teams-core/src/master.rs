@@ -1,7 +1,7 @@
 use crate::attachments;
 use crate::i18n;
 use crate::logging;
-use crate::models::{data_dir, normalize_provider_id, Attachment, Task, Team};
+use crate::models::{data_dir, normalize_provider_id, Attachment, MasterMessage, Task, Team};
 use crate::orchestrator::Orchestrator;
 use crate::worker::provider::{NormalizedStreamEvent, ProviderRunRequest};
 use crate::worker::is_broken_session_resume_error;
@@ -22,8 +22,12 @@ const ACP_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MASTER_STREAM_THROTTLE: Duration = Duration::from_millis(90);
 const MASTER_THOUGHT_THROTTLE: Duration = Duration::from_millis(400);
+const COMPACTION_LLM_TIMEOUT: Duration = Duration::from_secs(25);
+const COMPACTED_SUMMARY_MAX_CHARS: usize = 600;
 const DEFAULT_AGY_MASTER_FAST_MODEL: &str = "gemini-4-hydrogen-low";
 const MASTER_RULE_FILES: [&str; 3] = ["GEMINI.md", "CLAUDE.md", "AGENTS.md"];
+pub const MASTER_COMPACTED_SUMMARY_KEY: &str = "master_compacted_summary";
+pub const COMPACTION_DIVIDER_PREFIX: &str = "📦 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -835,7 +839,11 @@ impl PersistentMasterAcp {
         let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
         let mut last_thought_emit = Instant::now() - Duration::from_secs(10);
 
+        let emit_live = !stream_role.is_empty();
         let clear_live_events = || {
+            if !emit_live {
+                return;
+            }
             orch.emit_event(
                 "master-stream",
                 MasterStreamEvent {
@@ -893,7 +901,7 @@ impl PersistentMasterAcp {
             // Completion response for our prompt request
             if val.get("id").and_then(|v| v.as_u64()) == Some(id) {
                 // Flush final streamed text smoothly (frontend clears stream when saved message arrives)
-                if !response_text.trim().is_empty() {
+                if emit_live && !response_text.trim().is_empty() {
                     orch.emit_event(
                         "master-stream",
                         MasterStreamEvent {
@@ -963,7 +971,7 @@ impl PersistentMasterAcp {
                                         }
                                         thought_buf.drain(..cut);
                                     }
-                                    if last_thought_emit.elapsed() >= MASTER_THOUGHT_THROTTLE {
+                                    if emit_live && last_thought_emit.elapsed() >= MASTER_THOUGHT_THROTTLE {
                                         last_thought_emit = Instant::now();
                                         let hint = extract_master_thought_hint(&thought_buf, locale);
                                         orch.emit_master_busy(true, &hint);
@@ -987,7 +995,7 @@ impl PersistentMasterAcp {
                                             changed = true;
                                         }
                                     }
-                                    if changed {
+                                    if emit_live && changed {
                                         orch.emit_event(
                                             "master-trace",
                                             MasterTraceEvent {
@@ -997,7 +1005,7 @@ impl PersistentMasterAcp {
                                         );
                                     }
                                     response_text.push_str(delta);
-                                    if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
+                                    if emit_live && last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                         last_stream_emit = Instant::now();
                                         orch.emit_event(
                                             "master-stream",
@@ -1040,14 +1048,16 @@ impl PersistentMasterAcp {
                                     status: "running".to_string(),
                                 });
                             }
-                            orch.emit_event(
-                                "master-trace",
-                                MasterTraceEvent {
-                                    active: true,
-                                    steps: trace_steps.clone(),
-                                },
-                            );
-                            orch.emit_master_busy(true, &i18n::master_busy_text(&friendly, locale));
+                            if emit_live {
+                                orch.emit_event(
+                                    "master-trace",
+                                    MasterTraceEvent {
+                                        active: true,
+                                        steps: trace_steps.clone(),
+                                    },
+                                );
+                                orch.emit_master_busy(true, &i18n::master_busy_text(&friendly, locale));
+                            }
                         }
                         "tool_call_update" => {
                             let call_id = update
@@ -1070,13 +1080,15 @@ impl PersistentMasterAcp {
                                 };
                                 if let Some(step) = target {
                                     step.status = new_status.to_string();
-                                    orch.emit_event(
-                                        "master-trace",
-                                        MasterTraceEvent {
-                                            active: true,
-                                            steps: trace_steps.clone(),
-                                        },
-                                    );
+                                    if emit_live {
+                                        orch.emit_event(
+                                            "master-trace",
+                                            MasterTraceEvent {
+                                                active: true,
+                                                steps: trace_steps.clone(),
+                                            },
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1329,7 +1341,11 @@ async fn run_provider_master_attempt(
     let mut saw_tool_call = false;
     let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
 
+    let emit_live = !stream_role.is_empty();
     let clear_live_events = || {
+        if !emit_live {
+            return;
+        }
         orch.emit_event(
             "master-stream",
             MasterStreamEvent {
@@ -1394,7 +1410,7 @@ async fn run_provider_master_attempt(
                             }
                         }
                         NormalizedStreamEvent::Thinking { .. } => {
-                            if accumulated.is_empty() {
+                            if emit_live && accumulated.is_empty() {
                                 orch.emit_master_busy(
                                     true,
                                     &format!("{} 总控正在思考与调度...", provider_id),
@@ -1412,7 +1428,7 @@ async fn run_provider_master_attempt(
                             } else {
                                 accumulated.push_str(&delta);
                             }
-                            if last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
+                            if emit_live && last_stream_emit.elapsed() >= MASTER_STREAM_THROTTLE {
                                 last_stream_emit = Instant::now();
                                 orch.emit_event(
                                     "master-stream",
@@ -1454,16 +1470,18 @@ async fn run_provider_master_attempt(
                                     status: step_status.to_string(),
                                 });
                             }
-                            if step_status == "running" {
-                                orch.emit_master_busy(true, &format!("{}...", title));
+                            if emit_live {
+                                if step_status == "running" {
+                                    orch.emit_master_busy(true, &format!("{}...", title));
+                                }
+                                orch.emit_event(
+                                    "master-trace",
+                                    MasterTraceEvent {
+                                        active: true,
+                                        steps: trace_steps.clone(),
+                                    },
+                                );
                             }
-                            orch.emit_event(
-                                "master-trace",
-                                MasterTraceEvent {
-                                    active: true,
-                                    steps: trace_steps.clone(),
-                                },
-                            );
                         }
                         NormalizedStreamEvent::Result {
                             response,
@@ -1518,14 +1536,16 @@ async fn run_provider_master_attempt(
         .unwrap_or(accumulated);
 
     if !best_text.trim().is_empty() {
-        orch.emit_event(
-            "master-stream",
-            MasterStreamEvent {
-                active: true,
-                role: stream_role.to_string(),
-                text: best_text.clone(),
-            },
-        );
+        if emit_live {
+            orch.emit_event(
+                "master-stream",
+                MasterStreamEvent {
+                    active: true,
+                    role: stream_role.to_string(),
+                    text: best_text.clone(),
+                },
+            );
+        }
         return Ok(PromptOutcome { text: best_text });
     }
 
@@ -1566,6 +1586,7 @@ async fn run_provider_master_turn(
     full_prompt: &str,
     att_list: &[Attachment],
     stream_role: &str,
+    has_compacted_summary: bool,
 ) -> Result<String> {
     // Ensure any lingering agy ACP process is stopped when Master uses another CLI
     drop_warm_master(orch).await;
@@ -1594,8 +1615,8 @@ async fn run_provider_master_turn(
         .map(|s| s.to_string());
 
     // When starting a brand-new CLI session (e.g. right after switching Master CLI),
-    // prepend compact recent Master chat history so context continuity isn't lost.
-    let initial_prompt = if saved_session_id.is_none() {
+    // prepend compact recent Master chat history unless we already have a freshly compacted summary.
+    let initial_prompt = if saved_session_id.is_none() && !has_compacted_summary {
         format!("{}{}", build_master_recent_history_block(orch), full_prompt)
     } else {
         full_prompt.to_string()
@@ -1620,10 +1641,12 @@ async fn run_provider_master_turn(
         binary_override: bin_override,
     };
 
-    orch.emit_master_busy(
-        true,
-        &format!("{} 总控大管家正在调度...", master_provider_id),
-    );
+    if !stream_role.is_empty() {
+        orch.emit_master_busy(
+            true,
+            &format!("{} 总控大管家正在调度...", master_provider_id),
+        );
+    }
 
     match run_provider_master_attempt(orch, Arc::clone(&provider), &req, stream_role, loc).await {
         Ok(outcome) => Ok(outcome.text),
@@ -1669,6 +1692,341 @@ async fn run_provider_master_turn(
     }
 }
 
+fn strip_tagged_blocks(raw: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let mut out = raw.to_string();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find(&open) else {
+            break;
+        };
+        if let Some(rel_end) = lower[start + open.len()..].find(&close) {
+            let end = start + open.len() + rel_end + close.len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out
+}
+
+fn clean_message_for_digest(raw: &str) -> String {
+    let mut cleaned = strip_tagged_blocks(raw, "ui_cards");
+    cleaned = strip_tagged_blocks(&cleaned, "next_actions");
+    cleaned = strip_tagged_blocks(&cleaned, "compacted_session_summary");
+    cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Scans chronological `master_messages` from the end for the most recent `📦 ` compaction
+/// divider, returning the uncompacted tail (capped at `max_count`) and any previous summary body.
+pub(crate) fn slice_uncompacted_messages(
+    messages: &[MasterMessage],
+    max_count: usize,
+) -> (&[MasterMessage], Option<String>) {
+    let divider_idx = messages.iter().rposition(|m| {
+        m.role == "system_event" && m.content.trim_start().starts_with(COMPACTION_DIVIDER_PREFIX)
+    });
+    let (tail, prior_divider_summary) = match divider_idx {
+        Some(idx) => {
+            let body = messages[idx]
+                .content
+                .lines()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string();
+            let prior = (!body.is_empty()).then_some(body);
+            (&messages[idx + 1..], prior)
+        }
+        None => (messages, None),
+    };
+    let start = tail.len().saturating_sub(max_count);
+    (&tail[start..], prior_divider_summary)
+}
+
+/// Sanitizes a raw LLM compaction response: strips forbidden UI/protocol tags & code fences,
+/// keeps crisp bullet lines, and caps at `max_chars` (UTF-8 char-safe).
+pub(crate) fn sanitize_compacted_summary(raw: &str, max_chars: usize) -> String {
+    let mut cleaned = strip_tagged_blocks(raw, "ui_cards");
+    cleaned = strip_tagged_blocks(&cleaned, "next_actions");
+    cleaned = strip_tagged_blocks(&cleaned, "compacted_session_summary");
+    let lines: Vec<String> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .map(|l| l.to_string())
+        .collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+    truncate_chars(&lines.join("\n"), max_chars)
+}
+
+/// Deterministic zero-LLM rolling digest of recent messages (4–6 crisp bullets, <= 600 chars)
+/// used as a guaranteed fallback whenever the fast LLM summarization turn is unavailable or times out.
+pub(crate) fn build_deterministic_compaction_digest(
+    messages: &[MasterMessage],
+    prior_summary: Option<&str>,
+    locale: i18n::Locale,
+) -> String {
+    let mut bullets: Vec<String> = Vec::new();
+
+    if let Some(prev) = prior_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(first_line) = prev.lines().map(str::trim).find(|l| !l.is_empty()) {
+            let stripped = first_line
+                .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+                .trim();
+            if !stripped.is_empty() {
+                let prefix = match locale {
+                    i18n::Locale::ZhCn => "前期要点：",
+                    i18n::Locale::EnUs => "Prior context: ",
+                };
+                bullets.push(format!("- {}{}", prefix, truncate_chars(stripped, 95)));
+            }
+        }
+    }
+
+    let user_snippets: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == "user")
+        .map(|m| clean_message_for_digest(&m.content))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let user_start = user_snippets.len().saturating_sub(3);
+    for snippet in &user_snippets[user_start..] {
+        let prefix = match locale {
+            i18n::Locale::ZhCn => "用户需求：",
+            i18n::Locale::EnUs => "User request: ",
+        };
+        bullets.push(format!("- {}{}", prefix, truncate_chars(snippet, 90)));
+    }
+
+    let outcome_snippets: Vec<String> = messages
+        .iter()
+        .filter(|m| m.role == "assistant" || m.role == "system_event")
+        .map(|m| clean_message_for_digest(&m.content))
+        .filter(|s| !s.is_empty())
+        .collect();
+    let max_outcomes = 6usize.saturating_sub(bullets.len()).min(2);
+    let out_start = outcome_snippets.len().saturating_sub(max_outcomes);
+    for snippet in &outcome_snippets[out_start..] {
+        let prefix = match locale {
+            i18n::Locale::ZhCn => "最新进展：",
+            i18n::Locale::EnUs => "Latest outcome: ",
+        };
+        bullets.push(format!("- {}{}", prefix, truncate_chars(snippet, 95)));
+    }
+
+    if bullets.is_empty() {
+        bullets.push(match locale {
+            i18n::Locale::ZhCn => "- 已整理近期总控对话上下文。".to_string(),
+            i18n::Locale::EnUs => "- Compacted recent Master conversation context.".to_string(),
+        });
+    }
+
+    bullets.truncate(6);
+    truncate_chars(&bullets.join("\n"), COMPACTED_SUMMARY_MAX_CHARS)
+}
+
+pub(crate) fn format_compacted_summary_block(summary: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<COMPACTED_SESSION_SUMMARY>\n{}\n</COMPACTED_SESSION_SUMMARY>\n\n",
+        trimmed
+    )
+}
+
+pub(crate) fn assemble_master_turn_prompt(
+    live_state: &str,
+    playbook: &str,
+    att_manifest: &str,
+    compacted_summary: Option<&str>,
+    prompt: &str,
+) -> String {
+    let compacted_prefix = compacted_summary
+        .map(format_compacted_summary_block)
+        .unwrap_or_default();
+    format!(
+        "{}{}{}{}{}",
+        live_state, playbook, att_manifest, compacted_prefix, prompt
+    )
+}
+
+pub(crate) fn finalize_compacted_summary_after_turn(
+    db: &crate::db::Database,
+    had_compacted: bool,
+    turn_succeeded: bool,
+) {
+    if had_compacted && turn_succeeded {
+        let _ = db.set_setting(MASTER_COMPACTED_SUMMARY_KEY, "");
+    }
+}
+
+fn build_compaction_llm_prompt(
+    messages: &[MasterMessage],
+    prior_summary: Option<&str>,
+    locale: i18n::Locale,
+) -> String {
+    let mut transcript = String::new();
+    if let Some(prev) = prior_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        transcript.push_str("[Prior Compacted Summary]\n");
+        transcript.push_str(&truncate_chars(prev, 500));
+        transcript.push_str("\n\n");
+    }
+    for m in messages {
+        let role = match m.role.as_str() {
+            "user" => "User",
+            "system_event" => "System",
+            _ => "Master",
+        };
+        let snippet = truncate_chars(&clean_message_for_digest(&m.content), 260);
+        if !snippet.is_empty() {
+            transcript.push_str(&format!("[{}] {}\n", role, snippet));
+        }
+    }
+
+    match locale {
+        i18n::Locale::ZhCn => format!(
+            "请将以下总控会话压缩为 4~6 条极简中文要点（总长度严格 <= 550 字），保留用户偏好、关键决策与进行中的事项。\n\
+             硬性约束：\n\
+             1. 禁止调用任何工具。\n\
+             2. 禁止输出 <ui_cards> 或 <next_actions> 标签。\n\
+             3. 只输出以 `- ` 开头的纯要点列表，不要额外开场白或结束语。\n\n\
+             <CONVERSATION_TO_COMPACT>\n{}\n</CONVERSATION_TO_COMPACT>",
+            transcript
+        ),
+        i18n::Locale::EnUs => format!(
+            "Distill the following Master conversation into 4–6 crisp English bullets (strictly <= 550 chars total), preserving user preferences, key decisions, and ongoing work.\n\
+             Hard rules:\n\
+             1. Do NOT call any tools.\n\
+             2. Do NOT output <ui_cards> or <next_actions> tags.\n\
+             3. Output ONLY `- ` bullet lines with no preamble or closing remark.\n\n\
+             <CONVERSATION_TO_COMPACT>\n{}\n</CONVERSATION_TO_COMPACT>",
+            transcript
+        ),
+    }
+}
+
+async fn try_llm_compaction_summary(
+    orch: &Orchestrator,
+    compaction_prompt: &str,
+) -> Option<String> {
+    let mcp_url = orch.get_mcp_url();
+    if mcp_url.is_empty() {
+        return None;
+    }
+    let settings = orch.db.load_settings().unwrap_or_default();
+    let master_provider_id = normalize_provider_id(&settings.master_provider);
+    let ws = prepare_master_workspace(&mcp_url, &master_provider_id).ok()?;
+
+    let res = tokio::time::timeout(COMPACTION_LLM_TIMEOUT, async {
+        if master_provider_id != "agy" {
+            return run_provider_master_turn(
+                orch,
+                &settings,
+                &master_provider_id,
+                &mcp_url,
+                &ws,
+                compaction_prompt,
+                &[],
+                "",
+                true,
+            )
+            .await;
+        }
+
+        let mut guard = orch.master_acp.lock().await;
+        if guard.is_none() {
+            let client = PersistentMasterAcp::spawn(
+                &settings.agy_path,
+                ws.clone(),
+                &settings.master_model,
+                settings.master_conversation_id.as_deref(),
+            )
+            .await?;
+            orch.master_acp_pid.store(client.pid(), Ordering::SeqCst);
+            *guard = Some(client);
+        }
+        if let Some(ref mut client) = *guard {
+            let _ = client.ensure_model(&settings.master_model).await;
+            match client.prompt(orch, compaction_prompt, &[], "").await {
+                Ok(outcome) => return Ok(outcome.text),
+                Err(pe) => {
+                    client.kill();
+                    orch.master_acp_pid.store(0, Ordering::SeqCst);
+                    *guard = None;
+                    return Err(pe.err);
+                }
+            }
+        }
+        Err(anyhow!("compaction client unavailable"))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(raw)) => {
+            let cleaned = sanitize_compacted_summary(&raw, COMPACTED_SUMMARY_MAX_CHARS);
+            if cleaned.chars().count() >= 10 {
+                Some(cleaned)
+            } else {
+                None
+            }
+        }
+        Ok(Err(e)) => {
+            logging::warn(
+                "master-compact",
+                &format!("总控摘要 LLM 压缩失败，自动回退为确定性滚动摘要: {}", e),
+            );
+            None
+        }
+        Err(_) => {
+            logging::warn(
+                "master-compact",
+                "总控摘要 LLM 压缩超时（25s），自动回退为确定性滚动摘要",
+            );
+            // Kill any hung compaction subprocess cleanly before resetting the session
+            let pid = orch.master_acp_pid.swap(0, Ordering::SeqCst);
+            if pid > 0 {
+                kill_process_group(pid);
+            }
+            if let Ok(mut guard) = orch.master_acp.try_lock() {
+                if let Some(ref mut client) = *guard {
+                    client.kill();
+                }
+                *guard = None;
+            }
+            None
+        }
+    }
+}
+
+/// Produces a concise distilled summary (4–6 bullets, <= 600 chars) for Master session compaction:
+/// tries 1 fast LLM summarization turn (25s timeout, no tools/tags), gracefully falling back to
+/// a deterministic rolling digest so compaction never fails.
+pub async fn distill_master_session_summary(
+    orch: &Orchestrator,
+    messages: &[MasterMessage],
+    prior_summary: Option<&str>,
+    locale: i18n::Locale,
+) -> String {
+    let prompt = build_compaction_llm_prompt(messages, prior_summary, locale);
+    if let Some(llm_summary) = try_llm_compaction_summary(orch, &prompt).await {
+        return llm_summary;
+    }
+    build_deterministic_compaction_digest(messages, prior_summary, locale)
+}
+
 pub async fn run_master_turn(
     orch: &Orchestrator,
     prompt: &str,
@@ -1703,12 +2061,21 @@ pub async fn run_master_turn(
         .map(crate::skills::format_playbook_block)
         .unwrap_or_default();
 
-    let full_prompt = format!(
-        "{}{}{}{}",
-        build_live_state_prefix(orch),
-        playbook_prefix,
-        att_manifest,
-        prompt
+    let compacted_summary = orch
+        .db
+        .get_setting(MASTER_COMPACTED_SUMMARY_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let had_compacted = compacted_summary.is_some();
+
+    let full_prompt = assemble_master_turn_prompt(
+        &build_live_state_prefix(orch),
+        &playbook_prefix,
+        &att_manifest,
+        compacted_summary.as_deref(),
+        prompt,
     );
     let stream_role = if is_system_callback {
         "system_event"
@@ -1717,7 +2084,7 @@ pub async fn run_master_turn(
     };
 
     if master_provider_id != "agy" {
-        return run_provider_master_turn(
+        let res = run_provider_master_turn(
             orch,
             &settings,
             &master_provider_id,
@@ -1726,8 +2093,13 @@ pub async fn run_master_turn(
             &full_prompt,
             att_list,
             stream_role,
+            had_compacted,
         )
         .await;
+        let succeeded =
+            res.is_ok() && !orch.master_cancel_requested.load(Ordering::SeqCst);
+        finalize_compacted_summary_after_turn(&orch.db, had_compacted, succeeded);
+        return res;
     }
 
     // Attempt 1 on warm persistent ACP process (`agy`); only auto-retry once if NO tool_call occurred (idempotency!)
@@ -1760,7 +2132,10 @@ pub async fn run_master_turn(
         if let Some(ref mut client) = *guard {
             let _ = client.ensure_model(&settings.master_model).await;
             match client.prompt(orch, &full_prompt, att_list, stream_role).await {
-                Ok(outcome) => return Ok(outcome.text),
+                Ok(outcome) => {
+                    finalize_compacted_summary_after_turn(&orch.db, had_compacted, true);
+                    return Ok(outcome.text);
+                }
                 Err(pe) => {
                     client.kill();
                     orch.master_acp_pid.store(0, Ordering::SeqCst);
@@ -2114,5 +2489,102 @@ mod tests {
             extract_master_thought_hint("", i18n::Locale::EnUs),
             "Master is thinking..."
         );
+    }
+
+    fn make_master_msg(role: &str, content: &str, created_at: i64) -> MasterMessage {
+        MasterMessage {
+            id: uuid::Uuid::new_v4().to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            created_at,
+        }
+    }
+
+    #[test]
+    fn test_deterministic_compaction_digest_strips_tags_caps_length_and_respects_divider() {
+        let msgs = vec![
+            make_master_msg("user", "很早以前的任务", 1),
+            make_master_msg(
+                "system_event",
+                "📦 已压缩会话上下文（底层会话已重建，后续对话更轻快）\n\n- 前期偏好：默认使用 codex 写单测",
+                2,
+            ),
+            make_master_msg("user", "帮我重构支付模块并补齐边界测试", 3),
+            make_master_msg(
+                "assistant",
+                "已派发支付重构任务。\n<ui_cards>[{\"type\":\"tasks\"}]</ui_cards>\n<next_actions>[{\"label\":\"看进度\"}]</next_actions>",
+                4,
+            ),
+            make_master_msg("user", "再把超时配置调成 15 分钟", 5),
+            make_master_msg("assistant", "已将静默超时调整为 15 分钟。", 6),
+        ];
+
+        let (tail, prior) = slice_uncompacted_messages(&msgs, 36);
+        assert_eq!(tail.len(), 4);
+        assert!(prior
+            .as_deref()
+            .unwrap_or("")
+            .contains("默认使用 codex 写单测"));
+
+        let zh_digest =
+            build_deterministic_compaction_digest(tail, prior.as_deref(), i18n::Locale::ZhCn);
+        assert!(zh_digest.chars().count() <= COMPACTED_SUMMARY_MAX_CHARS);
+        assert!(zh_digest.contains("默认使用 codex 写单测"));
+        assert!(zh_digest.contains("重构支付模块"));
+        assert!(zh_digest.contains("15 分钟"));
+        assert!(!zh_digest.contains("<ui_cards>"));
+        assert!(!zh_digest.contains("<next_actions>"));
+        assert!(!zh_digest.contains("很早以前的任务"));
+
+        let en_digest =
+            build_deterministic_compaction_digest(tail, prior.as_deref(), i18n::Locale::EnUs);
+        assert!(en_digest.chars().count() <= COMPACTED_SUMMARY_MAX_CHARS);
+        assert!(en_digest.contains("User request:"));
+        assert!(en_digest.contains("Latest outcome:"));
+    }
+
+    #[test]
+    fn test_compacted_summary_transient_injection_and_clear_on_success() {
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-compact-summary-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = crate::db::Database::open(db_path.clone()).expect("open temp db");
+        db.set_setting(MASTER_COMPACTED_SUMMARY_KEY, "- 用户偏好：优先走只读方案")
+            .unwrap();
+
+        let stored = db.get_setting(MASTER_COMPACTED_SUMMARY_KEY).unwrap();
+        let assembled = assemble_master_turn_prompt(
+            "<LIVE_WORKSPACE_STATE>{}</LIVE_WORKSPACE_STATE>\n\n",
+            "",
+            "",
+            stored.as_deref(),
+            "继续优化性能",
+        );
+        assert!(assembled.contains(
+            "<COMPACTED_SESSION_SUMMARY>\n- 用户偏好：优先走只读方案\n</COMPACTED_SESSION_SUMMARY>\n\n继续优化性能"
+        ));
+
+        // Failed / cancelled turn must NOT clear the pending compacted summary
+        finalize_compacted_summary_after_turn(&db, true, false);
+        assert_eq!(
+            db.get_setting(MASTER_COMPACTED_SUMMARY_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("- 用户偏好：优先走只读方案")
+        );
+
+        // Successful turn clears the pending compacted summary so it is injected once
+        finalize_compacted_summary_after_turn(&db, true, true);
+        assert_eq!(
+            db.get_setting(MASTER_COMPACTED_SUMMARY_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }

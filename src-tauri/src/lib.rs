@@ -687,6 +687,15 @@ async fn reset_master_context(state: State<'_, AppState>) -> Result<(), String> 
 }
 
 #[tauri::command]
+async fn compact_master_context(state: State<'_, AppState>) -> Result<MasterMessage, String> {
+    state
+        .orch
+        .compact_master_context()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     state.orch.db.load_settings().map_err(|e| e.to_string())
 }
@@ -997,6 +1006,7 @@ pub fn run() {
             send_master_message,
             cancel_master_turn,
             reset_master_context,
+            compact_master_context,
             get_settings,
             save_settings,
             send_test_notification,
