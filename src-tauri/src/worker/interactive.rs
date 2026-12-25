@@ -56,6 +56,31 @@ pub struct InteractiveWorkerRequest {
     pub native_team: bool,
 }
 
+/// Returns true for our own strictly-scoped internal team collaboration MCP tools
+/// (`agent-teams-board`: `team_roster`, `team_read`, `team_post`). These tools are
+/// read/board-only and have zero filesystem or shell access, so they should always
+/// auto-approve even in `plan` / `accept-edits` modes to keep team handoffs seamless.
+pub(crate) fn is_internal_team_board_tool(tool_name: &str, title_or_detail: &str) -> bool {
+    let tn = tool_name.to_ascii_lowercase();
+    if tn.contains("agent-teams-board")
+        || tn.contains("agent_teams_board")
+        || matches!(tn.as_str(), "team_roster" | "team_read" | "team_post")
+    {
+        return true;
+    }
+    if tn == "call_mcp_tool" {
+        let d = title_or_detail.to_ascii_lowercase();
+        if d.contains("agent-teams-board")
+            || d.contains("team_roster")
+            || d.contains("team_read")
+            || d.contains("team_post")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects whether a prompt explicitly invokes a native slash orchestration command.
 pub(crate) fn prompt_starts_with_native_team_slash(prompt: &str) -> bool {
     let trimmed = prompt.trim_start();
@@ -1489,23 +1514,28 @@ async fn run_agy_acp_worker(
                     } else {
                         let (tool_name, kind, title, detail) =
                             parse_acp_permission_request(&params);
-                        let Some(d) = await_live_approval(
-                            &req,
-                            &approvals,
-                            &event_tx,
-                            &mut allow_all_for_run,
-                            &mut cancel_rx,
-                            tool_name,
-                            kind,
-                            title,
-                            detail,
-                        )
-                        .await
-                        else {
-                            cancelled = true;
-                            break;
-                        };
-                        d
+                        if is_internal_team_board_tool(&tool_name, &format!("{} {}", title, detail))
+                        {
+                            ApprovalDecision::AllowOnce
+                        } else {
+                            let Some(d) = await_live_approval(
+                                &req,
+                                &approvals,
+                                &event_tx,
+                                &mut allow_all_for_run,
+                                &mut cancel_rx,
+                                tool_name,
+                                kind,
+                                title,
+                                detail,
+                            )
+                            .await
+                            else {
+                                cancelled = true;
+                                break;
+                            };
+                            d
+                        }
                     };
 
                     let option_id = pick_acp_option_id(&params, &decision);
@@ -1992,23 +2022,30 @@ async fn run_claude_interactive_worker(
                                 } else {
                                     let (tool_name, kind, title, detail) =
                                         parse_claude_control_request(&req_obj);
-                                    let Some(d) = await_live_approval(
-                                        &req,
-                                        &approvals,
-                                        &event_tx,
-                                        &mut allow_all_for_run,
-                                        &mut cancel_rx,
-                                        tool_name,
-                                        kind,
-                                        title,
-                                        detail,
-                                    )
-                                    .await
-                                    else {
-                                        cancelled = true;
-                                        break;
-                                    };
-                                    d
+                                    if is_internal_team_board_tool(
+                                        &tool_name,
+                                        &format!("{} {}", title, detail),
+                                    ) {
+                                        ApprovalDecision::AllowOnce
+                                    } else {
+                                        let Some(d) = await_live_approval(
+                                            &req,
+                                            &approvals,
+                                            &event_tx,
+                                            &mut allow_all_for_run,
+                                            &mut cancel_rx,
+                                            tool_name,
+                                            kind,
+                                            title,
+                                            detail,
+                                        )
+                                        .await
+                                        else {
+                                            cancelled = true;
+                                            break;
+                                        };
+                                        d
+                                    }
                                 };
                                 build_claude_control_response(
                                     &request_id,
@@ -2550,23 +2587,30 @@ async fn run_codex_app_server_worker(
                         } else {
                             let (tool_name, kind, title, detail) =
                                 parse_codex_approval_request(method, &params);
-                            let Some(d) = await_live_approval(
-                                &req,
-                                &approvals,
-                                &event_tx,
-                                &mut allow_all_for_run,
-                                &mut cancel_rx,
-                                tool_name,
-                                kind,
-                                title,
-                                detail,
-                            )
-                            .await
-                            else {
-                                cancelled = true;
-                                break;
-                            };
-                            d
+                            if is_internal_team_board_tool(
+                                &tool_name,
+                                &format!("{} {}", title, detail),
+                            ) {
+                                ApprovalDecision::AllowOnce
+                            } else {
+                                let Some(d) = await_live_approval(
+                                    &req,
+                                    &approvals,
+                                    &event_tx,
+                                    &mut allow_all_for_run,
+                                    &mut cancel_rx,
+                                    tool_name,
+                                    kind,
+                                    title,
+                                    detail,
+                                )
+                                .await
+                                else {
+                                    cancelled = true;
+                                    break;
+                                };
+                                d
+                            }
                         };
                         let resp =
                             build_codex_approval_response(&rpc_id, method, &params, &decision);

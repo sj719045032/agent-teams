@@ -14,6 +14,7 @@ import {
   ChevronDown,
   ChevronRight,
   Loader2,
+  Users,
 } from "lucide-react";
 import type { Attachment, Task, TaskEvent } from "../types";
 import { formatClock } from "../lib/format";
@@ -42,6 +43,12 @@ type TimelineItem =
       id: string;
       text: string;
       attachments?: Attachment[];
+      createdAt: number;
+    }
+  | {
+      kind: "team_handoff";
+      id: string;
+      text: string;
       createdAt: number;
     }
   | {
@@ -95,10 +102,23 @@ function parseToolEvent(raw: string): {
     grep_search: "搜索代码",
     find_by_name: "查找文件",
     list_dir: "查看目录",
+    team_roster: "查看小队花名册",
+    team_read: "读取小队留言板",
+    team_post: "小队留言板发言",
   };
+  let normalizedLabel = labelMap[toolName];
+  if (!normalizedLabel) {
+    if (toolName.includes("team_post") || detail.includes("team_post")) {
+      normalizedLabel = "小队留言板发言";
+    } else if (toolName.includes("team_read") || detail.includes("team_read")) {
+      normalizedLabel = "读取小队留言板";
+    } else if (toolName.includes("team_roster") || detail.includes("team_roster")) {
+      normalizedLabel = "查看小队花名册";
+    }
+  }
   return {
     toolName,
-    label: labelMap[toolName] || toolName,
+    label: normalizedLabel || toolName,
     detail,
     isError,
   };
@@ -217,7 +237,24 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           const cleaned = ev.content
             .replace(/^派发任务到 [^\n]+\n指令：/, "")
             .replace(/^追问\/批复：/, "")
+            .replace(/<TEAM_COLLABORATION_CONTEXT>[\s\S]*?<\/TEAM_COLLABORATION_CONTEXT>\s*/g, "")
             .trim();
+          const teamUpdateMatch = cleaned.match(
+            /^<TEAM_BOARD_UPDATE>\s*([\s\S]*?)\s*<\/TEAM_BOARD_UPDATE>$/
+          );
+          if (teamUpdateMatch) {
+            const inner = teamUpdateMatch[1]
+              .replace(/^队友在团队留言板中 @了你[^\n]*\n+/, "")
+              .replace(/\n+请结合你的职责处理上述请求[\s\S]*$/, "")
+              .trim();
+            result.push({
+              kind: "team_handoff",
+              id: `th-${ev.id}`,
+              text: inner || teamUpdateMatch[1].trim(),
+              createdAt: ev.createdAt,
+            });
+            continue;
+          }
           result.push({
             kind: "user",
             id: `u-${ev.id}`,
@@ -342,6 +379,27 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         {items.map((item, idx) => {
           const isLast = idx === items.length - 1;
           const isLatestAssistant = idx === lastAssistantIdx;
+
+          if (item.kind === "team_handoff") {
+            return (
+              <div key={item.id} className="cv-auto flex items-start gap-2.5">
+                <div className="w-7 h-7 rounded-full bg-violet-500/20 border border-violet-400/35 flex items-center justify-center shrink-0 mt-5">
+                  <Users className="w-3.5 h-3.5 text-violet-300" />
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 mb-1 text-[11px] text-violet-300/90">
+                    <span className="font-medium">收到团队留言板唤醒</span>
+                    <span className="text-slate-500 font-mono">
+                      {formatClock(item.createdAt)}
+                    </span>
+                  </div>
+                  <div className="rounded-2xl rounded-tl-sm px-4 py-3 bg-violet-500/[0.07] border border-violet-400/25 text-[13px] text-slate-200">
+                    <MarkdownBlock content={item.text} />
+                  </div>
+                </div>
+              </div>
+            );
+          }
 
           if (item.kind === "user") {
             return (
