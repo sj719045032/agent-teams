@@ -575,6 +575,9 @@ impl Orchestrator {
         for next_task in promoted {
             self.launch_promoted_task(&next_task.task_id);
         }
+
+        // 4. Notify report batch tracker in case a stashed sibling batch can now flush
+        self.notify_callback_batches_changed();
     }
 
     fn promote_ready_dag_dependents(&self, completed_task_id: &str) {
@@ -1019,6 +1022,7 @@ impl Orchestrator {
             self.launch_promoted_task(&promoted.task_id);
         }
         self.emit_tasks_changed();
+        self.notify_callback_batches_changed();
         Ok(())
     }
 

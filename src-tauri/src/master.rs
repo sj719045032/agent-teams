@@ -119,7 +119,8 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
    - 2~5 行说清核心结论，绝不啰嗦。
    - **卡片防冗余铁律（必须严格执行）**：
      - 凡是本回合会附带 `<ui_cards>`（`tasks`/`projects`/`settings`/`repos`/`git_log`/`diff`）的回复，**正文严禁再用 `- ` / `* ` / `1. ` 或 Markdown 表格逐条罗列明细**，只允许写 **1 句极简总览（≤30字）**，所有明细全部交由下方交互卡片展示！
-     - 当用户查看**任务状态/进度**、**已接入项目**或**全局偏好配置**时，只写 1 句极简总览并在回复末尾附带对应的实时交互卡片标签（不要放进代码块，前端会自动渲染为实时可交互组件）：
+     - **派发任务（`dispatch_task`）或追问任务（`send_to_task`）后，严禁附带 `<ui_cards>[{"type":"tasks"}]</ui_cards>`**——前端会自动在回复下方渲染紧凑的实时进度行，附带 `tasks` 卡片会造成重复嵌套大框！
+     - 仅当用户明确主动查询**全部任务状态/进度**、**已接入项目**或**全局偏好配置**时，只写 1 句极简总览并在回复末尾附带对应的实时交互卡片标签（不要放进代码块，前端会自动渲染为实时可交互组件）：
        - 任务列表卡片：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`filter` 支持 `active`/`running`/`waiting_input`/`done`/`error`/`archived`/`all`，可选 `"project":"<项目名>"` 或 `"taskIds":[...]`）
        - 项目列表卡片：`<ui_cards>[{"type":"projects"}]</ui_cards>`
        - 全局配置交互面板：`<ui_cards>[{"type":"settings"}]</ui_cards>`

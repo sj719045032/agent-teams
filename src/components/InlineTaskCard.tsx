@@ -20,6 +20,7 @@ import { ProviderBadge } from "./ProviderBadge";
 
 interface InlineTaskCardProps {
   task: Task;
+  variant?: "card" | "row";
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -32,6 +33,7 @@ interface InlineTaskCardProps {
 export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
   ({
     task,
+    variant = "card",
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -59,10 +61,21 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
       ? "border-emerald-400/20 bg-white/[0.03]"
       : "border-white/[0.08] bg-white/[0.025]";
 
+    const containerClass =
+      variant === "row"
+        ? `px-2.5 py-1.5 transition-colors hover:bg-white/[0.04] cursor-pointer ${
+            isWaiting
+              ? "bg-amber-500/[0.04]"
+              : isError
+              ? "bg-rose-500/[0.04]"
+              : ""
+          }`
+        : `rounded-xl border px-3 py-2 transition-colors hover:border-indigo-400/40 cursor-pointer ${borderTone}`;
+
     return (
       <div
         onClick={() => onInspectTask(task.id, isRunning ? "timeline" : "summary")}
-        className={`rounded-xl border px-3 py-2 transition-colors hover:border-indigo-400/40 cursor-pointer ${borderTone}`}
+        className={containerClass}
       >
         <div className="flex items-center justify-between gap-2.5">
           {/* Left: Live Status + Project + Title + Diff Badge */}

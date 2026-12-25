@@ -321,13 +321,21 @@ const MasterMessageRow = React.memo<MessageRowProps>(
         .filter((t): t is Task => Boolean(t));
     }, [msg.relatedTaskIds, taskMap]);
 
-    const { cleanText, cards } = useMemo(
+    const { cleanText, cards: rawCards } = useMemo(
       () =>
         msg.role === "user"
           ? { cleanText: msg.content, cards: [] }
           : parseMessageDirectives(msg.content),
       [msg.role, msg.content]
     );
+
+    // Avoid redundant "任务态势" wrapper box when this message already tracks specific dispatched/reported tasks
+    const cards = useMemo(() => {
+      if (relatedTasks.length === 0 && msg.role !== "system_event") {
+        return rawCards;
+      }
+      return rawCards.filter((c) => c.type !== "tasks");
+    }, [rawCards, relatedTasks.length, msg.role]);
 
     const hasTasksCard = useMemo(
       () => cards.some((c) => c.type === "tasks"),
@@ -398,7 +406,7 @@ const MasterMessageRow = React.memo<MessageRowProps>(
           <div
             className={`rounded-2xl px-4 py-3 border ${
               isSystem
-                ? "border-emerald-400/25 bg-gradient-to-br from-emerald-500/[0.07] to-[#121623]"
+                ? "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]"
                 : "rounded-tl-sm border-white/[0.07] bg-[#131724]"
             }`}
           >
@@ -447,21 +455,86 @@ const MasterMessageRow = React.memo<MessageRowProps>(
             )}
 
             {!hasTasksCard && relatedTasks.length > 0 && (
-              <div className="mt-2.5 space-y-1.5">
-                {relatedTasks.map((t) => (
-                  <InlineTaskCard
-                    key={t.id}
-                    task={t}
-                    onInspectTask={onInspectTask}
-                    onStopTask={onStopTask}
-                    onResumeTask={onResumeTask}
-                    onQuickApprove={onQuickApprove}
-                    onQuickMerge={onQuickMerge}
-                    onArchiveTask={onArchiveTask}
-                    onQuoteTaskToMaster={onQuoteTaskToMaster}
-                  />
-                ))}
-              </div>
+              isSystem ? (
+                <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                  {relatedTasks.map((t) => {
+                    const hasDiff =
+                      t.diffFilesCount > 0 ||
+                      t.diffAdditions > 0 ||
+                      t.diffDeletions > 0;
+                    const dotColor =
+                      t.status === "error"
+                        ? "bg-rose-400"
+                        : t.status === "waiting_input"
+                        ? "bg-amber-400"
+                        : t.status === "running" || t.status === "queued"
+                        ? "bg-sky-400"
+                        : "bg-emerald-400";
+                    return (
+                      <div
+                        key={t.id}
+                        className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white/[0.035] border border-white/[0.07] text-[11.5px] max-w-full"
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                        <button
+                          type="button"
+                          onClick={() => onInspectTask(t.id, "summary")}
+                          className="text-slate-200 hover:text-indigo-200 truncate max-w-[220px] cursor-pointer"
+                          title={`${t.projectName} · ${t.title}`}
+                        >
+                          {t.title}
+                        </button>
+                        {hasDiff && (
+                          <button
+                            type="button"
+                            onClick={() => onInspectTask(t.id, "diff")}
+                            className="px-1.5 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10.5px] font-mono text-indigo-200 cursor-pointer shrink-0"
+                          >
+                            +{t.diffAdditions} -{t.diffDeletions}
+                          </button>
+                        )}
+                        {t.status === "done" &&
+                          t.isolationType === "worktree" &&
+                          hasDiff && (
+                            <button
+                              type="button"
+                              onClick={() => onQuickMerge(t.id)}
+                              className="px-1.5 py-0.2 rounded bg-emerald-500/18 hover:bg-emerald-500/28 text-[10.5px] text-emerald-200 cursor-pointer shrink-0"
+                            >
+                              合回
+                            </button>
+                          )}
+                        {t.status === "error" && (
+                          <button
+                            type="button"
+                            onClick={() => onResumeTask(t)}
+                            className="px-1.5 py-0.2 rounded bg-sky-500/18 hover:bg-sky-500/28 text-[10.5px] text-sky-200 cursor-pointer shrink-0"
+                          >
+                            重试
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="mt-2.5 rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.05] overflow-hidden">
+                  {relatedTasks.map((t) => (
+                    <InlineTaskCard
+                      key={t.id}
+                      task={t}
+                      variant="row"
+                      onInspectTask={onInspectTask}
+                      onStopTask={onStopTask}
+                      onResumeTask={onResumeTask}
+                      onQuickApprove={onQuickApprove}
+                      onQuickMerge={onQuickMerge}
+                      onArchiveTask={onArchiveTask}
+                      onQuoteTaskToMaster={onQuoteTaskToMaster}
+                    />
+                  ))}
+                </div>
+              )
             )}
           </div>
 

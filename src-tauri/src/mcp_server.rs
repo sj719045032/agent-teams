@@ -788,7 +788,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 depends_on,
                 allow_mode_escalation: false,
             })?;
-            orch.record_turn_touched_task(&task.id);
+            orch.record_turn_dispatched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -920,7 +920,7 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 false,
                 attachment_ids,
             )?;
-            orch.record_turn_touched_task(&task.id);
+            orch.record_turn_dispatched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
