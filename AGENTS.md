@@ -1,0 +1,68 @@
+# Agent Teams — 架构与工程原则（AGENTS.md）
+
+> 本文档是 **Agent Teams** 仓库的最高工程约束。任何开发、Bug 修复或特性迭代都必须先遵循以下架构原则，**严禁以“打补丁”的方式在症状处叠加特判**。
+
+---
+
+## 1. 核心架构原则（Architectural Invariants）
+
+### 1.1 拒绝打补丁：先修抽象，再修症状
+- 遇到展示异常、状态错乱、过滤遗漏时，**先问根因是不是领域模型或抽象层缺失**，禁止在 UI 组件里堆叠多条件启发式猜测（例如禁止用 `status === "stopped" && teamId && !sessionId && !summary` 去猜“待命中”）。
+- 禁止用字符串拼接/正则剥壳来回编码结构化语义（例如禁止把 `@member · 标题` 拼进 `title` 再在前端正则去掉，禁止把 `<TEAM_BOARD_UPDATE>` XML 存进 DB 事件再在前端正则解析）。
+
+### 1.2 一等公民状态机（First-Class State Machines）
+- 所有核心实体的生命周期必须使用**显式、有限、强语义的状态枚举**，禁止借用/重载其他状态来表达新语义：
+  - `TaskStatus`: `queued | running | standby | waiting_input | done | error | stopped | archived`
+    - `standby` 专用于“休眠待命、等待 `@mention` 或依赖触发的小队成员”，绝不与用户中止的 `stopped` 混用。
+  - `TeamStatus`: `active | paused | completed | disbanded`
+    - 小队必须有明确的收敛逻辑：所有成员结算且无未消费 `@mention` 时自动进入 `completed`；用户干预或新 `@mention` 时切回 `active`。
+- 状态迁移必须集中在后端服务层（`services/*` / `orchestrator.rs`），前后端状态判断优先走共享辅助函数/Selector，不散落裸字符串对比。
+
+### 1.3 领域事件与 LLM Prompt 彻底解耦（Events ≠ Prompts）
+- 持久化到 SQLite（`task_events` / `team_messages` / `master_messages`）的记录必须始终是**干净的结构化领域事件**（例如 `event_type = "team_handoff"` + 纯净 Markdown 内容）。
+- 给模型看的协议包裹（如 `<LIVE_WORKSPACE_STATE>`、`<TEAM_COLLABORATION_CONTEXT>`、`<TEAM_BOARD_UPDATE>`、跨引擎接力上下文）**只能在发送给 CLI 的那一刻动态拼装**，绝不污染持久化的用户指令或事件日志，前端组件也绝不依赖正则去反解析 Prompt 标签。
+- 跨引擎接力上下文、团队前言等业务提示词拼装必须留在后端服务层，禁止放在 React 组件里硬拼。
+
+### 1.4 控制面、编排面与协作面物理隔离（Security & Privilege Planes）
+- **控制面（User UI Only）**：权限模式（`Plan < AcceptEdits < Auto < Turbo`）、全局默认安全上限、审批决定（允许/拒绝/选项提交）**仅由用户在 UI 控制**。
+- **编排面（Master MCP `/mcp/{token}`）**：总控只能表达业务意图（如 `read_only: true`、`native_team: true`、`create_team`），**不能传 `mode`、不能提权、不能修改全局权限策略、不能代点审批**。
+- **协作面（Worker Team MCP `/mcp/team/{token}/{team_id}/{task_id}`）**：Worker 仅挂载独立受限协作端点（`team_roster`、`team_read`、`team_post`），绝对不能暴露任何控制面或项目管理工具。
+
+### 1.5 策略与工具归一化单一真相源（Centralized Policy & Normalization）
+- 所有 CLI 引擎（`agy`、`claude`、`codex`）的原始工具调用必须先通过统一的 **`ToolDescriptor` 归一化器**映射到规范名、信任分级（`InternalSafe | ReadOnly | WorkspaceWrite | ShellExec`）和可读中文标签。
+- 审批是否自动放行（例如平台内置安全协作工具 `agent-teams-board` 免打扰放行 vs 敏感命令弹窗审批）**必须由 `PermissionPolicy` 单一入口判定**，禁止在各个 CLI Runner 或前端时间线里各自写一套 `.contains("team_post")` 字符串特判。
+
+### 1.6 前端单一状态源与 Selector 分层（Single Source of Truth）
+- 跨组件共享的领域状态（`projects`、`tasks`、`teams`、`pendingApprovals`、`masterMessages`、`settings`、`health`）统一收口到 `src/store/appStore.ts`（React 19 `useSyncExternalStore` + `shallowEqual`）。
+- **独立任务 vs 小队成员**等派生视图必须通过 `appStore` 导出的标准 Selector（如 `selectStandaloneTasks`、`selectActiveTeams`）统一消费，禁止在 `TopBar`、`App`、`WidgetRegistry` 等组件中各自零散写 `tasks.filter(t => !t.teamId)`。
+- 面向用户的文案、快捷模板和总控回复**必须使用自然语言**，禁止向终端用户暴露内部 MCP 工具名或 JSON 字段名（如 `create_team`、`native_team: true`、`read_only`）。
+
+### 1.7 CLI 底层协议实机验证原则（Probe First, Never Guess）
+- 涉及 `agy`、`claude`、`codex` CLI 参数、JSON-RPC / stream-json 报文格式、MCP 挂载方式或权限/提问协议时，**必须先对本机真实 CLI 二进制做只读探针实测验证**，严禁凭主观推测写协议解析逻辑。
+- 单引擎重型多 Agent 编排优先透传官方原生能力（`agy /swarm`、`claude` 原生技能与 Agent Teams、`codex multi_agent_v2`）；Agent Teams 自研编排聚焦跨引擎异构协同与跨仓库联动。
+
+### 1.8 模块边界与文件规模控制
+- 保持职责清晰、高内聚低耦合：
+  - 新增后端服务放 `src-tauri/src/services/`，`orchestrator.rs` 保持为薄协调层。
+  - CLI 协议适配按引擎分模块（`worker/interactive/{mod,agy_acp,claude_stdio,codex_app_server}.rs`），避免单个文件膨胀至数千行。
+  - MCP 路由与工具按安全平面分模块（Master Control Plane vs Worker Team Bus）。
+  - React 单文件超过 ~600 行时优先按视觉岛屿拆分独立组件，保持 Vite Fast Refresh 兼容。
+
+---
+
+## 2. 安全与数据红线
+- 绝不修改 `~/.gemini/config/mcp_config.json`，绝不清空或覆盖 `~/.agent-teams/data.db`。
+- 绝不向日志或诊断包输出密钥/Token/敏感凭证；所有 Schema 变更必须走 `src-tauri/src/migrations.rs` 的幂等版本迁移（`PRAGMA user_version` + Savepoint）。
+- 除非用户明确要求，不要自动 `git push`；推送时注意不要改动全局 `gh` 活跃账号。
+
+---
+
+## 3. 提交前必须通过的验证门禁（Verification Gate）
+每次代码变更提交前，必须全部通过且 0 警告：
+```bash
+pnpm exec tsc --noEmit
+pnpm test
+node src/i18n/verify.ts
+pnpm build
+cd src-tauri && RUSTFLAGS="-D warnings" cargo test
+```
