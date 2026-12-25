@@ -241,13 +241,18 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
                     ? t("artifactDrawer.unpinSplit")
                     : t("artifactDrawer.pinSplit")
                 }
-                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                   pinned
-                    ? "bg-indigo-500/22 text-indigo-200 border border-indigo-400/35"
-                    : "text-slate-400 hover:text-white hover:bg-white/[0.08]"
+                    ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/40"
+                    : "bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.09] border-white/[0.08]"
                 }`}
               >
                 <PanelRight className="w-3.5 h-3.5" />
+                <span>
+                  {pinned
+                    ? t("artifactDrawer.pinnedShort")
+                    : t("artifactDrawer.pinShort")}
+                </span>
               </button>
             )}
             <button

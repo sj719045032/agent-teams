@@ -614,9 +614,16 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
             let mut settings = orch.db.load_settings()?;
             let prev_master_provider = normalize_provider_id(&settings.master_provider);
             let mut master_model_changed: Option<String> = None;
+            let mut changed_fields: Vec<&'static str> = Vec::new();
 
-            if let Some(lang) = args.get("language").and_then(|v| v.as_str()) {
+            if let Some(lang) = args
+                .get("language")
+                .or_else(|| args.get("locale"))
+                .or_else(|| args.get("lang"))
+                .and_then(|v| v.as_str())
+            {
                 settings.language = i18n::normalize_locale(lang).as_code().to_string();
+                changed_fields.push("language");
             }
             if let Some(p) = args
                 .get("default_worker_provider")
@@ -624,9 +631,11 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                 .and_then(|v| v.as_str())
             {
                 settings.default_worker_provider = normalize_provider_id(p);
+                changed_fields.push("default_worker_provider");
             }
             if let Some(p) = args.get("master_provider").and_then(|v| v.as_str()) {
                 settings.master_provider = normalize_provider_id(p);
+                changed_fields.push("master_provider");
             }
             if let Some(m) = args.get("master_model").and_then(|v| v.as_str()) {
                 let trimmed = m.trim().to_string();
@@ -634,26 +643,38 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     settings.master_model = trimmed.clone();
                     master_model_changed = Some(trimmed);
                 }
+                changed_fields.push("master_model");
             }
             if let Some(m) = args.get("worker_model").and_then(|v| v.as_str()) {
                 settings.worker_model = m.trim().to_string();
+                changed_fields.push("worker_model");
             }
             if let Some(mins) = args.get("stall_timeout_minutes").and_then(|v| v.as_i64()) {
                 settings.stall_timeout_minutes = mins.clamp(1, 120);
+                changed_fields.push("stall_timeout_minutes");
             }
             if let Some(notif) = args.get("notifications_enabled").and_then(|v| v.as_bool()) {
                 settings.notifications_enabled = notif;
+                changed_fields.push("notifications_enabled");
             }
             if let Some(ide) = args.get("ide_command").and_then(|v| v.as_str()) {
                 crate::orchestrator::parse_ide_command(ide)
                     .map_err(|e| anyhow::anyhow!(e))?;
                 settings.ide_command = ide.trim().to_string();
+                changed_fields.push("ide_command");
             }
             if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
                 settings.max_concurrent_workers = (max_w as usize).clamp(
                     crate::scheduler::MIN_CONCURRENCY,
                     crate::scheduler::MAX_CONCURRENCY,
                 );
+                changed_fields.push("max_concurrent_workers");
+            }
+
+            if changed_fields.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "未提供任何可修改的配置字段（支持：language、master_provider、master_model、default_worker_provider、worker_model、stall_timeout_minutes、notifications_enabled、ide_command、max_concurrent_workers）"
+                ));
             }
 
             let saved = orch.update_settings(settings)?;
@@ -668,8 +689,12 @@ pub(crate) fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -
                     crate::master::sync_master_model(&orch_clone, &new_master_model).await;
                 });
             }
-            orch.record_turn_ui_card(json!({ "type": "settings" }));
-            Ok(serde_json::to_string_pretty(&saved)?)
+            // Deliberately do NOT auto-attach the full settings UI card on targeted mutations
+            // (e.g. switching language or timeout); `get_settings` renders the full interactive card.
+            Ok(serde_json::to_string_pretty(&json!({
+                "updated_fields": changed_fields,
+                "settings": saved
+            }))?)
         }
         "get_telemetry_summary" => {
             let since_ms = args.get("since_ms").and_then(|v| v.as_i64());

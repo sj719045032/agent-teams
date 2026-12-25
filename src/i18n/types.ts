@@ -282,6 +282,8 @@ export interface TranslationDict {
     expandWidth: string;
     pinSplit: string;
     unpinSplit: string;
+    pinShort: string;
+    pinnedShort: string;
     restoreWidth: string;
     openIdeTitle: string;
     openTerminalTitle: string;

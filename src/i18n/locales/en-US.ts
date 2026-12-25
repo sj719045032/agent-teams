@@ -317,6 +317,8 @@ export const enUS = {
     expandWidth: "Expand drawer",
     pinSplit: "Pin side-by-side",
     unpinSplit: "Unpin (overlay mode)",
+    pinShort: "Split",
+    pinnedShort: "Pinned",
     restoreWidth: "Restore drawer width",
     openIdeTitle: "Open working directory in IDE",
     openTerminalTitle: "Open working directory in Terminal",

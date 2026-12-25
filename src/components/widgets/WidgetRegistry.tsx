@@ -387,10 +387,18 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
   const [timeoutDraft, setTimeoutDraft] = useState(
     String(ctx.settings.stallTimeoutMinutes)
   );
+  const [concurrencyDraft, setConcurrencyDraft] = useState(
+    String(ctx.settings.maxConcurrentWorkers || 4)
+  );
   const [savingField, setSavingField] = useState<string | null>(null);
 
+  const activeMasterProvider = normalizeProviderId(ctx.settings.masterProvider);
   const activeWorkerProvider = normalizeProviderId(
     ctx.settings.defaultWorkerProvider
+  );
+  const { models: masterModels } = useProviderModels(
+    activeMasterProvider,
+    ctx.models
   );
   const { models: workerModels } = useProviderModels(
     activeWorkerProvider,
@@ -404,6 +412,10 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
   useEffect(() => {
     setTimeoutDraft(String(ctx.settings.stallTimeoutMinutes));
   }, [ctx.settings.stallTimeoutMinutes]);
+
+  useEffect(() => {
+    setConcurrencyDraft(String(ctx.settings.maxConcurrentWorkers || 4));
+  }, [ctx.settings.maxConcurrentWorkers]);
 
   const patchSettings = async (
     field: string,
@@ -441,44 +453,24 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
       </div>
 
       <div className="p-3 space-y-3 text-[12px]">
-        {/* Language instant switcher */}
-        <div className="flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-1.5 text-slate-300">
-            <Globe className="w-3.5 h-3.5 text-sky-400" />
-            <span>{t("widgets.settings.language")}</span>
-          </div>
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
-            {locales.map((opt) => {
-              const active = locale === opt.value;
-              return (
-                <button
-                  key={opt.value}
-                  type="button"
-                  onClick={() => setLocale(opt.value)}
-                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
-                    active
-                      ? "bg-indigo-500/25 text-indigo-100 border border-indigo-400/35"
-                      : "text-slate-400 hover:text-slate-200 border border-transparent"
-                  }`}
-                >
-                  {opt.nativeLabel}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Master CLI Provider + Default Worker CLI Provider */}
-        <div className="space-y-2">
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center gap-1.5 text-slate-300">
-              <Terminal className="w-3.5 h-3.5 text-indigo-400" />
-              <span>{t("settings.provider.masterProvider")}</span>
+        {/* Symmetrical Master & Worker Engine + Model Panels (aligned with SettingsModal) */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          {/* Master Engine + Model */}
+          <div className="p-2.5 rounded-xl bg-[#0a0d14] border border-white/[0.07] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-200">
+                <Terminal className="w-3.5 h-3.5 text-indigo-400" />
+                {t("settings.models.masterLabel")}
+              </span>
+              <span className="text-[10px] text-slate-500">
+                {activeMasterProvider === "agy"
+                  ? t("settings.provider.acpFastHint")
+                  : t("settings.provider.cliResumeHint")}
+              </span>
             </div>
-            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
               {providerIds.map((pid) => {
-                const active =
-                  normalizeProviderId(ctx.settings.masterProvider) === pid;
+                const active = activeMasterProvider === pid;
                 const status = providers.find((p) => p.providerId === pid);
                 return (
                   <button
@@ -491,10 +483,10 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                         masterModel: active ? ctx.settings.masterModel : "",
                       })
                     }
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    className={`inline-flex items-center justify-center gap-1 py-1 rounded-md text-[11px] font-mono font-medium border transition-colors cursor-pointer ${
                       active
-                        ? "bg-indigo-500/22 text-indigo-100 border border-indigo-400/35"
-                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                        ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/35"
+                        : "text-slate-400 hover:text-slate-200 border-transparent"
                     }`}
                   >
                     {status && (
@@ -509,17 +501,34 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                 );
               })}
             </div>
+            <ModelEffortPicker
+              providerId={activeMasterProvider}
+              models={masterModels}
+              value={ctx.settings.masterModel}
+              disabled={savingField !== null}
+              onChange={(val) =>
+                void patchSettings("masterModel", {
+                  masterModel: val,
+                })
+              }
+              defaultModelLabel={t("settings.models.masterDefault")}
+            />
           </div>
 
-          <div className="flex items-center justify-between gap-3 flex-wrap">
-            <div className="flex items-center gap-1.5 text-slate-300">
-              <Terminal className="w-3.5 h-3.5 text-emerald-400" />
-              <span>{t("settings.provider.workerProvider")}</span>
+          {/* Worker Engine + Model */}
+          <div className="p-2.5 rounded-xl bg-[#0a0d14] border border-white/[0.07] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-200">
+                <Cpu className="w-3.5 h-3.5 text-emerald-400" />
+                {t("settings.models.workerLabel")}
+              </span>
+              <span className="text-[10px] text-slate-500 font-mono">
+                {activeWorkerProvider}
+              </span>
             </div>
-            <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
               {providerIds.map((pid) => {
-                const active =
-                  (ctx.settings.defaultWorkerProvider || "agy") === pid;
+                const active = activeWorkerProvider === pid;
                 const status = providers.find((p) => p.providerId === pid);
                 return (
                   <button
@@ -532,10 +541,10 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                         workerModel: active ? ctx.settings.workerModel : "",
                       })
                     }
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    className={`inline-flex items-center justify-center gap-1 py-1 rounded-md text-[11px] font-mono font-medium border transition-colors cursor-pointer ${
                       active
-                        ? "bg-emerald-500/20 text-emerald-100 border border-emerald-400/35"
-                        : "text-slate-400 hover:text-slate-200 border border-transparent"
+                        ? "bg-emerald-500/20 text-emerald-100 border-emerald-400/35"
+                        : "text-slate-400 hover:text-slate-200 border-transparent"
                     }`}
                   >
                     {status && (
@@ -550,50 +559,22 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
                 );
               })}
             </div>
+            <ModelEffortPicker
+              providerId={activeWorkerProvider}
+              models={workerModels}
+              value={ctx.settings.workerModel}
+              disabled={savingField !== null}
+              onChange={(val) =>
+                void patchSettings("workerModel", {
+                  workerModel: val,
+                })
+              }
+              defaultModelLabel={t("settings.models.workerDefault")}
+            />
           </div>
-
-          {providers.length > 0 && (
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {providers.map((p) => (
-                <span
-                  key={p.providerId}
-                  title={p.resolvedPath || p.warning || p.displayName}
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] border ${
-                    p.installed
-                      ? "bg-emerald-500/[0.08] text-emerald-200 border-emerald-400/25"
-                      : "bg-white/[0.02] text-slate-500 border-white/[0.06]"
-                  }`}
-                >
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      p.installed ? "bg-emerald-400" : "bg-slate-600"
-                    }`}
-                  />
-                  <span className="font-mono">{p.providerId}</span>
-                  {p.version && (
-                    <span className="text-[9.5px] text-slate-400 max-w-[110px] truncate">
-                      {getProviderDescriptor(p.providerId).formatVersion(
-                        p.version
-                      )}
-                    </span>
-                  )}
-                  {p.capabilities.supportsAcp && (
-                    <span className="text-[9px] px-1 rounded bg-indigo-500/20 text-indigo-300 font-mono">
-                      ACP
-                    </span>
-                  )}
-                  {p.capabilities.supportsMcp && (
-                    <span className="text-[9px] px-1 rounded bg-sky-500/20 text-sky-300 font-mono">
-                      MCP
-                    </span>
-                  )}
-                </span>
-              ))}
-            </div>
-          )}
         </div>
 
-        {/* Permission mode segmented buttons */}
+        {/* Permission mode + Language */}
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-1.5 text-slate-300">
             <Zap className="w-3.5 h-3.5 text-amber-400" />
@@ -623,59 +604,93 @@ const SettingsWidget: WidgetRenderer = ({ ctx }) => {
           </div>
         </div>
 
-        {/* Worker Model + IDE Command */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          <div className="space-y-1">
-            <label className="flex items-center gap-1.5 text-[11.5px] text-slate-400">
-              <Cpu className="w-3.5 h-3.5 text-emerald-400" />
-              {t("widgets.settings.workerModel")} ({activeWorkerProvider})
-            </label>
-            <ModelEffortPicker
-              providerId={activeWorkerProvider}
-              models={workerModels}
-              value={ctx.settings.workerModel}
-              disabled={savingField !== null}
-              onChange={(val) =>
-                void patchSettings("workerModel", {
-                  workerModel: val,
-                })
-              }
-              defaultModelLabel={t("settings.models.workerDefault")}
-            />
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-1.5 text-slate-300">
+            <Globe className="w-3.5 h-3.5 text-sky-400" />
+            <span>{t("widgets.settings.language")}</span>
           </div>
-
-          <div className="space-y-1">
-            <label className="flex items-center gap-1.5 text-[11.5px] text-slate-400">
-              <Code2 className="w-3.5 h-3.5 text-sky-400" />
-              {t("widgets.settings.ideCommand")}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="text"
-                value={ideDraft}
-                onChange={(e) => setIdeDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && ideDraft.trim()) {
-                    void patchSettings("ide", { ideCommand: ideDraft.trim() });
-                  }
-                }}
-                onBlur={() => {
-                  if (
-                    ideDraft.trim() &&
-                    ideDraft.trim() !== ctx.settings.ideCommand
-                  ) {
-                    void patchSettings("ide", { ideCommand: ideDraft.trim() });
-                  }
-                }}
-                placeholder={t("settings.ide.placeholder")}
-                className="flex-1 min-w-0 bg-[#090c14] text-slate-100 text-[12px] font-mono px-2.5 py-1.5 rounded-lg border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
-              />
-            </div>
+          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08]">
+            {locales.map((opt) => {
+              const active = locale === opt.value;
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setLocale(opt.value)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-indigo-500/25 text-indigo-100 border border-indigo-400/35"
+                      : "text-slate-400 hover:text-slate-200 border border-transparent"
+                  }`}
+                >
+                  {opt.nativeLabel}
+                </button>
+              );
+            })}
           </div>
         </div>
 
-        {/* Notifications + Stall Timeout */}
+        {/* IDE Command + Max Concurrent Workers + Notifications + Stall Timeout */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.07]">
+            <span className="flex items-center gap-1.5 text-[11.5px] text-slate-300 shrink-0">
+              <Code2 className="w-3.5 h-3.5 text-sky-400" />
+              {t("widgets.settings.ideCommand")}
+            </span>
+            <input
+              type="text"
+              value={ideDraft}
+              onChange={(e) => setIdeDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && ideDraft.trim()) {
+                  void patchSettings("ide", { ideCommand: ideDraft.trim() });
+                }
+              }}
+              onBlur={() => {
+                if (
+                  ideDraft.trim() &&
+                  ideDraft.trim() !== ctx.settings.ideCommand
+                ) {
+                  void patchSettings("ide", { ideCommand: ideDraft.trim() });
+                }
+              }}
+              placeholder={t("settings.ide.placeholder")}
+              className="w-32 bg-[#090c14] text-slate-100 text-[11.5px] font-mono px-2 py-0.5 rounded border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] border border-white/[0.07]">
+            <span className="flex items-center gap-1.5 text-[11.5px] text-slate-300 shrink-0">
+              <Zap className="w-3.5 h-3.5 text-indigo-400" />
+              {t("settings.concurrency.label")}
+            </span>
+            <input
+              type="number"
+              min={1}
+              max={16}
+              value={concurrencyDraft}
+              onChange={(e) => setConcurrencyDraft(e.target.value)}
+              onBlur={() => {
+                const parsed = Math.max(
+                  1,
+                  Math.min(16, Number(concurrencyDraft) || 4)
+                );
+                setConcurrencyDraft(String(parsed));
+                if (parsed !== ctx.settings.maxConcurrentWorkers) {
+                  void patchSettings("concurrency", {
+                    maxConcurrentWorkers: parsed,
+                  });
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  (e.target as HTMLInputElement).blur();
+                }
+              }}
+              className="w-14 bg-[#090c14] text-slate-100 text-[12px] font-mono text-center px-1.5 py-0.5 rounded border border-white/[0.1] focus:outline-none focus:border-indigo-500/60"
+            />
+          </div>
+
           <button
             type="button"
             disabled={savingField !== null}
