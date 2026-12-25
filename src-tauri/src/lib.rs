@@ -897,6 +897,16 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
             let handle = app.handle().clone();
+            let handle_for_notif = handle.clone();
+            if let Err(e) = app.notification().on_action(move |_action| {
+                if let Some(window) = handle_for_notif.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+            }) {
+                logging::warn("notification", &format!("注册通知点击回调失败: {}", e));
+            }
             let rt_handle = match tauri::async_runtime::handle() {
                 tauri::async_runtime::RuntimeHandle::Tokio(h) => h,
             };
