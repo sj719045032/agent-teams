@@ -263,7 +263,7 @@ pub fn get_diff(
 
     // Determine diff base reference
     let mut base_ref = "HEAD".to_string();
-    if isolation_type == "worktree" {
+    if matches!(isolation_type, "worktree" | "shared") {
         if let Some(base) = base_branch {
             if let Ok(out) = git_cmd(workdir, &["merge-base", base, "HEAD"]) {
                 if out.status.success() {
@@ -699,6 +699,26 @@ pub fn get_git_log(
     Ok((branch, true, dirty_files_count, commits))
 }
 
+/// Returns `true` if the worktree has uncommitted working-tree changes (staged, unstaged,
+/// or untracked) OR committed changes not yet merged into `base_branch`.
+/// Conservative on git errors (returns `true` so data is never silently lost).
+pub fn worktree_has_unmerged_changes(workdir: &str, base_branch: Option<&str>) -> bool {
+    let wt_path = Path::new(workdir);
+    if !wt_path.exists() {
+        return false;
+    }
+    if !is_git_repo(workdir) {
+        return true;
+    }
+    if is_dirty(workdir) {
+        return true;
+    }
+    match get_diff(workdir, base_branch, "worktree") {
+        Ok(diff) => !diff.files.is_empty() || !diff.raw_diff.trim().is_empty(),
+        Err(_) => true,
+    }
+}
+
 pub fn merge_worktree(
     project_path: &str,
     workdir: &str,
@@ -710,18 +730,8 @@ pub fn merge_worktree(
         return Err(anyhow!("目标项目不是 Git 仓库"));
     }
 
-    // 1. Auto-commit uncommitted work inside the worktree if dirty
-    if is_dirty(workdir) {
-        let _ = git_cmd(workdir, &["add", "-A"])?;
-        let msg = format!("feat(agent): {}", task_title);
-        let commit = git_cmd(workdir, &["commit", "-m", &msg])?;
-        if !commit.status.success() {
-            let err = String::from_utf8_lossy(&commit.stderr);
-            return Err(anyhow!("在 worktree 中自动提交变更失败: {}", err.trim()));
-        }
-    }
-
-    // 2. Ensure main repo is clean
+    // 1. Ensure main repo is clean FIRST, BEFORE auto-committing anything in the worktree
+    //    (so a dirty main repo never leaves unexpected auto-commits inside the worktree).
     if is_dirty(project_path) {
         return Ok(MergeResult {
             success: false,
@@ -729,6 +739,21 @@ pub fn merge_worktree(
             has_conflicts: false,
             conflicted_files: vec![],
         });
+    }
+
+    // 2. Auto-commit uncommitted work inside the worktree if dirty
+    if is_dirty(workdir) {
+        let add = git_cmd(workdir, &["add", "-A"])?;
+        if !add.status.success() {
+            let err = String::from_utf8_lossy(&add.stderr);
+            return Err(anyhow!("在 worktree 中暂存变更失败: {}", err.trim()));
+        }
+        let msg = format!("feat(agent): {}", task_title);
+        let commit = git_cmd(workdir, &["commit", "-m", &msg])?;
+        if !commit.status.success() {
+            let err = String::from_utf8_lossy(&commit.stderr);
+            return Err(anyhow!("在 worktree 中自动提交变更失败: {}", err.trim()));
+        }
     }
 
     // 3. Checkout base branch if needed
@@ -780,27 +805,70 @@ pub fn merge_worktree(
     })
 }
 
+pub fn normalize_workdir_key(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(canon) = std::fs::canonicalize(trimmed) {
+        return canon.to_string_lossy().to_string();
+    }
+    if trimmed == "/" {
+        "/".to_string()
+    } else {
+        trimmed.trim_end_matches('/').to_string()
+    }
+}
+
 pub fn cleanup_worktree(
     project_path: &str,
     workdir: &str,
     branch_name: Option<&str>,
     delete_branch: bool,
 ) -> Result<String> {
-    if Path::new(workdir).exists() && workdir != project_path {
+    let wt_key = normalize_workdir_key(workdir);
+    let proj_key = normalize_workdir_key(project_path);
+    if wt_key.is_empty() || wt_key == proj_key {
+        return Err(anyhow!("安全保护：禁止清理主仓库目录"));
+    }
+
+    if Path::new(workdir).exists() {
         let rm = git_cmd(project_path, &["worktree", "remove", "--force", workdir])?;
         if !rm.status.success() {
-            // Fallback: remove directory and prune
-            let _ = std::fs::remove_dir_all(workdir);
-            let _ = git_cmd(project_path, &["worktree", "prune"]);
+            let stderr = String::from_utf8_lossy(&rm.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&rm.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(anyhow!(
+                "移除 Git Worktree 失败（已保留目录以避免元数据损坏）: {}",
+                detail
+            ));
         }
-    } else {
-        let _ = git_cmd(project_path, &["worktree", "prune"]);
+    } else if is_git_repo(project_path) {
+        let prune = git_cmd(project_path, &["worktree", "prune"])?;
+        if !prune.status.success() {
+            let stderr = String::from_utf8_lossy(&prune.stderr).trim().to_string();
+            return Err(anyhow!("清理过期 Worktree 记录失败: {}", stderr));
+        }
     }
 
     if delete_branch {
         if let Some(br) = branch_name {
             if br.starts_with("agent/") {
-                let _ = git_cmd(project_path, &["branch", "-D", br]);
+                let ref_name = format!("refs/heads/{}", br);
+                let exists = git_cmd(project_path, &["rev-parse", "--verify", &ref_name])
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if exists {
+                    let del = git_cmd(project_path, &["branch", "-D", br])?;
+                    if !del.status.success() {
+                        let stderr = String::from_utf8_lossy(&del.stderr).trim().to_string();
+                        return Err(anyhow!(
+                            "Worktree 已移除，但删除临时分支 {} 失败: {}",
+                            br,
+                            stderr
+                        ));
+                    }
+                }
             }
         }
     }
@@ -997,6 +1065,100 @@ mod tests {
         fs::write(repo.join("untracked.txt"), "dirty\n").unwrap();
         let (_, _, dirty2, _) = get_git_log(&repo_str, 5).unwrap();
         assert_eq!(dirty2, 1);
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_merge_worktree_leaves_worktree_uncommitted_when_main_repo_is_dirty() {
+        let repo = init_temp_repo("agent-teams-dirty-main-merge");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let wt = prepare_workdir(
+            &repo_str,
+            "demo",
+            "55556666-cccc",
+            "dirty main test",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        let wt_head_before = String::from_utf8_lossy(
+            &git_cmd(&wt.workdir, &["rev-parse", "HEAD"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+
+        // Make uncommitted changes in worktree
+        fs::write(Path::new(&wt.workdir).join("feature.txt"), "wip code\n").unwrap();
+        assert!(is_dirty(&wt.workdir));
+
+        // Dirty the main repository
+        fs::write(repo.join("local_edit.txt"), "uncommitted main edit\n").unwrap();
+        assert!(is_dirty(&repo_str));
+
+        // Merge MUST fail cleanly without creating any auto-commit in the worktree
+        let res = merge_worktree(&repo_str, &wt.workdir, &br, "main", "dirty main test").unwrap();
+        assert!(!res.success);
+        assert!(is_dirty(&wt.workdir), "worktree changes should remain uncommitted");
+
+        let wt_head_after = String::from_utf8_lossy(
+            &git_cmd(&wt.workdir, &["rev-parse", "HEAD"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(
+            wt_head_before, wt_head_after,
+            "merge_worktree must not auto-commit worktree when main repo is dirty"
+        );
+
+        let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_cleanup_worktree_does_not_swallow_locked_worktree_failure() {
+        let repo = init_temp_repo("agent-teams-locked-wt");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let wt = prepare_workdir(
+            &repo_str,
+            "demo",
+            "77778888-dddd",
+            "locked wt",
+            "worktree",
+            0,
+            None,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        // Lock the worktree so `git worktree remove --force` (single -f) refuses removal
+        assert!(git_cmd(&repo_str, &["worktree", "lock", &wt.workdir])
+            .unwrap()
+            .status
+            .success());
+
+        let err = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        assert!(
+            err.is_err(),
+            "cleanup_worktree must surface git worktree remove failure"
+        );
+        assert!(
+            Path::new(&wt.workdir).exists(),
+            "cleanup_worktree must NOT rm -rf a directory that failed to unregister"
+        );
+
+        // Unlock and clean up cleanly
+        assert!(git_cmd(&repo_str, &["worktree", "unlock", &wt.workdir])
+            .unwrap()
+            .status
+            .success());
+        cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true).unwrap();
+        assert!(!Path::new(&wt.workdir).exists());
 
         let _ = fs::remove_dir_all(&repo);
     }

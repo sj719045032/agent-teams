@@ -15,7 +15,7 @@ use crate::worker::provider::{
     truncate_hint,
 };
 use crate::worker::{enriched_path_env, kill_process_group, WorkerEvent, WorkerPool};
-use anyhow::{anyhow, Result};
+use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::process::Stdio;
@@ -478,21 +478,33 @@ pub(super) async fn run_agy_acp_worker(
     let mut lines = BufReader::new(stdout).lines();
     let mut next_id: u64 = 1;
 
-    // Helper closure for simple handshake RPCs
+    enum RpcOutcome {
+        Ok(Value),
+        Err(anyhow::Error),
+        Cancelled,
+    }
+
+    // Cancellable handshake RPC helper: clicking Stop immediately aborts instead of waiting 30s.
     async fn acp_rpc(
         stdin: &mut ChildStdin,
         lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
         next_id: &mut u64,
+        cancel_rx: &mut oneshot::Receiver<()>,
         method: &str,
         params: Value,
-    ) -> Result<Value> {
+    ) -> RpcOutcome {
         let id = *next_id;
         *next_id += 1;
-        write_json_line(
-            stdin,
-            &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
-        )
-        .await?;
+        let payload = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => return RpcOutcome::Cancelled,
+            res = write_json_line(stdin, &payload) => {
+                if let Err(e) = res {
+                    return RpcOutcome::Err(e);
+                }
+            }
+        }
         let fut = async {
             while let Some(line) = lines.next_line().await? {
                 let trimmed = line.trim();
@@ -510,28 +522,61 @@ pub(super) async fn run_agy_acp_worker(
             }
             Err(anyhow!("ACP 进程在 {} 期间意外退出", method))
         };
-        tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut)
-            .await
-            .map_err(|_| anyhow!("ACP {} 响应超时", method))?
+        tokio::select! {
+            biased;
+            _ = &mut *cancel_rx => RpcOutcome::Cancelled,
+            res = tokio::time::timeout(RPC_HANDSHAKE_TIMEOUT, fut) => match res {
+                Ok(Ok(val)) => RpcOutcome::Ok(val),
+                Ok(Err(e)) => RpcOutcome::Err(e),
+                Err(_) => RpcOutcome::Err(anyhow!("ACP {} 响应超时", method)),
+            },
+        }
+    }
+
+    macro_rules! abort_handshake_cancelled {
+        () => {{
+            approvals.cancel_for_task(&req.task_id);
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = event_tx.send(WorkerEvent::Stream {
+                task_id: req.task_id.clone(),
+                run_id: req.run_id,
+                active: false,
+                text: String::new(),
+            });
+            let _ = event_tx.send(WorkerEvent::Stopped {
+                task_id: req.task_id,
+                run_id: req.run_id,
+            });
+            return;
+        }};
     }
 
     // 1. initialize
-    if let Err(e) = acp_rpc(
+    match acp_rpc(
         &mut stdin,
         &mut lines,
         &mut next_id,
+        &mut cancel_rx,
         "initialize",
         json!({ "protocolVersion": 1, "clientCapabilities": {} }),
     )
     .await
     {
-        kill_process_group(pid);
-        let _ = event_tx.send(WorkerEvent::Error {
-            task_id: req.task_id,
-            run_id: req.run_id,
-            message: e.to_string(),
-        });
-        return;
+        RpcOutcome::Ok(_) => {}
+        RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+        RpcOutcome::Err(e) => {
+            kill_process_group(pid);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = event_tx.send(WorkerEvent::Error {
+                task_id: req.task_id,
+                run_id: req.run_id,
+                message: e.to_string(),
+            });
+            return;
+        }
     }
 
     // 2. session/load or session/new
@@ -551,17 +596,21 @@ pub(super) async fn run_agy_acp_worker(
     };
     let mut session_id = String::new();
     if let Some(ref saved_sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
-        if acp_rpc(
+        match acp_rpc(
             &mut stdin,
             &mut lines,
             &mut next_id,
+            &mut cancel_rx,
             "session/load",
             json!({ "sessionId": saved_sid, "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
         )
         .await
-        .is_ok()
         {
-            session_id = (*saved_sid).to_string();
+            RpcOutcome::Ok(_) => {
+                session_id = (*saved_sid).to_string();
+            }
+            RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+            RpcOutcome::Err(_) => {}
         }
     }
     if session_id.is_empty() {
@@ -569,16 +618,19 @@ pub(super) async fn run_agy_acp_worker(
             &mut stdin,
             &mut lines,
             &mut next_id,
+            &mut cancel_rx,
             "session/new",
             json!({ "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
         )
         .await
         {
-            Ok(res) => {
+            RpcOutcome::Ok(res) => {
                 if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
                     session_id = sid.to_string();
                 } else {
                     kill_process_group(pid);
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
                     let _ = event_tx.send(WorkerEvent::Error {
                         task_id: req.task_id,
                         run_id: req.run_id,
@@ -587,8 +639,11 @@ pub(super) async fn run_agy_acp_worker(
                     return;
                 }
             }
-            Err(e) => {
+            RpcOutcome::Cancelled => abort_handshake_cancelled!(),
+            RpcOutcome::Err(e) => {
                 kill_process_group(pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
                 let _ = event_tx.send(WorkerEvent::Error {
                     task_id: req.task_id,
                     run_id: req.run_id,
@@ -601,25 +656,37 @@ pub(super) async fn run_agy_acp_worker(
 
     // 3. session/set_mode & optional session/set_model
     let mode_id = PermissionPolicy::agy_acp_mode_id(req.mode);
-    let _ = acp_rpc(
-        &mut stdin,
-        &mut lines,
-        &mut next_id,
-        "session/set_mode",
-        json!({ "sessionId": session_id, "modeId": mode_id }),
-    )
-    .await;
-
-    let resolved_model = resolve_agy_acp_worker_model(&req.model);
-    if !resolved_model.is_empty() {
-        let _ = acp_rpc(
+    if matches!(
+        acp_rpc(
             &mut stdin,
             &mut lines,
             &mut next_id,
-            "session/set_model",
-            json!({ "sessionId": session_id, "modelId": resolved_model }),
+            &mut cancel_rx,
+            "session/set_mode",
+            json!({ "sessionId": session_id, "modeId": mode_id }),
         )
-        .await;
+        .await,
+        RpcOutcome::Cancelled
+    ) {
+        abort_handshake_cancelled!();
+    }
+
+    let resolved_model = resolve_agy_acp_worker_model(&req.model);
+    if !resolved_model.is_empty()
+        && matches!(
+            acp_rpc(
+                &mut stdin,
+                &mut lines,
+                &mut next_id,
+                &mut cancel_rx,
+                "session/set_model",
+                json!({ "sessionId": session_id, "modelId": resolved_model }),
+            )
+            .await,
+            RpcOutcome::Cancelled
+        )
+    {
+        abort_handshake_cancelled!();
     }
 
     let _ = event_tx.send(WorkerEvent::Init {
@@ -639,21 +706,26 @@ pub(super) async fn run_agy_acp_worker(
         append_image_attachment_instructions(&base_prompt, &req.attachment_paths, "read_file");
     let mut prompt_rpc_id = next_id;
     next_id += 1;
-    if let Err(e) = write_json_line(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0",
-            "id": prompt_rpc_id,
-            "method": "session/prompt",
-            "params": {
-                "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": effective_prompt }]
-            }
-        }),
-    )
-    .await
-    {
+    let prompt_payload = json!({
+        "jsonrpc": "2.0",
+        "id": prompt_rpc_id,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": effective_prompt }]
+        }
+    });
+    let prompt_write_res = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            abort_handshake_cancelled!();
+        }
+        res = write_json_line(&mut stdin, &prompt_payload) => res,
+    };
+    if let Err(e) = prompt_write_res {
         kill_process_group(pid);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
         let _ = event_tx.send(WorkerEvent::Error {
             task_id: req.task_id,
             run_id: req.run_id,
@@ -995,6 +1067,76 @@ pub(super) async fn run_agy_acp_worker(
             run_id: req.run_id,
             message: msg,
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod handshake_cancel_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_agy_acp_handshake_cancel_emits_stopped_immediately() {
+        let dir = std::env::temp_dir().join(format!("acp-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create a dummy executable that hangs silently without replying to `initialize`
+        let stub = dir.join("hang-acp.sh");
+        std::fs::write(&stub, "#!/bin/sh\nsleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-cancel".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-cancel".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let start = Instant::now();
+        let handle = tokio::spawn(async move {
+            run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = cancel_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("agy acp handshake should cancel promptly, not block for 30s")
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let mut saw_stopped = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            if matches!(ev, WorkerEvent::Stopped { task_id, .. } if task_id == "t-acp-cancel") {
+                saw_stopped = true;
+            }
+        }
+        assert!(saw_stopped, "expected WorkerEvent::Stopped on handshake cancel");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

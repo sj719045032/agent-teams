@@ -111,6 +111,26 @@ impl Orchestrator {
             .get_project(&task.project_id)?
             .ok_or_else(|| anyhow!("找不到所属项目"))?;
 
+        let target_key = git::normalize_workdir_key(&task.workdir);
+        let project_tasks = self
+            .db
+            .list_tasks_for_project(&task.project_id)
+            .unwrap_or_default();
+        let peer_same_workdir: Vec<_> = project_tasks
+            .into_iter()
+            .filter(|other| {
+                other.id != task_id && git::normalize_workdir_key(&other.workdir) == target_key
+            })
+            .collect();
+        if peer_same_workdir
+            .iter()
+            .any(|other| matches!(other.status.as_str(), "running" | "queued" | "waiting_input"))
+        {
+            return Err(anyhow!(
+                "仍有其他活跃任务正在共享该 Worktree，请先停止相关任务后再清理。"
+            ));
+        }
+
         self.workers.detach_and_stop(task_id);
         let git_lock = self.project_git_lock(&task.project_id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,8 +146,17 @@ impl Orchestrator {
             &project.path,
             task.base_branch.as_deref(),
         );
-        let _ = self.db.update_task_status(
+        for peer in &peer_same_workdir {
+            let _ = self.db.update_task_workdir_and_isolation(
+                &peer.id,
+                "direct",
+                &project.path,
+                peer.base_branch.as_deref(),
+            );
+        }
+        let _ = self.db.update_task_status_if(
             task_id,
+            &["queued", "running", "standby", "waiting_input", "done", "error", "stopped"],
             "archived",
             Some("已清理 Worktree 并归档"),
             None,

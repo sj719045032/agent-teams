@@ -646,8 +646,9 @@ impl Orchestrator {
                     } else {
                         format!("等待权限审批: {}", approval.title)
                     };
-                    let _ = self.db.update_task_status(
+                    let _ = self.db.update_task_status_if(
                         &approval.task_id,
+                        &["running", "waiting_input"],
                         "waiting_input",
                         Some(&step_summary),
                         None,
@@ -700,8 +701,9 @@ impl Orchestrator {
                     } else {
                         format!("已拒绝权限，等待 Agent 调整: {}", title)
                     };
-                    let _ = self.db.update_task_status(
+                    let _ = self.db.update_task_status_if(
                         &task_id,
+                        &["waiting_input", "running"],
                         "running",
                         Some(&status_text),
                         None,
@@ -730,7 +732,6 @@ impl Orchestrator {
                         continue;
                     }
                     self.cancel_task_approvals(&task_id);
-                    self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -742,27 +743,38 @@ impl Orchestrator {
                         .map(|t| t.mode.as_str())
                         .unwrap_or("turbo");
 
-                    if let Some(tok) = total_tokens {
-                        let _ = self.db.update_task_progress(&task_id, "处理完成", Some(tok));
-                    }
-
-                    // Run git diff on blocking pool so worker event loop stays responsive
-                    if let Some(ref t) = task_opt {
+                    // Run git diff on blocking pool BEFORE finishing the run so a newly
+                    // scheduled run cannot race with this settling run's DB updates.
+                    let diff_opt = if let Some(ref t) = task_opt {
                         let workdir = t.workdir.clone();
                         let base_branch = t.base_branch.clone();
                         let isolation_type = t.isolation_type.clone();
-                        if let Ok(Ok(diff)) = tokio::task::spawn_blocking(move || {
+                        tokio::task::spawn_blocking(move || {
                             git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
                         })
                         .await
-                        {
-                            let _ = self.db.update_task_diff_stats(
-                                &task_id,
-                                diff.files.len() as i64,
-                                diff.total_additions,
-                                diff.total_deletions,
-                            );
-                        }
+                        .ok()
+                        .and_then(|r| r.ok())
+                    } else {
+                        None
+                    };
+
+                    // Re-verify run ownership after async git diff in case a newer run,
+                    // archive, or delete superseded us while we awaited.
+                    if !self.workers.is_current_run(&task_id, run_id) {
+                        continue;
+                    }
+
+                    if let Some(tok) = total_tokens {
+                        let _ = self.db.update_task_progress(&task_id, "处理完成", Some(tok));
+                    }
+                    if let Some(diff) = diff_opt {
+                        let _ = self.db.update_task_diff_stats(
+                            &task_id,
+                            diff.files.len() as i64,
+                            diff.total_additions,
+                            diff.total_deletions,
+                        );
                     }
 
                     let short_summary: String = response.trim().chars().take(1800).collect();
@@ -780,27 +792,37 @@ impl Orchestrator {
                             ("done", "已完成，待验收", None, "done")
                         };
 
-                    let _ = self.db.update_task_status(
-                        &task_id,
-                        new_status,
-                        Some(step_text),
-                        Some(&short_summary),
-                        None,
-                        waiting_reason.as_deref(),
-                    );
-                    if let Ok(ev) = self.db.append_task_event(
-                        &task_id,
-                        cb_kind,
-                        None,
-                        Some("agent_response"),
-                        if response.trim().is_empty() {
-                            waiting_reason.as_deref().unwrap_or("执行结束")
-                        } else {
-                            &response
-                        },
-                    ) {
-                        self.emit_event("task-event", ev);
+                    let status_updated = self
+                        .db
+                        .update_task_status_if(
+                            &task_id,
+                            &["running", "waiting_input", "queued"],
+                            new_status,
+                            Some(step_text),
+                            Some(&short_summary),
+                            None,
+                            waiting_reason.as_deref(),
+                        )
+                        .unwrap_or(false);
+                    if status_updated {
+                        if let Ok(ev) = self.db.append_task_event(
+                            &task_id,
+                            cb_kind,
+                            None,
+                            Some("agent_response"),
+                            if response.trim().is_empty() {
+                                waiting_reason.as_deref().unwrap_or("执行结束")
+                            } else {
+                                &response
+                            },
+                        ) {
+                            self.emit_event("task-event", ev);
+                        }
                     }
+
+                    // Release worker run slot ONLY AFTER all async git diff & DB writes complete.
+                    self.workers.finish_run(&task_id, run_id);
+
                     // Clear stream AFTER persisting done event to prevent UI collapse flash
                     self.emit_event(
                         "task-stream",
@@ -810,6 +832,9 @@ impl Orchestrator {
                             text: String::new(),
                         },
                     );
+                    if !status_updated {
+                        continue;
+                    }
                     self.emit_tasks_changed();
 
                     let updated_task = self.db.get_task(&task_id).ok().flatten();
@@ -885,11 +910,32 @@ impl Orchestrator {
                         continue;
                     }
                     self.cancel_task_approvals(&task_id);
-                    self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
+                    let status_updated = self
+                        .db
+                        .update_task_status_if(
+                            &task_id,
+                            &["running", "waiting_input", "queued"],
+                            "error",
+                            Some("执行出错，请查看详情"),
+                            None,
+                            Some(&message),
+                            None,
+                        )
+                        .unwrap_or(false);
+                    if status_updated {
+                        if let Ok(ev) =
+                            self.db
+                                .append_task_event(&task_id, "error", None, None, &message)
+                        {
+                            self.emit_event("task-event", ev);
+                        }
+                    }
+                    // Release worker run slot ONLY AFTER DB status & event writes complete.
+                    self.workers.finish_run(&task_id, run_id);
                     self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
@@ -898,19 +944,8 @@ impl Orchestrator {
                             text: String::new(),
                         },
                     );
-                    let _ = self.db.update_task_status(
-                        &task_id,
-                        "error",
-                        Some("执行出错，请查看详情"),
-                        None,
-                        Some(&message),
-                        None,
-                    );
-                    if let Ok(ev) =
-                        self.db
-                            .append_task_event(&task_id, "error", None, None, &message)
-                    {
-                        self.emit_event("task-event", ev);
+                    if !status_updated {
+                        continue;
                     }
                     self.emit_tasks_changed();
 
@@ -953,11 +988,29 @@ impl Orchestrator {
                         continue;
                     }
                     self.cancel_task_approvals(&task_id);
-                    self.workers.finish_run(&task_id, run_id);
                     self.stalled_notified
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
+                    let status_updated = self
+                        .db
+                        .update_task_status_if(
+                            &task_id,
+                            &["running", "waiting_input", "queued"],
+                            "stopped",
+                            Some("已停止（可随时续跑）"),
+                            None,
+                            None,
+                            None,
+                        )
+                        .unwrap_or(false);
+                    if status_updated {
+                        let _ = self
+                            .db
+                            .append_task_event(&task_id, "stopped", None, None, "进程已中止");
+                    }
+                    // Release worker run slot ONLY AFTER DB status & event writes complete.
+                    self.workers.finish_run(&task_id, run_id);
                     self.emit_event(
                         "task-stream",
                         TaskStreamEvent {
@@ -966,17 +1019,9 @@ impl Orchestrator {
                             text: String::new(),
                         },
                     );
-                    let _ = self.db.update_task_status(
-                        &task_id,
-                        "stopped",
-                        Some("已停止（可随时续跑）"),
-                        None,
-                        None,
-                        None,
-                    );
-                    let _ = self
-                        .db
-                        .append_task_event(&task_id, "stopped", None, None, "进程已中止");
+                    if !status_updated {
+                        continue;
+                    }
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     self.on_task_terminal_state(task_opt.as_ref(), &task_id, "stopped", None, true);
                     self.emit_tasks_changed();

@@ -606,6 +606,62 @@ impl Database {
         Ok(())
     }
 
+    /// Conditionally updates a task's status ONLY if its current status is in `expected_statuses`.
+    /// Returns `Ok(true)` when a row matched and was updated, or `Ok(false)` when the task does
+    /// not exist or its status has already transitioned elsewhere (preventing stale overwrites).
+    pub fn update_task_status_if(
+        &self,
+        id: &str,
+        expected_statuses: &[&str],
+        status: &str,
+        latest_step_text: Option<&str>,
+        final_summary: Option<&str>,
+        error_message: Option<&str>,
+        waiting_reason: Option<&str>,
+    ) -> Result<bool> {
+        if expected_statuses.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let placeholders = (0..expected_statuses.len())
+            .map(|i| format!("?{}", i + 8))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE tasks SET
+                status = ?1,
+                latest_step_text = COALESCE(?2, latest_step_text),
+                final_summary = COALESCE(?3, final_summary),
+                error_message = ?4,
+                waiting_reason = ?5,
+                last_activity_at = ?6,
+                updated_at = ?6
+             WHERE id = ?7 AND status IN ({})",
+            placeholders
+        );
+        let opt_text = |o: Option<&str>| -> rusqlite::types::Value {
+            match o {
+                Some(s) => rusqlite::types::Value::Text(s.to_string()),
+                None => rusqlite::types::Value::Null,
+            }
+        };
+        let mut param_values: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(7 + expected_statuses.len());
+        param_values.push(rusqlite::types::Value::Text(status.to_string()));
+        param_values.push(opt_text(latest_step_text));
+        param_values.push(opt_text(final_summary));
+        param_values.push(opt_text(error_message));
+        param_values.push(opt_text(waiting_reason));
+        param_values.push(rusqlite::types::Value::Integer(now));
+        param_values.push(rusqlite::types::Value::Text(id.to_string()));
+        for expected in expected_statuses {
+            param_values.push(rusqlite::types::Value::Text((*expected).to_string()));
+        }
+        let affected = conn.execute(&sql, rusqlite::params_from_iter(param_values))?;
+        Ok(affected > 0)
+    }
+
     pub fn update_task_status(
         &self,
         id: &str,
@@ -938,7 +994,7 @@ impl Database {
         let mut dirs = HashSet::new();
         {
             let mut stmt = conn.prepare(
-                "SELECT DISTINCT workdir FROM tasks WHERE isolation_type = 'worktree' AND TRIM(workdir) != ''",
+                "SELECT DISTINCT workdir FROM tasks WHERE isolation_type IN ('worktree', 'shared') AND TRIM(workdir) != ''",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
@@ -1461,6 +1517,99 @@ mod tests {
             .upsert_or_append_system_event(&make_msg("m3", "system_event", "New update", vec!["t1"], 400))
             .unwrap());
         assert_eq!(db.list_master_messages(10).unwrap().len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_update_task_status_if_rejects_stale_state_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-cas-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let proj = Project {
+            id: "proj-cas".to_string(),
+            name: "cas".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let task = Task {
+            id: "task-cas-1".to_string(),
+            project_id: "proj-cas".to_string(),
+            project_name: "cas".to_string(),
+            title: "CAS test".to_string(),
+            prompt: "test".to_string(),
+            status: "running".to_string(),
+            mode: "turbo".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            agy_conversation_id: None,
+            latest_step_text: "working".to_string(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&task).unwrap();
+
+        // Matching state transitions cleanly
+        assert!(db
+            .update_task_status_if(
+                "task-cas-1",
+                &["running", "waiting_input"],
+                "archived",
+                Some("archived by user"),
+                None,
+                None,
+                None,
+            )
+            .unwrap());
+        assert_eq!(db.get_task("task-cas-1").unwrap().unwrap().status, "archived");
+
+        // Stale terminal update expecting active state MUST be rejected
+        assert!(!db
+            .update_task_status_if(
+                "task-cas-1",
+                &["running", "waiting_input", "queued"],
+                "done",
+                Some("stale done"),
+                Some("stale summary"),
+                None,
+                None,
+            )
+            .unwrap());
+        let after = db.get_task("task-cas-1").unwrap().unwrap();
+        assert_eq!(after.status, "archived");
+        assert_eq!(after.latest_step_text, "archived by user");
+        assert_eq!(after.final_summary, None);
+
+        // Empty expected_statuses or unknown id safely returns false
+        assert!(!db
+            .update_task_status_if("task-cas-1", &[], "stopped", None, None, None, None)
+            .unwrap());
+        assert!(!db
+            .update_task_status_if("nonexistent", &["running"], "done", None, None, None, None)
+            .unwrap());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
