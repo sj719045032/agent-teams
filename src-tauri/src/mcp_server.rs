@@ -1,5 +1,7 @@
 use crate::i18n;
-use crate::models::{normalize_provider_id, DispatchTaskInput};
+use crate::models::{
+    normalize_provider_id, CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput,
+};
 use crate::orchestrator::Orchestrator;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -26,6 +28,10 @@ pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String>
 
     let app = Router::new()
         .route("/mcp/{token}", post(handle_mcp_post))
+        .route(
+            "/mcp/team/{token}/{team_id}/{task_id}",
+            post(handle_team_mcp_post),
+        )
         .with_state(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -118,8 +124,312 @@ async fn handle_mcp_post(
     (StatusCode::OK, Json(body)).into_response()
 }
 
-fn tool_definitions() -> Value {
+/// Strictly isolated Worker-only MCP endpoint (`/mcp/team/{token}/{team_id}/{task_id}`).
+/// Exposes ONLY the 3 team collaboration tools (`team_roster`, `team_read`, `team_post`)
+/// and NEVER exposes control-plane tools (`dispatch_task`, `update_settings`, `delete_project`, etc.).
+async fn handle_team_mcp_post(
+    State(state): State<McpAppState>,
+    Path((token, team_id, task_id)): Path<(String, String, String)>,
+    Json(req): Json<Value>,
+) -> Response {
+    if token != state.secret {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if method == "notifications/initialized" || id.is_none() {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let req_id = id.unwrap_or(Value::Null);
+
+    let result_val = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "agent-teams-board",
+                "version": "0.1.0"
+            }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": team_worker_tool_definitions() })),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(json!({}));
+            let tool_name = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let orch = Arc::clone(&state.orch);
+            let tid = team_id.clone();
+            let worker_tid = task_id.clone();
+            let exec_res = tokio::task::spawn_blocking(move || {
+                execute_team_worker_tool(&orch, &tid, &worker_tid, &tool_name, &args)
+            })
+            .await;
+            match exec_res {
+                Ok(Ok(text)) => Ok(json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                })),
+                Ok(Err(err)) => Ok(json!({
+                    "content": [{ "type": "text", "text": format!("错误: {}", err) }],
+                    "isError": true
+                })),
+                Err(join_err) => Ok(json!({
+                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err(format!("Unsupported method: {}", other)),
+    };
+
+    let body = match result_val {
+        Ok(res) => json!({ "jsonrpc": "2.0", "id": req_id, "result": res }),
+        Err(msg) => json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": { "code": -32601, "message": msg }
+        }),
+    };
+
+    (StatusCode::OK, Json(body)).into_response()
+}
+
+fn team_worker_tool_definitions() -> Value {
     json!([
+        {
+            "name": "team_roster",
+            "description": "查看当前协作小队的目标、剩余自动互唤轮次以及所有成员的角色名、引擎、仓库路径、工作目录和最新状态。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "team_read",
+            "description": "读取协作小队共享留言板消息（默认增量读取上次之后的未读消息）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_seq": { "type": "integer", "description": "可选：只读取该序号之后的消息；传 0 读取全部历史" },
+                    "limit": { "type": "integer", "description": "最多返回条数（默认 40）" }
+                }
+            }
+        },
+        {
+            "name": "team_post",
+            "description": "在协作小队共享留言板发言。使用 @成员名 点名队友时，系统会自动唤醒休眠中的队友继续处理。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "清晰简洁的协作消息，可在正文里用 @成员名 或 @all 提及队友" },
+                    "mentions": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：显式指定要唤醒的成员名列表"
+                    },
+                    "include_diff": { "type": "boolean", "description": "可选：设为 true 自动附带当前工作区的改动文件清单与精简 Diff 供审阅" }
+                },
+                "required": ["content"]
+            }
+        }
+    ])
+}
+
+fn execute_team_worker_tool(
+    orch: &Arc<Orchestrator>,
+    team_id: &str,
+    worker_task_id: &str,
+    tool_name: &str,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let task = orch
+        .db
+        .get_task(worker_task_id)?
+        .ok_or_else(|| anyhow::anyhow!("未找到当前成员任务"))?;
+    if task.team_id.as_deref() != Some(team_id) {
+        return Err(anyhow::anyhow!("无权访问该协作小队"));
+    }
+    let sender_name = if task.member_name.trim().is_empty() {
+        task.id.chars().take(8).collect::<String>()
+    } else {
+        task.member_name.clone()
+    };
+
+    match tool_name {
+        "team_roster" => {
+            let detail = orch.get_team_detail(team_id)?;
+            let members: Vec<Value> = detail
+                .members
+                .iter()
+                .map(|m| {
+                    json!({
+                        "member_name": m.member_name,
+                        "is_self": m.id == worker_task_id,
+                        "project": m.project_name,
+                        "provider": m.provider,
+                        "mode": m.mode,
+                        "status": m.status,
+                        "workdir": m.workdir,
+                        "branch": m.branch_name,
+                        "latest_step": m.latest_step_text,
+                        "diff": format!("{} files (+{} -{})", m.diff_files_count, m.diff_additions, m.diff_deletions)
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string_pretty(&json!({
+                "team_id": detail.team.id,
+                "title": detail.team.title,
+                "goal": detail.team.goal,
+                "status": detail.team.status,
+                "handoff_rounds_used": detail.team.handoff_rounds_used,
+                "max_handoff_rounds": detail.team.max_handoff_rounds,
+                "members": members
+            }))?)
+        }
+        "team_read" => {
+            let since_seq = match args.get("since_seq").and_then(|v| v.as_i64()) {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => {
+                    let cur = orch
+                        .db
+                        .get_task_last_read_team_seq(worker_task_id)
+                        .unwrap_or(0);
+                    if cur > 0 { Some(cur) } else { None }
+                }
+            };
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(40);
+            let msgs = orch.db.list_team_messages(team_id, since_seq, limit)?;
+            if let Some(max_seq) = msgs.iter().map(|m| m.seq).max() {
+                let _ = orch
+                    .db
+                    .update_task_last_read_team_seq(worker_task_id, max_seq);
+            }
+            Ok(serde_json::to_string_pretty(&msgs)?)
+        }
+        "team_post" => {
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 content"))?;
+            let mentions: Vec<String> = args
+                .get("mentions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let include_diff = args
+                .get("include_diff")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let posted = orch.post_team_message(
+                team_id,
+                Some(worker_task_id),
+                &sender_name,
+                &mentions,
+                content,
+                include_diff,
+            )?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "seq": posted.seq,
+                "sender": posted.sender_name,
+                "mentions": posted.mentions,
+                "message": "已发布到团队留言板，被 @提及的休眠队友将自动唤醒"
+            }))?)
+        }
+        other => Err(anyhow::anyhow!("未知团队协作工具: {}", other)),
+    }
+}
+
+fn team_master_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "create_team",
+            "description": "组建一个跨引擎/跨仓库协作小队（Agent Team）。同队成员共享隔离的团队留言板（可互相 @mention 自动休眠唤醒、跨仓库只读互看、或共享同一 Worktree 做异构 Code Review），内置互唤轮次熔断防死循环。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "小队名称（4~20字）" },
+                    "goal": { "type": "string", "description": "小队共同目标与验收标准" },
+                    "max_handoff_rounds": { "type": "integer", "description": "最大自动互唤轮次上限（默认 8，范围 1~30）" },
+                    "members": {
+                        "type": "array",
+                        "description": "小队成员列表（1~8 人，按顺序创建，后排成员可用 share_workdir_with 引用前排成员的 Worktree）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "member_name": { "type": "string", "description": "成员角色名，如 backend-codex、reviewer-claude、frontend-agy" },
+                                "project": { "type": "string", "description": "项目 ID 或名称" },
+                                "title": { "type": "string", "description": "可选任务标题" },
+                                "prompt": { "type": "string", "description": "成员职责说明（提醒其在节点完成后用 team_post @队友）" },
+                                "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定该成员使用的 CLI 引擎" },
+                                "model": { "type": "string", "description": "可选模型 ID" },
+                                "read_only": { "type": "boolean", "description": "是否强制只读规划/审查模式（审查者建议 true）" },
+                                "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略" },
+                                "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的 Worktree 目录（非常适合异构 Code Review）" },
+                                "native_team": { "type": "boolean", "description": "可选：该成员内部是否同时启用引擎原生多 Agent 模式" },
+                                "start_immediately": { "type": "boolean", "description": "是否立即启动；设为 false 可让审查者休眠待命，等实现者 @mention 时自动唤醒（默认 true）" },
+                                "depends_on_members": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "可选：前置依赖的同队成员名列表"
+                                }
+                            },
+                            "required": ["member_name", "project", "prompt"]
+                        }
+                    }
+                },
+                "required": ["title", "members"]
+            }
+        }),
+        json!({
+            "name": "get_team_detail",
+            "description": "查看指定协作小队的成员状态与留言板历史。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team_id": { "type": "string", "description": "小队 ID" }
+                },
+                "required": ["team_id"]
+            }
+        }),
+        json!({
+            "name": "post_team_message",
+            "description": "代表总控向协作小队留言板发言并 @唤醒指定成员。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team_id": { "type": "string" },
+                    "content": { "type": "string" },
+                    "mentions": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["team_id", "content"]
+            }
+        }),
+        json!({
+            "name": "disband_team",
+            "description": "解散协作小队并停止其所有运行中的成员。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team_id": { "type": "string" }
+                },
+                "required": ["team_id"]
+            }
+        }),
+    ]
+}
+
+fn tool_definitions() -> Value {
+    let mut tools = match json!([
         {
             "name": "scan_local_repos",
             "description": "扫描用户指定本地目录下包含 .git 的代码仓库（2 层深度，自动跳过隐藏目录和系统目录），方便发现并一键接入项目。若用户未指定具体目录，请先询问目标目录再调用。",
@@ -436,7 +746,12 @@ fn tool_definitions() -> Value {
                 "required": ["target"]
             }
         }
-    ])
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    };
+    tools.extend(team_master_tool_definitions());
+    Value::Array(tools)
 }
 
 pub fn resolve_task_id_from_list(all_ids: &[String], raw: &str) -> anyhow::Result<String> {
@@ -793,6 +1108,11 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 depends_on,
                 allow_mode_escalation: false,
                 native_team,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: true,
             })?;
             orch.record_turn_dispatched_task(&task.id);
             Ok(serde_json::to_string_pretty(&json!({
@@ -806,6 +1126,154 @@ fn execute_tool(orch: &Arc<Orchestrator>, name: &str, args: &Value) -> anyhow::R
                 "workdir": task.workdir,
                 "mode": task.mode
             }))?)
+        }
+        "create_team" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 title"))?
+                .to_string();
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let max_handoff_rounds = args.get("max_handoff_rounds").and_then(|v| v.as_i64());
+            let raw_members = args
+                .get("members")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("缺少 members 成员列表"))?;
+            let mut members = Vec::with_capacity(raw_members.len());
+            for item in raw_members {
+                let member_name = item
+                    .get("member_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("成员缺少 member_name"))?
+                    .to_string();
+                let project = item
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("成员 {} 缺少 project", member_name))?
+                    .to_string();
+                let prompt = item
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("成员 {} 缺少 prompt", member_name))?
+                    .to_string();
+                let title_opt = item.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let provider = item
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_provider_id);
+                let model = item.get("model").and_then(|v| v.as_str()).map(str::to_string);
+                let read_only = item
+                    .get("read_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let isolation = item
+                    .get("isolation")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let share_workdir_with = item
+                    .get("share_workdir_with")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let native_team = item
+                    .get("native_team")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let start_immediately = item
+                    .get("start_immediately")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let depends_on_members: Vec<String> = item
+                    .get("depends_on_members")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                members.push(CreateTeamMemberInput {
+                    member_name,
+                    project,
+                    title: title_opt,
+                    prompt,
+                    provider,
+                    model,
+                    read_only,
+                    isolation,
+                    share_workdir_with,
+                    native_team,
+                    start_immediately,
+                    depends_on_members,
+                });
+            }
+
+            let detail = orch.create_team(CreateTeamInput {
+                title,
+                goal,
+                max_handoff_rounds,
+                members,
+            })?;
+            for m in &detail.members {
+                orch.record_turn_dispatched_task(&m.id);
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "team_id": detail.team.id,
+                "title": detail.team.title,
+                "status": detail.team.status,
+                "max_handoff_rounds": detail.team.max_handoff_rounds,
+                "members": detail.members.iter().map(|m| json!({
+                    "task_id": m.id,
+                    "member_name": m.member_name,
+                    "project": m.project_name,
+                    "provider": m.provider,
+                    "mode": m.mode,
+                    "status": m.status,
+                    "workdir": m.workdir,
+                    "isolation_type": m.isolation_type
+                })).collect::<Vec<_>>()
+            }))?)
+        }
+        "get_team_detail" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let detail = orch.get_team_detail(team_id)?;
+            Ok(serde_json::to_string_pretty(&detail)?)
+        }
+        "post_team_message" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 content"))?;
+            let mentions: Vec<String> = args
+                .get("mentions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false)?;
+            Ok(serde_json::to_string_pretty(&msg)?)
+        }
+        "disband_team" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let team = orch.disband_team(team_id)?;
+            Ok(serde_json::to_string_pretty(&team)?)
         }
         "list_tasks" => {
             let include_archived = args

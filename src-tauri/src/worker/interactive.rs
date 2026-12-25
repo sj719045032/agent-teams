@@ -50,6 +50,8 @@ pub struct InteractiveWorkerRequest {
     pub session_id: Option<String>,
     pub attachment_paths: Vec<String>,
     pub extra_dirs: Vec<String>,
+    /// Optional isolated HTTP MCP endpoint for team board collaboration (`/mcp/team/...`).
+    pub mcp_url: Option<String>,
     /// Enable the target CLI's native multi-agent / swarm orchestration.
     pub native_team: bool,
 }
@@ -1262,6 +1264,20 @@ async fn run_agy_acp_worker(
     }
 
     // 2. session/load or session/new
+    let acp_mcp_servers = match req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => json!([{
+            "type": "http",
+            "name": "agent-teams-board",
+            "url": url,
+            "headers": []
+        }]),
+        None => json!([]),
+    };
     let mut session_id = String::new();
     if let Some(ref saved_sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
         if acp_rpc(
@@ -1269,7 +1285,7 @@ async fn run_agy_acp_worker(
             &mut lines,
             &mut next_id,
             "session/load",
-            json!({ "sessionId": saved_sid, "cwd": req.workdir, "mcpServers": [] }),
+            json!({ "sessionId": saved_sid, "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
         )
         .await
         .is_ok()
@@ -1283,7 +1299,7 @@ async fn run_agy_acp_worker(
             &mut lines,
             &mut next_id,
             "session/new",
-            json!({ "cwd": req.workdir, "mcpServers": [] }),
+            json!({ "cwd": req.workdir, "mcpServers": acp_mcp_servers }),
         )
         .await
         {
@@ -1741,6 +1757,25 @@ async fn run_claude_interactive_worker(
         args.push("--resume".to_string());
         args.push((*sid).to_string());
     }
+    if let Some(url) = req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cfg = json!({
+            "mcpServers": {
+                "agent-teams-board": {
+                    "type": "http",
+                    "url": url
+                }
+            }
+        });
+        if let Ok(cfg_str) = serde_json::to_string(&cfg) {
+            args.push("--mcp-config".to_string());
+            args.push(cfg_str);
+        }
+    }
 
     let mut added_dirs: HashSet<String> = HashSet::new();
     if !req.attachment_paths.is_empty() {
@@ -2151,6 +2186,17 @@ async fn run_codex_app_server_worker(
     cmd.current_dir(&req.workdir);
     if req.native_team {
         cmd.args(["-c", "features.multi_agent_v2=true"]);
+    }
+    if let Some(url) = req
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(toml_str) = serde_json::to_string(url) {
+            cmd.arg("-c")
+                .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str));
+        }
     }
     cmd.args(["app-server", "--stdio"])
         .envs(default_provider_env())

@@ -23,17 +23,17 @@ use uuid::Uuid;
 fn test_fresh_db_migrates_v0_to_v4() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 4);
+    assert_eq!(all_migrations().len(), 5);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4]);
-    assert_eq!(report.applied_names.len(), 4);
-    assert_eq!(current_schema_version(&conn).unwrap(), 4);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5]);
+    assert_eq!(report.applied_names.len(), 5);
+    assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
-    // Core + v3 + v4 tables exist
+    // Core + v3 + v4 + v5 tables exist
     for table in [
         "projects",
         "tasks",
@@ -43,6 +43,8 @@ fn test_fresh_db_migrates_v0_to_v4() {
         "app_settings",
         "master_sessions",
         "task_dependencies",
+        "teams",
+        "team_messages",
         "audit_logs",
         "telemetry_runs",
     ] {
@@ -181,8 +183,8 @@ fn test_legacy_db_upgrades_losslessly() {
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
-    assert_eq!(report.to_version, 4);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4]);
+    assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5]);
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -254,27 +256,27 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4]);
+    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5]);
 
     let second = run_migrations(&conn).unwrap();
-    assert_eq!(second.from_version, 4);
-    assert_eq!(second.to_version, 4);
+    assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
+    assert_eq!(second.to_version, LATEST_SCHEMA_VERSION);
     assert!(second.applied_versions.is_empty());
     assert!(second.applied_names.is_empty());
 
-    // Atomic rollback test: a failing v5 migration must leave both table and user_version untouched
-    fn failing_v5(conn: &Connection) -> anyhow::Result<()> {
+    // Atomic rollback test: a failing next migration must leave both table and user_version untouched
+    fn failing_next(conn: &Connection) -> anyhow::Result<()> {
         conn.execute("CREATE TABLE should_roll_back (id INTEGER PRIMARY KEY)", [])?;
         anyhow::bail!("simulated migration failure")
     }
     let custom = [Migration {
-        version: 5,
-        name: "failing_v5",
-        up: failing_v5,
+        version: LATEST_SCHEMA_VERSION + 1,
+        name: "failing_next",
+        up: failing_next,
     }];
     let err = run_migration_list(&conn, &custom).unwrap_err();
     assert!(err.to_string().contains("rolled back"));
-    assert_eq!(current_schema_version(&conn).unwrap(), 4);
+    assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
     assert!(!table_exists(&conn, "should_roll_back").unwrap());
 
     // Future schema version guard
@@ -809,7 +811,10 @@ fn test_export_diagnostic_bundle_creates_sanitized_md_and_json() {
 
     assert!(exported.markdown_path.exists());
     assert!(exported.json_path.exists());
-    assert_eq!(exported.bundle.database.schema_version, 4);
+    assert_eq!(
+        exported.bundle.database.schema_version,
+        LATEST_SCHEMA_VERSION
+    );
     assert_eq!(exported.bundle.telemetry.total_runs, 1);
     assert_eq!(exported.bundle.telemetry.total_tokens, 1200);
     assert_eq!(exported.bundle.log_total_lines_read, 250);

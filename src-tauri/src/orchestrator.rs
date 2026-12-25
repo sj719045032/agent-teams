@@ -519,7 +519,7 @@ impl Orchestrator {
         );
     }
 
-    fn send_native_notification(&self, title: &str, body: &str) {
+    pub(crate) fn send_native_notification(&self, title: &str, body: &str) {
         let enabled = self
             .db
             .load_settings()
@@ -994,6 +994,16 @@ impl Orchestrator {
                         total_tokens,
                         true,
                     );
+                    if updated_task
+                        .as_ref()
+                        .and_then(|t| t.team_id.as_ref())
+                        .is_some()
+                    {
+                        self.emit_teams_changed();
+                        if new_status == "done" {
+                            self.check_pending_team_mentions_on_idle(&task_id);
+                        }
+                    }
 
                     if let Some(t) = updated_task {
                         let loc = i18n::normalize_locale(
@@ -1082,6 +1092,9 @@ impl Orchestrator {
 
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     self.on_task_terminal_state(task_opt.as_ref(), &task_id, "error", None, true);
+                    if task_opt.as_ref().and_then(|t| t.team_id.as_ref()).is_some() {
+                        self.emit_teams_changed();
+                    }
 
                     if let Some(t) = task_opt {
                         let loc = i18n::normalize_locale(
@@ -1144,6 +1157,9 @@ impl Orchestrator {
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
                     self.on_task_terminal_state(task_opt.as_ref(), &task_id, "stopped", None, true);
                     self.emit_tasks_changed();
+                    if task_opt.as_ref().and_then(|t| t.team_id.as_ref()).is_some() {
+                        self.emit_teams_changed();
+                    }
                 }
             }
         }

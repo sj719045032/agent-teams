@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 4;
+pub const LATEST_SCHEMA_VERSION: u32 = 5;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -129,6 +129,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 4,
         name: "task_dag_audit_and_telemetry",
         up: migrate_v4_dag_audit_telemetry,
+    },
+    Migration {
+        version: 5,
+        name: "team_collaboration_board",
+        up: migrate_v5_team_collaboration,
     },
 ];
 
@@ -493,6 +498,59 @@ fn migrate_v4_dag_audit_telemetry(conn: &Connection) -> Result<()> {
             ON telemetry_runs(provider, model);
         CREATE INDEX IF NOT EXISTS idx_telemetry_task
             ON telemetry_runs(task_id);
+        ",
+    )?;
+
+    Ok(())
+}
+
+fn migrate_v5_team_collaboration(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS teams (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            goal TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'active',
+            max_handoff_rounds INTEGER NOT NULL DEFAULT 8,
+            handoff_rounds_used INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_teams_status
+            ON teams(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS team_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            team_id TEXT NOT NULL,
+            sender_task_id TEXT,
+            sender_name TEXT NOT NULL,
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            content TEXT NOT NULL,
+            artifact_summary TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_team_messages_team_seq
+            ON team_messages(team_id, seq);
+        ",
+    )?;
+
+    ensure_column(conn, "tasks", "team_id", "TEXT")?;
+    ensure_column(conn, "tasks", "member_name", "TEXT NOT NULL DEFAULT ''")?;
+    ensure_column(
+        conn,
+        "tasks",
+        "last_read_team_seq",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_tasks_team
+            ON tasks(team_id);
         ",
     )?;
 

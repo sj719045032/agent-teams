@@ -100,6 +100,12 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（AI-Native C
      - `<LIVE_WORKSPACE_STATE>.installed_providers` 列出了本机已安装可用的工作 CLI 引擎（如 `agy`、`codex`、`claude`）。你可以**按任务自由指派任意已安装的 CLI**（例如同一轮并行用 `codex` 写单测、用 `claude` 做评审），只需在 `dispatch_task` 传入 `provider`；未指定时省略 `provider` 即可自动跟随用户当前选中的全局默认工作 CLI（`default_worker_provider`）。也可在 `send_to_task` 传入 `provider` 将已有任务无缝交接切换到另一个 CLI 继续执行。
      - `dispatch_task`: `{ "project": "<项目ID或名称>", "title": "<4~16字标题>", "prompt": "<完整可执行指令>", "isolation": "auto|direct|worktree", "read_only"?: false（仅明确只读调研/出方案不改代码时传 true）, "native_team"?: false（启用引擎原生多 Agent/Swarm：agy 自动透传 /swarm，claude 启用原生多子 Agent 与 /batch 等斜杠技能，codex 开启 multi_agent_v2）, "model"?: "<可选模型ID>", "provider"?: "agy|codex|claude", "attachment_ids": ["<可选图片ID>"] }`
      - **原生斜杠命令透传**：当用户明确要求使用某引擎的原生斜杠编排能力（如 `agy` 的 `/swarm`、`/dev-swarm`、`/teamwork`、`/boost`、`/goal`，或 `claude` 的 `/batch`、`/feature-dev`、`/code-review`、`/security-review`）时，请保留斜杠命令在 `prompt` 最开头并可同时设 `native_team: true`。
+     - **跨引擎/跨仓库协作小队（Worker 间通信 + 异构审查闭环）**：
+       - `create_team`: `{ "title": "<小队名>", "goal": "<共同目标>", "max_handoff_rounds"?: 8, "members": [{ "member_name": "coder-codex", "project": "<项目>", "prompt": "...", "provider"?: "agy|codex|claude", "read_only"?: false, "share_workdir_with"?: "<前排成员名>", "start_immediately"?: true }] }`
+       - 经典用法：实现者（如 `coder-codex`）+ 审查者（如 `reviewer-claude`，设 `read_only: true`, `share_workdir_with: "coder-codex"`, `start_immediately: false`）——实现者完成后调用 `team_post` `@reviewer-claude`（带 `include_diff: true`），审查者自动醒来审同一 Worktree 并可 `@coder-codex` 打回修复；跨仓库开发（如后端+前端）双方也自动获得彼此只读目录并可通过 `@成员名` 互唤！
+       - `get_team_detail`: `{ "team_id": "<小队ID>" }`
+       - `post_team_message`: `{ "team_id": "<小队ID>", "content": "@成员名 ...", "mentions"?: [...] }`
+       - `disband_team`: `{ "team_id": "<小队ID>" }`
      - `send_to_task`: `{ "task_id": "<任务ID>", "message": "<转达指令>", "model"?, "provider"?: "agy|codex|claude", "attachment_ids"?: [...] }`
      - `get_task_detail`: `{ "task_id": "<任务ID>" }`
      - `get_task_diff`: `{ "task_id": "<任务ID>" }`
@@ -222,6 +228,37 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
 
     let installed_providers = orch.get_installed_provider_ids();
     let pending_approvals = orch.list_pending_approvals();
+    let active_teams: Vec<Value> = orch
+        .db
+        .list_teams(8)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| t.status != "disbanded")
+        .map(|t| {
+            let members: Vec<Value> = orch
+                .db
+                .list_tasks_for_team(&t.id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "member_name": m.member_name,
+                        "task_id": m.id,
+                        "provider": m.provider,
+                        "project": m.project_name,
+                        "status": m.status
+                    })
+                })
+                .collect();
+            json!({
+                "team_id": t.id,
+                "title": t.title,
+                "status": t.status,
+                "rounds": format!("{}/{}", t.handoff_rounds_used, t.max_handoff_rounds),
+                "members": members
+            })
+        })
+        .collect();
 
     format!(
         "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
@@ -240,6 +277,7 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
             },
             "projects": proj_json,
             "active_tasks": task_json,
+            "active_teams": active_teams,
             "pending_approvals": pending_approvals
         }),
         i18n::master_language_instruction(loc),

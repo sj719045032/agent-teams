@@ -65,9 +65,94 @@ pub struct Task {
     pub diff_files_count: i64,
     pub diff_additions: i64,
     pub diff_deletions: i64,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub member_name: String,
     pub last_activity_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Team {
+    pub id: String,
+    pub title: String,
+    pub goal: String,
+    /// `active` | `paused` | `completed` | `disbanded`
+    pub status: String,
+    pub max_handoff_rounds: i64,
+    pub handoff_rounds_used: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamMessage {
+    pub seq: i64,
+    pub team_id: String,
+    pub sender_task_id: Option<String>,
+    pub sender_name: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub content: String,
+    #[serde(default)]
+    pub artifact_summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDetail {
+    pub team: Team,
+    pub members: Vec<Task>,
+    pub messages: Vec<TeamMessage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTeamMemberInput {
+    pub member_name: String,
+    pub project: String,
+    pub title: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub isolation: Option<String>,
+    /// Optional member name in the same team whose workdir/worktree this member shares
+    /// (typically a read-only reviewer inspecting a coder's live worktree).
+    #[serde(default)]
+    pub share_workdir_with: Option<String>,
+    #[serde(default)]
+    pub native_team: bool,
+    /// If `false`, the member is registered idle/asleep until woken by an `@mention`
+    /// or `depends_on` completion. Defaults to `true`.
+    #[serde(default = "default_true")]
+    pub start_immediately: bool,
+    #[serde(default)]
+    pub depends_on_members: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTeamInput {
+    pub title: String,
+    #[serde(default)]
+    pub goal: String,
+    #[serde(default)]
+    pub max_handoff_rounds: Option<i64>,
+    pub members: Vec<CreateTeamMemberInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -299,6 +384,19 @@ pub struct DispatchTaskInput {
     /// (`agy` -> `/swarm`, `claude` -> Agent Teams & slash skills, `codex` -> `multi_agent_v2`).
     #[serde(default)]
     pub native_team: bool,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    #[serde(default)]
+    pub member_name: Option<String>,
+    /// Optional existing task ID whose `workdir` & `branch_name` this task should share
+    /// (isolation_type = "shared", ideal for read-only cross-engine code review).
+    #[serde(default)]
+    pub share_workdir_from_task_id: Option<String>,
+    #[serde(default)]
+    pub extra_dirs: Vec<String>,
+    /// When `false`, create the task in idle `stopped` state (ready to be woken by `@mention`).
+    #[serde(default = "default_true")]
+    pub start_immediately: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

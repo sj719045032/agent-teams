@@ -142,6 +142,47 @@ fn resolve_task_approval(
 }
 
 #[tauri::command]
+fn list_teams(state: State<'_, AppState>) -> Result<Vec<models::TeamDetail>, String> {
+    state.orch.list_team_details().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_team_detail(
+    state: State<'_, AppState>,
+    team_id: String,
+) -> Result<models::TeamDetail, String> {
+    state
+        .orch
+        .get_team_detail(&team_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn post_team_message(
+    state: State<'_, AppState>,
+    team_id: String,
+    content: String,
+    mentions: Option<Vec<String>>,
+) -> Result<models::TeamMessage, String> {
+    state
+        .orch
+        .post_team_message(
+            &team_id,
+            None,
+            "user",
+            &mentions.unwrap_or_default(),
+            &content,
+            false,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::Team, String> {
+    state.orch.disband_team(&team_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_task_mode(
     state: State<'_, AppState>,
     task_id: String,
@@ -591,6 +632,10 @@ pub fn run() {
             send_to_task,
             list_pending_approvals,
             resolve_task_approval,
+            list_teams,
+            get_team_detail,
+            post_team_message,
+            disband_team,
             update_task_mode,
             update_task_model,
             update_task_provider,

@@ -1,7 +1,7 @@
 use crate::diagnostics::{self, DiagnosticExportResult};
 use crate::guardrails::{self, AuditEntry};
 use crate::migrations::{self, MasterSession, TelemetryRun, TelemetrySummary};
-use crate::models::{AppSettings, Attachment, MasterMessage, Project, Task, TaskEvent};
+use crate::models::{AppSettings, Attachment, MasterMessage, Project, Task, TaskEvent, Team, TeamMessage};
 use crate::recovery::{self, RecoveryReport};
 use crate::scheduler::{MAX_CONCURRENCY, MIN_CONCURRENCY};
 use anyhow::Result;
@@ -170,6 +170,8 @@ impl Database {
             last_activity_at: row.get(22)?,
             created_at: row.get(23)?,
             updated_at: row.get(24)?,
+            team_id: row.get(25).unwrap_or(None),
+            member_name: row.get(26).unwrap_or_default(),
         })
     }
 
@@ -181,13 +183,13 @@ impl Database {
                 workdir, branch_name, base_branch, agy_conversation_id,
                 latest_step_text, final_summary, error_message, waiting_reason,
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
-                last_activity_at, created_at, updated_at
+                last_activity_at, created_at, updated_at, team_id, member_name
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24
+                ?22, ?23, ?24, ?25, ?26
             )",
             params![
                 t.id,
@@ -214,6 +216,8 @@ impl Database {
                 t.last_activity_at,
                 t.created_at,
                 t.updated_at,
+                t.team_id,
+                t.member_name,
             ],
         )?;
         Ok(())
@@ -226,7 +230,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
@@ -235,7 +239,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.status != 'archived'
@@ -253,7 +257,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
@@ -268,13 +272,232 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.project_id = ?1",
         )?;
         let rows = stmt.query_map(params![project_id], Self::map_task_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_tasks_for_team(&self, team_id: &str) -> Result<Vec<Task>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.team_id = ?1
+             ORDER BY t.created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![team_id], Self::map_task_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn get_task_last_read_team_seq(&self, task_id: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        Ok(conn
+            .query_row(
+                "SELECT last_read_team_seq FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    pub fn update_task_last_read_team_seq(&self, task_id: &str, seq: i64) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tasks SET last_read_team_seq = MAX(last_read_team_seq, ?1) WHERE id = ?2",
+            params![seq, task_id],
+        )?;
+        Ok(())
+    }
+
+    // ---------- Teams & Team Board Messages ----------
+
+    fn map_team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Team> {
+        Ok(Team {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            goal: row.get(2)?,
+            status: row.get(3)?,
+            max_handoff_rounds: row.get(4)?,
+            handoff_rounds_used: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    pub fn insert_team(&self, team: &Team) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO teams (id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                team.id,
+                team.title,
+                team.goal,
+                team.status,
+                team.max_handoff_rounds,
+                team.handoff_rounds_used,
+                team.created_at,
+                team.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_team(&self, team_id: &str) -> Result<Option<Team>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+             FROM teams WHERE id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![team_id], Self::map_team_row)
+            .optional()?)
+    }
+
+    pub fn list_teams(&self, limit: i64) -> Result<Vec<Team>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+             FROM teams ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1)], Self::map_team_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_team_status(&self, team_id: &str, status: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, team_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn increment_team_handoff_rounds(&self, team_id: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET handoff_rounds_used = handoff_rounds_used + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        let used: i64 = conn.query_row(
+            "SELECT handoff_rounds_used FROM teams WHERE id = ?1",
+            params![team_id],
+            |r| r.get(0),
+        )?;
+        Ok(used)
+    }
+
+    pub fn reset_team_handoff_rounds(&self, team_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET handoff_rounds_used = 0, status = 'active', updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_team_message(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        mentions: &[String],
+        content: &str,
+        artifact_summary: &str,
+    ) -> Result<TeamMessage> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let mentions_json = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                team_id,
+                sender_task_id,
+                sender_name,
+                mentions_json,
+                content,
+                artifact_summary,
+                now,
+            ],
+        )?;
+        let seq = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE teams SET updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        Ok(TeamMessage {
+            seq,
+            team_id: team_id.to_string(),
+            sender_task_id: sender_task_id.map(str::to_string),
+            sender_name: sender_name.to_string(),
+            mentions: mentions.to_vec(),
+            content: content.to_string(),
+            artifact_summary: artifact_summary.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_team_messages(
+        &self,
+        team_id: &str,
+        since_seq: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TeamMessage>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500);
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TeamMessage> {
+            let m_raw: String = row.get(4)?;
+            let mentions: Vec<String> = serde_json::from_str(&m_raw).unwrap_or_default();
+            Ok(TeamMessage {
+                seq: row.get(0)?,
+                team_id: row.get(1)?,
+                sender_task_id: row.get(2)?,
+                sender_name: row.get(3)?,
+                mentions,
+                content: row.get(5)?,
+                artifact_summary: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        };
+
+        if let Some(after) = since_seq {
+            let mut stmt = conn.prepare(
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                 FROM team_messages
+                 WHERE team_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![team_id, after, lim], map_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                 FROM (
+                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, created_at
+                     FROM team_messages
+                     WHERE team_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT ?2
+                 ) ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![team_id, lim], map_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
     }
 
     pub fn count_running_tasks_for_project(&self, project_id: &str) -> Result<i64> {
@@ -1088,6 +1311,8 @@ mod tests {
             diff_files_count: 0,
             diff_additions: 0,
             diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,
@@ -1150,6 +1375,8 @@ mod tests {
             diff_files_count: 0,
             diff_additions: 0,
             diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,

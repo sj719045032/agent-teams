@@ -224,11 +224,27 @@ impl Orchestrator {
 
         // 3. Persist task in initial `queued` state + dependencies + launch spec BEFORE
         //    entering TaskScheduler to eliminate any enqueue/promotion race condition.
-        let initial_step_text = if pending_deps_count > 0 {
+        let initial_step_text = if !input.start_immediately {
+            "休眠待命中（被 @提及时自动唤醒）".to_string()
+        } else if pending_deps_count > 0 {
             format!("等待 {} 个前置依赖任务完成...", pending_deps_count)
         } else {
             format!("准备调度 {} 子 Agent...", provider)
         };
+
+        let team_id = input
+            .team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let member_name = input
+            .member_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default();
 
         // Hold per-project git lock across running_count check + worktree creation + task insert
         // to eliminate TOCTOU race where two concurrent dispatches both land in `direct` mode.
@@ -236,33 +252,65 @@ impl Orchestrator {
         let (mut task, init_warning) = {
             let git_lock = self.project_git_lock(&project.id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let running_count = self.db.count_running_tasks_for_project(&project.id)?;
 
-            let prepared = git::prepare_workdir(
-                &project.path,
-                &project.name,
-                &task_id,
-                &input.title,
-                req_iso,
-                running_count,
-                effective_init_script,
-            )?;
+            let (isolation_type, workdir, branch_name, base_branch, init_warning) =
+                if let Some(ref share_tid) = input
+                    .share_workdir_from_task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let owner = self
+                        .db
+                        .get_task(share_tid)?
+                        .ok_or_else(|| anyhow!("共享工作目录的目标任务不存在: {}", share_tid))?;
+                    (
+                        "shared".to_string(),
+                        owner.workdir,
+                        owner.branch_name,
+                        owner.base_branch,
+                        None,
+                    )
+                } else {
+                    let running_count = self.db.count_running_tasks_for_project(&project.id)?;
+                    let prepared = git::prepare_workdir(
+                        &project.path,
+                        &project.name,
+                        &task_id,
+                        &input.title,
+                        req_iso,
+                        running_count,
+                        effective_init_script,
+                    )?;
+                    (
+                        prepared.isolation_type,
+                        prepared.workdir,
+                        prepared.branch_name,
+                        prepared.base_branch,
+                        prepared.init_warning,
+                    )
+                };
 
             let now = Utc::now().timestamp_millis();
+            let initial_status = if input.start_immediately {
+                "queued"
+            } else {
+                "stopped"
+            };
             let task = Task {
                 id: task_id.clone(),
                 project_id: project.id.clone(),
                 project_name: project.name.clone(),
                 title: input.title.trim().to_string(),
                 prompt: input.prompt.trim().to_string(),
-                status: "queued".to_string(),
+                status: initial_status.to_string(),
                 mode: mode.clone(),
                 model,
                 provider: provider.clone(),
-                isolation_type: prepared.isolation_type,
-                workdir: prepared.workdir.clone(),
-                branch_name: prepared.branch_name,
-                base_branch: prepared.base_branch,
+                isolation_type,
+                workdir,
+                branch_name,
+                base_branch,
                 agy_conversation_id: None,
                 latest_step_text: initial_step_text,
                 final_summary: None,
@@ -272,6 +320,8 @@ impl Orchestrator {
                 diff_files_count: 0,
                 diff_additions: 0,
                 diff_deletions: 0,
+                team_id,
+                member_name,
                 last_activity_at: now,
                 created_at: now,
                 updated_at: now,
@@ -294,7 +344,7 @@ impl Orchestrator {
                     logging::warn("dag", &format!("持久化任务依赖关系失败: {}", e));
                 }
             }
-            (task, prepared.init_warning)
+            (task, init_warning)
         };
 
         let dep_note = if depends_on.is_empty() {
@@ -348,6 +398,21 @@ impl Orchestrator {
             } else {
                 effective_prompt = format!("{}\n\n{}", immediate_handoff, effective_prompt);
             }
+        }
+        if let Some(ref tid) = task.team_id {
+            let preamble = self.build_team_member_preamble(tid, &task.id, &task.member_name);
+            if !preamble.is_empty() {
+                if effective_prompt.trim_start().starts_with('/') {
+                    effective_prompt = format!("{}\n\n{}", effective_prompt, preamble);
+                } else {
+                    effective_prompt = format!("{}\n\n{}", preamble, effective_prompt);
+                }
+            }
+        }
+
+        if !input.start_immediately {
+            self.emit_tasks_changed();
+            return Ok(task);
         }
 
         let att_paths: Vec<String> = resolved_attachments
@@ -907,6 +972,15 @@ impl Orchestrator {
                 )
             };
 
+            let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
+                (
+                    self.team_mcp_url_for_task(tid, &task.id),
+                    self.build_team_peer_extra_dirs(tid, &task.id, &task.workdir),
+                )
+            } else {
+                (None, vec![])
+            };
+
             let interactive_req = InteractiveWorkerRequest {
                 task_id: task.id.clone(),
                 run_id,
@@ -920,7 +994,8 @@ impl Orchestrator {
                 model: effective_model,
                 session_id: task.agy_conversation_id.clone(),
                 attachment_paths,
-                extra_dirs: vec![],
+                extra_dirs: team_extra_dirs,
+                mcp_url: team_mcp_url,
                 native_team,
             };
             let approvals = Arc::clone(&self.approvals);
@@ -1215,6 +1290,8 @@ mod tests {
             diff_files_count: 0,
             diff_additions: 0,
             diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
             last_activity_at: now,
             created_at: now,
             updated_at: now,
