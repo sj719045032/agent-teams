@@ -584,6 +584,8 @@ describe("backendBridge", () => {
       icon: "shield-check",
       executionMode: "playbook" as const,
       source: "builtin" as const,
+      target: "master" as const,
+      projectName: null,
       requiresTarget: true,
       autoSend: false,
       directAction: null,

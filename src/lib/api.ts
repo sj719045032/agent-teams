@@ -193,6 +193,8 @@ export const api = {
 
   listMasterMessages: () => invoke<MasterMessage[]>("list_master_messages"),
   listSkills: () => invoke<SkillDef[]>("list_skills"),
+  reloadSkills: () => invoke<SkillDef[]>("reload_skills"),
+  openSkillsDir: () => invoke<string>("open_skills_dir"),
   sendMasterMessage: (
     content: string,
     attachmentIds?: string[],

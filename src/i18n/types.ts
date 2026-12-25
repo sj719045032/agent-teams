@@ -245,6 +245,8 @@ export interface TranslationDict {
     paletteKeyHint: string;
     badgeProject: string;
     badgeTask: string;
+    skillSourceUser: string;
+    skillSourceWorkspace: string;
     attachments: {
       unsupportedImage: string;
       maxLimit: string;
@@ -498,6 +500,19 @@ export interface TranslationDict {
     ide: {
       label: string;
       placeholder: string;
+    };
+    preferences: {
+      skills: {
+        label: string;
+        loadedSummary: string;
+        emptyHint: string;
+        openDirBtn: string;
+        reloadBtn: string;
+        reloadingBtn: string;
+        reloadedToast: string;
+        reloadFailedToast: string;
+        openDirFailedToast: string;
+      };
     };
     diagnostics: {
       logFile: string;

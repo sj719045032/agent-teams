@@ -246,6 +246,8 @@ export const enUS = {
     paletteKeyHint: "↑↓ navigate · Enter select · Esc close",
     badgeProject: "Project",
     badgeTask: "Task",
+    skillSourceUser: "User",
+    skillSourceWorkspace: "Repo",
     attachments: {
       unsupportedImage: "Only PNG / JPEG / WebP / GIF images are supported",
       maxLimit: "Up to {max} images per message",
@@ -524,6 +526,21 @@ export const enUS = {
     ide: {
       label: "External IDE Command",
       placeholder: "code or cursor",
+    },
+    preferences: {
+      skills: {
+        label: "Custom Skills",
+        loadedSummary:
+          "Loaded {total} custom skills ({user} user · {workspace} repo)",
+        emptyHint:
+          "No custom skills yet. Add SKILL.md in ~/.agent-teams/skills/ or <repo>/.agents/skills/",
+        openDirBtn: "Open Skills Folder",
+        reloadBtn: "Reload Skills",
+        reloadingBtn: "Reloading...",
+        reloadedToast: "Reloaded skills ({total} total, {custom} custom)",
+        reloadFailedToast: "Failed to reload skills: {error}",
+        openDirFailedToast: "Failed to open skills folder: {error}",
+      },
     },
     diagnostics: {
       logFile: "Diagnostic log: {path}",

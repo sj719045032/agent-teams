@@ -487,6 +487,8 @@ export type SkillExecutionMode =
 
 export type SkillSource = "builtin" | "user" | "workspace";
 
+export type SkillTarget = "master" | "worker" | "both";
+
 export type DirectActionKind = "open_onboarding" | "open_settings";
 
 export interface SkillDef {
@@ -500,6 +502,8 @@ export interface SkillDef {
   icon: string;
   executionMode: SkillExecutionMode;
   source: SkillSource;
+  target: SkillTarget;
+  projectName: string | null;
   requiresTarget: boolean;
   autoSend: boolean;
   directAction: DirectActionKind | null;

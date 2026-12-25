@@ -18,6 +18,8 @@ const FLAGSHIP_SKILLS: SkillDef[] = [
     icon: "users",
     executionMode: "playbook",
     source: "builtin",
+    target: "master",
+    projectName: null,
     requiresTarget: true,
     autoSend: false,
     directAction: null,
@@ -35,6 +37,8 @@ const FLAGSHIP_SKILLS: SkillDef[] = [
     icon: "network",
     executionMode: "playbook",
     source: "builtin",
+    target: "master",
+    projectName: null,
     requiresTarget: true,
     autoSend: false,
     directAction: null,
@@ -52,6 +56,8 @@ const FLAGSHIP_SKILLS: SkillDef[] = [
     icon: "shield-check",
     executionMode: "playbook",
     source: "builtin",
+    target: "master",
+    projectName: null,
     requiresTarget: true,
     autoSend: false,
     directAction: null,
@@ -69,6 +75,8 @@ const FLAGSHIP_SKILLS: SkillDef[] = [
     icon: "radar",
     executionMode: "playbook",
     source: "builtin",
+    target: "master",
+    projectName: null,
     requiresTarget: false,
     autoSend: true,
     directAction: null,
@@ -86,6 +94,8 @@ const FLAGSHIP_SKILLS: SkillDef[] = [
     icon: "trash-2",
     executionMode: "playbook",
     source: "builtin",
+    target: "master",
+    projectName: null,
     requiresTarget: false,
     autoSend: false,
     directAction: null,
@@ -123,6 +133,81 @@ describe("skillHelpers", () => {
     ]);
     expect(groups[0].items.map((s) => s.id)).toEqual(["team", "swarm"]);
     expect(groups[1].items.map((s) => s.id)).toEqual(["audit"]);
+  });
+
+  it("filters and groups custom user/workspace skills alongside built-ins when total > 6", () => {
+    const customSkills: SkillDef[] = [
+      {
+        id: "backend-module",
+        cmd: "/backend-module",
+        category: "orchestrate",
+        categoryLabel: "派活与协作",
+        label: "新增后端标准模块",
+        desc: "按团队分层规范创建 Handler/Service/Repo 模块",
+        placeholder: "选择 @项目...",
+        icon: "sparkles",
+        executionMode: "playbook",
+        source: "user",
+        target: "both",
+        projectName: null,
+        requiresTarget: true,
+        autoSend: false,
+        directAction: null,
+        promptSeed: null,
+        aliases: ["后端", "scaffold", "service"],
+      },
+      {
+        id: "release-check",
+        cmd: "/release-check",
+        category: "ship",
+        categoryLabel: "验收与收尾",
+        label: "发版前门禁检查",
+        desc: "校验 changelog、迁移与回归测试",
+        placeholder: "",
+        icon: "shield-check",
+        executionMode: "playbook",
+        source: "workspace",
+        target: "worker",
+        projectName: "payments-api",
+        requiresTarget: true,
+        autoSend: false,
+        directAction: null,
+        promptSeed: null,
+        aliases: ["发版", "release"],
+      },
+    ];
+
+    const combined = [...FLAGSHIP_SKILLS, ...customSkills];
+    expect(combined.length).toBeGreaterThan(6);
+
+    const matchedUser = filterSkills(combined, "scaffold");
+    expect(matchedUser.map((s) => s.id)).toEqual(["backend-module"]);
+    expect(matchedUser[0]?.source).toBe("user");
+    expect(matchedUser[0]?.target).toBe("both");
+    expect(matchedUser[0]?.projectName).toBeNull();
+
+    const matchedWorkspace = filterSkills(combined, "发版");
+    expect(matchedWorkspace.map((s) => s.id)).toEqual(["release-check"]);
+    expect(matchedWorkspace[0]?.source).toBe("workspace");
+    expect(matchedWorkspace[0]?.target).toBe("worker");
+    expect(matchedWorkspace[0]?.projectName).toBe("payments-api");
+
+    const groups = groupSkills(combined);
+    expect(groups.map((g) => g.category)).toEqual([
+      "orchestrate",
+      "inspect",
+      "ship",
+      "workspace",
+    ]);
+    expect(groups[0].items.map((s) => s.id)).toEqual([
+      "team",
+      "swarm",
+      "backend-module",
+    ]);
+    expect(groups[2].items.map((s) => s.id)).toEqual([
+      "clean",
+      "release-check",
+    ]);
   });
 
   it("parses leading [/cmd] skill tag cleanly for message badge rendering", () => {
