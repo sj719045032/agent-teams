@@ -158,6 +158,9 @@ export const enUS = {
       connect: "Add Project",
       header: "Connected Projects ({count})",
       dropHint: "Drop folders or manage via chat",
+      searchPlaceholder: "Filter projects by name, path, or description...",
+      clearSearch: "Clear filter",
+      emptySearch: "No matching projects found.",
       emptyTitle: "No local projects connected yet.",
       emptyDesc:
         "Drag a folder into the console, or ask Master to scan local Git repositories.",

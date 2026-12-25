@@ -1,14 +1,17 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   AtSign,
   Code2,
   FolderGit2,
   FolderPlus,
+  Search,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
 import { useAppStore } from "../../store/appStore";
+import { filterProjects } from "../../utils/projectFilter";
 import { ConfirmPopover } from "../ConfirmPopover";
 import type { WidgetRenderer } from "./widgetTypes";
 
@@ -16,6 +19,18 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const { t } = useI18n();
   const tasks = useAppStore((s) => s.tasks);
   const projects = useAppStore((s) => s.projects);
+  const [projectSearch, setProjectSearch] = useState("");
+
+  useEffect(() => {
+    if (projects.length <= 4 && projectSearch) {
+      setProjectSearch("");
+    }
+  }, [projects.length, projectSearch]);
+
+  const visibleProjects = useMemo(
+    () => filterProjects(projects, projectSearch),
+    [projects, projectSearch]
+  );
   const activeCountMap = useMemo(() => {
     const m = new Map<string, number>();
     for (const t of tasks) {
@@ -50,13 +65,42 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         </button>
       </div>
 
+      {projects.length > 4 && (
+        <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0c101a]">
+          <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07] focus-within:border-indigo-400/40 transition-colors">
+            <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+            <input
+              value={projectSearch}
+              onChange={(e) => setProjectSearch(e.target.value)}
+              placeholder={t("topBar.projects.searchPlaceholder")}
+              className="w-full bg-transparent text-[12px] text-slate-200 placeholder:text-slate-500 focus:outline-none"
+            />
+            {projectSearch && (
+              <button
+                type="button"
+                onClick={() => setProjectSearch("")}
+                aria-label={t("topBar.projects.clearSearch")}
+                title={t("topBar.projects.clearSearch")}
+                className="p-0.5 rounded text-slate-500 hover:text-slate-200 hover:bg-white/[0.08] cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="p-2 space-y-1.5">
         {projects.length === 0 ? (
           <div className="py-5 text-center text-[12px] text-slate-500">
             {t("widgets.projects.empty")}
           </div>
+        ) : visibleProjects.length === 0 ? (
+          <div className="py-5 text-center text-[12px] text-slate-500">
+            {t("topBar.projects.emptySearch")}
+          </div>
         ) : (
-          projects.map((p) => {
+          visibleProjects.map((p) => {
             const active = activeCountMap.get(p.id) ?? 0;
             return (
               <div

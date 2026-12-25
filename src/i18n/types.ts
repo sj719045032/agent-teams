@@ -168,6 +168,9 @@ export interface TranslationDict {
       connect: string;
       header: string;
       dropHint: string;
+      searchPlaceholder: string;
+      clearSearch: string;
+      emptySearch: string;
       emptyTitle: string;
       emptyDesc: string;
       activeCount: string;
