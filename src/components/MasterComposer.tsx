@@ -138,6 +138,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     inputRef.current = input;
     const mentionsRef = useRef(mentions);
     mentionsRef.current = mentions;
+    const submittingRef = useRef(false);
 
     const selectedSkill = useMemo<SkillDef | null>(
       () =>
@@ -354,7 +355,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         );
         if (
           (!rawText && attIds.length === 0 && !allowEmptyWithSkill) ||
-          isWorking
+          isWorking ||
+          submittingRef.current
         ) {
           return;
         }
@@ -365,6 +367,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           locale
         );
 
+        submittingRef.current = true;
         setInput("");
         setSelectedSkillId(null);
         setMentions([]);
@@ -376,6 +379,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         try {
           await onSend(payloadText, attIds, activeSkill?.id ?? null);
         } finally {
+          submittingRef.current = false;
           onSendingChange(false);
         }
       },

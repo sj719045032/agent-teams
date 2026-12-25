@@ -18,6 +18,12 @@ export interface ParsedMessageDirectives {
 const SINGLETON_CARD_TYPES = new Set(["tasks", "projects", "repos"]);
 const DIRECTIVE_PREFIXES = ["<ui_cards", "<next_actions"];
 
+export const REGISTERED_WIDGET_TYPES = new Set(["tasks", "projects", "repos"]);
+
+export function isRegisteredWidgetType(type: string): boolean {
+  return REGISTERED_WIDGET_TYPES.has(type.trim());
+}
+
 /**
  * Unified message directive parser:
  * - Extracts and strips both `<ui_cards>[...]</ui_cards>` and `<next_actions>[...]</next_actions>`
@@ -80,7 +86,16 @@ export function parseMessageDirectives(raw: string): ParsedMessageDirectives {
     }
   }
 
-  let cleanText = raw.replace(cardRe, "").replace(actionRe, "");
+  const fencedCardRe =
+    /```[a-zA-Z0-9_-]*[ \t]*\r?\n[ \t]*<ui_cards>\s*[\s\S]*?\s*<\/ui_cards>[ \t]*\r?\n[ \t]*```/gi;
+  const fencedActionRe =
+    /```[a-zA-Z0-9_-]*[ \t]*\r?\n[ \t]*<next_actions>\s*[\s\S]*?\s*<\/next_actions>[ \t]*\r?\n[ \t]*```/gi;
+
+  let cleanText = raw
+    .replace(fencedCardRe, "")
+    .replace(fencedActionRe, "")
+    .replace(cardRe, "")
+    .replace(actionRe, "");
 
   // Hide incomplete unclosed `<ui_cards...` or `<next_actions...` during streaming
   const lower = cleanText.toLowerCase();
@@ -156,6 +171,7 @@ export function computeLatestSingletonOwners(
     const suppressesTasksCard =
       m.role === "system_event" || (m.relatedTaskIds?.length ?? 0) > 0;
     for (const card of cards) {
+      if (!isRegisteredWidgetType(card.type)) continue;
       if (card.type === "tasks" && suppressesTasksCard) continue;
       if (
         getWidgetLifecycle(card.type) === "live-singleton" &&

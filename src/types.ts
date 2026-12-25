@@ -207,6 +207,13 @@ export interface MasterTraceEvent {
   steps: MasterTraceStep[];
 }
 
+export interface MasterRuntimeState {
+  busy: boolean;
+  statusText: string;
+  stream: MasterStreamEvent;
+  trace: MasterTraceEvent;
+}
+
 export interface TaskStreamEvent {
   taskId: string;
   active: boolean;

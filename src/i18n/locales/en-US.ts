@@ -224,6 +224,22 @@ export const enUS = {
       archived: "Archived",
       archiveTaskTitle: "Archive task",
     },
+    templates: {
+      compactionTitle: "Session Context Compacted",
+      compactionExpand: "View summary",
+      compactionCollapse: "Hide summary",
+      reportTeam: "Team Report",
+      reportError: "Task Error",
+      reportAttention: "Action Needed",
+      reportDone: "Task Completed",
+      assistantError: "Master Error",
+      assistantCancelled: "Turn Cancelled",
+      dispatchTeamBadge: "{count} Team(s) Linked",
+      dispatchTasksBadge: "{count} Task(s) Linked",
+      dispatchMixedBadge: "{teams} Team(s) · {tasks} Task(s)",
+      expandDetails: "Show text details",
+      collapseDetails: "Hide text details",
+    },
   },
 
   composer: {

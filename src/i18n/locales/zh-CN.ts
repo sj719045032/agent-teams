@@ -217,6 +217,22 @@ export const zhCN = {
       archived: "已归档",
       archiveTaskTitle: "归档任务",
     },
+    templates: {
+      compactionTitle: "会话上下文已压缩",
+      compactionExpand: "查看压缩摘要",
+      compactionCollapse: "收起压缩摘要",
+      reportTeam: "协作小队汇报",
+      reportError: "任务执行异常",
+      reportAttention: "需要你的处理",
+      reportDone: "后台任务完成",
+      assistantError: "总控执行异常",
+      assistantCancelled: "已中止本轮请求",
+      dispatchTeamBadge: "已关联 {count} 个小队",
+      dispatchTasksBadge: "已关联 {count} 个任务",
+      dispatchMixedBadge: "{teams} 个小队 · {tasks} 个任务",
+      expandDetails: "展开文字说明",
+      collapseDetails: "收起文字说明",
+    },
   },
 
   composer: {

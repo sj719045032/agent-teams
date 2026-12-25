@@ -14,6 +14,7 @@ import type {
   LocalFilePreview,
   MasterBusyEvent,
   MasterMessage,
+  MasterRuntimeState,
   MasterSession,
   MasterStreamEvent,
   MasterTraceEvent,
@@ -226,13 +227,17 @@ export const api = {
   sendMasterMessage: (
     content: string,
     attachmentIds?: string[],
-    skillId?: string | null
+    skillId?: string | null,
+    clientMessageId?: string | null
   ) =>
     invoke<MasterMessage>("send_master_message", {
       content,
       attachmentIds: attachmentIds ?? [],
       skillId: skillId ?? null,
+      clientMessageId: clientMessageId ?? null,
     }),
+  getMasterRuntimeState: () =>
+    invoke<MasterRuntimeState>("get_master_runtime_state"),
   cancelMasterTurn: () => invoke<boolean>("cancel_master_turn"),
   resetMasterContext: () => invoke<void>("reset_master_context"),
   compactMasterContext: () => invoke<MasterMessage>("compact_master_context"),

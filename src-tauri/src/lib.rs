@@ -626,12 +626,23 @@ async fn send_master_message(
     content: String,
     attachment_ids: Option<Vec<String>>,
     skill_id: Option<String>,
+    client_message_id: Option<String>,
 ) -> Result<MasterMessage, String> {
     state
         .orch
-        .send_master_user_message(content, attachment_ids.unwrap_or_default(), skill_id)
+        .send_master_user_message(
+            content,
+            attachment_ids.unwrap_or_default(),
+            skill_id,
+            client_message_id,
+        )
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_master_runtime_state(state: State<'_, AppState>) -> master::MasterRuntimeState {
+    state.orch.get_master_runtime_state()
 }
 
 #[tauri::command]
@@ -1013,6 +1024,7 @@ pub fn run() {
             open_skills_dir,
             create_skill_override,
             send_master_message,
+            get_master_runtime_state,
             cancel_master_turn,
             reset_master_context,
             compact_master_context,

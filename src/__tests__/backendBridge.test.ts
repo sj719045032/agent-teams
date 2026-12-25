@@ -11,6 +11,7 @@ import type {
   HealthStatus,
   MasterBusyEvent,
   MasterMessage,
+  MasterRuntimeState,
   MasterStreamEvent,
   MasterTraceEvent,
   PendingApproval,
@@ -197,6 +198,15 @@ function createMockBridgeHarness(options?: {
     listMasterMessages: vi.fn(async () => {
       callLog.push("fetch:listMasterMessages");
       return [];
+    }),
+    getMasterRuntimeState: vi.fn(async (): Promise<MasterRuntimeState> => {
+      callLog.push("fetch:getMasterRuntimeState");
+      return {
+        busy: false,
+        statusText: "",
+        stream: { active: false, role: "assistant", text: "" },
+        trace: { active: false, steps: [] },
+      };
     }),
     getSettings: vi.fn(async () => {
       callLog.push("fetch:getSettings");
@@ -674,6 +684,91 @@ describe("backendBridge", () => {
     await flushMicrotasks();
 
     expect(harness.store.getState().skills).toEqual(freshSkills);
+    bridge.dispose();
+  });
+
+  it("backfills live Master runtime state (busy, stream, trace) on reconnect and protects newer push events", async () => {
+    const harness = createMockBridgeHarness();
+    const runtimeDef = createDeferred<MasterRuntimeState>();
+    harness.api.getMasterRuntimeState = vi.fn(() => runtimeDef.promise);
+
+    const bridge = createBackendBridge(harness.callbacks, {
+      api: harness.api,
+      store: harness.store,
+    });
+
+    const startPromise = bridge.start();
+    await flushMicrotasks();
+
+    // Backend is mid-turn when frontend reloads/reconnects
+    runtimeDef.resolve({
+      busy: true,
+      statusText: "总控大管家正在调度...",
+      stream: { active: true, role: "assistant", text: "正在整理进度..." },
+      trace: {
+        active: true,
+        steps: [{ id: "step-1", title: "读取任务状态", status: "running" }],
+      },
+    });
+
+    await startPromise;
+    await flushMicrotasks();
+
+    const state = harness.store.getState();
+    expect(state.masterBusy).toBe(true);
+    expect(state.masterStatusText).toBe("总控大管家正在调度...");
+    expect(state.masterStream).toEqual({
+      active: true,
+      role: "assistant",
+      text: "正在整理进度...",
+    });
+    expect(state.masterTrace.active).toBe(true);
+    expect(state.masterTrace.steps).toHaveLength(1);
+
+    // Appending a user message does NOT wipe an active stream, while assistant reply DOES
+    harness.handlers.masterMessagesUpdated!([
+      {
+        id: "u1",
+        role: "user",
+        content: "hello",
+        relatedTaskIds: [],
+        createdAt: 1,
+      },
+    ]);
+    expect(harness.store.getState().masterStream.active).toBe(true);
+
+    harness.handlers.masterMessagesUpdated!([
+      {
+        id: "u1",
+        role: "user",
+        content: "hello",
+        relatedTaskIds: [],
+        createdAt: 1,
+      },
+      makeMessage("a1", "done"),
+    ]);
+    expect(harness.store.getState().masterStream.active).toBe(false);
+    expect(harness.store.getState().masterTrace.active).toBe(false);
+
+    // A stale reloadAll() runtime snapshot must NOT overwrite a newer live master-busy push
+    const staleRuntimeDef = createDeferred<MasterRuntimeState>();
+    harness.api.getMasterRuntimeState = vi.fn(() => staleRuntimeDef.promise);
+    const reloadPromise = bridge.reloadAll();
+    await flushMicrotasks();
+
+    harness.handlers.masterBusy!({ busy: false, statusText: "" });
+    staleRuntimeDef.resolve({
+      busy: true,
+      statusText: "stale busy",
+      stream: { active: false, role: "assistant", text: "" },
+      trace: { active: false, steps: [] },
+    });
+    await reloadPromise;
+    await flushMicrotasks();
+
+    expect(harness.store.getState().masterBusy).toBe(false);
+    expect(harness.store.getState().masterStatusText).toBe("");
+
     bridge.dispose();
   });
 });
