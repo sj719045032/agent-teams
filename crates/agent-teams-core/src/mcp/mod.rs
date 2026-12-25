@@ -1,14 +1,16 @@
 //! Embedded Streamable HTTP MCP Server with physical security plane isolation:
-//! - Orchestration Plane (`/mcp/{token}`) -> `master_tools`
+//! - Orchestration Plane (`/mcp/{token}`) -> `master_tools` (authenticated with `master_secret`)
 //! - Collaboration Plane (`/mcp/team/{token}/{team_id}/{task_id}`) -> `team_tools`
+//!   (authenticated with per-worker HMAC-SHA256 token bound to `(team_signing_secret, team_id, task_id)`)
 
 pub mod master_tools;
 pub mod result;
 pub mod team_tools;
 
 use crate::orchestrator::Orchestrator;
-use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -20,27 +22,316 @@ use uuid::Uuid;
 #[derive(Clone)]
 struct McpAppState {
     orch: Arc<Orchestrator>,
-    secret: String,
+    master_secret: String,
+    team_signing_secret: String,
 }
 
-pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String> {
-    let secret = Uuid::new_v4().to_string();
-    let state = McpAppState {
-        orch,
-        secret: secret.clone(),
+fn generate_secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+/// Constant-time byte-slice comparison to prevent timing side-channels on token verification.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (zero external crate dependencies).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256.
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0u8; 64];
+    let mut opad = [0u8; 64];
+    for i in 0..64 {
+        ipad[i] = k_block[i] ^ 0x36;
+        opad[i] = k_block[i] ^ 0x5c;
+    }
+
+    let mut inner_input = Vec::with_capacity(64 + msg.len());
+    inner_input.extend_from_slice(&ipad);
+    inner_input.extend_from_slice(msg);
+    let inner_hash = sha256(&inner_input);
+
+    let mut outer_input = [0u8; 96];
+    outer_input[..64].copy_from_slice(&opad);
+    outer_input[64..].copy_from_slice(&inner_hash);
+    sha256(&outer_input)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(HEX[(b >> 4) as usize] as char);
+        s.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    s
+}
+
+/// Derives a per-worker collaboration token cryptographically bound to
+/// `(team_signing_secret, team_id, task_id)` using length-prefixed HMAC-SHA256.
+pub fn derive_team_worker_token(
+    team_signing_secret: &str,
+    team_id: &str,
+    task_id: &str,
+) -> String {
+    let tid = team_id.trim();
+    let wid = task_id.trim();
+    let message = format!("team-token-v1:{}:{}:{}:{}", tid.len(), tid, wid.len(), wid);
+    let mac = hmac_sha256(team_signing_secret.as_bytes(), message.as_bytes());
+    hex_encode(&mac)
+}
+
+/// Validates that an HTTP `Host` header or URI authority targets a loopback address only
+/// (`127.0.0.1`, `localhost`, or `[::1]`, with optional numeric port).
+pub(crate) fn is_allowed_loopback_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'))
+    {
+        return false;
+    }
+    let (host, port_opt) = if let Some(rest) = raw.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let ipv6 = &rest[..end_bracket];
+        let after = &rest[end_bracket + 1..];
+        let port = if after.is_empty() {
+            None
+        } else if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        if ipv6 != "::1" {
+            return false;
+        }
+        ("[::1]", port)
+    } else {
+        match raw.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (raw, None),
+        }
     };
 
-    let app = Router::new()
+    if let Some(port) = port_opt {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()
+        {
+            return false;
+        }
+    }
+
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host == "[::1]"
+}
+
+/// Validates that a present HTTP `Origin` header is strictly loopback or Tauri localhost:
+/// `http(s)://localhost[:port]`, `http(s)://127.0.0.1[:port]`, `http(s)://[::1][:port]`,
+/// or `tauri://localhost[:port]`.
+pub(crate) fn is_allowed_loopback_origin(raw: &str) -> bool {
+    if raw.is_empty() {
+        return false;
+    }
+    if let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    {
+        return is_allowed_loopback_host(rest);
+    }
+    if let Some(rest) = raw.strip_prefix("tauri://") {
+        let (host, port_opt) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if !host.eq_ignore_ascii_case("localhost") {
+            return false;
+        }
+        if let Some(port) = port_opt {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Enforces loopback-only `Host` and `Origin` headers to defend against DNS rebinding and CSRF.
+pub(crate) fn validate_loopback_request(
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+) -> Result<(), &'static str> {
+    // Reject multiple Host headers (request smuggling defense) and any non-loopback Host
+    let mut host_iter = headers.get_all(header::HOST).iter();
+    if let Some(first_host) = host_iter.next() {
+        if host_iter.next().is_some() {
+            return Err("forbidden: duplicate Host header");
+        }
+        let Ok(host_str) = first_host.to_str() else {
+            return Err("forbidden: invalid Host header");
+        };
+        if !is_allowed_loopback_host(host_str) {
+            return Err("forbidden: non-loopback Host header");
+        }
+    }
+
+    if let Some(auth) = uri_authority {
+        if !is_allowed_loopback_host(auth) {
+            return Err("forbidden: non-loopback authority");
+        }
+    }
+
+    // Origin is optional (native CLI clients omit it); when present, it must be strictly loopback/tauri
+    let mut origin_iter = headers.get_all(header::ORIGIN).iter();
+    if let Some(first_origin) = origin_iter.next() {
+        if origin_iter.next().is_some() {
+            return Err("forbidden: duplicate Origin header");
+        }
+        let Ok(origin_str) = first_origin.to_str() else {
+            return Err("forbidden: invalid Origin header");
+        };
+        if !is_allowed_loopback_origin(origin_str) {
+            return Err("forbidden: non-loopback Origin header");
+        }
+    }
+
+    Ok(())
+}
+
+async fn loopback_guard_middleware(req: Request, next: Next) -> Response {
+    let authority = req.uri().authority().map(|a| a.as_str());
+    if let Err(msg) = validate_loopback_request(req.headers(), authority) {
+        return (StatusCode::FORBIDDEN, msg).into_response();
+    }
+    next.run(req).await
+}
+
+fn build_mcp_router(state: McpAppState) -> Router {
+    Router::new()
         .route("/mcp/{token}", post(handle_mcp_post))
         .route(
             "/mcp/team/{token}/{team_id}/{task_id}",
             post(handle_team_mcp_post),
         )
-        .with_state(state);
+        .layer(middleware::from_fn(loopback_guard_middleware))
+        .with_state(state)
+}
+
+pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String> {
+    let master_secret = generate_secret();
+    let team_signing_secret = generate_secret();
+    orch.set_team_mcp_secret(team_signing_secret.clone());
+
+    let state = McpAppState {
+        orch,
+        master_secret: master_secret.clone(),
+        team_signing_secret,
+    };
+
+    let app = build_mcp_router(state);
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
-    let url = format!("http://127.0.0.1:{}/mcp/{}", port, secret);
+    let url = format!("http://127.0.0.1:{}/mcp/{}", port, master_secret);
 
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -54,7 +345,9 @@ async fn handle_mcp_post(
     Path(token): Path<String>,
     Json(req): Json<Value>,
 ) -> Response {
-    if token != state.secret {
+    if state.master_secret.is_empty()
+        || !constant_time_eq(token.as_bytes(), state.master_secret.as_bytes())
+    {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -133,12 +426,20 @@ async fn handle_mcp_post(
 /// Strictly isolated Worker-only MCP endpoint (`/mcp/team/{token}/{team_id}/{task_id}`).
 /// Exposes ONLY the 3 team collaboration tools (`team_roster`, `team_read`, `team_post`)
 /// and NEVER exposes control-plane tools (`dispatch_task`, `update_settings`, `delete_project`, etc.).
+/// Token MUST match the HMAC-SHA256 derived token for `(team_signing_secret, team_id, task_id)`.
 async fn handle_team_mcp_post(
     State(state): State<McpAppState>,
     Path((token, team_id, task_id)): Path<(String, String, String)>,
     Json(req): Json<Value>,
 ) -> Response {
-    if token != state.secret {
+    if state.team_signing_secret.is_empty()
+        || team_id.trim().is_empty()
+        || task_id.trim().is_empty()
+    {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    let expected = derive_team_worker_token(&state.team_signing_secret, &team_id, &task_id);
+    if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -203,5 +504,322 @@ async fn handle_team_mcp_post(
     };
 
     (StatusCode::OK, Json(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::host::HostBridge;
+    use axum::http::HeaderValue;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct NoopHost;
+    impl HostBridge for NoopHost {
+        fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    #[test]
+    fn test_sha256_and_hmac_sha256_standard_vectors() {
+        // FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // RFC 4231 Test Case 1: key = 0x0b * 20, data = "Hi There"
+        let tc1_key = [0x0bu8; 20];
+        assert_eq!(
+            hex_encode(&hmac_sha256(&tc1_key, b"Hi There")),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+
+        // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        assert_eq!(
+            hex_encode(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn test_constant_time_eq_and_worker_token_binding() {
+        assert!(constant_time_eq(b"abc123", b"abc123"));
+        assert!(!constant_time_eq(b"abc123", b"abc124"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+
+        let t1 = derive_team_worker_token("team-secret-1", "team-a", "task-1");
+        let t2 = derive_team_worker_token("team-secret-1", "team-a", "task-2");
+        let t3 = derive_team_worker_token("team-secret-1", "team-b", "task-1");
+        let t4 = derive_team_worker_token("team-secret-2", "team-a", "task-1");
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+        assert_ne!(t1, t3);
+        assert_ne!(t1, t4);
+        assert_ne!(t1, "team-secret-1");
+    }
+
+    #[test]
+    fn test_loopback_host_and_origin_validation() {
+        // Allowed Host values
+        for h in [
+            "127.0.0.1",
+            "127.0.0.1:54321",
+            "localhost",
+            "LOCALHOST:8080",
+            "[::1]",
+            "[::1]:54321",
+        ] {
+            assert!(is_allowed_loopback_host(h), "expected allowed host: {}", h);
+        }
+
+        // Rejected Host values (DNS rebinding, non-loopback, smuggling)
+        for h in [
+            "",
+            "evil.com",
+            "evil.com:54321",
+            "localhost.evil.com",
+            "127.0.0.1.evil.com:80",
+            "127.0.0.1@evil.com",
+            "0.0.0.0:54321",
+            "192.168.1.10:54321",
+            "127.0.0.1:99999",
+            "127.0.0.1:abc",
+            "[::2]:54321",
+        ] {
+            assert!(!is_allowed_loopback_host(h), "expected rejected host: {}", h);
+        }
+
+        // Allowed Origin values
+        for o in [
+            "http://localhost",
+            "http://localhost:5173",
+            "https://localhost:8443",
+            "http://127.0.0.1",
+            "http://127.0.0.1:54321",
+            "https://127.0.0.1:8443",
+            "http://[::1]:5173",
+            "tauri://localhost",
+            "tauri://localhost:1420",
+        ] {
+            assert!(
+                is_allowed_loopback_origin(o),
+                "expected allowed origin: {}",
+                o
+            );
+        }
+
+        // Rejected Origin values (CSRF, null origin, prefix bypasses)
+        for o in [
+            "",
+            "null",
+            "https://evil.com",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost@evil.com",
+            "http://localhost:5173/extra",
+            "tauri://evil.com",
+            "file://localhost",
+        ] {
+            assert!(
+                !is_allowed_loopback_origin(o),
+                "expected rejected origin: {}",
+                o
+            );
+        }
+
+        // HeaderMap validation (missing Origin is allowed for CLI clients)
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:54321"));
+        assert!(validate_loopback_request(&ok_headers, None).is_ok());
+
+        let mut bad_origin = ok_headers.clone();
+        bad_origin.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
+        assert!(validate_loopback_request(&bad_origin, None).is_err());
+
+        let mut bad_host = HeaderMap::new();
+        bad_host.insert(header::HOST, HeaderValue::from_static("rebind.evil.com:54321"));
+        assert!(validate_loopback_request(&bad_host, None).is_err());
+    }
+
+    async fn send_raw_http_post(
+        port: u16,
+        path: &str,
+        host_header: &str,
+        origin_header: Option<&str>,
+        body: &str,
+    ) -> u16 {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let origin_line = origin_header
+            .map(|o| format!("Origin: {}\r\n", o))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {} HTTP/1.1\r\nHost: {}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            path,
+            host_header,
+            origin_line,
+            body.len(),
+            body
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        let status_line = resp.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn test_mcp_http_plane_isolation_identity_binding_and_loopback_guard() {
+        let tmp = std::env::temp_dir().join(format!("agent-teams-mcp-sec-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let master_url = start_mcp_server(Arc::clone(&orch)).await.unwrap();
+        orch.set_mcp_url(master_url.clone());
+
+        let (prefix, master_secret) = master_url.rsplit_once("/mcp/").unwrap();
+        let port: u16 = prefix.rsplit_once(':').unwrap().1.parse().unwrap();
+        let team_secret = orch.get_team_mcp_secret();
+        assert!(!team_secret.is_empty());
+        assert_ne!(master_secret, team_secret);
+
+        let worker_url = orch.team_mcp_url_for_task("team-alpha", "task-1").unwrap();
+        assert!(!worker_url.contains(master_secret));
+        let worker_token = derive_team_worker_token(&team_secret, "team-alpha", "task-1");
+        assert!(worker_url.ends_with(&format!("/mcp/team/{}/team-alpha/task-1", worker_token)));
+
+        let ping_body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let loopback_host = format!("127.0.0.1:{}", port);
+
+        // 1. Legitimate master call succeeds
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/{}", master_secret),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            200
+        );
+
+        // 2. Legitimate worker call succeeds
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/team/{}/team-alpha/task-1", worker_token),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            200
+        );
+
+        // 3. Worker token CANNOT access master plane -> 401
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/{}", worker_token),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            401
+        );
+
+        // 4. Master secret CANNOT be used directly as worker token -> 401
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/team/{}/team-alpha/task-1", master_secret),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            401
+        );
+
+        // 5. Worker token CANNOT spoof another task_id or team_id -> 401
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/team/{}/team-alpha/task-2", worker_token),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            401
+        );
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/team/{}/team-beta/task-1", worker_token),
+                &loopback_host,
+                None,
+                ping_body
+            )
+            .await,
+            401
+        );
+
+        // 6. DNS rebinding (non-loopback Host) is rejected with 403 even with valid secret
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/{}", master_secret),
+                &format!("evil.example.com:{}", port),
+                None,
+                ping_body
+            )
+            .await,
+            403
+        );
+
+        // 7. Cross-origin CSRF (non-loopback Origin) is rejected with 403 even with valid secret
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/{}", master_secret),
+                &loopback_host,
+                Some("https://evil.example.com"),
+                ping_body
+            )
+            .await,
+            403
+        );
+
+        // 8. Allowed Origin (tauri://localhost) succeeds -> 200
+        assert_eq!(
+            send_raw_http_post(
+                port,
+                &format!("/mcp/{}", master_secret),
+                &loopback_host,
+                Some("tauri://localhost"),
+                ping_body
+            )
+            .await,
+            200
+        );
+
+        let _ = std::fs::remove_file(tmp);
+    }
 }
 

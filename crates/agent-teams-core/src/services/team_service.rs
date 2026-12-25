@@ -110,21 +110,32 @@ pub fn extract_mentions(
     result
 }
 
-/// Derives the isolated Worker Team MCP endpoint URL from the Master MCP URL:
-/// `http://127.0.0.1:<port>/mcp/<token>` -> `http://127.0.0.1:<port>/mcp/team/<token>/<team_id>/<task_id>`.
-pub fn derive_team_mcp_url(master_mcp_url: &str, team_id: &str, task_id: &str) -> Option<String> {
+/// Derives the isolated Worker Team MCP endpoint URL bound cryptographically to
+/// `(team_signing_secret, team_id, task_id)`:
+/// `http://127.0.0.1:<port>/mcp/<master_token>` ->
+/// `http://127.0.0.1:<port>/mcp/team/<hmac_worker_token>/<team_id>/<task_id>`.
+/// The master secret is stripped and never exposed to workers.
+pub fn derive_team_mcp_url(
+    master_mcp_url: &str,
+    team_signing_secret: &str,
+    team_id: &str,
+    task_id: &str,
+) -> Option<String> {
     let trimmed = master_mcp_url.trim().trim_end_matches('/');
-    let (prefix, token) = trimmed.rsplit_once("/mcp/")?;
-    if token.is_empty() || team_id.trim().is_empty() || task_id.trim().is_empty() {
+    let (prefix, master_token) = trimmed.rsplit_once("/mcp/")?;
+    let secret = team_signing_secret.trim();
+    let tid = team_id.trim();
+    let wid = task_id.trim();
+    if prefix.is_empty()
+        || master_token.is_empty()
+        || secret.is_empty()
+        || tid.is_empty()
+        || wid.is_empty()
+    {
         return None;
     }
-    Some(format!(
-        "{}/mcp/team/{}/{}/{}",
-        prefix,
-        token,
-        team_id.trim(),
-        task_id.trim()
-    ))
+    let worker_token = crate::mcp::derive_team_worker_token(secret, tid, wid);
+    Some(format!("{}/mcp/team/{}/{}/{}", prefix, worker_token, tid, wid))
 }
 
 impl Orchestrator {
@@ -136,7 +147,8 @@ impl Orchestrator {
 
     pub fn team_mcp_url_for_task(&self, team_id: &str, task_id: &str) -> Option<String> {
         let base = self.get_mcp_url();
-        derive_team_mcp_url(&base, team_id, task_id)
+        let secret = self.get_team_mcp_secret();
+        derive_team_mcp_url(&base, &secret, team_id, task_id)
     }
 
     pub fn build_team_peer_extra_dirs(
@@ -968,16 +980,37 @@ mod tests {
 
     #[test]
     fn test_derive_team_mcp_url() {
+        let expected_tok =
+            crate::mcp::derive_team_worker_token("team-sign-secret", "team-1", "task-2");
+        let derived = derive_team_mcp_url(
+            "http://127.0.0.1:54321/mcp/master-secret",
+            "team-sign-secret",
+            "team-1",
+            "task-2",
+        )
+        .unwrap();
         assert_eq!(
-            derive_team_mcp_url(
-                "http://127.0.0.1:54321/mcp/sec-uuid",
-                "team-1",
-                "task-2"
-            )
-            .as_deref(),
-            Some("http://127.0.0.1:54321/mcp/team/sec-uuid/team-1/task-2")
+            derived,
+            format!("http://127.0.0.1:54321/mcp/team/{}/team-1/task-2", expected_tok)
         );
-        assert_eq!(derive_team_mcp_url("", "team-1", "task-2"), None);
+        assert!(!derived.contains("master-secret"));
+        assert!(!derived.contains("team-sign-secret"));
+
+        // Different task or team yields a different derived token
+        let derived_other_task = derive_team_mcp_url(
+            "http://127.0.0.1:54321/mcp/master-secret",
+            "team-sign-secret",
+            "team-1",
+            "task-3",
+        )
+        .unwrap();
+        assert_ne!(derived, derived_other_task);
+
+        assert_eq!(derive_team_mcp_url("", "team-sign-secret", "team-1", "task-2"), None);
+        assert_eq!(
+            derive_team_mcp_url("http://127.0.0.1:54321/mcp/master-secret", "", "team-1", "task-2"),
+            None
+        );
     }
 
     #[tokio::test]

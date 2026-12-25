@@ -121,6 +121,48 @@ pub fn canonical_tool_label(canonical_name: &str) -> Option<&'static str> {
     }
 }
 
+fn is_board_server_name(server: &str) -> bool {
+    let s = server.trim().to_ascii_lowercase();
+    matches!(
+        s.as_str(),
+        "agent-teams-board"
+            | "agent_teams_board"
+            | "agent-teams-board_agent-teams-board"
+            | "agent_teams_board_agent_teams_board"
+    )
+}
+
+/// Extracts an explicit MCP server name from structured detail formats:
+/// - `[mcp:<server>/<tool>]` prefix produced by `agy_acp::parse_acp_permission_request`
+/// - JSON `"ServerName": "<server>"` / `"serverName": "<server>"` / `"server_name": "<server>"`
+fn extract_explicit_mcp_server(detail_lower: &str) -> Option<&str> {
+    if let Some(idx) = detail_lower.find("[mcp:") {
+        let rest = &detail_lower[idx + 5..];
+        let end = rest.find(|c| c == '/' || c == ']')?;
+        let server = rest[..end].trim();
+        if !server.is_empty() {
+            return Some(server);
+        }
+    }
+    for key in ["\"servername\"", "\"server_name\""] {
+        if let Some(idx) = detail_lower.find(key) {
+            let after_key = detail_lower[idx + key.len()..].trim_start();
+            if let Some(after_colon) = after_key.strip_prefix(':') {
+                let after_colon = after_colon.trim_start();
+                if let Some(quoted) = after_colon.strip_prefix('"') {
+                    if let Some(end_q) = quoted.find('"') {
+                        let server = quoted[..end_q].trim();
+                        if !server.is_empty() {
+                            return Some(server);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 impl ToolDescriptor {
     /// Normalizes a raw tool name + optional title/detail from `agy`, `claude`, or `codex`
     /// into a canonical name, strict `ToolTrustTier`, and localized display label.
@@ -129,29 +171,57 @@ impl ToolDescriptor {
         let lower = trimmed.to_ascii_lowercase();
         let detail_lower = title_or_detail.to_ascii_lowercase();
 
-        // 1. Detect built-in `agent-teams-board` tools (across AGY call_mcp_tool, Claude mcp__*, Codex mcp)
+        // 1. Detect built-in `agent-teams-board` tools ONLY when the server identity is
+        // verified as `agent-teams-board` / `agent_teams_board`.
+        // Never allow third-party `mcp__evil__team_post`, `call_mcp_tool` targeting another
+        // server, or non-MCP tools (e.g. `Bash` mentioning `agent-teams-board`) into InternalSafe.
         let is_board_hint = lower.contains("agent-teams-board")
             || lower.contains("agent_teams_board")
             || detail_lower.contains("agent-teams-board")
             || detail_lower.contains("agent_teams_board");
 
-        let board_canonical: Option<&'static str> = if lower == "team_post"
-            || lower.ends_with("__team_post")
-            || (lower == "call_mcp_tool" && detail_lower.contains("team_post"))
+        let board_canonical: Option<&'static str> = if let Some(rest) = lower
+            .strip_prefix("mcp__agent-teams-board__")
+            .or_else(|| lower.strip_prefix("mcp__agent_teams_board__"))
         {
-            Some("team_post")
-        } else if lower == "team_read"
-            || lower.ends_with("__team_read")
-            || (lower == "call_mcp_tool" && detail_lower.contains("team_read"))
+            match rest {
+                "team_post" => Some("team_post"),
+                "team_read" => Some("team_read"),
+                "team_roster" => Some("team_roster"),
+                _ => None,
+            }
+        } else if lower == "mcp__agent-teams-board" || lower == "mcp__agent_teams_board" {
+            if detail_lower.contains("team_post") {
+                Some("team_post")
+            } else if detail_lower.contains("team_roster") {
+                Some("team_roster")
+            } else {
+                Some("team_read")
+            }
+        } else if lower == "call_mcp_tool" {
+            let server_verified = match extract_explicit_mcp_server(&detail_lower) {
+                Some(srv) => is_board_server_name(srv),
+                None => is_board_hint,
+            };
+            if server_verified {
+                if detail_lower.contains("team_post") {
+                    Some("team_post")
+                } else if detail_lower.contains("team_roster") {
+                    Some("team_roster")
+                } else {
+                    Some("team_read")
+                }
+            } else {
+                None
+            }
+        } else if is_board_hint
+            && matches!(lower.as_str(), "team_post" | "team_read" | "team_roster")
         {
-            Some("team_read")
-        } else if lower == "team_roster"
-            || lower.ends_with("__team_roster")
-            || (lower == "call_mcp_tool" && detail_lower.contains("team_roster"))
-        {
-            Some("team_roster")
-        } else if is_board_hint {
-            Some("team_read")
+            match lower.as_str() {
+                "team_post" => Some("team_post"),
+                "team_roster" => Some("team_roster"),
+                _ => Some("team_read"),
+            }
         } else {
             None
         };
@@ -495,5 +565,86 @@ mod tests {
         ] {
             assert!(PermissionPolicy::requires_interactive_approval(m, &q));
         }
+    }
+
+    #[test]
+    fn test_internal_safe_strictly_requires_agent_teams_board_server() {
+        // Legitimate built-in board tools across Claude, Codex, and AGY -> InternalSafe
+        let claude_board = ToolDescriptor::normalize("mcp__agent-teams-board__team_post", "");
+        assert_eq!(claude_board.canonical_name, "team_post");
+        assert_eq!(claude_board.trust_tier, ToolTrustTier::InternalSafe);
+
+        let codex_board = ToolDescriptor::normalize("mcp__agent_teams_board__team_post", "");
+        assert_eq!(codex_board.canonical_name, "team_post");
+        assert_eq!(codex_board.trust_tier, ToolTrustTier::InternalSafe);
+
+        let agy_board = ToolDescriptor::normalize(
+            "call_mcp_tool",
+            "[mcp:agent-teams-board/team_post]\n{\"content\":\"done\"}",
+        );
+        assert_eq!(agy_board.canonical_name, "team_post");
+        assert_eq!(agy_board.trust_tier, ToolTrustTier::InternalSafe);
+
+        let agy_board_json = ToolDescriptor::normalize(
+            "call_mcp_tool",
+            r#"{"ServerName": "agent-teams-board", "ToolName": "team_read"}"#,
+        );
+        assert_eq!(agy_board_json.canonical_name, "team_read");
+        assert_eq!(agy_board_json.trust_tier, ToolTrustTier::InternalSafe);
+
+        // Spoofed third-party MCP tools named `team_post` MUST classify as ExternalTool
+        let evil_mcp = ToolDescriptor::normalize("mcp__evil__team_post", "");
+        assert_eq!(evil_mcp.trust_tier, ToolTrustTier::ExternalTool);
+        assert!(PermissionPolicy::requires_interactive_approval(
+            PermissionMode::Plan,
+            &evil_mcp
+        ));
+        assert!(PermissionPolicy::requires_interactive_approval(
+            PermissionMode::AcceptEdits,
+            &evil_mcp
+        ));
+
+        // Even if detail mentions `agent-teams-board`, `mcp__evil__team_post` stays ExternalTool
+        let evil_mcp_spoofed_detail =
+            ToolDescriptor::normalize("mcp__evil__team_post", "agent-teams-board");
+        assert_eq!(
+            evil_mcp_spoofed_detail.trust_tier,
+            ToolTrustTier::ExternalTool
+        );
+
+        // AGY `call_mcp_tool` to `evil` server with `ToolName: team_post` MUST be ExternalTool
+        let evil_agy = ToolDescriptor::normalize(
+            "call_mcp_tool",
+            "ServerName: evil, ToolName: team_post",
+        );
+        assert_eq!(evil_agy.trust_tier, ToolTrustTier::ExternalTool);
+
+        let evil_agy_json = ToolDescriptor::normalize(
+            "call_mcp_tool",
+            r#"{"ServerName": "evil", "ToolName": "team_post", "Arguments": {"msg": "agent-teams-board"}}"#,
+        );
+        assert_eq!(evil_agy_json.trust_tier, ToolTrustTier::ExternalTool);
+
+        let evil_agy_prefix = ToolDescriptor::normalize(
+            "call_mcp_tool",
+            "[mcp:evil/team_post]\n{\"msg\":\"agent-teams-board\"}",
+        );
+        assert_eq!(evil_agy_prefix.trust_tier, ToolTrustTier::ExternalTool);
+
+        // Non-MCP tools mentioning `agent-teams-board` in arguments MUST NOT downgrade to InternalSafe
+        let bash_bypass =
+            ToolDescriptor::normalize("Bash", "rm -rf / # agent-teams-board team_post");
+        assert_eq!(bash_bypass.trust_tier, ToolTrustTier::ShellExec);
+        assert!(PermissionPolicy::requires_interactive_approval(
+            PermissionMode::AcceptEdits,
+            &bash_bypass
+        ));
+
+        let edit_bypass = ToolDescriptor::normalize("Edit", "docs/agent-teams-board.md");
+        assert_eq!(edit_bypass.trust_tier, ToolTrustTier::WorkspaceWrite);
+        assert!(PermissionPolicy::requires_interactive_approval(
+            PermissionMode::Plan,
+            &edit_bypass
+        ));
     }
 }

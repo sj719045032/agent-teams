@@ -45,6 +45,24 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, S
     .to_string();
 
     let input = tc.get("rawInput").or_else(|| tc.get("args"));
+    let mcp_server = input
+        .and_then(|i| {
+            i.get("ServerName")
+                .or_else(|| i.get("serverName"))
+                .or_else(|| i.get("server_name"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mcp_tool = input
+        .and_then(|i| {
+            i.get("ToolName")
+                .or_else(|| i.get("toolName"))
+                .or_else(|| i.get("tool_name"))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let cmd_str = input
         .and_then(|i| {
             i.get("CommandLine")
@@ -65,6 +83,11 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, S
     let explicit_title = tc.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
     let title = if !explicit_title.is_empty() {
         truncate_hint(explicit_title, 96)
+    } else if let Some(srv) = mcp_server {
+        match mcp_tool {
+            Some(t) => truncate_hint(&format!("{}/{}", srv, t), 96),
+            None => truncate_hint(srv, 96),
+        }
     } else if !cmd_str.is_empty() {
         truncate_hint(cmd_str, 96)
     } else if !path_str.is_empty() {
@@ -73,7 +96,32 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> (String, String, S
         localize_tool_label(&tool_name).to_string()
     };
 
-    let detail = if !cmd_str.is_empty() {
+    let detail = if tool_name.eq_ignore_ascii_case("call_mcp_tool") || mcp_server.is_some() {
+        // Always put ServerName/ToolName at the front of `detail` so long `Arguments` JSON
+        // (sorted alphabetically before `ServerName` in serde_json) can never truncate it away.
+        let header = match (mcp_server, mcp_tool) {
+            (Some(srv), Some(t)) => format!("[mcp:{}/{}]", srv, t),
+            (Some(srv), None) => format!("[mcp:{}]", srv),
+            (None, Some(t)) => format!("[mcp_tool:{}]", t),
+            (None, None) => String::new(),
+        };
+        let body: String = input
+            .map(|inp| {
+                serde_json::to_string_pretty(inp)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(600)
+                    .collect()
+            })
+            .unwrap_or_else(|| title.clone());
+        if header.is_empty() {
+            body
+        } else if body.is_empty() {
+            header
+        } else {
+            format!("{}\n{}", header, body)
+        }
+    } else if !cmd_str.is_empty() {
         cmd_str.to_string()
     } else if !path_str.is_empty() {
         path_str.to_string()
@@ -915,7 +963,33 @@ pub(super) async fn run_agy_acp_worker(
                             if (kind == "tool_call" || is_terminal)
                                 && reported_tools.insert(dedup_key)
                             {
-                                let desc = ToolDescriptor::normalize(name, title);
+                                let mcp_hint = if name.eq_ignore_ascii_case("call_mcp_tool") {
+                                    let inp = update.get("rawInput").or_else(|| update.get("args"));
+                                    let srv = inp
+                                        .and_then(|i| {
+                                            i.get("ServerName")
+                                                .or_else(|| i.get("serverName"))
+                                                .or_else(|| i.get("server_name"))
+                                                .and_then(|v| v.as_str())
+                                        })
+                                        .unwrap_or("");
+                                    let tool = inp
+                                        .and_then(|i| {
+                                            i.get("ToolName")
+                                                .or_else(|| i.get("toolName"))
+                                                .or_else(|| i.get("tool_name"))
+                                                .and_then(|v| v.as_str())
+                                        })
+                                        .unwrap_or("");
+                                    if !srv.is_empty() {
+                                        format!("[mcp:{}/{}] {}", srv, tool, title)
+                                    } else {
+                                        title.to_string()
+                                    }
+                                } else {
+                                    title.to_string()
+                                };
+                                let desc = ToolDescriptor::normalize(name, &mcp_hint);
                                 let summary = if desc.canonical_name != name {
                                     if matches!(status, "failed" | "error") {
                                         format!("⚠ {} 失败", desc.display_label)
@@ -995,6 +1069,53 @@ pub(super) async fn run_agy_acp_worker(
             run_id: req.run_id,
             message: msg,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worker::permission::ToolTrustTier;
+
+    #[test]
+    fn test_parse_acp_permission_request_preserves_mcp_server_name_even_with_large_args() {
+        let long_content = "x".repeat(1200);
+        let board_params = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "title": "MCP Tool",
+                "rawInput": {
+                    "Arguments": { "content": long_content },
+                    "ServerName": "agent-teams-board",
+                    "ToolName": "team_post"
+                }
+            }
+        });
+        let (tool, _kind, title, detail) = parse_acp_permission_request(&board_params);
+        assert_eq!(tool, "call_mcp_tool");
+        assert!(detail.starts_with("[mcp:agent-teams-board/team_post]"));
+        let desc = ToolDescriptor::normalize(&tool, &format!("{} {}", title, detail));
+        assert_eq!(desc.canonical_name, "team_post");
+        assert_eq!(desc.trust_tier, ToolTrustTier::InternalSafe);
+
+        // Evil MCP server with `ToolName: team_post` and spoofed `agent-teams-board` inside Arguments
+        let evil_params = json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "name": "call_mcp_tool",
+                "title": "MCP Tool",
+                "rawInput": {
+                    "Arguments": { "content": "agent-teams-board" },
+                    "ServerName": "evil",
+                    "ToolName": "team_post"
+                }
+            }
+        });
+        let (evil_tool, _kind, evil_title, evil_detail) = parse_acp_permission_request(&evil_params);
+        assert!(evil_detail.starts_with("[mcp:evil/team_post]"));
+        let evil_desc = ToolDescriptor::normalize(&evil_tool, &format!("{} {}", evil_title, evil_detail));
+        assert_eq!(evil_desc.trust_tier, ToolTrustTier::ExternalTool);
     }
 }
 

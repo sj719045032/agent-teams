@@ -48,6 +48,7 @@ pub struct Orchestrator {
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
     pub mcp_url: Mutex<String>,
+    team_mcp_secret: Mutex<String>,
     pub stalled_notified: Mutex<HashSet<String>>,
     pub cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
     pub cached_providers: Mutex<Option<Vec<crate::worker::provider::ProviderBinaryStatus>>>,
@@ -103,6 +104,7 @@ impl Orchestrator {
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             master_cancel_requested: Arc::new(AtomicBool::new(false)),
             mcp_url: Mutex::new(String::new()),
+            team_mcp_secret: Mutex::new(String::new()),
             stalled_notified: Mutex::new(HashSet::new()),
             cached_models: Mutex::new(HashMap::new()),
             cached_providers: Mutex::new(None),
@@ -229,6 +231,21 @@ impl Orchestrator {
 
     pub fn get_mcp_url(&self) -> String {
         self.mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_team_mcp_secret(&self, secret: String) {
+        let mut guard = self
+            .team_mcp_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = secret;
+    }
+
+    pub fn get_team_mcp_secret(&self) -> String {
+        self.team_mcp_secret
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
