@@ -12,8 +12,6 @@ import type {
   ApprovalDecisionAction,
   MasterBusyEvent,
   MasterMessage,
-  MasterStreamEvent,
-  MasterTraceEvent,
   ModelInfo,
   PendingApproval,
   Project,
@@ -22,6 +20,7 @@ import type {
 } from "../types";
 import { ApprovalBanner } from "./ApprovalBanner";
 import { api } from "../lib/api";
+import { useAppStore } from "../store/appStore";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
@@ -43,9 +42,6 @@ interface MasterChatProps {
   messages: MasterMessage[];
   tasks: Task[];
   projects: Project[];
-  busy: MasterBusyEvent;
-  stream: MasterStreamEvent;
-  trace: MasterTraceEvent;
   models: ModelInfo[];
   masterProvider?: string;
   masterModel: string;
@@ -85,6 +81,36 @@ interface MasterChatProps {
 }
 
 /* ============================================================================
+ * Isolated Live Streaming Bridge (prevents root App & MasterChat token churn)
+ * ============================================================================ */
+const MasterLiveStreamSection = React.memo<{
+  sending: boolean;
+  onLiveUpdate: () => void;
+}>(({ sending, onLiveUpdate }) => {
+  const masterBusy = useAppStore((s) => s.masterBusy);
+  const masterStatusText = useAppStore((s) => s.masterStatusText);
+  const stream = useAppStore((s) => s.masterStream);
+  const trace = useAppStore((s) => s.masterTrace);
+  const busy = useMemo<MasterBusyEvent>(
+    () => ({ busy: masterBusy, statusText: masterStatusText }),
+    [masterBusy, masterStatusText]
+  );
+
+  useEffect(() => {
+    onLiveUpdate();
+  }, [masterBusy, stream.text, trace.steps.length, onLiveUpdate]);
+
+  return (
+    <MasterLiveSection
+      isWorking={sending || masterBusy}
+      busy={busy}
+      stream={stream}
+      trace={trace}
+    />
+  );
+});
+
+/* ============================================================================
  * Main Single-Canvas MasterChat Shell
  * ============================================================================ */
 export const MasterChat: React.FC<MasterChatProps> = React.memo(
@@ -92,9 +118,6 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     messages,
     tasks,
     projects,
-    busy,
-    stream,
-    trace,
     models,
     masterProvider = "agy",
     masterModel,
@@ -128,6 +151,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     onOpenOnboarding,
   }) => {
     const { t, locale } = useI18n();
+    const masterBusy = useAppStore((s) => s.masterBusy);
     const [dragOver, setDragOver] = useState(false);
     const [sending, setSending] = useState(false);
     const [showScrollBottom, setShowScrollBottom] = useState(false);
@@ -138,6 +162,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
 
     const scrollRef = useRef<HTMLDivElement>(null);
     const stickToBottomRef = useRef(true);
+    const scrollRafRef = useRef<number | null>(null);
 
     const activeTasks = useMemo(
       () => tasks.filter((t) => t.status !== "archived"),
@@ -196,14 +221,31 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       );
     }, []);
 
-    useEffect(() => {
+    const scheduleStickToBottom = useCallback(() => {
       const el = scrollRef.current;
       if (!el || !stickToBottomRef.current) return;
-      const raf = requestAnimationFrame(() => {
-        el.scrollTop = el.scrollHeight;
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+      }
+      scrollRafRef.current = requestAnimationFrame(() => {
+        scrollRafRef.current = null;
+        if (scrollRef.current && stickToBottomRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
       });
-      return () => cancelAnimationFrame(raf);
-    }, [messages.length, busy.busy, stream.text, trace.steps.length]);
+    }, []);
+
+    useEffect(() => {
+      scheduleStickToBottom();
+    }, [messages.length, masterBusy, scheduleStickToBottom]);
+
+    useEffect(() => {
+      return () => {
+        if (scrollRafRef.current !== null) {
+          cancelAnimationFrame(scrollRafRef.current);
+        }
+      };
+    }, []);
 
     const scrollToBottom = useCallback(() => {
       const el = scrollRef.current;
@@ -219,7 +261,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
 
     const handleQuickSend = useCallback(
       async (text: string) => {
-        if (sending || busy.busy) return;
+        if (sending || masterBusy) return;
         stickToBottomRef.current = true;
         setSending(true);
         try {
@@ -228,7 +270,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           setSending(false);
         }
       },
-      [sending, busy.busy, onSend]
+      [sending, masterBusy, onSend]
     );
 
     const handlePickFolderAndRegister = async () => {
@@ -280,7 +322,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       ];
     }, [projects, t]);
 
-    const isWorking = sending || busy.busy;
+    const isWorking = sending || masterBusy;
     const effectivePrefill = localPrefill ?? prefillInput;
     const clearEffectivePrefill = useCallback(() => {
       setLocalPrefill(undefined);
@@ -435,11 +477,9 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
               </>
             )}
 
-            <MasterLiveSection
-              isWorking={isWorking}
-              busy={busy}
-              stream={stream}
-              trace={trace}
+            <MasterLiveStreamSection
+              sending={sending}
+              onLiveUpdate={scheduleStickToBottom}
             />
           </div>
         </div>

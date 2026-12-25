@@ -1,13 +1,388 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { api } from "../lib/api";
-import { appStore, appStoreActions } from "../store/appStore";
-import type { TaskEvent, UiActionEvent } from "../types";
+import { appStore, type AppStore } from "../store/appStore";
+import type {
+  PendingApproval,
+  Task,
+  TaskEvent,
+  UiActionEvent,
+} from "../types";
 
 export interface BackendBridgeOptions {
   onSyncBackendLocale: (lang: string) => void;
   onTaskEvent: (ev: TaskEvent) => void;
   onUiAction: (evt: UiActionEvent) => void;
   onInitError: (error: unknown) => void;
+}
+
+export type BackendBridgeApi = Pick<
+  typeof api,
+  | "listProjects"
+  | "listTasks"
+  | "listMasterMessages"
+  | "getSettings"
+  | "listAvailableModels"
+  | "detectProviders"
+  | "checkHealth"
+  | "listPendingApprovals"
+  | "listTeams"
+  | "onTasksUpdated"
+  | "onTaskUpdated"
+  | "onProjectsUpdated"
+  | "onMasterMessagesUpdated"
+  | "onMasterBusy"
+  | "onMasterStream"
+  | "onMasterTrace"
+  | "onHealthUpdated"
+  | "onSettingsUpdated"
+  | "onTaskStream"
+  | "onApprovalRequested"
+  | "onApprovalResolved"
+  | "onTeamsUpdated"
+  | "onTaskEvent"
+  | "onUiAction"
+>;
+
+export interface BackendBridgeDeps {
+  api?: BackendBridgeApi;
+  store?: AppStore;
+}
+
+export interface BackendBridgeController {
+  start: () => Promise<void>;
+  reloadAll: () => Promise<void>;
+  dispose: () => void;
+}
+
+type ApprovalDelta =
+  | { kind: "upsert"; approval: PendingApproval }
+  | { kind: "remove"; approvalId: string };
+
+function mergeTasksWithDeltas(
+  snapshot: Task[],
+  deltas: Map<string, Task>
+): Task[] {
+  if (deltas.size === 0) return snapshot;
+  const seen = new Set<string>();
+  const updatedSnapshot = snapshot.map((task) => {
+    const newer = deltas.get(task.id);
+    if (newer) {
+      seen.add(task.id);
+      return { ...task, ...newer };
+    }
+    return task;
+  });
+  const added: Task[] = [];
+  for (const [id, task] of deltas) {
+    if (!seen.has(id)) {
+      added.push(task);
+    }
+  }
+  return added.length > 0 ? [...added, ...updatedSnapshot] : updatedSnapshot;
+}
+
+function mergeApprovalsWithDeltas(
+  snapshot: PendingApproval[],
+  deltas: ApprovalDelta[]
+): PendingApproval[] {
+  if (deltas.length === 0) return snapshot;
+  const byId = new Map<string, PendingApproval>();
+  for (const item of snapshot) {
+    byId.set(item.approvalId, item);
+  }
+  for (const delta of deltas) {
+    if (delta.kind === "upsert") {
+      byId.set(delta.approval.approvalId, delta.approval);
+    } else {
+      byId.delete(delta.approvalId);
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/**
+ * Pure bridge controller decoupled from React lifecycle for deterministic testing.
+ * Guarantees listener-first startup, monotonic epoch & per-slice dirty version
+ * protection during hydration, and leak-free cancellation on mid-setup dispose.
+ */
+export function createBackendBridge(
+  options: BackendBridgeOptions,
+  deps: BackendBridgeDeps = {}
+): BackendBridgeController {
+  const bridgeApi = deps.api ?? api;
+  const store = deps.store ?? appStore;
+
+  let cancelled = false;
+  let syncEpoch = 0;
+  const unsubs: Array<() => void> = [];
+
+  const sliceVersions = {
+    projects: 0,
+    tasks: 0,
+    masterMessages: 0,
+    settings: 0,
+    health: 0,
+    teams: 0,
+  };
+
+  const activeTaskTrackers = new Set<Map<string, Task>>();
+  const activeApprovalTrackers = new Set<ApprovalDelta[]>();
+
+  const reloadAll = async () => {
+    if (cancelled) return;
+
+    const epoch = ++syncEpoch;
+    const captured = { ...sliceVersions };
+    const taskDeltas = new Map<string, Task>();
+    const approvalDeltas: ApprovalDelta[] = [];
+    activeTaskTrackers.add(taskDeltas);
+    activeApprovalTrackers.add(approvalDeltas);
+
+    const isCurrentEpoch = () => !cancelled && epoch === syncEpoch;
+
+    // Kick off secondary background hydrations with the same epoch & slice guards
+    bridgeApi
+      .listAvailableModels(false)
+      .then((models) => {
+        if (isCurrentEpoch()) {
+          store.setAvailableModels(models);
+        }
+      })
+      .catch(() => {});
+
+    bridgeApi
+      .detectProviders()
+      .then((providers) => {
+        if (isCurrentEpoch()) {
+          store.setProviders(providers);
+        }
+      })
+      .catch(() => {});
+
+    bridgeApi
+      .checkHealth()
+      .then((health) => {
+        if (isCurrentEpoch() && sliceVersions.health === captured.health) {
+          store.setHealth(health);
+        }
+      })
+      .catch(() => {});
+
+    bridgeApi
+      .listPendingApprovals()
+      .then((approvals) => {
+        if (isCurrentEpoch()) {
+          store.setPendingApprovals(
+            mergeApprovalsWithDeltas(approvals, approvalDeltas)
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        activeApprovalTrackers.delete(approvalDeltas);
+      });
+
+    bridgeApi
+      .listTeams()
+      .then((teams) => {
+        if (isCurrentEpoch() && sliceVersions.teams === captured.teams) {
+          store.setTeams(teams);
+        }
+      })
+      .catch(() => {});
+
+    try {
+      const [projects, tasks, masterMessages, settings] = await Promise.all([
+        bridgeApi.listProjects(),
+        bridgeApi.listTasks(true),
+        bridgeApi.listMasterMessages(),
+        bridgeApi.getSettings(),
+      ]);
+
+      if (!isCurrentEpoch()) return;
+
+      if (sliceVersions.projects === captured.projects) {
+        store.setProjects(projects);
+      }
+      if (sliceVersions.tasks === captured.tasks) {
+        store.setTasks(mergeTasksWithDeltas(tasks, taskDeltas));
+      }
+      if (sliceVersions.masterMessages === captured.masterMessages) {
+        store.setMasterMessages(masterMessages);
+      }
+      if (sliceVersions.settings === captured.settings) {
+        store.setSettings(settings);
+        if (settings.language) {
+          options.onSyncBackendLocale(settings.language);
+        }
+      }
+    } catch (e) {
+      if (!cancelled) {
+        options.onInitError(e);
+      }
+    } finally {
+      activeTaskTrackers.delete(taskDeltas);
+    }
+  };
+
+  const attach = async (p: Promise<() => void>) => {
+    const unsub = await p;
+    if (cancelled) {
+      unsub();
+      return;
+    }
+    unsubs.push(unsub);
+  };
+
+  const start = async () => {
+    try {
+      await Promise.all([
+        attach(
+          bridgeApi.onTasksUpdated((tasks) => {
+            if (cancelled) return;
+            sliceVersions.tasks += 1;
+            for (const tracker of activeTaskTrackers) {
+              tracker.clear();
+            }
+            store.setTasks(tasks);
+          })
+        ),
+        attach(
+          bridgeApi.onTaskUpdated((task) => {
+            if (cancelled) return;
+            for (const tracker of activeTaskTrackers) {
+              tracker.set(task.id, task);
+            }
+            store.upsertTask(task);
+          })
+        ),
+        attach(
+          bridgeApi.onProjectsUpdated((projects) => {
+            if (cancelled) return;
+            sliceVersions.projects += 1;
+            store.setProjects(projects);
+          })
+        ),
+        attach(
+          bridgeApi.onMasterMessagesUpdated((msgs) => {
+            if (cancelled) return;
+            sliceVersions.masterMessages += 1;
+            store.setMasterMessages(msgs);
+            const cur = store.getState();
+            if (cur.masterStream.active) {
+              store.setMasterStream({
+                active: false,
+                role: "assistant",
+                text: "",
+              });
+            }
+            if (cur.masterTrace.active) {
+              store.setMasterTrace({ active: false, steps: [] });
+            }
+          })
+        ),
+        attach(
+          bridgeApi.onMasterBusy((evt) => {
+            if (cancelled) return;
+            store.setMasterBusy(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onMasterStream((evt) => {
+            if (cancelled) return;
+            store.setMasterStream(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onMasterTrace((evt) => {
+            if (cancelled) return;
+            store.setMasterTrace(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onHealthUpdated((health) => {
+            if (cancelled) return;
+            sliceVersions.health += 1;
+            store.setHealth(health);
+          })
+        ),
+        attach(
+          bridgeApi.onSettingsUpdated((settings) => {
+            if (cancelled) return;
+            sliceVersions.settings += 1;
+            store.setSettings(settings);
+            if (settings.language) {
+              options.onSyncBackendLocale(settings.language);
+            }
+          })
+        ),
+        attach(
+          bridgeApi.onTaskStream((evt) => {
+            if (cancelled) return;
+            store.setTaskStream(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onApprovalRequested((approval) => {
+            if (cancelled) return;
+            for (const tracker of activeApprovalTrackers) {
+              tracker.push({ kind: "upsert", approval });
+            }
+            store.upsertPendingApproval(approval);
+          })
+        ),
+        attach(
+          bridgeApi.onApprovalResolved((evt) => {
+            if (cancelled) return;
+            for (const tracker of activeApprovalTrackers) {
+              tracker.push({ kind: "remove", approvalId: evt.approvalId });
+            }
+            store.removePendingApproval(evt.approvalId);
+          })
+        ),
+        attach(
+          bridgeApi.onTeamsUpdated((teams) => {
+            if (cancelled) return;
+            sliceVersions.teams += 1;
+            store.setTeams(teams);
+          })
+        ),
+        attach(
+          bridgeApi.onTaskEvent((ev) => {
+            if (cancelled) return;
+            options.onTaskEvent(ev);
+          })
+        ),
+        attach(
+          bridgeApi.onUiAction((evt) => {
+            if (cancelled) return;
+            options.onUiAction(evt);
+          })
+        ),
+      ]);
+    } catch (e) {
+      if (!cancelled) {
+        options.onInitError(e);
+      }
+      return;
+    }
+
+    if (cancelled) return;
+    await reloadAll();
+  };
+
+  const dispose = () => {
+    cancelled = true;
+    syncEpoch += 1;
+    activeTaskTrackers.clear();
+    activeApprovalTrackers.clear();
+    const toUnsub = unsubs.splice(0, unsubs.length);
+    for (const u of toUnsub) {
+      u();
+    }
+  };
+
+  return { start, reloadAll, dispose };
 }
 
 /**
@@ -20,102 +395,42 @@ export function useBackendBridge({
   onUiAction,
   onInitError,
 }: BackendBridgeOptions) {
-  const reloadAll = useCallback(async () => {
-    try {
-      const [p, tList, m, s] = await Promise.all([
-        api.listProjects(),
-        api.listTasks(true),
-        api.listMasterMessages(),
-        api.getSettings(),
-      ]);
-      appStoreActions.setProjects(p);
-      appStoreActions.setTasks(tList);
-      appStoreActions.setMasterMessages(m);
-      appStoreActions.setSettings(s);
-      if (s.language) {
-        onSyncBackendLocale(s.language);
-      }
-      api
-        .listAvailableModels(false)
-        .then(appStoreActions.setAvailableModels)
-        .catch(() => {});
-      api
-        .detectProviders()
-        .then(appStoreActions.setProviders)
-        .catch(() => {});
-      api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
-      api
-        .listPendingApprovals()
-        .then(appStoreActions.setPendingApprovals)
-        .catch(() => {});
-      api.listTeams().then(appStoreActions.setTeams).catch(() => {});
-    } catch (e) {
-      onInitError(e);
-    }
-  }, [onSyncBackendLocale, onInitError]);
+  const callbacksRef = useRef<BackendBridgeOptions>({
+    onSyncBackendLocale,
+    onTaskEvent,
+    onUiAction,
+    onInitError,
+  });
+  callbacksRef.current = {
+    onSyncBackendLocale,
+    onTaskEvent,
+    onUiAction,
+    onInitError,
+  };
+
+  const controllerRef = useRef<BackendBridgeController | null>(null);
 
   useEffect(() => {
-    void reloadAll();
-
-    let cancelled = false;
-    const unsubs: Array<() => void> = [];
-    const register = (p: Promise<() => void>) => {
-      p.then((u) => {
-        if (cancelled) {
-          u();
-        } else {
-          unsubs.push(u);
-        }
-      });
-    };
-
-    register(api.onTasksUpdated(appStoreActions.setTasks));
-    register(api.onTaskUpdated(appStoreActions.upsertTask));
-    register(api.onProjectsUpdated(appStoreActions.setProjects));
-    register(
-      api.onMasterMessagesUpdated((msgs) => {
-        appStoreActions.setMasterMessages(msgs);
-        const cur = appStore.getState();
-        if (cur.masterStream.active) {
-          appStoreActions.setMasterStream({
-            active: false,
-            role: "assistant",
-            text: "",
-          });
-        }
-        if (cur.masterTrace.active) {
-          appStoreActions.setMasterTrace({ active: false, steps: [] });
-        }
-      })
-    );
-    register(api.onMasterBusy(appStoreActions.setMasterBusy));
-    register(api.onMasterStream(appStoreActions.setMasterStream));
-    register(api.onMasterTrace(appStoreActions.setMasterTrace));
-    register(api.onHealthUpdated(appStoreActions.setHealth));
-    register(
-      api.onSettingsUpdated((s) => {
-        appStoreActions.setSettings(s);
-        if (s.language) {
-          onSyncBackendLocale(s.language);
-        }
-      })
-    );
-    register(api.onTaskStream(appStoreActions.setTaskStream));
-    register(api.onApprovalRequested(appStoreActions.upsertPendingApproval));
-    register(
-      api.onApprovalResolved((evt) => {
-        appStoreActions.removePendingApproval(evt.approvalId);
-      })
-    );
-    register(api.onTeamsUpdated(appStoreActions.setTeams));
-    register(api.onTaskEvent(onTaskEvent));
-    register(api.onUiAction(onUiAction));
+    const bridge = createBackendBridge({
+      onSyncBackendLocale: (lang) => callbacksRef.current.onSyncBackendLocale(lang),
+      onTaskEvent: (ev) => callbacksRef.current.onTaskEvent(ev),
+      onUiAction: (evt) => callbacksRef.current.onUiAction(evt),
+      onInitError: (err) => callbacksRef.current.onInitError(err),
+    });
+    controllerRef.current = bridge;
+    void bridge.start();
 
     return () => {
-      cancelled = true;
-      unsubs.forEach((u) => u());
+      bridge.dispose();
+      if (controllerRef.current === bridge) {
+        controllerRef.current = null;
+      }
     };
-  }, [reloadAll, onSyncBackendLocale, onTaskEvent, onUiAction]);
+  }, []);
+
+  const reloadAll = useCallback(async () => {
+    await controllerRef.current?.reloadAll();
+  }, []);
 
   return { reloadAll };
 }

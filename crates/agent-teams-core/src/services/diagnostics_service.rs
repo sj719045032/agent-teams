@@ -92,6 +92,7 @@ impl Orchestrator {
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
         master::drop_warm_master(self).await;
+        self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(session)
     }
@@ -117,6 +118,7 @@ impl Orchestrator {
         settings.master_conversation_id = session.conversation_id.clone();
         self.db.save_settings(&settings)?;
         master::drop_warm_master(self).await;
+        self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(session)
     }
@@ -168,5 +170,106 @@ impl Orchestrator {
             .record_audit_log(task_id, action, command, decision_label, &detail);
 
         decision
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::host::HostBridge;
+    use std::sync::Mutex;
+    use uuid::Uuid;
+
+    struct RecordingHost(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+    impl HostBridge for RecordingHost {
+        fn emit_event(&self, event: &str, payload: serde_json::Value) {
+            self.0.lock().unwrap().push((event.to_string(), payload));
+        }
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    #[tokio::test]
+    async fn master_session_reset_create_and_switch_emit_settings_updated() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-master-settings-sync-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let events = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost(Arc::clone(&events))),
+            tokio::runtime::Handle::current(),
+        );
+
+        // Seed an initial master conversation ID
+        let mut seeded = db.load_settings().unwrap();
+        seeded.master_conversation_id = Some("conv-alpha".to_string());
+        db.save_settings(&seeded).unwrap();
+
+        // 1. reset_master_context clears master_conversation_id and emits settings-updated
+        orch.reset_master_context().await.unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let last_settings = recorded
+                .iter()
+                .rev()
+                .find(|(ev, _)| ev == "settings-updated")
+                .map(|(_, payload)| payload.clone())
+                .expect("reset_master_context must emit settings-updated");
+            assert_eq!(last_settings["masterConversationId"], serde_json::Value::Null);
+        }
+
+        // Re-seed conversation id before creating a new master session
+        let mut seeded2 = db.load_settings().unwrap();
+        seeded2.master_conversation_id = Some("conv-default".to_string());
+        db.save_settings(&seeded2).unwrap();
+        events.lock().unwrap().clear();
+
+        // 2. create_master_session clears master_conversation_id and emits settings-updated
+        let new_session = orch
+            .create_master_session(Some("Session B".to_string()))
+            .await
+            .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let last_settings = recorded
+                .iter()
+                .rev()
+                .find(|(ev, _)| ev == "settings-updated")
+                .map(|(_, payload)| payload.clone())
+                .expect("create_master_session must emit settings-updated");
+            assert_eq!(last_settings["masterConversationId"], serde_json::Value::Null);
+        }
+
+        // Give Session B a conversation ID, then switch back to the preserved default session
+        db.update_master_session_conversation_id(&new_session.id, Some("conv-b"))
+            .unwrap();
+        let all_sessions = orch.list_master_sessions(true).unwrap();
+        let default_session = all_sessions
+            .iter()
+            .find(|s| s.id != new_session.id)
+            .expect("default session should be preserved");
+
+        events.lock().unwrap().clear();
+        orch.switch_master_session(&default_session.id)
+            .await
+            .unwrap();
+        {
+            let recorded = events.lock().unwrap();
+            let last_settings = recorded
+                .iter()
+                .rev()
+                .find(|(ev, _)| ev == "settings-updated")
+                .map(|(_, payload)| payload.clone())
+                .expect("switch_master_session must emit settings-updated");
+            assert_eq!(
+                last_settings["masterConversationId"],
+                serde_json::Value::String("conv-default".to_string())
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

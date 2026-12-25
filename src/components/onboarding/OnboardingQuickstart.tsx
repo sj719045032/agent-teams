@@ -30,6 +30,7 @@ import type {
   WorkerMode,
 } from "../../types";
 import type { OnboardingProgress } from "./onboardingState";
+import { useAppStore } from "../../store/appStore";
 
 export interface OnboardingQuickstartProps {
   projects: Project[];
@@ -74,7 +75,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       settings,
       progress,
       collapsed = false,
-      busy = false,
+      busy: busyProp,
       onToggleCollapse,
       onDismiss,
       onStartTour,
@@ -86,6 +87,8 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       onMarkFirstCommandSent,
       className = "",
     }) => {
+      const storeMasterBusy = useAppStore((s) => s.masterBusy);
+      const busy = busyProp ?? storeMasterBusy;
       const [pickingFolder, setPickingFolder] = useState(false);
       const [switchingMode, setSwitchingMode] = useState(false);
 
