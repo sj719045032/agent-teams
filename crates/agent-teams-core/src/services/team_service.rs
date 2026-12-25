@@ -718,6 +718,92 @@ impl Orchestrator {
             .ok_or_else(|| anyhow!("读取解散后的小队失败"))
     }
 
+    /// Resumes a paused/interrupted team by reactivating `teams.status` -> `active`
+    /// and continuing any `stopped` / `error` members (or the first `standby` member
+    /// when none are stopped/error).
+    pub fn resume_team(&self, team_id: &str) -> Result<TeamDetail> {
+        let team = self
+            .db
+            .get_team(team_id)?
+            .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+        if team.status == "disbanded" {
+            return Err(anyhow!("该小队已解散，无法恢复"));
+        }
+
+        let members = self.db.list_tasks_for_team(team_id)?;
+        if members.is_empty() {
+            return Err(anyhow!("该小队没有可恢复的成员"));
+        }
+
+        let mut targets: Vec<Task> = members
+            .iter()
+            .filter(|m| matches!(m.status.as_str(), "stopped" | "error"))
+            .cloned()
+            .collect();
+        if targets.is_empty() {
+            if let Some(first_standby) = members.iter().find(|m| m.status == "standby") {
+                targets.push(first_standby.clone());
+            }
+        }
+        if targets.is_empty() {
+            return Err(anyhow!("该小队当前没有暂停或待恢复的成员"));
+        }
+
+        self.db.update_team_status(team_id, "active")?;
+
+        let resumed_names: Vec<String> = targets
+            .iter()
+            .map(|m| {
+                if m.member_name.trim().is_empty() {
+                    m.id.chars().take(6).collect()
+                } else {
+                    format!("@{}", m.member_name)
+                }
+            })
+            .collect();
+        let _ = self.db.append_team_message(
+            team_id,
+            None,
+            "system",
+            &[],
+            &format!("已恢复小队协作，正在续跑成员：{}", resumed_names.join("、")),
+            "",
+        );
+
+        let mut first_err: Option<anyhow::Error> = None;
+        let mut resumed_any = false;
+        for member in &targets {
+            let prompt = if member.status == "standby" {
+                "请开始执行你在小队中的分工，完成后按小队协作规范通过留言板汇报结果。".to_string()
+            } else {
+                "上次运行被中断，请从断点继续完成你在小队中的分工，完成后按小队协作规范汇报结果。"
+                    .to_string()
+            };
+            match self.send_to_task(&member.id, prompt, None, None, None, false, vec![]) {
+                Ok(_) => resumed_any = true,
+                Err(e) => {
+                    logging::warn(
+                        "team",
+                        &format!("恢复小队 {} 成员 {} 失败: {}", team_id, member.id, e),
+                    );
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+
+        if !resumed_any {
+            let _ = self.db.update_team_status(team_id, "paused");
+            self.emit_teams_changed();
+            return Err(first_err.unwrap_or_else(|| anyhow!("恢复小队成员失败")));
+        }
+
+        self.emit_tasks_changed();
+        self.emit_teams_changed();
+        self.get_team_detail(team_id)
+    }
+
     /// Reconciles an active team's lifecycle after any member reaches a terminal state
     /// (`done | error | stopped`):
     /// - If any member is still active (`running | queued | waiting_input`), keeps `active`.

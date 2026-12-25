@@ -17,6 +17,8 @@ pub const RECOVERY_EVENT_TYPE: &str = "recovery";
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryReport {
     pub recovered_task_ids: Vec<String>,
+    #[serde(default)]
+    pub recovered_team_ids: Vec<String>,
     pub skipped_active_task_ids: Vec<String>,
     pub recovered_from_running: usize,
     pub recovered_from_queued: usize,
@@ -128,7 +130,83 @@ pub fn reconcile_interrupted_tasks(
         }
     }
 
-    let summary = if recovered_task_ids.is_empty() {
+    // Reconcile any `active` team whose members have zero live runs (`running | queued | waiting_input`)
+    // after crash recovery (or left stale from an earlier restart):
+    // - All members `done | archived` -> `completed`
+    // - Otherwise (e.g. `stopped` / `error` / un-woken `standby`) -> `paused`
+    let mut recovered_team_ids: Vec<String> = Vec::new();
+    let has_teams_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'teams')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
+    let active_team_ids: Vec<String> = if has_teams_table {
+        let mut stmt = conn
+            .prepare("SELECT id FROM teams WHERE status = 'active' ORDER BY created_at ASC, id ASC")
+            .context("Failed to query active teams for recovery")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+
+    if !active_team_ids.is_empty() {
+        conn.execute_batch("SAVEPOINT recovery_reconcile_teams;")
+            .context("Failed to open team recovery savepoint")?;
+
+        let team_tx: Result<()> = (|| {
+            let mut member_stmt =
+                conn.prepare("SELECT status FROM tasks WHERE team_id = ?1")?;
+            let mut update_team_stmt = conn.prepare(
+                "UPDATE teams
+                 SET status = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'active'",
+            )?;
+
+            for team_id in &active_team_ids {
+                let statuses: Vec<String> = member_stmt
+                    .query_map(params![team_id], |row| row.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                if statuses.is_empty() {
+                    continue;
+                }
+                let has_live_member = statuses
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "running" | "queued" | "waiting_input"));
+                if has_live_member {
+                    continue;
+                }
+                let all_done = statuses
+                    .iter()
+                    .all(|s| matches!(s.as_str(), "done" | "archived"));
+                let next_status = if all_done { "completed" } else { "paused" };
+                let changed = update_team_stmt.execute(params![next_status, now, team_id])?;
+                if changed > 0 {
+                    recovered_team_ids.push(team_id.clone());
+                }
+            }
+            Ok(())
+        })();
+
+        match team_tx {
+            Ok(()) => {
+                conn.execute_batch("RELEASE SAVEPOINT recovery_reconcile_teams;")
+                    .context("Failed to commit team recovery savepoint")?;
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT recovery_reconcile_teams; RELEASE SAVEPOINT recovery_reconcile_teams;",
+                );
+                return Err(err);
+            }
+        }
+    }
+
+    let summary = if recovered_task_ids.is_empty() && recovered_team_ids.is_empty() {
         if skipped_active_task_ids.is_empty() {
             "未发现需要恢复的中断任务".to_string()
         } else {
@@ -139,16 +217,18 @@ pub fn reconcile_interrupted_tasks(
         }
     } else {
         format!(
-            "已恢复 {} 个中断任务（运行中 {}，排队中 {}），跳过 {} 个活跃任务",
+            "已恢复 {} 个中断任务（运行中 {}，排队中 {}）、收敛 {} 个小队状态，跳过 {} 个活跃任务",
             recovered_task_ids.len(),
             recovered_from_running,
             recovered_from_queued,
+            recovered_team_ids.len(),
             skipped_active_task_ids.len()
         )
     };
 
     Ok(RecoveryReport {
         recovered_task_ids,
+        recovered_team_ids,
         skipped_active_task_ids,
         recovered_from_running,
         recovered_from_queued,

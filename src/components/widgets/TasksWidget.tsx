@@ -170,6 +170,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
                     detail={detail}
                     density="inline"
                     onOpenTeamBoard={ctx.onOpenTeamBoard}
+                    onResumeTeam={ctx.onResumeTeam}
                     onDisbandTeam={ctx.onDisbandTeam}
                   />
                 ))}

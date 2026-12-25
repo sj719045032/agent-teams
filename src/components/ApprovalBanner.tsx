@@ -209,6 +209,44 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
 
     const detailText = (current.detail || current.title || "").trim();
 
+    const modeBadge = (() => {
+      const m = (current.taskMode || "").trim().toLowerCase();
+      if (!m) return null;
+      if (m === "plan") {
+        return {
+          label: t("approval.modePlan"),
+          title: t("approval.modePlanHint"),
+          className:
+            "bg-sky-500/15 text-sky-200 border-sky-400/30",
+        };
+      }
+      if (m === "accept-edits") {
+        return {
+          label: t("approval.modeAcceptEdits"),
+          title: undefined,
+          className:
+            "bg-amber-500/12 text-amber-200/90 border-amber-400/25",
+        };
+      }
+      if (m === "auto") {
+        return {
+          label: t("approval.modeAuto"),
+          title: undefined,
+          className:
+            "bg-indigo-500/12 text-indigo-200/90 border-indigo-400/25",
+        };
+      }
+      if (m === "turbo") {
+        return {
+          label: t("approval.modeTurbo"),
+          title: undefined,
+          className:
+            "bg-violet-500/15 text-violet-200/90 border-violet-400/25",
+        };
+      }
+      return null;
+    })();
+
     return (
       <div className="px-4 pt-2 pb-0 bg-[#0a0d14] shrink-0">
         <div className="max-w-[880px] mx-auto w-full">
@@ -277,6 +315,14 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   {current.projectName}
                 </span>
                 <ProviderBadge provider={current.provider} />
+                {modeBadge && !isQuestion && (
+                  <span
+                    title={modeBadge.title}
+                    className={`px-1.5 py-0.2 rounded text-[10.5px] font-medium border shrink-0 ${modeBadge.className}`}
+                  >
+                    {modeBadge.label}
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => onInspectTask(current.taskId, "timeline")}

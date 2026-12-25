@@ -1,5 +1,5 @@
 import React from "react";
-import { Users } from "lucide-react";
+import { Play, Users } from "lucide-react";
 import type { TeamDetail } from "../types";
 import { useI18n } from "../i18n";
 import { isTeamRunning } from "../store/appStore";
@@ -10,18 +10,28 @@ interface TeamSummaryRowProps {
   detail: TeamDetail;
   density?: "popover" | "inline";
   onOpenTeamBoard: (teamId: string) => void;
+  onResumeTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string) => void;
 }
 
 /**
- * Single source of truth for compact team overview rows across both
- * `TopBar` (Teams popover) and `TasksWidget` (inline chat overview).
+ * Single source of truth for compact team overview rows across
+ * `TopBar` (Teams popover), `TasksWidget` (inline chat overview), and `MasterMessageRow`.
  */
 export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
-  ({ detail, density = "inline", onOpenTeamBoard, onDisbandTeam }) => {
+  ({ detail, density = "inline", onOpenTeamBoard, onResumeTeam, onDisbandTeam }) => {
     const { t, formatRelativeTime } = useI18n();
     const { team, members } = detail;
     const running = isTeamRunning(detail);
+    const hasResumableMember = members.some(
+      (m) => m.status === "stopped" || m.status === "error" || m.status === "standby"
+    );
+    const canResume =
+      team.status !== "disbanded" &&
+      !running &&
+      hasResumableMember &&
+      (team.status === "paused" ||
+        members.some((m) => m.status === "stopped" || m.status === "error"));
 
     const statusMeta =
       team.status === "paused"
@@ -54,6 +64,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
         m.status === "queued" ||
         m.status === "waiting_input"
     );
+    const pausedMember = !activeMember
+      ? members.find((m) => m.status === "stopped" || m.status === "error")
+      : undefined;
+    const statusLineMember = activeMember ?? pausedMember;
 
     if (density === "inline") {
       return (
@@ -100,6 +114,16 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               className="flex items-center gap-1.5 shrink-0"
               onClick={(e) => e.stopPropagation()}
             >
+              {canResume && onResumeTeam && (
+                <button
+                  type="button"
+                  onClick={() => onResumeTeam(team.id)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 transition-colors cursor-pointer"
+                >
+                  <Play className="w-2.5 h-2.5 fill-current" />
+                  <span>{t("team.resume")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenTeamBoard(team.id)}
@@ -127,12 +151,16 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             </div>
           </div>
 
-          {activeMember?.latestStepText && (
+          {statusLineMember?.latestStepText && (
             <div className="mt-1 pl-4 text-[11px] text-slate-400 truncate">
-              <span className="font-mono text-indigo-300/90 mr-1.5">
-                @{activeMember.memberName || activeMember.id.slice(0, 6)}
+              <span
+                className={`font-mono mr-1.5 ${
+                  pausedMember ? "text-amber-300/90" : "text-indigo-300/90"
+                }`}
+              >
+                @{statusLineMember.memberName || statusLineMember.id.slice(0, 6)}
               </span>
-              {activeMember.latestStepText}
+              {statusLineMember.latestStepText}
             </div>
           )}
         </div>
@@ -178,8 +206,21 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             ))}
           </div>
 
-          {team.status !== "disbanded" && onDisbandTeam && (
-            <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
+          <div
+            className="flex items-center gap-1 shrink-0"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {canResume && onResumeTeam && (
+              <button
+                type="button"
+                onClick={() => onResumeTeam(team.id)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 cursor-pointer"
+              >
+                <Play className="w-2.5 h-2.5 fill-current" />
+                <span>{t("team.resume")}</span>
+              </button>
+            )}
+            {team.status !== "disbanded" && onDisbandTeam && (
               <ConfirmPopover
                 title={t("team.disbandConfirmTitle")}
                 description={t("team.disbandConfirmDesc")}
@@ -195,8 +236,8 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                   {t("team.disband")}
                 </button>
               </ConfirmPopover>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
     );

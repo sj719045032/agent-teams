@@ -74,24 +74,13 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     const { t, locale, formatRelativeTime } = useI18n();
     const [proseExpanded, setProseExpanded] = useState(false);
 
-    const { teams: allRelatedTeams, tasks: relatedTasks } = useMemo(
+    const { teams: relatedTeams, tasks: relatedTasks } = useMemo(
       () =>
         msg.relatedTaskIds.length > 0
           ? resolveMessageEntities(msg.relatedTaskIds, taskMap, teamMap)
           : { teams: [], tasks: [] },
       [msg.relatedTaskIds, taskMap, teamMap]
     );
-
-    // When a single turn disbands an old team and creates a replacement team,
-    // hide the disbanded team card so only live/relevant teams occupy the reply.
-    const relatedTeams = useMemo(() => {
-      const hasLiveTeam = allRelatedTeams.some(
-        (d) => d.team.status !== "disbanded"
-      );
-      return hasLiveTeam
-        ? allRelatedTeams.filter((d) => d.team.status !== "disbanded")
-        : allRelatedTeams;
-    }, [allRelatedTeams]);
 
     const handleOpenTeam = onOpenTeamBoard ?? widgetContext.onOpenTeamBoard;
 
@@ -301,6 +290,18 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                             +{totalAdd} -{totalDel}
                           </button>
                         )}
+                        {detail.team.status === "paused" &&
+                          widgetContext.onResumeTeam && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                widgetContext.onResumeTeam?.(detail.team.id)
+                              }
+                              className="px-1.5 py-0.2 rounded bg-emerald-500/20 hover:bg-emerald-500/32 border border-emerald-400/30 text-[10.5px] font-medium text-emerald-100 cursor-pointer shrink-0"
+                            >
+                              {t("team.resume")}
+                            </button>
+                          )}
                         <button
                           type="button"
                           onClick={() => handleOpenTeam(detail.team.id)}
@@ -384,6 +385,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                       detail={detail}
                       density="inline"
                       onOpenTeamBoard={handleOpenTeam}
+                      onResumeTeam={widgetContext.onResumeTeam}
                       onDisbandTeam={widgetContext.onDisbandTeam}
                     />
                   ))}

@@ -457,6 +457,24 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleResumeTeam = useCallback(
+    async (teamId: string) => {
+      try {
+        await api.resumeTeam(teamId);
+        const [refreshedTeams, refreshedTasks] = await Promise.all([
+          api.listTeams(),
+          api.listTasks(true),
+        ]);
+        appStoreActions.setTeams(refreshedTeams);
+        appStoreActions.setTasks(refreshedTasks);
+        showToast("success", tRef.current("team.resumedToast"));
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleResumeTask = useCallback(
     async (task: Task) => {
       try {
@@ -701,6 +719,7 @@ function AppWorkspace({
     () => ({
       onInspectTask: handleInspectTask,
       onOpenTeamBoard: handleOpenTeamBoard,
+      onResumeTeam: handleResumeTeam,
       onDisbandTeam: handleDisbandTeam,
       onStopTask: handleStopTask,
       onResumeTask: handleResumeTask,
@@ -716,6 +735,7 @@ function AppWorkspace({
     [
       handleInspectTask,
       handleOpenTeamBoard,
+      handleResumeTeam,
       handleDisbandTeam,
       handleStopTask,
       handleResumeTask,
@@ -838,6 +858,7 @@ function AppWorkspace({
         onOpenSettings={handleOpenSettings}
         onOpenOnboarding={handleOpenOnboardingGuide}
         onOpenTeamBoard={handleOpenTeamBoard}
+        onResumeTeam={handleResumeTeam}
         onDisbandTeam={handleDisbandTeam}
         onInspectTask={handleInspectTask}
         onStopTask={handleStopTask}
@@ -960,6 +981,7 @@ function AppWorkspace({
               handleInspectTask(taskId, tab, sourceTeamId);
             }}
             onPostMessage={handlePostTeamMessage}
+            onResumeTeam={handleResumeTeam}
             onDisbandTeam={handleDisbandTeam}
           />
         </Suspense>

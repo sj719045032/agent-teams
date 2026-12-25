@@ -867,23 +867,19 @@ impl Orchestrator {
             message
         };
 
-        // When handing off to a different CLI (or resuming after an idle provider switch with no session ID),
-        // prepend compact prior task context so the new CLI seamlessly picks up the work.
-        let needs_handoff_context = provider_switched
-            || (prev_task.agy_conversation_id.is_none()
-                && prev_task
-                    .final_summary
-                    .as_deref()
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false));
-        let worker_prompt = if needs_handoff_context {
+        // When handing off to a different CLI OR resuming a task with no saved CLI session
+        // (e.g. crashed/restarted mid-handshake or cold standby start), rebuild compact mission
+        // + team preamble context so the worker never loses its role or original prompt.
+        let cold_restart = prev_task.agy_conversation_id.is_none();
+        let needs_handoff_context = provider_switched || cold_restart;
+        let mut worker_prompt = if needs_handoff_context {
             let prior = prev_task
                 .final_summary
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&prev_task.latest_step_text);
             let prior_short: String = prior.chars().take(1200).collect();
-            let orig_prompt_short: String = prev_task.prompt.chars().take(600).collect();
+            let orig_prompt_short: String = prev_task.prompt.chars().take(1600).collect();
             format!(
                 "<CLI_HANDOFF_CONTEXT>\n任务标题：{}\n原始目标：{}\n上一阶段进度/结论：{}\n</CLI_HANDOFF_CONTEXT>\n\n{}",
                 prev_task.title, orig_prompt_short, prior_short, base_msg
@@ -891,6 +887,25 @@ impl Orchestrator {
         } else {
             base_msg.clone()
         };
+        if cold_restart {
+            if let Some(ref tid) = prev_task.team_id {
+                let preamble =
+                    self.build_team_member_preamble(tid, &prev_task.id, &prev_task.member_name);
+                if !preamble.is_empty() {
+                    worker_prompt = format!("{}\n\n{}", preamble, worker_prompt);
+                }
+            }
+        }
+
+        // Keep team state machine synchronized when resuming/messaging any member of a paused/completed team
+        if let Some(ref tid) = prev_task.team_id {
+            if let Ok(Some(team)) = self.db.get_team(tid) {
+                if team.status == "paused" || team.status == "completed" {
+                    let _ = self.db.update_team_status(tid, "active");
+                    self.emit_teams_changed();
+                }
+            }
+        }
 
         self.db.update_task_status(
             task_id,
@@ -1265,6 +1280,8 @@ impl Orchestrator {
             (None, vec![])
         };
 
+        let transient_prompt = apply_plan_mode_tool_guidance(effective_perm_mode, prompt);
+
         let interactive_req = InteractiveWorkerRequest {
             task_id: task.id.clone(),
             run_id,
@@ -1273,7 +1290,7 @@ impl Orchestrator {
             provider_id: provider_id.clone(),
             binary_path,
             workdir: task.workdir.clone(),
-            prompt,
+            prompt: transient_prompt,
             mode: effective_perm_mode,
             model: effective_model,
             session_id: task.agy_conversation_id.clone(),
@@ -1475,6 +1492,31 @@ pub(crate) fn resolve_effective_isolation<'a>(
     } else {
         raw
     }
+}
+
+/// Dynamically appends transient read-only tool guidance right before spawning a `Plan` mode
+/// worker process (never persisted to SQLite `tasks.prompt` or `task_events`).
+/// Guides workers across `agy` / `claude` / `codex` to prefer built-in read-only file/search
+/// tools over Shell `run_command`/`Bash` so read-only audits complete without redundant shell approvals.
+pub(crate) fn apply_plan_mode_tool_guidance(
+    effective_mode: PermissionMode,
+    prompt: String,
+) -> String {
+    if effective_mode != PermissionMode::Plan {
+        return prompt;
+    }
+    const GUIDANCE: &str = "<READ_ONLY_TOOL_POLICY>\n\
+当前任务以只读 Plan 模式运行（严禁修改任何源码或提交改动）。\n\
+请优先使用内置只读文件与搜索工具（如 read_file / list_dir / grep_search / find_by_name / Read / Glob / Grep），避免调用 Shell（run_command / Bash）执行 ls、find、grep、cat 等常规只读查询，以减少不必要的权限审批弹窗。\n\
+</READ_ONLY_TOOL_POLICY>";
+    if prompt.contains("<READ_ONLY_TOOL_POLICY>") {
+        return prompt;
+    }
+    if prompt.trim().is_empty() {
+        return GUIDANCE.to_string();
+    }
+    // Always append at the end so any leading native slash command (e.g. `/swarm`) stays at position 0
+    format!("{}\n\n{}", prompt, GUIDANCE)
 }
 
 /// Only inherit `default_worker_model` when the task's CLI provider matches `default_worker_provider`.
@@ -1819,6 +1861,7 @@ mod tests {
         use crate::host::HostBridge;
         use crate::models::DispatchTaskInput;
         use crate::orchestrator::Orchestrator;
+        use crate::worker::permission::PermissionMode;
         use std::process::Command;
         use std::sync::Arc;
 
@@ -1827,6 +1870,26 @@ mod tests {
         assert_eq!(resolve_effective_isolation("plan", Some("AUTO")), "direct");
         assert_eq!(resolve_effective_isolation("plan", Some("worktree")), "worktree");
         assert_eq!(resolve_effective_isolation("turbo", Some("auto")), "auto");
+
+        // Transient read-only tool guidance applies ONLY to Plan mode and preserves leading /swarm
+        let plan_prompt = super::apply_plan_mode_tool_guidance(
+            PermissionMode::Plan,
+            "/swarm 审计代码".to_string(),
+        );
+        assert!(plan_prompt.starts_with("/swarm 审计代码"));
+        assert!(plan_prompt.contains("<READ_ONLY_TOOL_POLICY>"));
+        assert_eq!(
+            super::apply_plan_mode_tool_guidance(PermissionMode::Plan, plan_prompt.clone()),
+            plan_prompt
+        );
+        assert_eq!(
+            super::apply_plan_mode_tool_guidance(PermissionMode::Auto, "fix bug".to_string()),
+            "fix bug"
+        );
+        assert_eq!(
+            super::apply_plan_mode_tool_guidance(PermissionMode::Turbo, "fix bug".to_string()),
+            "fix bug"
+        );
 
         struct NoopHost;
         impl HostBridge for NoopHost {

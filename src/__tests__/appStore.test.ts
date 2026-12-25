@@ -557,6 +557,33 @@ describe("appStore", () => {
       );
       expect(mixed.teams.map((d) => d.team.id)).toEqual(["team-1"]);
       expect(mixed.tasks.map((t) => t.id)).toEqual(["solo-1", "m-orphan"]);
+
+      // Live + disbanded coexistence suppresses the disbanded remnant cleanly
+      const disbanded: TeamDetail = {
+        team: {
+          id: "team-old",
+          title: "Old Disbanded Team",
+          goal: "",
+          status: "disbanded",
+          handoffRoundsUsed: 0,
+          maxHandoffRounds: 8,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        members: [],
+        messages: [],
+      };
+      teamMap.set(disbanded.team.id, disbanded);
+      const replaced = resolveMessageEntities(
+        ["team:team-old", "team:team-1"],
+        taskMap,
+        teamMap
+      );
+      expect(replaced.teams.map((d) => d.team.id)).toEqual(["team-1"]);
+
+      // Historical message referencing ONLY a disbanded team still resolves it
+      const historicalOnly = resolveMessageEntities(["team:team-old"], taskMap, teamMap);
+      expect(historicalOnly.teams.map((d) => d.team.id)).toEqual(["team-old"]);
     });
   });
 });

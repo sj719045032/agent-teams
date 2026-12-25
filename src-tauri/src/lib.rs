@@ -187,6 +187,11 @@ fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::T
 }
 
 #[tauri::command]
+fn resume_team(state: State<'_, AppState>, team_id: String) -> Result<models::TeamDetail, String> {
+    state.orch.resume_team(&team_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn resume_task(
     state: State<'_, AppState>,
     task_id: String,
@@ -859,6 +864,7 @@ pub fn run() {
             get_team_detail,
             post_team_message,
             disband_team,
+            resume_team,
             update_task_mode,
             update_task_model,
             update_task_provider,

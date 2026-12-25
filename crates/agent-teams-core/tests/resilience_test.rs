@@ -774,3 +774,115 @@ fn test_guardrails_audit_entries_sqlite_and_in_memory() {
     assert!(mem_log.is_empty());
     assert_eq!(GuardrailMode::default(), GuardrailMode::Balanced);
 }
+
+#[test]
+fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
+    use agent_teams_core::db::Database;
+    use agent_teams_core::models::{Project, Task, Team};
+
+    let db_path = std::env::temp_dir().join(format!(
+        "agent-teams-resilience-team-{}.db",
+        uuid::Uuid::new_v4()
+    ));
+    let db = Database::open(db_path.clone()).unwrap();
+    let now = 1_700_000_000_000i64;
+
+    db.upsert_project(&Project {
+        id: "proj-t".to_string(),
+        name: "demo".to_string(),
+        path: "/tmp/demo".to_string(),
+        description: String::new(),
+        default_mode: "auto".to_string(),
+        init_script: None,
+        default_instructions: String::new(),
+        created_at: now,
+    })
+    .unwrap();
+
+    // Team A: active with 1 interrupted running member + 1 standby member -> should converge to `paused`
+    db.insert_team(&Team {
+        id: "team-interrupted".to_string(),
+        title: "Interrupted Audit Team".to_string(),
+        goal: "Audit".to_string(),
+        status: "active".to_string(),
+        max_handoff_rounds: 8,
+        handoff_rounds_used: 0,
+        created_at: now,
+        updated_at: now,
+    })
+    .unwrap();
+
+    let mk_member = |id: &str, team_id: &str, name: &str, status: &str| Task {
+        id: id.to_string(),
+        project_id: "proj-t".to_string(),
+        project_name: "demo".to_string(),
+        title: "Audit".to_string(),
+        prompt: "Audit repo".to_string(),
+        status: status.to_string(),
+        mode: "plan".to_string(),
+        provider: "agy".to_string(),
+        model: String::new(),
+        isolation_type: "direct".to_string(),
+        branch_name: None,
+        base_branch: None,
+        workdir: "/tmp/demo".to_string(),
+        agy_conversation_id: None,
+        latest_step_text: String::new(),
+        waiting_reason: None,
+        final_summary: None,
+        error_message: None,
+        total_tokens: 0,
+        diff_files_count: 0,
+        diff_additions: 0,
+        diff_deletions: 0,
+        pr_url: None,
+        team_id: Some(team_id.to_string()),
+        member_name: name.to_string(),
+        last_activity_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+
+    db.insert_task(&mk_member("m-run", "team-interrupted", "auditor", "running"))
+        .unwrap();
+    db.insert_task(&mk_member("m-standby", "team-interrupted", "reviewer", "standby"))
+        .unwrap();
+
+    // Team B: active with all members already `done` -> should converge to `completed`
+    db.insert_team(&agent_teams_core::models::Team {
+        id: "team-all-done".to_string(),
+        title: "Finished Team".to_string(),
+        goal: "Done".to_string(),
+        status: "active".to_string(),
+        max_handoff_rounds: 8,
+        handoff_rounds_used: 1,
+        created_at: now,
+        updated_at: now,
+    })
+    .unwrap();
+    db.insert_task(&mk_member("m-done-1", "team-all-done", "coder", "done"))
+        .unwrap();
+    db.insert_task(&mk_member("m-done-2", "team-all-done", "reviewer", "done"))
+        .unwrap();
+
+    let report = db.reconcile_interrupted_tasks(&HashSet::new()).unwrap();
+    assert_eq!(report.recovered_task_ids, vec!["m-run"]);
+    assert_eq!(report.recovered_team_ids.len(), 2);
+    assert_eq!(db.get_task("m-run").unwrap().unwrap().status, "stopped");
+    assert_eq!(
+        db.get_team("team-interrupted").unwrap().unwrap().status,
+        "paused"
+    );
+    assert_eq!(
+        db.get_team("team-all-done").unwrap().unwrap().status,
+        "completed"
+    );
+
+    // Re-running is completely idempotent
+    let second = db.reconcile_interrupted_tasks(&HashSet::new()).unwrap();
+    assert!(second.recovered_task_ids.is_empty());
+    assert!(second.recovered_team_ids.is_empty());
+
+    drop(db);
+    let _ = std::fs::remove_file(&db_path);
+}

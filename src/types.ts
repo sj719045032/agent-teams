@@ -240,6 +240,7 @@ export interface PendingApproval {
   projectName: string;
   taskTitle: string;
   provider: AgentCliProviderId;
+  taskMode?: string;
   toolName: string;
   kind: "command" | "file_edit" | "permissions" | "tool" | "question" | string;
   interactionType?: "approval" | "question" | string;

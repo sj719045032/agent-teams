@@ -55,6 +55,7 @@ interface TopBarProps {
   onOpenSettings: () => void;
   onOpenOnboarding?: () => void;
   onOpenTeamBoard?: (teamId?: string) => void;
+  onResumeTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
@@ -82,6 +83,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenSettings,
     onOpenOnboarding,
     onOpenTeamBoard,
+    onResumeTeam,
     onDisbandTeam,
     onInspectTask,
     onStopTask,
@@ -705,6 +707,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   setOpenMenu(null);
                                   onOpenTeamBoard(teamId);
                                 }}
+                                onResumeTeam={onResumeTeam}
                                 onDisbandTeam={onDisbandTeam}
                               />
                             ))

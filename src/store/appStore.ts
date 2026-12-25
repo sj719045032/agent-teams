@@ -811,5 +811,13 @@ export function resolveMessageEntities(
     }
   }
 
-  return { teams, tasks };
+  // When a single message references both active/live teams and disbanded teams
+  // (e.g. a historical turn that disbanded an old team and created a replacement),
+  // surface only the live teams so disbanded remnants do not clutter the reply.
+  const hasLiveTeam = teams.some((d) => d.team.status !== "disbanded");
+  const effectiveTeams = hasLiveTeam
+    ? teams.filter((d) => d.team.status !== "disbanded")
+    : teams;
+
+  return { teams: effectiveTeams, tasks };
 }

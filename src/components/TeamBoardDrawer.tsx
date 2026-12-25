@@ -10,6 +10,7 @@ import {
   MessageSquare,
   Minimize2,
   PanelRight,
+  Play,
   Power,
   Send,
   Users,
@@ -21,6 +22,7 @@ import { ProviderBadge } from "./ProviderBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
+import { isTeamRunning } from "../store/appStore";
 import { useI18n } from "../i18n";
 
 interface TeamBoardDrawerProps {
@@ -33,6 +35,7 @@ interface TeamBoardDrawerProps {
   onClose: () => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onPostMessage: (teamId: string, content: string) => Promise<void>;
+  onResumeTeam?: (teamId: string) => Promise<void> | void;
   onDisbandTeam: (teamId: string) => Promise<void>;
 }
 
@@ -45,6 +48,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   onClose,
   onInspectTask,
   onPostMessage,
+  onResumeTeam,
   onDisbandTeam,
 }) => {
   const { t, formatRelativeTime } = useI18n();
@@ -161,6 +165,23 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {current &&
+              onResumeTeam &&
+              current.team.status !== "disbanded" &&
+              !isTeamRunning(current) &&
+              (current.team.status === "paused" ||
+                current.members.some(
+                  (m) => m.status === "stopped" || m.status === "error"
+                )) && (
+                <button
+                  type="button"
+                  onClick={() => void onResumeTeam(current.team.id)}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 transition-colors cursor-pointer"
+                >
+                  <Play className="w-3 h-3 fill-current" />
+                  <span>{t("team.resume")}</span>
+                </button>
+              )}
             {current && current.team.status !== "disbanded" && (
               <ConfirmPopover
                 title={t("team.disbandConfirmTitle")}

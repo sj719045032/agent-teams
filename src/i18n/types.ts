@@ -687,6 +687,11 @@ export interface TranslationDict {
     kindPermissions: string;
     kindTool: string;
     kindQuestion: string;
+    modePlan: string;
+    modePlanHint: string;
+    modeAcceptEdits: string;
+    modeAuto: string;
+    modeTurbo: string;
     multiSelectHint: string;
     otherPlaceholder: string;
     allowOnce: string;
@@ -720,6 +725,8 @@ export interface TranslationDict {
     disbandConfirmDesc: string;
     mentionHint: string;
     openBoard: string;
+    resume: string;
+    resumedToast: string;
     tabActive: string;
     tabDisbanded: string;
     emptyActive: string;

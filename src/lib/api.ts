@@ -135,6 +135,8 @@ export const api = {
     }),
   disbandTeam: (teamId: string) =>
     invoke<Team>("disband_team", { teamId }),
+  resumeTeam: (teamId: string) =>
+    invoke<TeamDetail>("resume_team", { teamId }),
   resumeTask: (
     taskId: string,
     options?: {

@@ -55,6 +55,9 @@ pub struct PendingApproval {
     pub project_name: String,
     pub task_title: String,
     pub provider: String,
+    /// Effective permission mode of the task (`plan` | `accept-edits` | `auto` | `turbo`).
+    #[serde(default)]
+    pub task_mode: String,
     /// Raw CLI tool name (e.g. `run_command`, `Bash`, `AskUserQuestion`, `requestUserInput`).
     pub tool_name: String,
     /// Action category: `command` | `file_edit` | `permissions` | `tool` | `question`.
@@ -135,12 +138,14 @@ impl ApprovalBroker {
     }
 
     /// Registers a new pending permission approval and returns `(PendingApproval, oneshot::Receiver)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
         task_id: String,
         project_name: String,
         task_title: String,
         provider: String,
+        task_mode: String,
         tool_name: String,
         kind: String,
         title: String,
@@ -151,6 +156,7 @@ impl ApprovalBroker {
             project_name,
             task_title,
             provider,
+            task_mode,
             tool_name,
             kind,
             "approval".to_string(),
@@ -161,12 +167,14 @@ impl ApprovalBroker {
     }
 
     /// Registers a new pending structured user question and returns `(PendingApproval, oneshot::Receiver)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_question(
         &self,
         task_id: String,
         project_name: String,
         task_title: String,
         provider: String,
+        task_mode: String,
         tool_name: String,
         title: String,
         detail: String,
@@ -177,6 +185,7 @@ impl ApprovalBroker {
             project_name,
             task_title,
             provider,
+            task_mode,
             tool_name,
             "question".to_string(),
             "question".to_string(),
@@ -193,6 +202,7 @@ impl ApprovalBroker {
         project_name: String,
         task_title: String,
         provider: String,
+        task_mode: String,
         tool_name: String,
         kind: String,
         interaction_type: String,
@@ -207,6 +217,7 @@ impl ApprovalBroker {
             project_name,
             task_title,
             provider,
+            task_mode,
             tool_name,
             kind,
             interaction_type,
@@ -292,6 +303,7 @@ mod tests {
             "demo".into(),
             "Fix tests".into(),
             "agy".into(),
+            "plan".into(),
             "run_command".into(),
             "command".into(),
             "cargo test".into(),
@@ -302,6 +314,7 @@ mod tests {
             "demo".into(),
             "Update README".into(),
             "claude".into(),
+            "accept-edits".into(),
             "Bash".into(),
             "command".into(),
             "git status".into(),
@@ -310,6 +323,7 @@ mod tests {
 
         assert_eq!(broker.list_pending().len(), 2);
         assert_eq!(p1.interaction_type, "approval");
+        assert_eq!(p1.task_mode, "plan");
 
         let resolved = broker
             .resolve(&p1.approval_id, ApprovalDecision::AllowOnce)
@@ -333,6 +347,7 @@ mod tests {
             "demo".into(),
             "Choose DB".into(),
             "claude".into(),
+            "auto".into(),
             "AskUserQuestion".into(),
             "Select database engine".into(),
             "Which database should we configure?".into(),
