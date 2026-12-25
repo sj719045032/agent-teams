@@ -656,6 +656,24 @@ export const enUS = {
     searchPlaceholder: "Filter teams by title or goal...",
     backToBoard: "Back to Team",
   },
+
+  filePreview: {
+    title: "File Preview",
+    loading: "Loading file...",
+    copyPath: "Path",
+    copyPathTitle: "Copy file path",
+    copyContent: "Copy all",
+    expandWidth: "Expand drawer",
+    restoreWidth: "Restore width",
+    truncatedBanner:
+      "Large file ({size}): showing the first 512 KB. Open in IDE to view the full file.",
+    errorTitle: "Unable to preview file",
+    openInIdeFallback: "Open File in IDE",
+    linesCount: "{count} lines",
+    viewRendered: "Rendered",
+    viewSource: "Source",
+    clickToPreview: "Click to preview local file: {path}",
+  },
 } as const satisfies TranslationDict;
 
 export type EnUSDict = typeof enUS;

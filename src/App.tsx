@@ -47,6 +47,12 @@ const LazyTeamBoardDrawer = lazy(() =>
   }))
 );
 
+const LazyFilePreviewDrawer = lazy(() =>
+  import("./components/FilePreviewDrawer").then((m) => ({
+    default: m.FilePreviewDrawer,
+  }))
+);
+
 interface AppWorkspaceProps {
   onSyncBackendLocale: (language: string | null) => void;
   persistLocaleRef: React.MutableRefObject<((locale: Locale) => void) | null>;
@@ -72,6 +78,7 @@ function AppWorkspace({
   const masterStream = useAppStore((s) => s.masterStream);
   const masterTrace = useAppStore((s) => s.masterTrace);
   const taskStreams = useAppStore((s) => s.taskStreams);
+  const previewFile = useAppStore((s) => s.previewFile);
   const masterBusy = useMemo<MasterBusyEvent>(
     () => ({ busy: masterBusyFlag, statusText: masterStatusText }),
     [masterBusyFlag, masterStatusText]
@@ -873,8 +880,12 @@ function AppWorkspace({
   }, []);
 
   const nativeDropEnabled =
-    (!activeArtifactTask && !directDiffTarget && !teamBoardDrawer.open && !settingsOpen) ||
-    (effectiveDrawerPinned && !settingsOpen);
+    (!activeArtifactTask &&
+      !directDiffTarget &&
+      !teamBoardDrawer.open &&
+      !previewFile &&
+      !settingsOpen) ||
+    (effectiveDrawerPinned && !previewFile && !settingsOpen);
 
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
@@ -1071,7 +1082,7 @@ function AppWorkspace({
           <LazyTeamBoardDrawer
             teams={teams}
             activeTeamId={teamBoardDrawer.teamId}
-            isTopLayer={!activeArtifactTask}
+            isTopLayer={!activeArtifactTask && !previewFile}
             pinned={effectiveDrawerPinned}
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onSelectTeam={(tid) =>
@@ -1140,6 +1151,17 @@ function AppWorkspace({
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onClose={() => setDirectDiffTarget(null)}
             onQuoteToMaster={handleQuoteTextToMaster}
+          />
+        </Suspense>
+      )}
+
+      {/* Lazy Local Document & Code Preview Drawer (z-[60], overlays existing drawers without closing them) */}
+      {previewFile && (
+        <Suspense fallback={null}>
+          <LazyFilePreviewDrawer
+            key={`${previewFile.path}::${previewFile.baseDir ?? ""}`}
+            target={previewFile}
+            onClose={() => appStoreActions.setPreviewFile(null)}
           />
         </Suspense>
       )}

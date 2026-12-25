@@ -10,6 +10,7 @@ import type {
   DiagnosticExportResult,
   DiffResult,
   HealthStatus,
+  LocalFilePreview,
   MasterBusyEvent,
   MasterMessage,
   MasterSession,
@@ -230,6 +231,11 @@ export const api = {
 
   openInTerminal: (path: string) => invoke<void>("open_in_terminal", { path }),
   openInIde: (path: string) => invoke<void>("open_in_ide", { path }),
+  readLocalFilePreview: (path: string, baseDir?: string | null) =>
+    invoke<LocalFilePreview>("read_local_file_preview", {
+      path,
+      baseDir: baseDir ?? null,
+    }),
 
   pickDirectory: async (): Promise<string | null> => {
     const selected = await openDialog({

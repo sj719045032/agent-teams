@@ -600,6 +600,23 @@ export interface TranslationDict {
     searchPlaceholder: string;
     backToBoard: string;
   };
+
+  filePreview: {
+    title: string;
+    loading: string;
+    copyPath: string;
+    copyPathTitle: string;
+    copyContent: string;
+    expandWidth: string;
+    restoreWidth: string;
+    truncatedBanner: string;
+    errorTitle: string;
+    openInIdeFallback: string;
+    linesCount: string;
+    viewRendered: string;
+    viewSource: string;
+    clickToPreview: string;
+  };
 }
 
 /**

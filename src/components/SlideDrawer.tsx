@@ -7,6 +7,8 @@ interface SlideDrawerProps {
   pinned?: boolean;
   /** True when this drawer is stacked on top of another drawer (`z-50`). */
   stacked?: boolean;
+  /** Optional explicit Tailwind z-index utility (e.g. `z-[60]` for top-level overlays). */
+  zIndexClass?: string;
   /** True when another drawer is currently stacked on top of this one (triggers depth shift). */
   covered?: boolean;
   /** Only the topmost drawer responds to `Escape`. Defaults to `!covered`. */
@@ -23,6 +25,13 @@ interface SlideDrawerProps {
 const EXIT_DURATION_MS = 190;
 
 /**
+ * Tracks mounted SlideDrawers in mount order so Escape always closes only the
+ * topmost active drawer even when stacked drawers (e.g. FilePreviewDrawer) open
+ * over existing drawers without mutating sibling drawer props.
+ */
+const mountedDrawerStack: symbol[] = [];
+
+/**
  * Shared macOS-style spring slide-over drawer primitive with enter/exit transitions
  * and stacked depth choreography. Used uniformly by TeamBoardDrawer, TaskArtifactDrawer,
  * and DirectDiffDrawer so every drawer shares identical feel and Esc/backdrop behavior.
@@ -31,6 +40,7 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   width,
   pinned = false,
   stacked = false,
+  zIndexClass,
   covered = false,
   isTopLayer,
   onClose,
@@ -38,10 +48,23 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
   children,
 }) => {
   const effectiveTopLayer = isTopLayer ?? !covered;
+  const drawerIdRef = useRef<symbol | null>(null);
+  if (drawerIdRef.current === null) {
+    drawerIdRef.current = Symbol("slide-drawer");
+  }
   const [entered, setEntered] = useState(false);
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
   const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const id = drawerIdRef.current!;
+    mountedDrawerStack.push(id);
+    return () => {
+      const idx = mountedDrawerStack.lastIndexOf(id);
+      if (idx !== -1) mountedDrawerStack.splice(idx, 1);
+    };
+  }, []);
 
   useEffect(() => {
     let raf2 = 0;
@@ -80,6 +103,12 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
     if (!effectiveTopLayer) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (
+        mountedDrawerStack.length > 0 &&
+        mountedDrawerStack[mountedDrawerStack.length - 1] !== drawerIdRef.current
+      ) {
+        return;
+      }
       // When docked side-by-side, don't hijack Escape while the user is typing in MasterChat
       if (pinned) {
         const tag = document.activeElement?.tagName;
@@ -110,7 +139,9 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
       style={{
         transition: `background-color ${closing ? 180 : 240}ms ease-out`,
       }}
-      className={`fixed flex justify-end ${stacked ? "z-50" : "z-40"} ${
+      className={`fixed flex justify-end ${
+        zIndexClass ?? (stacked ? "z-50" : "z-40")
+      } ${
         pinned
           ? "top-11 bottom-0 right-0 pointer-events-none"
           : `inset-0 ${

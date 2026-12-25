@@ -13,6 +13,7 @@ use agent_teams_core::models::{
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
 use agent_teams_core::scheduler::SchedulerSnapshot;
+use agent_teams_core::services::file_preview::{self, LocalFilePreview};
 use agent_teams_core::worker::approval;
 use agent_teams_core::worker::provider::ProviderBinaryStatus;
 use serde::Serialize;
@@ -521,6 +522,14 @@ fn open_in_ide(state: State<'_, AppState>, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn read_local_file_preview(
+    path: String,
+    base_dir: Option<String>,
+) -> Result<LocalFilePreview, String> {
+    file_preview::read_local_file_preview(&path, base_dir.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn export_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<DiagnosticExportResult, String> {
@@ -689,6 +698,7 @@ pub fn run() {
             classify_dropped_paths,
             open_in_terminal,
             open_in_ide,
+            read_local_file_preview,
             export_diagnostics,
             get_telemetry_summary,
             get_scheduler_snapshot,

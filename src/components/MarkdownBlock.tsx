@@ -1,49 +1,14 @@
 import React, { Suspense, lazy, useMemo } from "react";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, {
+  defaultUrlTransform,
+  type Components,
+} from "react-markdown";
 import remarkGfm from "remark-gfm";
-import hljs from "highlight.js/lib/core";
-import typescript from "highlight.js/lib/languages/typescript";
-import javascript from "highlight.js/lib/languages/javascript";
-import rust from "highlight.js/lib/languages/rust";
-import python from "highlight.js/lib/languages/python";
-import bash from "highlight.js/lib/languages/bash";
-import json from "highlight.js/lib/languages/json";
-import css from "highlight.js/lib/languages/css";
-import xml from "highlight.js/lib/languages/xml";
-import sql from "highlight.js/lib/languages/sql";
-import yaml from "highlight.js/lib/languages/yaml";
-import diff from "highlight.js/lib/languages/diff";
-import go from "highlight.js/lib/languages/go";
-import markdown from "highlight.js/lib/languages/markdown";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { hljs } from "../lib/hljs";
+import { appStoreActions } from "../store/appStore";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { CopyButton } from "./CopyButton";
-
-hljs.registerLanguage("typescript", typescript);
-hljs.registerLanguage("ts", typescript);
-hljs.registerLanguage("tsx", typescript);
-hljs.registerLanguage("javascript", javascript);
-hljs.registerLanguage("js", javascript);
-hljs.registerLanguage("jsx", javascript);
-hljs.registerLanguage("rust", rust);
-hljs.registerLanguage("rs", rust);
-hljs.registerLanguage("python", python);
-hljs.registerLanguage("py", python);
-hljs.registerLanguage("bash", bash);
-hljs.registerLanguage("sh", bash);
-hljs.registerLanguage("zsh", bash);
-hljs.registerLanguage("shell", bash);
-hljs.registerLanguage("json", json);
-hljs.registerLanguage("css", css);
-hljs.registerLanguage("html", xml);
-hljs.registerLanguage("xml", xml);
-hljs.registerLanguage("sql", sql);
-hljs.registerLanguage("yaml", yaml);
-hljs.registerLanguage("yml", yaml);
-hljs.registerLanguage("diff", diff);
-hljs.registerLanguage("go", go);
-hljs.registerLanguage("markdown", markdown);
-hljs.registerLanguage("md", markdown);
 
 const LazyMermaid = lazy(() => import("./LazyMermaid"));
 
@@ -51,6 +16,54 @@ interface MarkdownBlockProps {
   content: string;
   className?: string;
   isStreaming?: boolean;
+  /** Optional base directory used to resolve relative local file links inside Markdown. */
+  baseDir?: string;
+}
+
+const LOCAL_FILE_EXT_RE =
+  /\.(?:md|markdown|mdx|txt|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|json|jsonl|jsonc|toml|yaml|yml|py|go|sh|zsh|bash|sql|css|scss|less|html|htm|xml|svg|diff|patch|c|h|cc|cpp|hpp|java|kt|swift|rb|php|vue|svelte|graphql|proto|ini|cfg|conf|log|csv)$/i;
+
+const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/**
+ * Preserves `file://` URLs for local document preview while delegating all other
+ * schemes to `react-markdown`'s built-in sanitizer (which strips `javascript:`, `data:`, etc.).
+ */
+export function safeMarkdownUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+}
+
+/**
+ * Classifies whether a Markdown link href targets a local file that should open
+ * in the in-app FilePreviewDrawer.
+ */
+export function isLocalFileHref(href: string, baseDir?: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) {
+    return false;
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    return true;
+  }
+  if (SCHEME_RE.test(trimmed)) {
+    return false;
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("~/")) {
+    return true;
+  }
+
+  const withoutAnchor = trimmed.split("#")[0]?.split("?")[0]?.trim() ?? "";
+  if (!withoutAnchor) {
+    return false;
+  }
+  if (baseDir && baseDir.trim().length > 0) {
+    return true;
+  }
+  return LOCAL_FILE_EXT_RE.test(withoutAnchor);
 }
 
 function extractText(node: React.ReactNode): string {
@@ -105,7 +118,10 @@ const FastCodeBlock: React.FC<{
 
 const REMARK_PLUGINS = [remarkGfm];
 
-function buildMarkdownComponents(isStreaming: boolean): Components {
+function buildMarkdownComponents(
+  isStreaming: boolean,
+  baseDir?: string
+): Components {
   return {
     h1: ({ children }) => (
       <h1 className="text-[17px] font-semibold text-white mt-4 mb-2 pb-1.5 border-b border-white/[0.08]">
@@ -153,8 +169,30 @@ function buildMarkdownComponents(isStreaming: boolean): Components {
     ),
     hr: () => <hr className="my-4 border-white/[0.08]" />,
     a: ({ href, children }) => {
-      const safeHref =
-        href && /^https?:\/\//i.test(href) ? href : undefined;
+      const trimmedHref = href?.trim() || "";
+      const isHttp = /^https?:\/\//i.test(trimmedHref);
+      const isLocalFile = !isHttp && isLocalFileHref(trimmedHref, baseDir);
+
+      if (isLocalFile) {
+        return (
+          <a
+            href={trimmedHref}
+            title={trimmedHref}
+            onClick={(e) => {
+              e.preventDefault();
+              appStoreActions.setPreviewFile({
+                path: trimmedHref,
+                baseDir,
+              });
+            }}
+            className="text-indigo-300 hover:text-indigo-200 underline decoration-indigo-400/50 underline-offset-2 cursor-pointer"
+          >
+            {children}
+          </a>
+        );
+      }
+
+      const safeHref = isHttp ? trimmedHref : undefined;
       return (
         <a
           href={safeHref}
@@ -245,16 +283,22 @@ const MD_COMPONENTS_STATIC = buildMarkdownComponents(false);
 const MD_COMPONENTS_STREAMING = buildMarkdownComponents(true);
 
 export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(
-  ({ content, className = "", isStreaming = false }) => {
+  ({ content, className = "", isStreaming = false, baseDir }) => {
+    const components = useMemo(() => {
+      if (!baseDir) {
+        return isStreaming ? MD_COMPONENTS_STREAMING : MD_COMPONENTS_STATIC;
+      }
+      return buildMarkdownComponents(isStreaming, baseDir);
+    }, [isStreaming, baseDir]);
+
     return (
       <div
         className={`text-[13.5px] leading-[1.7] text-slate-200 break-words ${className}`}
       >
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
-          components={
-            isStreaming ? MD_COMPONENTS_STREAMING : MD_COMPONENTS_STATIC
-          }
+          urlTransform={safeMarkdownUrlTransform}
+          components={components}
         >
           {content}
         </ReactMarkdown>
