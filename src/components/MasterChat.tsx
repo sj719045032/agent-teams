@@ -791,29 +791,29 @@ const MasterComposer = React.memo<MasterComposerProps>(
               : "跨引擎协作小队",
           desc:
             locale === "en-US"
-              ? "Spin up a multi-CLI / multi-repo team with shared board & @mention wake-up"
-              : "拉起跨引擎/跨仓库小队（共享留言板 @互唤 · 异构写-审-修闭环）",
+              ? "Auto-team up models to code, review, or coordinate across repos"
+              : "自动组队协作（如开发 + 异构审查、或前后端跨仓联动）",
           icon: <Users className="w-3.5 h-3.5 text-emerald-400" />,
           template:
             locale === "en-US"
-              ? "Create a cross-CLI agent team (create_team) for project @ with coder-codex implementing and reviewer-claude reviewing in the same worktree: "
-              : "使用 create_team 组建跨引擎协作小队（coder-codex 负责实现，reviewer-claude 共享同一 worktree 只读审查，完成后用 team_post 互相 @交接），目标项目 @",
+              ? "Form a team to implement and review @"
+              : "拉一个协作小队（开发 + 审查）完成以下任务：@",
         },
         {
           cmd: "/swarm",
           label:
             locale === "en-US"
               ? "Native Multi-Agent Swarm"
-              : "原生多 Agent 攻坚",
+              : "深度多 Agent 攻坚",
           desc:
             locale === "en-US"
-              ? "Invoke engine-native team mode (agy /swarm, claude /batch, codex multi-agent)"
-              : "透传引擎原生多 Agent 编排（agy /swarm · claude /batch · codex multi-agent）",
+              ? "Run engine-native multi-agent mode for complex single-repo work"
+              : "开启当前引擎原生多 Agent 深度拆解攻坚（Swarm / Batch）",
           icon: <Zap className="w-3.5 h-3.5 text-violet-400" />,
           template:
             locale === "en-US"
-              ? "Use native multi-agent team mode (native_team: true) on project @"
-              : "启用原生多 Agent 团队模式（native_team: true），针对项目 @",
+              ? "Use deep multi-agent swarm mode to tackle @"
+              : "用深度多 Agent 攻坚模式处理 @",
         },
         {
           cmd: "/fix",
