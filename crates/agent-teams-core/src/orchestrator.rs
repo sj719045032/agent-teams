@@ -441,7 +441,14 @@ impl Orchestrator {
                 .unwrap_or_default(),
         );
         let installed = self.get_installed_provider_ids();
-        crate::skills::list_skills(locale, &installed)
+        let projects = self.db.list_projects().unwrap_or_default();
+        crate::skills::list_skills(locale, &installed, &projects)
+    }
+
+    pub fn reload_skills(&self) -> Vec<crate::skills::SkillDef> {
+        let skills = self.list_skills();
+        self.emit_event("skills-changed", &skills);
+        skills
     }
 
     // ---------- Master Console Coordination ----------
@@ -466,12 +473,17 @@ impl Orchestrator {
                 .map(|s| s.language)
                 .unwrap_or_default(),
         );
+        let projects = self.db.list_projects().unwrap_or_default();
         let normalized_skill_id = skill_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let formatted_text =
-            crate::skills::format_user_display_text(normalized_skill_id, &content, locale);
+        let formatted_text = crate::skills::format_user_display_text(
+            normalized_skill_id,
+            &content,
+            locale,
+            &projects,
+        );
         if formatted_text.is_none() && resolved_attachments.is_empty() {
             return Err(anyhow!("消息不能为空"));
         }
@@ -479,8 +491,12 @@ impl Orchestrator {
             i18n::Locale::EnUs => "Please review the attached image(s).".to_string(),
             i18n::Locale::ZhCn => "请查看附带的图片".to_string(),
         });
-        let resolved_playbook =
-            crate::skills::resolve_playbook(normalized_skill_id, &display_text, locale);
+        let resolved_playbook = crate::skills::resolve_playbook(
+            normalized_skill_id,
+            &display_text,
+            locale,
+            &projects,
+        );
 
         let user_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),

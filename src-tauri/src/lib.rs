@@ -452,6 +452,43 @@ fn list_skills(state: State<'_, AppState>) -> Vec<agent_teams_core::skills::Skil
 }
 
 #[tauri::command]
+fn reload_skills(state: State<'_, AppState>) -> Vec<agent_teams_core::skills::SkillDef> {
+    state.orch.reload_skills()
+}
+
+#[tauri::command]
+fn open_skills_dir() -> Result<String, String> {
+    let dir = agent_teams_core::skills::ensure_user_skills_dir_with_readme()
+        .map_err(|e| e.to_string())?;
+    let dir_str = dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open")
+        .arg(&dir)
+        .status()
+        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open")
+        .arg(&dir)
+        .status()
+        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("explorer")
+        .arg(&dir)
+        .status()
+        .map_err(|e| format!("无法打开技能目录: {}", e))?;
+
+    #[cfg(not(target_os = "windows"))]
+    if !status.success() {
+        return Err(format!("打开技能目录失败 (exit: {:?})", status.code()));
+    }
+    #[cfg(target_os = "windows")]
+    let _ = status;
+
+    Ok(dir_str)
+}
+
+#[tauri::command]
 async fn send_master_message(
     state: State<'_, AppState>,
     content: String,
@@ -773,6 +810,8 @@ pub fn run() {
             cleanup_task_worktree,
             list_master_messages,
             list_skills,
+            reload_skills,
+            open_skills_dir,
             send_master_message,
             cancel_master_turn,
             reset_master_context,

@@ -1,6 +1,6 @@
 use crate::i18n::Locale;
 use crate::skills::{
-    DirectActionKind, SkillCategory, SkillDef, SkillExecutionMode, SkillSource,
+    DirectActionKind, SkillCategory, SkillDef, SkillExecutionMode, SkillSource, SkillTarget,
 };
 
 pub(crate) struct BuiltinSkillSpec {
@@ -9,6 +9,7 @@ pub(crate) struct BuiltinSkillSpec {
     pub category: SkillCategory,
     pub icon: &'static str,
     pub execution_mode: SkillExecutionMode,
+    pub target: SkillTarget,
     pub requires_target: bool,
     pub auto_send: bool,
     pub direct_action: Option<DirectActionKind>,
@@ -44,25 +45,43 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         category: SkillCategory::Orchestrate,
         icon: "users",
         execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
         requires_target: true,
         auto_send: false,
         direct_action: None,
-        aliases: &["team", "小队", "队", "协作", "跨引擎", "写审", "联动", "collab"],
+        aliases: &["team", "小队", "队", "协作", "跨引擎", "写审", "写审闭环", "先方案", "联动", "collab"],
         label_zh: "跨引擎协作小队",
         label_en: "Cross-CLI Agent Team",
-        desc_zh: "自动组建多角色协作小队（开发 + 异构审查，或跨仓库联动）",
-        desc_en: "Spin up a multi-role team for build + cross-CLI review or multi-repo work",
-        placeholder_zh: "选择 @项目 后描述分工或目标（默认开发 + 异构只读审查）...",
-        placeholder_en: "Pick @project and describe the goal (default: build + cross-CLI review)...",
+        desc_zh: "3 套黄金协作配方：写-审闭环（默认）、先方案再写审、跨仓联动",
+        desc_en: "3 golden recipes: build-review loop (default), plan-then-build, or cross-repo sync",
+        placeholder_zh: "选择 @项目 后描述目标（默认写-审闭环；说「先出方案」走方案拍板流程）...",
+        placeholder_en: "Pick @project and describe the goal (default: build-review; say 'plan first' for 1-gate brief)...",
         prompt_seed_zh: Some("拉一个协作小队完成此目标"),
         prompt_seed_en: Some("Form a cross-CLI team for this goal"),
         playbook: Some(
-            "用户启用了「跨引擎协作小队（/team）」技能。\n\
-             执行约束：\n\
-             1. 必须调用 `create_team` 组建协作小队，严禁降级为单任务。\n\
-             2. 若用户未明确指定成员分工，默认构建 2 人写-审闭环：前排实现成员（`start_immediately: true`，要求完成后通过协作留言板 `@` 审查者附带改动摘要），后排异构审查成员（优先选用 `<LIVE_WORKSPACE_STATE>.installed_providers` 中与前排不同的 CLI，设 `read_only: true`、`share_workdir_with` 指向前排、`start_immediately: false` 待命）。\n\
-             3. 若用户提及多个仓库联动，则为各仓库分配清晰角色并要求在接口变动后 `@` 队友同步。\n\
-             4. 严格尊重用户当前 UI 权限模式，不得传 `mode` 参数；向用户回复时仅用自然语言描述角色分工，不暴露内部工具名或字段名。",
+            "用户启用了「跨引擎协作小队（/team）」技能。请根据用户自然语言意图自动匹配以下 3 套黄金协作配方之一：\n\
+             \n\
+             【配方 A · 写-审闭环（默认主力）】\n\
+             - 适用场景：常规功能开发、重构、复杂 Bug 修复，或用户未要求先出方案时的默认流程。\n\
+             - 必须调用 `create_team` 组建 2 人写-审小队（严禁降级为单任务）：\n\
+               1. 前排实现成员 `coder`（`start_immediately: true`）：负责实现需求、补全自动化测试并跑通本仓库验证门禁；完成后必须通过 `team_post` `@reviewer` 并附带改动文件清单与门禁验证结果。\n\
+               2. 后排异构只读审查成员 `reviewer`（优先选用 `<LIVE_WORKSPACE_STATE>.installed_providers` 中与 `coder` 不同的 CLI；设 `read_only: true`、`share_workdir_with: \"coder\"`、`start_immediately: false` 待命）。\n\
+             - **硬性放行门禁（必须明确写入 `reviewer` 的任务指令）**：\n\
+               - 只要发现任何 P0/P1 缺陷、遗漏的关键边界条件、或未实际验证通过的测试，`reviewer` **必须**通过 `team_post` `@coder` 列出具体问题、位置与返工要求，打回返工直至全部修复并复测通过；\n\
+               - **仅当确认零阻塞问题且测试门禁全绿时**，`reviewer` 才允许通过 `team_post` `@user` 明确给出审查通过结论。\n\
+             \n\
+             【配方 B · 先方案、再写审（复杂新功能 · 仅 1 次人工拍板）】\n\
+             - 适用场景：用户明确表达“先出方案 / 先确认设计 / 先聊思路再写代码 / 复杂新功能先定方案”等意图。\n\
+             - 阶段 1（只读方案阶段）：先通过 `dispatch_task` 派发 1 名只读架构/产品视角 Agent（`read_only: true`，严禁修改源码），产出**精炼 1 页合并方案**，必须覆盖：① 目标与边界；② 核心技术拆分与影响文件；③ 关键验收测试点。随后停下等待用户拍板或微调，**严禁未经用户确认提前开工写代码**。\n\
+             - 阶段 2（用户批准后开工）：当用户确认方案（如回复“开工 / 确认 / 按此执行”）后，自动按【配方 A】组建 `coder` + 异构只读 `reviewer` 小队，将确认后的方案完整传入指令上下文，执行写-审返工闭环直至零阻塞问题后交付验收。\n\
+             \n\
+             【配方 C · 跨仓联动】\n\
+             - 适用场景：需求涉及 2 个及以上仓库（如前后端联动、SDK 与业务服务协同）。\n\
+             - 调用 `create_team` 为每个涉及的仓库各分配 1 名专属成员（按仓库/职责清晰命名），在各成员指令中要求：每当接口契约、数据结构或协议发生变更时，必须通过 `team_post` `@队友` 同步契约细节并各自跑通本仓验证门禁。\n\
+             \n\
+             【通用红线与回复规范】\n\
+             - 严格尊重用户当前 UI 权限模式，绝不传权限覆盖参数，也不触碰外部工具配置。\n\
+             - 向用户回复时仅用简洁自然语言说明所选配方与成员分工，绝不暴露内部工具名或 JSON 字段名。",
         ),
     },
     BuiltinSkillSpec {
@@ -71,6 +90,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         category: SkillCategory::Orchestrate,
         icon: "zap",
         execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
         requires_target: true,
         auto_send: false,
         direct_action: None,
@@ -98,6 +118,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         category: SkillCategory::Inspect,
         icon: "shield-check",
         execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
         requires_target: true,
         auto_send: false,
         direct_action: None,
@@ -130,6 +151,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         category: SkillCategory::Workspace,
         icon: "list-checks",
         execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
         requires_target: false,
         auto_send: true,
         direct_action: None,
@@ -156,6 +178,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         category: SkillCategory::Ship,
         icon: "trash",
         execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
         requires_target: false,
         auto_send: true,
         direct_action: None,
@@ -205,6 +228,8 @@ impl BuiltinSkillSpec {
             icon: self.icon.to_string(),
             execution_mode: self.execution_mode,
             source: SkillSource::Builtin,
+            target: self.target,
+            project_name: None,
             requires_target: self.requires_target,
             auto_send: self.auto_send,
             direct_action: self.direct_action,
