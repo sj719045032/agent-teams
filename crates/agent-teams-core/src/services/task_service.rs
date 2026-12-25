@@ -108,7 +108,6 @@ impl Orchestrator {
 
         let settings = self.db.load_settings().unwrap_or_default();
         let task_id = Uuid::new_v4().to_string();
-        let req_iso = input.isolation.as_deref().unwrap_or("auto");
         let resolved_mode = PermissionPolicy::resolve_dispatch_mode(
             input.mode.as_deref(),
             &settings.default_worker_mode,
@@ -130,6 +129,7 @@ impl Orchestrator {
             );
         }
         let mode = resolved_mode.effective.as_str().to_string();
+        let req_iso = resolve_effective_isolation(&mode, input.isolation.as_deref());
 
         let resolved_attachments = self.db.get_attachments_by_ids(
             &input
@@ -270,11 +270,12 @@ impl Orchestrator {
                     )
                 } else {
                     let running_count = self.db.count_running_tasks_for_project(&project.id)?;
-                    let prepared = git::prepare_workdir(
+                    let prepared = git::prepare_workdir_with_prompt(
                         &project.path,
                         &project.name,
                         &task_id,
                         &input.title,
+                        Some(&input.prompt),
                         req_iso,
                         running_count,
                         effective_init_script,
@@ -308,6 +309,7 @@ impl Orchestrator {
                 workdir,
                 branch_name,
                 base_branch,
+                pr_url: None,
                 agy_conversation_id: None,
                 latest_step_text: initial_step_text,
                 final_summary: None,
@@ -1458,6 +1460,23 @@ impl Orchestrator {
     }
 }
 
+/// Read-only (`plan`) tasks requesting `"auto"` (or default) isolation NEVER create a worktree
+/// or feature branch; they always resolve to `"direct"`.
+pub(crate) fn resolve_effective_isolation<'a>(
+    effective_mode: &str,
+    requested_isolation: Option<&'a str>,
+) -> &'a str {
+    let raw = requested_isolation
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    if effective_mode == "plan" && raw.eq_ignore_ascii_case("auto") {
+        "direct"
+    } else {
+        raw
+    }
+}
+
 /// Only inherit `default_worker_model` when the task's CLI provider matches `default_worker_provider`.
 /// This prevents passing an `agy` model ID (e.g. `gemini-4-hydrogen-low`) to `codex` or `claude`.
 pub(crate) fn resolve_effective_worker_model(
@@ -1560,6 +1579,7 @@ mod tests {
             workdir: "/tmp/demo".to_string(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: Some("agy-sess-123".to_string()),
             latest_step_text: "done".to_string(),
             final_summary: Some("ok".to_string()),
@@ -1637,6 +1657,7 @@ mod tests {
             workdir: dir.to_string_lossy().to_string(),
             branch_name: None,
             base_branch: None,
+            pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "stopped".into(),
             final_summary: None,
@@ -1762,6 +1783,7 @@ mod tests {
             workdir: wt.workdir.clone(),
             branch_name: wt.branch_name.clone(),
             base_branch: wt.base_branch.clone(),
+            pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             final_summary: Some("ok".into()),
@@ -1788,6 +1810,112 @@ mod tests {
         );
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_read_only_plan_mode_never_creates_worktree_on_auto_isolation() {
+        use super::resolve_effective_isolation;
+        use crate::host::HostBridge;
+        use crate::models::DispatchTaskInput;
+        use crate::orchestrator::Orchestrator;
+        use std::process::Command;
+        use std::sync::Arc;
+
+        assert_eq!(resolve_effective_isolation("plan", None), "direct");
+        assert_eq!(resolve_effective_isolation("plan", Some("auto")), "direct");
+        assert_eq!(resolve_effective_isolation("plan", Some("AUTO")), "direct");
+        assert_eq!(resolve_effective_isolation("plan", Some("worktree")), "worktree");
+        assert_eq!(resolve_effective_isolation("turbo", Some("auto")), "auto");
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = std::env::temp_dir().join(format!(
+            "agent-teams-readonly-nowt-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        // Dirty repo would normally force a worktree under "auto" isolation
+        std::fs::write(repo_dir.join("dirty.txt"), "local edits\n").unwrap();
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-ro".into(),
+            name: "ro-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            created_at: now,
+        })
+        .unwrap();
+
+        let task = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-ro".into(),
+                title: "Read-only architecture audit".into(),
+                prompt: "Inspect codebase".into(),
+                isolation: Some("auto".into()),
+                mode: Some("plan".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: false,
+            })
+            .unwrap();
+
+        assert_eq!(task.mode, "plan");
+        assert_eq!(task.isolation_type, "direct");
+        assert_eq!(task.workdir, repo_str);
+        assert_eq!(task.branch_name.as_deref(), Some("main"));
+
+        let branches_out = Command::new("git")
+            .arg("-C")
+            .arg(&repo_str)
+            .args(["branch", "--list"])
+            .output()
+            .unwrap();
+        let branches: Vec<String> = String::from_utf8_lossy(&branches_out.stdout)
+            .lines()
+            .map(|l| l.trim().trim_start_matches("* ").to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(branches, vec!["main".to_string()]);
+
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

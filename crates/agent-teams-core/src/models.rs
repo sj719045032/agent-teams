@@ -56,6 +56,8 @@ pub struct Task {
     pub workdir: String,
     pub branch_name: Option<String>,
     pub base_branch: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
     pub agy_conversation_id: Option<String>,
     pub latest_step_text: String,
     pub final_summary: Option<String>,
@@ -321,6 +323,15 @@ pub struct PushBranchResult {
     pub remote_name: String,
     pub pushed_commits: u64,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskGitContext {
+    pub has_remote: bool,
+    pub default_base_branch: String,
+    pub target_branches: Vec<String>,
+    pub pr_state: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
