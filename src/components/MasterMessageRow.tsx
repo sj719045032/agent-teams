@@ -9,6 +9,7 @@ import {
   Loader2,
   Sparkles,
   User,
+  Users,
   XCircle,
 } from "lucide-react";
 import type {
@@ -17,12 +18,15 @@ import type {
   MasterStreamEvent,
   MasterTraceEvent,
   Task,
+  TeamDetail,
 } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
+import { isTeamRunning, resolveMessageEntities } from "../store/appStore";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
+import { TeamSummaryRow } from "./TeamSummaryRow";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { parseMessageDirectives } from "./widgets/widgetDirectives";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
@@ -36,6 +40,7 @@ import { splitCardLeadAndVerbose } from "./masterChatUtils";
 interface MessageRowProps {
   msg: MasterMessage;
   taskMap: Map<string, Task>;
+  teamMap: Map<string, TeamDetail>;
   widgetContext: WidgetContext;
   latestSingletonOwners?: Record<string, string>;
   onJumpToMessage?: (msgId: string) => void;
@@ -53,6 +58,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
   ({
     msg,
     taskMap,
+    teamMap,
     widgetContext,
     latestSingletonOwners,
     onJumpToMessage,
@@ -68,12 +74,15 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     const { t, locale, formatRelativeTime } = useI18n();
     const [proseExpanded, setProseExpanded] = useState(false);
 
-    const relatedTasks = useMemo(() => {
-      if (!msg.relatedTaskIds.length) return [];
-      return msg.relatedTaskIds
-        .map((tid) => taskMap.get(tid))
-        .filter((t): t is Task => Boolean(t));
-    }, [msg.relatedTaskIds, taskMap]);
+    const { teams: relatedTeams, tasks: relatedTasks } = useMemo(
+      () =>
+        msg.relatedTaskIds.length > 0
+          ? resolveMessageEntities(msg.relatedTaskIds, taskMap, teamMap)
+          : { teams: [], tasks: [] },
+      [msg.relatedTaskIds, taskMap, teamMap]
+    );
+
+    const handleOpenTeam = onOpenTeamBoard ?? widgetContext.onOpenTeamBoard;
 
     const { cleanText, cards: rawCards } = useMemo(
       () =>
@@ -83,13 +92,17 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg.role, msg.content]
     );
 
-    // Avoid redundant "任务态势" wrapper box when this message already tracks specific dispatched/reported tasks
+    // Avoid redundant "任务态势" wrapper box when this message already tracks specific dispatched/reported entities
     const cards = useMemo(() => {
-      if (relatedTasks.length === 0 && msg.role !== "system_event") {
+      if (
+        relatedTasks.length === 0 &&
+        relatedTeams.length === 0 &&
+        msg.role !== "system_event"
+      ) {
         return rawCards;
       }
       return rawCards.filter((c) => c.type !== "tasks");
-    }, [rawCards, relatedTasks.length, msg.role]);
+    }, [rawCards, relatedTasks.length, relatedTeams.length, msg.role]);
 
     const hasTasksCard = useMemo(
       () => cards.some((c) => c.type === "tasks"),
@@ -229,9 +242,65 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               />
             )}
 
-            {!hasTasksCard && relatedTasks.length > 0 && (
+            {!hasTasksCard && (relatedTeams.length > 0 || relatedTasks.length > 0) && (
               isSystem ? (
                 <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                  {relatedTeams.map((detail) => {
+                    const running = isTeamRunning(detail);
+                    const totalAdd = detail.members.reduce(
+                      (sum, m) => sum + (m.diffAdditions || 0),
+                      0
+                    );
+                    const totalDel = detail.members.reduce(
+                      (sum, m) => sum + (m.diffDeletions || 0),
+                      0
+                    );
+                    const hasTeamDiff = totalAdd > 0 || totalDel > 0;
+                    const dotColor =
+                      detail.team.status === "paused"
+                        ? "bg-amber-400"
+                        : detail.team.status === "disbanded"
+                        ? "bg-slate-500"
+                        : running
+                        ? "bg-violet-400 status-pulse"
+                        : detail.team.status === "completed"
+                        ? "bg-sky-400"
+                        : "bg-emerald-400";
+                    return (
+                      <div
+                        key={detail.team.id}
+                        className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-violet-500/[0.08] border border-violet-400/25 text-[11.5px] max-w-full"
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
+                        <Users className="w-3 h-3 text-violet-300 shrink-0" />
+                        <button
+                          type="button"
+                          onClick={() => handleOpenTeam(detail.team.id)}
+                          className="text-slate-100 hover:text-violet-200 truncate max-w-[240px] cursor-pointer"
+                          title={detail.team.title}
+                        >
+                          {detail.team.title}
+                        </button>
+                        {hasTeamDiff && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenTeam(detail.team.id)}
+                            className="px-1.5 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10.5px] font-mono text-indigo-200 cursor-pointer shrink-0"
+                          >
+                            +{totalAdd} -{totalDel}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleOpenTeam(detail.team.id)}
+                          className="px-1.5 py-0.2 rounded bg-violet-500/22 hover:bg-violet-500/35 border border-violet-400/30 text-[10.5px] font-medium text-violet-100 cursor-pointer shrink-0"
+                        >
+                          {t("team.openBoard")}
+                        </button>
+                      </div>
+                    );
+                  })}
+
                   {relatedTasks.map((task) => {
                     const hasDiff =
                       task.diffFilesCount > 0 ||
@@ -297,22 +366,35 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                   })}
                 </div>
               ) : (
-                <div className="mt-2.5 rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.05] overflow-hidden">
-                  {relatedTasks.map((task) => (
-                    <InlineTaskCard
-                      key={task.id}
-                      task={task}
-                      variant="row"
-                      onInspectTask={onInspectTask}
-                      onOpenTeamBoard={onOpenTeamBoard}
-                      onStopTask={onStopTask}
-                      onResumeTask={onResumeTask}
-                      onQuickApprove={onQuickApprove}
-                      onQuickMerge={onQuickMerge}
-                      onArchiveTask={onArchiveTask}
-                      onQuoteTaskToMaster={onQuoteTaskToMaster}
+                <div className="mt-2.5 space-y-2">
+                  {relatedTeams.map((detail) => (
+                    <TeamSummaryRow
+                      key={detail.team.id}
+                      detail={detail}
+                      density="inline"
+                      onOpenTeamBoard={handleOpenTeam}
+                      onDisbandTeam={widgetContext.onDisbandTeam}
                     />
                   ))}
+                  {relatedTasks.length > 0 && (
+                    <div className="rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.05] overflow-hidden">
+                      {relatedTasks.map((task) => (
+                        <InlineTaskCard
+                          key={task.id}
+                          task={task}
+                          variant="row"
+                          onInspectTask={onInspectTask}
+                          onOpenTeamBoard={handleOpenTeam}
+                          onStopTask={onStopTask}
+                          onResumeTask={onResumeTask}
+                          onQuickApprove={onQuickApprove}
+                          onQuickMerge={onQuickMerge}
+                          onArchiveTask={onArchiveTask}
+                          onQuoteTaskToMaster={onQuoteTaskToMaster}
+                        />
+                      ))}
+                    </div>
+                  )}
                 </div>
               )
             )}
@@ -335,9 +417,20 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       return false;
     }
     if (prev.msg.relatedTaskIds.length === 0) return true;
-    return prev.msg.relatedTaskIds.every(
-      (id) => prev.taskMap.get(id) === next.taskMap.get(id)
-    );
+    return prev.msg.relatedTaskIds.every((id) => {
+      if (id.startsWith("team:")) {
+        const teamId = id.slice(5);
+        return prev.teamMap.get(teamId) === next.teamMap.get(teamId);
+      }
+      const prevTask = prev.taskMap.get(id);
+      const nextTask = next.taskMap.get(id);
+      if (prevTask !== nextTask) return false;
+      const teamId = prevTask?.teamId ?? nextTask?.teamId;
+      if (teamId) {
+        return prev.teamMap.get(teamId) === next.teamMap.get(teamId);
+      }
+      return true;
+    });
   }
 );
 

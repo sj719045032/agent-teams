@@ -758,3 +758,58 @@ export function selectFilteredTeams(
       return r !== 0 ? r : b.team.updatedAt - a.team.updatedAt;
     });
 }
+
+/**
+ * Resolves a MasterMessage's `relatedTaskIds` into first-class Teams + standalone Tasks.
+ * - Explicit `"team:<id>"` references (from `create_team`, `post_team_message`,
+ *   `disband_team`, and team convergence auto-reports) resolve directly to `TeamDetail`.
+ * - Legacy member task IDs (where `task.teamId` matches a known team) automatically
+ *   collapse into their parent `TeamDetail` (deduplicated) instead of rendering N
+ *   separate agent cards.
+ * - Standalone tasks remain in `tasks`.
+ */
+export function resolveMessageEntities(
+  relatedIds: string[],
+  taskMap: Map<string, Task>,
+  teamMap: Map<string, TeamDetail>
+): { teams: TeamDetail[]; tasks: Task[] } {
+  const teams: TeamDetail[] = [];
+  const tasks: Task[] = [];
+  const seenTeamIds = new Set<string>();
+  const seenTaskIds = new Set<string>();
+
+  for (const rawId of relatedIds) {
+    if (rawId.startsWith("team:")) {
+      const teamId = rawId.slice(5);
+      if (teamId && !seenTeamIds.has(teamId)) {
+        const detail = teamMap.get(teamId);
+        if (detail) {
+          seenTeamIds.add(teamId);
+          teams.push(detail);
+        }
+      }
+      continue;
+    }
+
+    const task = taskMap.get(rawId);
+    if (!task) continue;
+
+    if (task.teamId) {
+      const detail = teamMap.get(task.teamId);
+      if (detail) {
+        if (!seenTeamIds.has(task.teamId)) {
+          seenTeamIds.add(task.teamId);
+          teams.push(detail);
+        }
+        continue;
+      }
+    }
+
+    if (!seenTaskIds.has(task.id)) {
+      seenTaskIds.add(task.id);
+      tasks.push(task);
+    }
+  }
+
+  return { teams, tasks };
+}

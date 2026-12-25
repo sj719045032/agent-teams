@@ -892,7 +892,7 @@ fn execute_tool_structured(
                 max_handoff_rounds,
                 members,
             })?;
-            let mut res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+            let res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "team_id": detail.team.id,
                 "title": detail.team.title,
                 "status": detail.team.status,
@@ -907,10 +907,8 @@ fn execute_tool_structured(
                     "workdir": m.workdir,
                     "isolation_type": m.isolation_type
                 })).collect::<Vec<_>>()
-            }))?);
-            for m in &detail.members {
-                res = res.with_dispatched_task(&m.id);
-            }
+            }))?)
+            .with_touched_task(format!("team:{}", detail.team.id));
             Ok(res)
         }
         "get_team_detail" => {
@@ -940,7 +938,8 @@ fn execute_tool_structured(
                 })
                 .unwrap_or_default();
             let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false)?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?))
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?)
+                .with_touched_task(format!("team:{}", team_id)))
         }
         "disband_team" => {
             let team_id = args
@@ -948,7 +947,8 @@ fn execute_tool_structured(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
             let team = orch.disband_team(team_id)?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?))
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?)
+                .with_touched_task(format!("team:{}", team_id)))
         }
         "list_tasks" => {
             let include_archived = args

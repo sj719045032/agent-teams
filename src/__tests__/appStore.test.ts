@@ -8,6 +8,7 @@ import {
   createAppStore,
   createSelectorSnapshot,
   isTeamRunning,
+  resolveMessageEntities,
   selectActiveTeams,
   selectDisbandedTeams,
   selectFilteredTeams,
@@ -507,6 +508,55 @@ describe("appStore", () => {
       expect(
         selectFilteredTeams(teams, "active", "web").map((t) => t.team.id)
       ).toEqual(["team-paused"]);
+    });
+
+    it("resolves explicit team:<id> refs and collapses member tasks into deduplicated teams", () => {
+      const solo = makeTask({ id: "solo-1", title: "Solo Audit", teamId: null });
+      const m1 = makeTask({ id: "m1", title: "Cross Repo", teamId: "team-1", memberName: "chain-analyst" });
+      const m2 = makeTask({ id: "m2", title: "Cross Repo", teamId: "team-1", memberName: "demo-analyst" });
+      const orphanMember = makeTask({ id: "m-orphan", title: "Orphan", teamId: "missing-team" });
+
+      const detail: TeamDetail = {
+        team: {
+          id: "team-1",
+          title: "Cross Repo Analysis",
+          goal: "Compare two repos",
+          status: "completed",
+          handoffRoundsUsed: 2,
+          maxHandoffRounds: 8,
+          createdAt: 10,
+          updatedAt: 20,
+        },
+        members: [m1, m2],
+        messages: [],
+      };
+
+      const taskMap = new Map<string, Task>([
+        [solo.id, solo],
+        [m1.id, m1],
+        [m2.id, m2],
+        [orphanMember.id, orphanMember],
+      ]);
+      const teamMap = new Map<string, TeamDetail>([[detail.team.id, detail]]);
+
+      // Explicit team:<id> (team convergence auto-report)
+      const byExplicit = resolveMessageEntities(["team:team-1"], taskMap, teamMap);
+      expect(byExplicit.teams.map((d) => d.team.id)).toEqual(["team-1"]);
+      expect(byExplicit.tasks).toEqual([]);
+
+      // Legacy member task IDs collapse into a single TeamDetail
+      const byMembers = resolveMessageEntities(["m1", "m2"], taskMap, teamMap);
+      expect(byMembers.teams.map((d) => d.team.id)).toEqual(["team-1"]);
+      expect(byMembers.tasks).toEqual([]);
+
+      // Mixed standalone + team + orphan fallback
+      const mixed = resolveMessageEntities(
+        ["team:team-1", "m1", "solo-1", "m-orphan", "team:nonexistent"],
+        taskMap,
+        teamMap
+      );
+      expect(mixed.teams.map((d) => d.team.id)).toEqual(["team-1"]);
+      expect(mixed.tasks.map((t) => t.id)).toEqual(["solo-1", "m-orphan"]);
     });
   });
 });

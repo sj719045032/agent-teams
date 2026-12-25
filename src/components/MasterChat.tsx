@@ -174,6 +174,11 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     }, [tasks]);
 
     const teams = useAppStore((s) => s.teams);
+    const teamMap = useMemo(() => {
+      const m = new Map<string, (typeof teams)[number]>();
+      teams.forEach((d) => m.set(d.team.id, d));
+      return m;
+    }, [teams]);
 
     const nextActions = useMemo<NextActionChip[]>(() => {
       if (messages.length === 0) return [];
@@ -467,6 +472,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     key={msg.id}
                     msg={msg}
                     taskMap={taskMap}
+                    teamMap={teamMap}
                     widgetContext={widgetContext}
                     latestSingletonOwners={latestSingletonOwners}
                     onJumpToMessage={handleJumpToMessage}
