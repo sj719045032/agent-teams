@@ -9,6 +9,7 @@ import {
   buildEffortOptions,
   buildGroupedModelOptions,
   composeModelEffort,
+  getDefaultModelLabelKey,
   getProviderDescriptor,
   groupModelsByBase,
   normalizeProviderId,
@@ -88,10 +89,9 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
         });
       }, [providers, role]);
 
-      const defaultModelLabel =
-        role === "master"
-          ? t("settings.models.masterDefault")
-          : t("settings.models.workerDefault");
+      const defaultModelLabel = t(
+        getDefaultModelLabelKey(role, activeProvider)
+      );
 
       const modelOptions = useMemo(
         () => buildGroupedModelOptions(families, baseId, defaultModelLabel),

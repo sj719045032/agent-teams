@@ -2,6 +2,7 @@ import React from "react";
 import type { ModelInfo, ProviderBinaryStatus } from "../../types";
 import { useI18n } from "../../i18n";
 import {
+  getDefaultModelLabelKey,
   getProviderActiveButtonStyle,
   getProviderDescriptor,
   normalizeProviderId,
@@ -108,7 +109,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
           value={masterModel}
           disabled={disabled}
           onChange={onChangeMasterModel}
-          defaultModelLabel={t("settings.models.masterDefault")}
+          defaultModelLabel={t(getDefaultModelLabelKey("master", activeMaster))}
         />
       </div>
 
@@ -162,7 +163,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
           value={workerModel}
           disabled={disabled}
           onChange={onChangeWorkerModel}
-          defaultModelLabel={t("settings.models.workerDefault")}
+          defaultModelLabel={t(getDefaultModelLabelKey("worker", activeWorker))}
         />
       </div>
     </div>

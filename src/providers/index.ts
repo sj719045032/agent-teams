@@ -20,8 +20,10 @@ export {
   buildEffortOptions,
   buildGroupedModelOptions,
   composeModelEffort,
+  getDefaultModelLabelKey,
   groupModelsByBase,
   parseSelectedModelEffort,
+  type DefaultModelLabelKey,
   type GroupedModelFamily,
   type ReasoningEffort,
 } from "./models";

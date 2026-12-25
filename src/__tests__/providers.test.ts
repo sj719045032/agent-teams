@@ -5,6 +5,7 @@ import {
   buildModelSelectOptions,
   composeModelEffort,
   formatProviderShortName,
+  getDefaultModelLabelKey,
   getProviderCapabilityBadges,
   getProviderDescriptor,
   groupModelsByBase,
@@ -120,5 +121,29 @@ describe("Frontend Provider Registry Abstraction", () => {
     ).toBe("gpt-6-luna@xhigh");
     expect(composeModelEffort("claude", "", "high", [])).toBe("@high");
     expect(composeModelEffort("claude", "sonnet", "", [])).toBe("sonnet");
+  });
+
+  it("resolves distinct default model label keys for agy Master vs Worker and other CLIs", () => {
+    expect(getDefaultModelLabelKey("master", "agy")).toBe(
+      "settings.models.masterDefaultAgy"
+    );
+    expect(getDefaultModelLabelKey("master", "Antigravity")).toBe(
+      "settings.models.masterDefaultAgy"
+    );
+    expect(getDefaultModelLabelKey("master", "claude")).toBe(
+      "settings.models.masterDefault"
+    );
+    expect(getDefaultModelLabelKey("master", "codex")).toBe(
+      "settings.models.masterDefault"
+    );
+    expect(getDefaultModelLabelKey("worker", "agy")).toBe(
+      "settings.models.workerDefaultAgy"
+    );
+    expect(getDefaultModelLabelKey("worker", "claude")).toBe(
+      "settings.models.workerDefault"
+    );
+    expect(getDefaultModelLabelKey("worker", "codex")).toBe(
+      "settings.models.workerDefault"
+    );
   });
 });

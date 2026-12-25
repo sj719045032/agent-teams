@@ -211,6 +211,35 @@ export function composeModelEffort(
   return cleanBase ? `${cleanBase}@${validEffort}` : `@${validEffort}`;
 }
 
+export type DefaultModelLabelKey =
+  | "settings.models.masterDefaultAgy"
+  | "settings.models.masterDefault"
+  | "settings.models.workerDefaultAgy"
+  | "settings.models.workerDefault";
+
+/**
+ * Single source of truth for the empty-value (`""`) default model label shown
+ * across SettingsModal (`EngineModelPairSection`) and inline pickers
+ * (`EngineConfigPopover`).
+ *
+ * Under `agy`, Master defaults to fast-routing models while Worker defaults to
+ * high-reasoning models; other CLIs follow their own default configuration.
+ */
+export function getDefaultModelLabelKey(
+  role: "master" | "worker",
+  providerId: string | undefined
+): DefaultModelLabelKey {
+  const pid = normalizeProviderId(providerId);
+  if (role === "master") {
+    return pid === "agy"
+      ? "settings.models.masterDefaultAgy"
+      : "settings.models.masterDefault";
+  }
+  return pid === "agy"
+    ? "settings.models.workerDefaultAgy"
+    : "settings.models.workerDefault";
+}
+
 export function buildGroupedModelOptions(
   families: GroupedModelFamily[],
   currentBaseId: string,

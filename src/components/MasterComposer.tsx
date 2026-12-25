@@ -32,6 +32,7 @@ import {
 } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
 import { filterSkills, groupSkills } from "./composer/skillHelpers";
+import { LongSessionHint } from "./composer/LongSessionHint";
 
 type PaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
@@ -739,6 +740,9 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               ))}
             </div>
           )}
+
+          {/* Unobtrusive Long-Session Speedup Hint (>= 60 messages) */}
+          <LongSessionHint isWorking={isWorking} onReset={onReset} />
 
           {/* Sleek Single-Entry Native Composer */}
           <div

@@ -247,6 +247,9 @@ export interface TranslationDict {
     attachImageTitle: string;
     newSession: string;
     newSessionTitle: string;
+    longSessionHint: string;
+    longSessionNewBtn: string;
+    longSessionDismissTitle: string;
     shortcutHint: string;
     stopTurnTitle: string;
     sendTitle: string;
@@ -503,8 +506,10 @@ export interface TranslationDict {
       sectionTitle: string;
       refresh: string;
       masterLabel: string;
+      masterDefaultAgy: string;
       masterDefault: string;
       workerLabel: string;
+      workerDefaultAgy: string;
       workerDefault: string;
       searchOrCustomPlaceholder: string;
       useCustomModel: string;
