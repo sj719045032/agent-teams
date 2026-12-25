@@ -36,6 +36,7 @@ import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
 import { DiffViewer } from "./DiffViewer";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { SlideDrawer } from "./SlideDrawer";
 import {
   KNOWN_PROVIDERS,
   ProviderBadge,
@@ -145,20 +146,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     }
   }, [tab, loadDiff]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (onBackToTeam) {
-          onBackToTeam();
-        } else {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, onBackToTeam]);
-
   const latestOutputText = useMemo(() => {
     if (liveStreamText.trim()) return liveStreamText;
     if (task.finalSummary?.trim()) return task.finalSummary;
@@ -205,27 +192,26 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   };
 
   return (
-    <div
-      className={`fixed inset-0 flex justify-end ${
-        stacked ? "z-50 bg-black/28" : "z-40 bg-black/45"
-      }`}
-      onClick={onClose}
+    <SlideDrawer
+      width={
+        expanded
+          ? "min(1280px, 94vw)"
+          : stacked
+          ? "min(680px, 52vw)"
+          : "min(720px, 56vw)"
+      }
+      stacked={stacked}
+      onClose={onClose}
+      onEscape={(requestClose) => {
+        if (onBackToTeam && !stacked) {
+          onBackToTeam();
+        } else {
+          requestClose();
+        }
+      }}
     >
-      <aside
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: expanded
-            ? "min(1280px, 94vw)"
-            : stacked
-            ? "min(680px, 52vw)"
-            : "min(720px, 56vw)",
-        }}
-        className={`h-full max-w-full bg-[#0d111b] border-l ${
-          stacked
-            ? "border-indigo-400/25 shadow-[-28px_0_72px_rgba(0,0,0,0.85)]"
-            : "border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
-        } flex flex-col transition-[width] duration-200`}
-      >
+      {({ requestClose }) => (
+        <>
         {/* Crisp 1-Row Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
@@ -233,7 +219,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  if (onBackToTeam) {
+                  if (stacked) {
+                    requestClose();
+                  } else if (onBackToTeam) {
                     onBackToTeam();
                   } else if (task.teamId && onOpenTeamBoard) {
                     onOpenTeamBoard(task.teamId);
@@ -362,7 +350,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )}
             </button>
             <button
-              onClick={onClose}
+              onClick={requestClose}
               title={t("common.actions.closeEsc")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
@@ -713,7 +701,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             </button>
           </div>
         </div>
-      </aside>
-    </div>
+        </>
+      )}
+    </SlideDrawer>
   );
 };

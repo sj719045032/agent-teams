@@ -17,6 +17,7 @@ import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import { DiffViewer } from "./DiffViewer";
 import { CopyButton } from "./CopyButton";
+import { SlideDrawer } from "./SlideDrawer";
 
 export interface DirectDiffTarget {
   projectId: string;
@@ -114,20 +115,6 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
     };
   }, [target.projectId]);
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (commitPickerOpen) {
-          setCommitPickerOpen(false);
-        } else {
-          onClose();
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, commitPickerOpen]);
-
   const projectName =
     data?.projectName || target.projectName || t("diffDrawer.title");
   const projectPath = data?.projectPath || target.projectPath || "";
@@ -161,15 +148,19 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/50"
-      onClick={onClose}
+    <SlideDrawer
+      width="min(1280px, 94vw)"
+      onClose={onClose}
+      onEscape={(requestClose) => {
+        if (commitPickerOpen) {
+          setCommitPickerOpen(false);
+        } else {
+          requestClose();
+        }
+      }}
     >
-      <aside
-        onClick={(e) => e.stopPropagation()}
-        style={{ width: "min(1280px, 94vw)" }}
-        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.1] shadow-[-20px_0_60px_rgba(0,0,0,0.75)] flex flex-col"
-      >
+      {({ requestClose }) => (
+        <>
         {/* Top Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -237,7 +228,7 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
             )}
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               title={t("common.actions.closeEsc")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
@@ -420,7 +411,8 @@ export const DirectDiffDrawer: React.FC<DirectDiffDrawerProps> = ({
             {t("diffDrawer.quoteProjectDiff")}
           </button>
         </div>
-      </aside>
-    </div>
+        </>
+      )}
+    </SlideDrawer>
   );
 };

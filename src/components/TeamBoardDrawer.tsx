@@ -19,6 +19,7 @@ import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { SlideDrawer } from "./SlideDrawer";
 import { useI18n } from "../i18n";
 
 interface TeamBoardDrawerProps {
@@ -59,15 +60,6 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     }
     return teams[0];
   }, [teams, activeTeamId]);
-
-  useEffect(() => {
-    if (!isTopLayer) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, isTopLayer]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -122,17 +114,14 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   };
 
   return (
-    <div
-      className="fixed inset-0 z-40 flex justify-end bg-black/45"
-      onClick={onClose}
+    <SlideDrawer
+      width={expanded ? "min(1180px, 92vw)" : "min(760px, 60vw)"}
+      covered={!isTopLayer}
+      isTopLayer={isTopLayer}
+      onClose={onClose}
     >
-      <aside
-        onClick={(e) => e.stopPropagation()}
-        style={{
-          width: expanded ? "min(1180px, 92vw)" : "min(760px, 60vw)",
-        }}
-        className="h-full max-w-full bg-[#0d111b] border-l border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)] flex flex-col transition-[width] duration-200"
-      >
+      {({ requestClose }) => (
+        <>
         {/* Header */}
         <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
@@ -195,7 +184,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               title={t("common.actions.closeEsc")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
             >
@@ -433,7 +422,8 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             )}
           </>
         )}
-      </aside>
-    </div>
+        </>
+      )}
+    </SlideDrawer>
   );
 };

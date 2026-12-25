@@ -1,0 +1,135 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+
+interface SlideDrawerProps {
+  /** CSS width expression, e.g. `min(760px, 60vw)` */
+  width: string;
+  /** True when this drawer is stacked on top of another drawer (`z-50`). */
+  stacked?: boolean;
+  /** True when another drawer is currently stacked on top of this one (triggers depth shift). */
+  covered?: boolean;
+  /** Only the topmost drawer responds to `Escape`. Defaults to `!covered`. */
+  isTopLayer?: boolean;
+  /** Called after the slide-out exit animation finishes. */
+  onClose: () => void;
+  /** Optional custom handler invoked when pressing `Escape` (receives animated `requestClose`). */
+  onEscape?: (requestClose: () => void) => void;
+  children:
+    | React.ReactNode
+    | ((controls: { requestClose: () => void }) => React.ReactNode);
+}
+
+const EXIT_DURATION_MS = 190;
+
+/**
+ * Shared macOS-style spring slide-over drawer primitive with enter/exit transitions
+ * and stacked depth choreography. Used uniformly by TeamBoardDrawer, TaskArtifactDrawer,
+ * and DirectDiffDrawer so every drawer shares identical feel and Esc/backdrop behavior.
+ */
+export const SlideDrawer: React.FC<SlideDrawerProps> = ({
+  width,
+  stacked = false,
+  covered = false,
+  isTopLayer,
+  onClose,
+  onEscape,
+  children,
+}) => {
+  const effectiveTopLayer = isTopLayer ?? !covered;
+  const [entered, setEntered] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const closingRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    let raf2 = 0;
+    const raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(() => {
+        setEntered(true);
+      });
+    });
+    return () => {
+      cancelAnimationFrame(raf1);
+      if (raf2) cancelAnimationFrame(raf2);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    setClosing(true);
+
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    if (prefersReduced) {
+      onClose();
+      return;
+    }
+
+    timerRef.current = window.setTimeout(() => {
+      onClose();
+    }, EXIT_DURATION_MS);
+  }, [onClose]);
+
+  useEffect(() => {
+    if (!effectiveTopLayer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      if (onEscape) {
+        onEscape(requestClose);
+      } else {
+        requestClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [effectiveTopLayer, onEscape, requestClose]);
+
+  const isVisible = entered && !closing;
+
+  const panelTransform = !isVisible
+    ? "translate3d(100%, 0, 0)"
+    : covered
+    ? "translate3d(-14px, 0, 0)"
+    : "translate3d(0, 0, 0)";
+
+  return (
+    <div
+      onClick={requestClose}
+      style={{
+        transition: `background-color ${closing ? 180 : 240}ms ease-out`,
+      }}
+      className={`fixed inset-0 flex justify-end ${stacked ? "z-50" : "z-40"} ${
+        isVisible
+          ? stacked
+            ? "bg-black/30"
+            : "bg-black/48"
+          : "bg-black/0"
+      }`}
+    >
+      <aside
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width,
+          transform: panelTransform,
+          filter: covered && isVisible ? "brightness(0.84)" : "brightness(1)",
+          transition: closing
+            ? "transform 190ms cubic-bezier(0.4, 0, 1, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out"
+            : "transform 250ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out",
+        }}
+        className={`h-full max-w-full bg-[#0d111b] border-l flex flex-col will-change-transform ${
+          stacked
+            ? "border-indigo-400/25 shadow-[-28px_0_72px_rgba(0,0,0,0.85)]"
+            : "border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
+        }`}
+      >
+        {typeof children === "function"
+          ? children({ requestClose })
+          : children}
+      </aside>
+    </div>
+  );
+};
