@@ -237,6 +237,7 @@ export const api = {
   getSettings: () => invoke<AppSettings>("get_settings"),
   saveSettings: (settings: AppSettings) =>
     invoke<AppSettings>("save_settings", { settings }),
+  sendTestNotification: () => invoke<void>("send_test_notification"),
   checkHealth: () => invoke<HealthStatus>("check_health"),
 
   exportDiagnostics: () =>

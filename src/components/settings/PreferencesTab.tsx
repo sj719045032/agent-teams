@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Bell,
   Clock,
@@ -9,6 +9,8 @@ import {
   Terminal,
 } from "lucide-react";
 import type { AppSettings } from "../../types";
+import { api } from "../../lib/api";
+import { appStoreActions } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 
 interface PreferencesTabProps {
@@ -21,6 +23,28 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   onPatchForm,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
+  const [testingNotif, setTestingNotif] = useState(false);
+
+  const handleTestNotification = async () => {
+    if (testingNotif) return;
+    setTestingNotif(true);
+    try {
+      await api.sendTestNotification();
+      appStoreActions.pushToast({
+        type: "success",
+        text: t("settings.notifications.testSentToast"),
+      });
+    } catch (err) {
+      appStoreActions.pushToast({
+        type: "error",
+        text: t("settings.notifications.testFailedToast", {
+          error: String(err),
+        }),
+      });
+    } finally {
+      setTestingNotif(false);
+    }
+  };
 
   return (
     <>
@@ -183,44 +207,53 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
         </span>
       </button>
 
-      {/* Native Notifications Toggle Switch */}
-      <button
-        type="button"
-        role="switch"
-        aria-checked={form.notificationsEnabled}
-        onClick={() =>
-          onPatchForm((prev) => ({
-            ...prev,
-            notificationsEnabled: !prev.notificationsEnabled,
-          }))
-        }
-        className="w-full text-left flex items-center justify-between gap-4 p-4 rounded-xl bg-white/[0.025] hover:bg-white/[0.04] border border-white/[0.07] transition-colors cursor-pointer"
-      >
-        <div className="flex items-center gap-2.5 min-w-0">
+      {/* Native Notifications Row + Test Button */}
+      <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-white/[0.025] border border-white/[0.07]">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <Bell className="w-4 h-4 text-indigo-400 shrink-0" />
-          <div>
+          <div className="min-w-0">
             <p className="text-[13px] font-medium text-slate-100">
               {t("settings.notifications.label")}
             </p>
-            <p className="text-[11px] text-slate-500 mt-0.5">
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
               {t("settings.notifications.desc")}
             </p>
           </div>
         </div>
-        <span
-          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-            form.notificationsEnabled ? "bg-indigo-500" : "bg-white/[0.12]"
-          }`}
-        >
-          <span
-            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-              form.notificationsEnabled
-                ? "translate-x-[18px]"
-                : "translate-x-[3px]"
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            disabled={testingNotif}
+            onClick={() => void handleTestNotification()}
+            className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 transition-colors cursor-pointer"
+          >
+            {t("settings.notifications.testBtn")}
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-label={t("settings.notifications.label")}
+            aria-checked={form.notificationsEnabled}
+            onClick={() =>
+              onPatchForm((prev) => ({
+                ...prev,
+                notificationsEnabled: !prev.notificationsEnabled,
+              }))
+            }
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+              form.notificationsEnabled ? "bg-indigo-500" : "bg-white/[0.12]"
             }`}
-          />
-        </span>
-      </button>
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                form.notificationsEnabled
+                  ? "translate-x-[18px]"
+                  : "translate-x-[3px]"
+              }`}
+            />
+          </button>
+        </div>
+      </div>
     </>
   );
 };

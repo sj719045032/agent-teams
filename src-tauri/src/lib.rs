@@ -31,7 +31,25 @@ impl HostBridge for TauriHostBridge {
     }
 
     fn notify(&self, title: &str, body: &str) {
-        let _ = self.0.notification().builder().title(title).body(body).show();
+        if let Err(e) = self
+            .0
+            .notification()
+            .builder()
+            .title(title)
+            .body(body)
+            .sound("default")
+            .show()
+        {
+            logging::warn("notification", &format!("发送系统通知失败: {}", e));
+        }
+        // Gently bounce Dock / flash taskbar when window is in the background
+        if let Some(window) = self.0.get_webview_window("main") {
+            if !window.is_focused().unwrap_or(true) {
+                let _ = window.request_user_attention(Some(
+                    tauri::UserAttentionType::Informational,
+                ));
+            }
+        }
     }
 }
 
@@ -657,6 +675,35 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
+fn send_test_notification(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let locale = agent_teams_core::i18n::normalize_locale(
+        &state
+            .orch
+            .db
+            .load_settings()
+            .map(|s| s.language)
+            .unwrap_or_default(),
+    );
+    let (title, body) = match locale {
+        agent_teams_core::i18n::Locale::EnUs => (
+            "Agent Teams · Test Notification",
+            "Desktop notifications are working! You'll be alerted when tasks finish or need approval.",
+        ),
+        agent_teams_core::i18n::Locale::ZhCn => (
+            "Agent Teams · 测试通知",
+            "系统通知已就绪！后台任务完成、报错或待审批时都会及时提醒你。",
+        ),
+    };
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .sound("default")
+        .show()
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn save_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
@@ -920,6 +967,7 @@ pub fn run() {
             reset_master_context,
             get_settings,
             save_settings,
+            send_test_notification,
             check_health,
             save_attachment_bytes,
             save_attachment_path,

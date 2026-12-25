@@ -531,7 +531,11 @@ export const zhCN = {
     },
     notifications: {
       label: "系统原生通知",
-      desc: "任务完成、报错、待拍板或超时卡住时弹出系统提醒",
+      desc: "任务完成、报错、待拍板或超时卡住时弹出系统提醒与提示音（后台同步轻跳 Dock 图标）",
+      testBtn: "测试通知",
+      testSentToast:
+        "已发送测试通知；若未看到横幅，请检查 macOS「系统设置 → 通知」（开发模式下对应终端）",
+      testFailedToast: "发送测试通知失败：{error}",
     },
     autoResume: {
       label: "重启后自动恢复中断任务",

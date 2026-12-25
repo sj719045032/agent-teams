@@ -540,7 +540,11 @@ export const enUS = {
     },
     notifications: {
       label: "Native Desktop Notifications",
-      desc: "Notify when a task finishes, errors, awaits approval, or stalls",
+      desc: "Alert with banner & sound when tasks finish, error, stall, or need approval (bounces Dock in background)",
+      testBtn: "Test",
+      testSentToast:
+        "Test notification sent. If no banner appears, check System Settings → Notifications (Terminal in dev mode).",
+      testFailedToast: "Failed to send test notification: {error}",
     },
     autoResume: {
       label: "Auto-Resume Interrupted Work on Startup",

@@ -514,6 +514,9 @@ export interface TranslationDict {
     notifications: {
       label: string;
       desc: string;
+      testBtn: string;
+      testSentToast: string;
+      testFailedToast: string;
     };
     autoResume: {
       label: string;
