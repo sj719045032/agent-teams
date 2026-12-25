@@ -89,6 +89,7 @@ describe("appStore", () => {
     expect(state.activeTaskId).toBeNull();
     expect(state.settingsOpen).toBe(false);
     expect(state.compactMode).toBe(false);
+    expect(state.previewFile).toBeNull();
   });
 
   it("updates core workbench slices cleanly", () => {
@@ -333,6 +334,7 @@ describe("appStore", () => {
       appStore.setActiveTaskId("task-1");
       appStore.setSettingsOpen(true);
       appStore.setCompactMode(true);
+      appStore.setPreviewFile({ path: "/tmp/readme.md", baseDir: "/tmp" });
 
       const listener = vi.fn();
       const unsub = appStore.subscribe(listener);
@@ -349,6 +351,7 @@ describe("appStore", () => {
       expect(state.activeTaskId).toBeNull();
       expect(state.settingsOpen).toBe(false);
       expect(state.compactMode).toBe(false);
+      expect(state.previewFile).toBeNull();
       expect(state.settings).toEqual(DEFAULT_SETTINGS);
 
       unsub();

@@ -665,6 +665,24 @@ export const zhCN = {
     searchPlaceholder: "筛选小队名称或目标...",
     backToBoard: "返回小队",
   },
+
+  filePreview: {
+    title: "文件预览",
+    loading: "正在读取文件...",
+    copyPath: "路径",
+    copyPathTitle: "复制文件路径",
+    copyContent: "复制全文",
+    expandWidth: "宽屏展开",
+    restoreWidth: "恢复侧栏宽度",
+    truncatedBanner:
+      "文件较大（{size}），当前仅预览前 512 KB，可在 IDE 中查看完整内容。",
+    errorTitle: "无法预览此文件",
+    openInIdeFallback: "在 IDE 中打开此文件",
+    linesCount: "{count} 行",
+    viewRendered: "渲染视图",
+    viewSource: "源码",
+    clickToPreview: "点击预览本地文件：{path}",
+  },
 } as const satisfies TranslationDict;
 
 export type ZhCNDict = typeof zhCN;

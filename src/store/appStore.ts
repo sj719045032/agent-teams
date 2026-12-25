@@ -30,6 +30,11 @@ export interface PushToastInput {
   text: string;
 }
 
+export interface PreviewFileTarget {
+  path: string;
+  baseDir?: string;
+}
+
 export interface AppState {
   projects: Project[];
   tasks: Task[];
@@ -49,6 +54,7 @@ export interface AppState {
   activeTaskId: string | null;
   settingsOpen: boolean;
   compactMode: boolean;
+  previewFile: PreviewFileTarget | null;
 }
 
 export type EqualityFn<T> = (a: T, b: T) => boolean;
@@ -99,6 +105,7 @@ export function createInitialAppState(): AppState {
     activeTaskId: null,
     settingsOpen: false,
     compactMode: false,
+    previewFile: null,
   };
 }
 
@@ -201,6 +208,7 @@ export interface AppStoreActions {
   setSettingsOpen: (open: boolean) => void;
   setCompactMode: (compact: boolean) => void;
   toggleCompactMode: () => void;
+  setPreviewFile: (file: PreviewFileTarget | null) => void;
   resetStore: () => void;
 }
 
@@ -512,6 +520,14 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setState((prev) => ({ ...prev, compactMode: !prev.compactMode }));
   };
 
+  const setPreviewFile = (previewFile: PreviewFileTarget | null) => {
+    setState((prev) =>
+      shallowEqual(prev.previewFile, previewFile)
+        ? prev
+        : { ...prev, previewFile }
+    );
+  };
+
   const resetStore = () => {
     toastSeq = 0;
     state = initialSnapshot();
@@ -550,6 +566,7 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setSettingsOpen,
     setCompactMode,
     toggleCompactMode,
+    setPreviewFile,
     resetStore,
   };
 }
@@ -584,6 +601,7 @@ export const appStoreActions: AppStoreActions = {
   setSettingsOpen: appStore.setSettingsOpen,
   setCompactMode: appStore.setCompactMode,
   toggleCompactMode: appStore.toggleCompactMode,
+  setPreviewFile: appStore.setPreviewFile,
   resetStore: appStore.resetStore,
 };
 

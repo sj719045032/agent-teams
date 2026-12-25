@@ -327,6 +327,18 @@ export interface NativeMultiAgentSnapshot {
   boardMessages: NativeBoardMessage[];
 }
 
+export interface LocalFilePreview {
+  path: string;
+  fileName: string;
+  language: string;
+  isMarkdown: boolean;
+  content: string;
+  truncated: boolean;
+  sizeBytes: number;
+  lineStart: number | null;
+  lineEnd: number | null;
+}
+
 export interface SchedulerConfig {
   maxGlobalConcurrent: number;
   maxPerProjectConcurrent: number;

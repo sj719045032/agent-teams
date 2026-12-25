@@ -1,4 +1,5 @@
 pub mod diagnostics_service;
+pub mod file_preview;
 pub mod git_service;
 pub mod native_swarm;
 pub mod project_service;
