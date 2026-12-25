@@ -22,6 +22,21 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State};
 use tauri_plugin_notification::NotificationExt;
 
+fn default_notification_sound() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "NSUserNotificationDefaultSoundName"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Default"
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        "message-new-instant"
+    }
+}
+
 /// Thin Tauri v2 adapter implementing `agent_teams_core::host::HostBridge`.
 struct TauriHostBridge(AppHandle);
 
@@ -37,7 +52,7 @@ impl HostBridge for TauriHostBridge {
             .builder()
             .title(title)
             .body(body)
-            .sound("default")
+            .sound(default_notification_sound())
             .show()
         {
             logging::warn("notification", &format!("发送系统通知失败: {}", e));
@@ -698,7 +713,7 @@ fn send_test_notification(app: AppHandle, state: State<'_, AppState>) -> Result<
         .builder()
         .title(title)
         .body(body)
-        .sound("default")
+        .sound(default_notification_sound())
         .show()
         .map_err(|e| e.to_string())
 }
