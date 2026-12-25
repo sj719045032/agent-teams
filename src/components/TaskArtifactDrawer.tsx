@@ -1055,6 +1055,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             diff={diff}
             loading={diffLoading}
             workdir={task.workdir}
+            baseBranch={effectiveBaseBranch}
+            isolationType={task.isolationType}
           />
         ) : tab === "swarm" && nativeSwarm ? (
           <NativeSwarmPanel

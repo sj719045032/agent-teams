@@ -304,6 +304,7 @@ export interface TranslationDict {
       hideRawPatch: string;
       copyRawPatch: string;
       truncatedNotice: string;
+      vsBase: string;
     };
     push: {
       btn: string;

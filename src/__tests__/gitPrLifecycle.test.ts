@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildTargetBranchOptions } from "../components/CreatePrPopover";
+import { resolveDiffBaseline } from "../components/TaskChangesPanel";
 import { createTranslator } from "../i18n/core";
 
 describe("buildTargetBranchOptions", () => {
@@ -66,5 +67,21 @@ describe("Git PR lifecycle i18n copy", () => {
     expect(tEn("artifactDrawer.pr.cleanAndArchive")).toBe("Clean & Archive");
     expect(tZh("artifactDrawer.pr.updatePrBtn")).toBe("推送更新");
     expect(tEn("artifactDrawer.pr.updatePrBtn")).toBe("Push Update");
+    expect(tZh("artifactDrawer.changes.vsBase", { base: "main" })).toBe(
+      "相对 main"
+    );
+    expect(tEn("artifactDrawer.changes.vsBase", { base: "main" })).toBe(
+      "vs main"
+    );
+  });
+});
+
+describe("resolveDiffBaseline", () => {
+  it("uses effectiveBaseBranch for worktree/shared tasks and HEAD for direct tasks", () => {
+    expect(resolveDiffBaseline("worktree", "main")).toBe("main");
+    expect(resolveDiffBaseline("shared", "develop")).toBe("develop");
+    expect(resolveDiffBaseline("direct", "main")).toBe("HEAD");
+    expect(resolveDiffBaseline("worktree", "")).toBe("HEAD");
+    expect(resolveDiffBaseline("worktree", null)).toBe("HEAD");
   });
 });

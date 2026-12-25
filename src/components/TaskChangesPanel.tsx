@@ -267,19 +267,33 @@ const STATUS_BADGE_STYLE: Record<
   },
 };
 
+export function resolveDiffBaseline(
+  isolationType?: string,
+  baseBranch?: string | null
+): string {
+  if (isolationType === "direct") return "HEAD";
+  const trimmed = baseBranch?.trim();
+  return trimmed || "HEAD";
+}
+
 interface TaskChangesPanelProps {
   diff: DiffResult | null;
   loading: boolean;
   workdir: string;
+  baseBranch?: string | null;
+  isolationType?: string;
 }
 
 export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   diff,
   loading,
   workdir,
+  baseBranch,
+  isolationType,
 }) => {
   const { t } = useI18n();
   const [rawOpen, setRawOpen] = useState(false);
+  const diffBaseline = resolveDiffBaseline(isolationType, baseBranch);
 
   const files = useMemo(
     () => (diff ? buildDisplayFiles(diff) : []),
@@ -374,10 +388,23 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
             <span className="text-emerald-400">+{totalAdditions}</span>
             <span className="text-rose-400">-{totalDeletions}</span>
           </span>
-          {diff.branch && (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono max-w-[180px] truncate">
+          {diff.branch ? (
+            <span
+              title={`${diff.branch} · ${t("artifactDrawer.changes.vsBase", {
+                base: diffBaseline,
+              })}`}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono max-w-[300px] truncate"
+            >
               <GitBranch className="w-3 h-3 shrink-0" />
               <span className="truncate">{diff.branch}</span>
+              <span className="text-slate-500 shrink-0">·</span>
+              <span className="text-slate-300 shrink-0 font-sans">
+                {t("artifactDrawer.changes.vsBase", { base: diffBaseline })}
+              </span>
+            </span>
+          ) : (
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-400 text-[10.5px] shrink-0">
+              {t("artifactDrawer.changes.vsBase", { base: diffBaseline })}
             </span>
           )}
         </div>
