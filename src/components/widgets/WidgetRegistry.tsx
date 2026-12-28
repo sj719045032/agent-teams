@@ -5,6 +5,7 @@ import { TasksWidget } from "./TasksWidget";
 import { ProjectsWidget } from "./ProjectsWidget";
 import { ReposWidget } from "./ReposWidget";
 import { SessionsWidget } from "./SessionsWidget";
+import { WidgetPersistKeyProvider } from "./CollapsibleWidgetShell";
 import {
   getWidgetLifecycle,
   type NextActionChip,
@@ -125,12 +126,16 @@ export const WidgetList: React.FC<{
           }
 
           const Renderer = reg.component;
+          const persistKey = messageId
+            ? `${messageId}:${card.type}:${idx}`
+            : undefined;
           return (
-            <Renderer
+            <WidgetPersistKeyProvider
               key={`${card.type}-${String(card.projectId ?? card.taskId ?? idx)}-${idx}`}
-              card={card}
-              ctx={ctx}
-            />
+              persistKey={persistKey}
+            >
+              <Renderer card={card} ctx={ctx} />
+            </WidgetPersistKeyProvider>
           );
         })}
       </div>
