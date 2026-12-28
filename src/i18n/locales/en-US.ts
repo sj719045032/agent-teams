@@ -69,7 +69,7 @@ export const enUS = {
       deleteTaskDesc: "Task history and logs cannot be recovered once deleted.",
       removeProjectTitle: "Remove project \"{name}\"?",
       removeProjectDesc:
-        "This only removes it from Agent Teams and will not delete local files.",
+        "This only removes it from Baton and will not delete local files.",
       cleanupWorktreeTitle: "Clean up worktree and archive?",
       cleanupWorktreeDesc:
         "This deletes the isolated worktree and temporary branch. Make sure changes are merged or no longer needed.",
@@ -130,7 +130,7 @@ export const enUS = {
   },
 
   topBar: {
-    brand: "Agent Teams",
+    brand: "Baton",
     tasks: {
       idle: "Idle",
       count: "Tasks ({count})",
@@ -620,7 +620,7 @@ export const enUS = {
       placeholder: "code or cursor",
     },
     skills: {
-      dirTitle: "Skills Directory (~/.agent-teams/skills/)",
+      dirTitle: "Skills Directory (~/.baton/skills/)",
       dirDesc:
         "Type / in the composer to invoke. Add SKILL.md folders here to create new skills or override built-ins.",
       openDirBtn: "Open Skills Folder",
@@ -664,7 +664,7 @@ export const enUS = {
   },
 
   onboarding: {
-    welcomeBadge: "Welcome to Agent Teams",
+    welcomeBadge: "Welcome to Baton",
     stepIndicator: "Step {current} of {total}",
     skip: "Skip",
     prev: "Back",
@@ -672,7 +672,7 @@ export const enUS = {
     start: "Get Started",
     step1: {
       title: "Choose & Verify Your Coding CLI",
-      desc: "Agent Teams drives Master and parallel workers via local CLIs (agy, Codex, Claude Code). We'll auto-detect what is installed on your machine.",
+      desc: "Baton drives Master and parallel workers via local CLIs (agy, Codex, Claude Code). We'll auto-detect what is installed on your machine.",
       recheck: "Re-check",
       detected: "{count} available CLI(s) detected",
       noneDetected:

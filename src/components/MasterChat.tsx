@@ -40,6 +40,7 @@ import {
   inferFallbackActions,
 } from "./masterChatUtils";
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
+import { BatonLogo } from "./BatonLogo";
 import type { ComposerPrefill } from "./composer/mentionHelpers";
 import { MasterComposer } from "./MasterComposer";
 
@@ -399,9 +400,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                 } flex flex-col max-w-xl mx-auto space-y-6`}
               >
                 <div className="flex items-start gap-3.5">
-                  <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-indigo-500 via-violet-500 to-sky-400 flex items-center justify-center shadow-[0_0_28px_rgba(99,102,241,0.35)] shrink-0">
-                    <Sparkles className="w-5 h-5 text-white" />
-                  </div>
+                  <BatonLogo className="w-11 h-11 shrink-0 drop-shadow-[0_4px_20px_rgba(99,102,241,0.35)]" />
                   <div>
                     <h2 className="text-[18px] font-semibold text-white">
                       {t("masterChat.welcomeTitle")}

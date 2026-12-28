@@ -155,7 +155,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "delete_project",
-            "description": "从 Agent Teams 中移除一个已接入项目（不会删除本地磁盘源码，仅清理记录及关联 worktree）。",
+            "description": "从 Baton 中移除一个已接入项目（不会删除本地磁盘源码，仅清理记录及关联 worktree）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

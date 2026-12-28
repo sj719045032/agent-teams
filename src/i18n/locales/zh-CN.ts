@@ -68,7 +68,7 @@ export const zhCN = {
       deleteTaskTitle: "永久删除该任务？",
       deleteTaskDesc: "删除后任务记录与日志不可恢复。",
       removeProjectTitle: "移除项目「{name}」？",
-      removeProjectDesc: "仅从 Agent Teams 移除，不会删除本地代码文件。",
+      removeProjectDesc: "仅从 Baton 移除，不会删除本地代码文件。",
       cleanupWorktreeTitle: "清理 Worktree 并归档？",
       cleanupWorktreeDesc: "将删除隔离目录与临时分支，请确认代码已合并或无需保留。",
       cleanupWorktreeOk: "确认清理",
@@ -126,7 +126,7 @@ export const zhCN = {
   },
 
   topBar: {
-    brand: "Agent Teams",
+    brand: "Baton",
     tasks: {
       idle: "后台空闲",
       count: "任务 ({count})",
@@ -609,7 +609,7 @@ export const zhCN = {
       placeholder: "code 或 cursor",
     },
     skills: {
-      dirTitle: "技能目录（~/.agent-teams/skills/）",
+      dirTitle: "技能目录（~/.baton/skills/）",
       dirDesc:
         "在输入框键入 / 即可调用；将自定义 SKILL.md 放入此目录可新增技能或覆盖同名内置技能。",
       openDirBtn: "打开技能目录",
@@ -652,7 +652,7 @@ export const zhCN = {
   },
 
   onboarding: {
-    welcomeBadge: "欢迎使用 Agent Teams",
+    welcomeBadge: "欢迎使用 Baton",
     stepIndicator: "第 {current} / {total} 步",
     skip: "跳过指引",
     prev: "上一步",
@@ -660,7 +660,7 @@ export const zhCN = {
     start: "开始使用",
     step1: {
       title: "选择并检测你的 AI 编程 CLI",
-      desc: "Agent Teams 通过本地 CLI（支持 agy、Codex、Claude Code）驱动总控与并发工作 Agent。我们会自动检测本机已安装的引擎。",
+      desc: "Baton 通过本地 CLI（支持 agy、Codex、Claude Code）驱动总控与并发工作 Agent。我们会自动检测本机已安装的引擎。",
       recheck: "重新检测",
       detected: "已检测到 {count} 个可用 CLI",
       noneDetected: "暂未检测到可用 CLI，请先安装或手动指定路径。",
@@ -686,7 +686,7 @@ export const zhCN = {
     },
     quickstart: {
       ariaLabel: "新手指引：3 步极速上手",
-      title: "3 步极速上手 Agent Teams",
+      title: "3 步极速上手 Baton",
       completedBadge: "{completed}/{total} 已完成",
       subtitle: "单画布总控工作台：接项目、派多引擎并发、直接追问并一键提 PR",
       nextHintProject: "下一步：接入第一个本地项目",

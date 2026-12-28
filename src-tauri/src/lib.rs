@@ -746,11 +746,11 @@ fn send_test_notification(app: AppHandle, state: State<'_, AppState>) -> Result<
     );
     let (title, body) = match locale {
         agent_teams_core::i18n::Locale::EnUs => (
-            "Agent Teams · Test Notification",
+            "Baton · Test Notification",
             "Desktop notifications are working! You'll be alerted when tasks finish or need approval.",
         ),
         agent_teams_core::i18n::Locale::ZhCn => (
-            "Agent Teams · 测试通知",
+            "Baton · 测试通知",
             "系统通知已就绪！后台任务完成、报错或待审批时都会及时提醒你。",
         ),
     };
@@ -950,6 +950,26 @@ async fn run_worktree_gc(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if !agent_teams_core::models::has_custom_data_dir_env() {
+        let target = data_dir();
+        let legacy = agent_teams_core::models::legacy_data_dir();
+        match agent_teams_core::models::migrate_legacy_data_dir_if_needed(&target, &legacy) {
+            Ok(true) => logging::info(
+                "startup",
+                &format!(
+                    "已自动无损迁移旧版数据目录 {} -> {}",
+                    legacy.display(),
+                    target.display()
+                ),
+            ),
+            Ok(false) => {}
+            Err(e) => logging::warn(
+                "startup",
+                &format!("迁移旧版数据目录失败（继续启动）: {}", e),
+            ),
+        }
+    }
+
     let db = Arc::new(
         Database::open(data_dir().join("data.db")).expect("Failed to open SQLite database"),
     );

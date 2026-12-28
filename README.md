@@ -1,8 +1,8 @@
-# Agent Teams
+# Baton
 
 > **「重内核、极薄界面」的个人多 Agent 总控台（Chief-of-Staff）+ PR-Centric 交付闭环**
 
-Agent Teams 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台（macOS First：Apple Silicon & Intel），基于 **Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 + Rust（`axum` + `rusqlite`）+ SQLite** 构建，统一调度 **Antigravity（`agy`）、OpenAI Codex（`codex`）与 Claude Code（`claude`）** 三家 CLI 引擎。
+Baton 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台（macOS First：Apple Silicon & Intel），基于 **Tauri v2 + React 19 + TypeScript + Tailwind CSS v4 + Rust（`axum` + `rusqlite`）+ SQLite** 构建，统一调度 **Antigravity（`agy`）、OpenAI Codex（`codex`）与 Claude Code（`claude`）** 三家 CLI 引擎。
 
 你只需在一个极简单画布里与「总控大管家」自然语言对话：由它跨仓库（或零仓库通用工作区）派发后台子 Agent、编排 DAG 依赖、组建异构协作小队、按需创建 Git Worktree 隔离并在后台盯进度；你只需在任务完成、报错、待审批/提问或静默超时时介入——扫一眼改动文件清单，**一键推分支提 PR / 推送更新**，或本地合入 / 跳转外部 IDE 精审。
 
@@ -21,7 +21,7 @@ Agent Teams 是面向多仓库研发与技术调研的 AI 编程编排桌面工�
 2. 拖入 `Applications` 目录启动。
    > **提示（未公证构建首次打开）**：若 macOS 提示“无法验证开发者”或“已损坏”，在终端执行一次以下命令解除隔离属性即可：
    > ```bash
-   > xattr -cr "/Applications/Agent Teams.app"
+   > xattr -cr "/Applications/Baton.app"
    > ```
 3. 应用内置 **自动更新**（基于 Tauri Updater + GitHub Releases 签名校验），并在设置页提供当前版本展示与一键「检查更新」。
 
@@ -35,7 +35,7 @@ Agent Teams 是面向多仓库研发与技术调研的 AI 编程编排桌面工�
   - **跨引擎分工 / 交叉评审 / 跨仓库联动**：由自研 **Agent Team 协作总线**（隔离留言板 + `@mention` 休眠唤醒 + 共享/隔离 Worktree）承接。
 - **有仓库开发 + 无仓库通用调研统一模型**：
   - 绑定本地代码仓的任务自动走 Git Worktree 隔离与 PR 交付闭环；
-  - 不涉及特定仓库的技术调研、方案对比或多引擎复核任务（含调研小队），无需提前接入文件夹，系统自动路由到内置通用工作区（`~/.agent-teams/workspace/<任务-短ID>/`），卡片显示柔和的 `通用` 标签，删除任务时自动清理独占子目录。
+  - 不涉及特定仓库的技术调研、方案对比或多引擎复核任务（含调研小队），无需提前接入文件夹，系统自动路由到内置通用工作区（`~/.baton/workspace/<任务-短ID>/`），卡片显示柔和的 `通用` 标签，删除任务时自动清理独占子目录。
 - **明确绝不做（Not-To-Do）**：
   - 不内置 PTY 终端、代码编辑器或内嵌浏览器（重度编辑与调试交还本机外部 IDE 与系统终端）；
   - 不做多标签页工作区或左侧文件树，保持单一总控画布；
@@ -61,7 +61,7 @@ Agent Teams 是面向多仓库研发与技术调研的 AI 编程编排桌面工�
 - **侧滑抽屉与拖拽分屏**：任务抽屉与团队留言板均支持宽屏分屏钉住（Split-Pin，视口宽度 `≥ 1180px`）、**中间分隔条 60fps 自由拖拽调宽**（双击重置）及图片附件输入（粘贴截图 / 拖拽 / 选择）；支持 Finder 拖入目录接入项目、中英双语即时切换（`zh-CN` / `en-US`）及 `⌘M` 置顶迷你侧停模式（`430×780`）。
 
 ### 3. 可扩展 `/` 技能系统（SkillRegistry）
-后端 `crates/agent-teams-core/src/skills/` 统一管理 **5 个内置旗舰技能 + `~/.agent-teams/skills/` 用户自定义技能**（支持独立设置页「技能」Tab 浏览、刷新与一键打开目录）；输入栏支持 `/` 技能面板与 **Skill Pill** 交互（配合 `@` 结构化引用项目、任务或小队）。聊天记录仅持久化纯净自然语言，`<SKILL_PLAYBOOK>` 执行约束仅在发送给总控 CLI 时动态注入：
+后端 `crates/agent-teams-core/src/skills/` 统一管理 **5 个内置旗舰技能 + `~/.baton/skills/` 用户自定义技能**（支持独立设置页「技能」Tab 浏览、刷新与一键打开目录）；输入栏支持 `/` 技能面板与 **Skill Pill** 交互（配合 `@` 结构化引用项目、任务或小队）。聊天记录仅持久化纯净自然语言，`<SKILL_PLAYBOOK>` 执行约束仅在发送给总控 CLI 时动态注入：
 
 | 指令 | 名称 | 作用说明 |
 |---|---|---|
@@ -107,8 +107,8 @@ Agent Teams 是面向多仓库研发与技术调研的 AI 编程编排桌面工�
 3. **协作面（`/mcp/team/{token}/{team_id}/{task_id}`）**：物理隔离在独立模块，仅挂载给小队 Worker，只暴露 `team_roster`、`team_read`、`team_post` **3** 个受限工具；采用按 `(team_signing_secret, team_id, task_id)` 派生的 **per-worker HMAC-SHA256 令牌**与常量时间校验。
 
 ### 8. 本地数据、遥测与脱敏诊断
-- 所有项目、任务、小队、消息与设置集中持久化在本地 SQLite（`~/.agent-teams/data.db`，可通过 `AGENT_TEAMS_HOME` 自定义目录，使用幂等 `PRAGMA user_version` Savepoint 迁移），绝不篡改各 CLI 的全局配置文件。
-- 总控运行在独立隔离目录 `~/.agent-teams/master-workspace/`，严格禁止直接读写业务源码。
+- 所有项目、任务、小队、消息与设置集中持久化在本地 SQLite（`~/.baton/data.db`，可通过 `BATON_HOME` 自定义目录，使用幂等 `PRAGMA user_version` Savepoint 迁移；旧版 `~/.agent-teams` 首次启动时自动无损复制迁移），绝不篡改各 CLI 的全局配置文件。
+- 总控运行在独立隔离目录 `~/.baton/master-workspace/`，严格禁止直接读写业务源码。
 - 设置弹窗整合「引擎与模型 / 技能 / 偏好与更新 / 诊断与统计」标签页，提供按项目/引擎/模型维度的运行次数、成功率、Token 与耗时统计，以及一键导出自动脱敏诊断包（Markdown + JSON）。
 
 ---
@@ -197,7 +197,7 @@ pnpm run tauri:build:local
 pnpm tauri build
 ```
 
-打包产物位于：`target/release/bundle/macos/Agent Teams.app` 与 `target/release/bundle/dmg/`
+打包产物位于：`target/release/bundle/macos/Baton.app` 与 `target/release/bundle/dmg/`
 
 ### 提交前验证门禁
 ```bash

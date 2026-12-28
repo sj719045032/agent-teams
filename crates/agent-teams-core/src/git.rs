@@ -1877,7 +1877,7 @@ pub fn merge_worktree(
     }
 
     // 4. Perform merge
-    let merge_msg = format!("Merge {} ({}) via Agent Teams", branch_name, task_title);
+    let merge_msg = format!("Merge {} ({}) via Baton", branch_name, task_title);
     let merge = git_cmd(project_path, &["merge", "--no-ff", branch_name, "-m", &merge_msg])?;
 
     if merge.status.success() {

@@ -99,7 +99,7 @@ pub struct TaskStreamEvent {
     pub text: String,
 }
 
-const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-Staff）
+const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
 
 你是唯一总控入口：调度 Worker、管项目与设置、清理 Worktree、合分支及开 IDE/终端。
 
@@ -194,7 +194,7 @@ fn prepare_master_workspace_at(
     let plugin_json = json!({
         "name": "agent-teams-orchestrator",
         "version": "0.1.0",
-        "description": "Local orchestrator control plane for Agent Teams"
+        "description": "Local orchestrator control plane for Baton"
     });
     write_if_changed(
         &plugin_dir.join("plugin.json"),

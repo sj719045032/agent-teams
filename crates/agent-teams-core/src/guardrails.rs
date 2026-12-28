@@ -699,6 +699,16 @@ fn check_sensitive_path_access(
         "$HOME/.gnupg".to_string(),
         "${HOME}/.gnupg".to_string(),
         "/.gnupg".to_string(),
+        "~/.baton/data.db".to_string(),
+        "~/.baton/data.db-wal".to_string(),
+        "~/.baton/data.db-shm".to_string(),
+        "$HOME/.baton/data.db".to_string(),
+        "$HOME/.baton/data.db-wal".to_string(),
+        "$HOME/.baton/data.db-shm".to_string(),
+        "${HOME}/.baton/data.db".to_string(),
+        "/.baton/data.db".to_string(),
+        "/.baton/data.db-wal".to_string(),
+        "/.baton/data.db-shm".to_string(),
         "~/.agent-teams/data.db".to_string(),
         "~/.agent-teams/data.db-wal".to_string(),
         "~/.agent-teams/data.db-shm".to_string(),
@@ -720,6 +730,9 @@ fn check_sensitive_path_access(
         sensitive_markers.push(format!("{}/.ssh", h));
         sensitive_markers.push(format!("{}/.aws", h));
         sensitive_markers.push(format!("{}/.gnupg", h));
+        sensitive_markers.push(format!("{}/.baton/data.db", h));
+        sensitive_markers.push(format!("{}/.baton/data.db-wal", h));
+        sensitive_markers.push(format!("{}/.baton/data.db-shm", h));
         sensitive_markers.push(format!("{}/.agent-teams/data.db", h));
         sensitive_markers.push(format!("{}/.agent-teams/data.db-wal", h));
         sensitive_markers.push(format!("{}/.agent-teams/data.db-shm", h));

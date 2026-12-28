@@ -99,7 +99,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
-          releaseName: "Agent Teams ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          releaseName: "Baton ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
           releaseBody: "Desktop build for macOS (Apple Silicon & Intel). See release assets below."
           releaseDraft: true
           prerelease: false

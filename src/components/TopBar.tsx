@@ -38,6 +38,7 @@ import { ConfirmPopover } from "./ConfirmPopover";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { BatonLogo } from "./BatonLogo";
 import { TeamSummaryRow } from "./TeamSummaryRow";
 import {
   formatTaskProjectLabel,
@@ -271,9 +272,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           className="flex items-center gap-2 min-w-0"
         >
           <div className="flex items-center gap-2 mr-1 shrink-0">
-            <div className="w-5 h-5 rounded-md bg-gradient-to-br from-indigo-500 via-violet-500 to-sky-400 flex items-center justify-center shadow-[0_0_12px_rgba(99,102,241,0.4)]">
-              <Sparkles className="w-3 h-3 text-white" />
-            </div>
+            <BatonLogo className="w-5 h-5 shrink-0 drop-shadow-[0_1px_4px_rgba(99,102,241,0.35)]" />
             <span className="text-[13px] font-semibold tracking-tight text-white">
               {t("topBar.brand")}
             </span>

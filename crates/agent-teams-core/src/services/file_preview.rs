@@ -329,11 +329,10 @@ pub(crate) fn is_blocked_sensitive_path(path: &Path) -> bool {
         return true;
     }
 
-    // Block ~/.agent-teams/master-workspace (and everything inside it)
-    if comps
-        .windows(2)
-        .any(|w| w[0] == ".agent-teams" && w[1] == "master-workspace")
-    {
+    // Block ~/.baton/master-workspace and legacy ~/.agent-teams/master-workspace
+    if comps.windows(2).any(|w| {
+        (w[0] == ".baton" || w[0] == ".agent-teams") && w[1] == "master-workspace"
+    }) {
         return true;
     }
     let master_ws = crate::models::data_dir().join("master-workspace");

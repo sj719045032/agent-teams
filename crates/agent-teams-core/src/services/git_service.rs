@@ -112,10 +112,10 @@ impl Orchestrator {
                 .filter(|s| !s.is_empty())
             {
                 Some(summary) => {
-                    format!("## Summary\n\n{}\n\n---\n_Created via Agent Teams_", summary)
+                    format!("## Summary\n\n{}\n\n---\n_Created via Baton_", summary)
                 }
                 None => format!(
-                    "## Summary\n\n{}\n\n---\n_Created via Agent Teams_",
+                    "## Summary\n\n{}\n\n---\n_Created via Baton_",
                     resolved_title
                 ),
             },

@@ -290,8 +290,13 @@ impl Orchestrator {
             return Err(anyhow!("安全限制：不能将系统根目录注册为项目"));
         }
         let app_data = data_dir();
-        if canonical == app_data || canonical.starts_with(&app_data) {
-            return Err(anyhow!("安全限制：不能将 Agent Teams 内部数据目录注册为项目"));
+        let legacy_data = crate::models::legacy_data_dir();
+        if canonical == app_data
+            || canonical.starts_with(&app_data)
+            || canonical == legacy_data
+            || canonical.starts_with(&legacy_data)
+        {
+            return Err(anyhow!("安全限制：不能将 Baton 内部数据目录注册为项目"));
         }
         if let Some(home) = dirs::home_dir() {
             for forbidden in [".ssh", ".gnupg", ".aws"] {

@@ -218,7 +218,7 @@ impl Orchestrator {
 
         format!(
             "<TEAM_COLLABORATION_CONTEXT>\n\
-你正在 Agent Teams 协作小队「{}」中工作（你的角色名：@{}）。\n\
+你正在 Baton 协作小队「{}」中工作（你的角色名：@{}）。\n\
 小队总目标：{}\n\
 当前小队花名册：\n{}\n\n\
 协作协议（通过已挂载的 MCP Server `agent-teams-board` 调用）：\n\
