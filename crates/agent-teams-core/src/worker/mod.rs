@@ -7,6 +7,8 @@ pub mod permission;
 pub mod provider;
 pub mod registry;
 
+pub use permission::build_autonomy_worker_guidance;
+
 use crate::worker::approval::PendingApproval;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -377,6 +379,22 @@ pub(crate) fn is_broken_session_resume_error(text: &str) -> bool {
         || lower.contains("cannot resume")
 }
 
+/// Attaches transient runtime guidance (e.g. `build_autonomy_worker_guidance`) to a worker
+/// prompt right before CLI dispatch without mutating the persisted user instruction.
+///
+/// Preserves leading native slash commands (such as `/swarm ...`, `/batch ...`, `/feature-dev ...`)
+/// at position 0 so CLI slash-command parsers still activate native orchestration modes.
+pub fn prepend_transient_worker_preamble(guidance: Option<&str>, prompt: &str) -> String {
+    let Some(g) = guidance.map(str::trim).filter(|s| !s.is_empty()) else {
+        return prompt.to_string();
+    };
+    if prompt.trim_start().starts_with('/') {
+        format!("{}\n\n{}", prompt.trim_end(), g)
+    } else {
+        format!("{}\n\n{}", g, prompt)
+    }
+}
+
 pub fn enriched_path_env() -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(home) = dirs::home_dir() {
@@ -435,5 +453,30 @@ mod tests {
         // finish_run drops runtime state
         pool.finish_run("task-a", run1);
         assert!(pool.runtime_activity("task-a").is_none());
+    }
+
+    #[test]
+    fn test_prepend_transient_worker_preamble_preserves_native_slash_commands() {
+        let guidance = build_autonomy_worker_guidance(
+            crate::models::AutonomyLevel::Milestone,
+            "en-US",
+        );
+        let g = guidance.as_deref();
+
+        // Supervised / None returns original prompt untouched
+        assert_eq!(
+            prepend_transient_worker_preamble(None, "Fix login bug"),
+            "Fix login bug"
+        );
+
+        // Normal prompt gets guidance prepended cleanly
+        let normal = prepend_transient_worker_preamble(g, "Fix login bug");
+        assert!(normal.starts_with("[Autonomous Execution Guidance"));
+        assert!(normal.ends_with("Fix login bug"));
+
+        // Native slash command MUST stay at byte 0
+        let slash = prepend_transient_worker_preamble(g, "/swarm refactor auth module");
+        assert!(slash.starts_with("/swarm refactor auth module"));
+        assert!(slash.contains("[Autonomous Execution Guidance"));
     }
 }

