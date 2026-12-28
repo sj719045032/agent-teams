@@ -1,6 +1,8 @@
 use crate::attachments;
 use crate::git;
-use crate::models::{data_dir, normalize_mode, Attachment, Project};
+use crate::models::{
+    data_dir, is_builtin_workspace_id, normalize_mode, Attachment, Project, PROJECT_KIND_USER,
+};
 use crate::orchestrator::Orchestrator;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -30,6 +32,11 @@ impl Orchestrator {
                 if target == wt || target.starts_with(&wt) {
                     return Ok(target);
                 }
+            }
+        }
+        if let Ok(ws_root) = std::fs::canonicalize(self.db.workspace_root()) {
+            if target == ws_root || target.starts_with(&ws_root) {
+                return Ok(target);
             }
         }
         // Also authorize known agent plan / artifact / diagnostics directories
@@ -255,6 +262,9 @@ impl Orchestrator {
         init_script: Option<String>,
         default_instructions: String,
     ) -> Result<Project> {
+        if id.as_deref().map(is_builtin_workspace_id).unwrap_or(false) {
+            return Err(anyhow!("内置通用工作区不可修改"));
+        }
         let expanded_path = expand_tilde(path.trim());
         if expanded_path.is_empty() || !Path::new(&expanded_path).is_dir() {
             return Err(anyhow!("项目目录不存在: {}", path.trim()));
@@ -301,6 +311,7 @@ impl Orchestrator {
                 }
             }),
             default_instructions: default_instructions.trim().to_string(),
+            kind: PROJECT_KIND_USER.to_string(),
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.upsert_project(&proj)?;
@@ -309,6 +320,9 @@ impl Orchestrator {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
+        if is_builtin_workspace_id(id) {
+            return Err(anyhow!("内置通用工作区不可删除"));
+        }
         let proj_opt = self.db.get_project(id)?;
         let mut promoted_other_projects: Vec<String> = Vec::new();
         let mut seen_promoted: HashSet<String> = HashSet::new();

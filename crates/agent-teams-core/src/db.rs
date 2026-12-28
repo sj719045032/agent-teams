@@ -1,7 +1,11 @@
 use crate::diagnostics::{self, DiagnosticExportResult};
 use crate::guardrails::{self, AuditEntry};
 use crate::migrations::{self, MasterSession, TelemetryRun, TelemetrySummary};
-use crate::models::{AppSettings, Attachment, MasterMessage, Project, Task, TaskEvent, Team, TeamMessage};
+use crate::models::{
+    builtin_workspace_root, data_dir, is_builtin_workspace_id, AppSettings, Attachment,
+    MasterMessage, Project, Task, TaskEvent, Team, TeamMessage, BUILTIN_WORKSPACE_PROJECT_ID,
+    PROJECT_KIND_USER, PROJECT_KIND_WORKSPACE,
+};
 use crate::recovery::{self, RecoveryReport};
 use crate::scheduler::{MAX_CONCURRENCY, MIN_CONCURRENCY};
 use anyhow::Result;
@@ -14,6 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 
 pub struct Database {
     conn: Mutex<Connection>,
+    workspace_root: PathBuf,
 }
 
 /// Result of attempting to persist a Master user message with idempotency & dedup guards.
@@ -59,6 +64,12 @@ impl Database {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let app_data = data_dir();
+        let workspace_root = if db_path.parent() == Some(app_data.as_path()) {
+            builtin_workspace_root()
+        } else {
+            db_path.with_extension("workspace")
+        };
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
             "
@@ -73,88 +84,150 @@ impl Database {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            workspace_root,
         })
+    }
+
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
     }
 
     // ---------- Projects ----------
 
+    fn map_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
+        Ok(Project {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            path: row.get(2)?,
+            description: row.get(3)?,
+            default_mode: row.get(4)?,
+            init_script: row.get(5)?,
+            default_instructions: row.get(6)?,
+            kind: row
+                .get::<_, Option<String>>(7)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| PROJECT_KIND_USER.to_string()),
+            created_at: row.get(8)?,
+        })
+    }
+
+    /// Lists user-registered projects (excluding the built-in general workspace row).
     pub fn list_projects(&self) -> Result<Vec<Project>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects ORDER BY created_at ASC",
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, kind, created_at
+             FROM projects
+             WHERE kind != 'workspace' AND id != ?1
+             ORDER BY created_at ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(Project {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                path: row.get(2)?,
-                description: row.get(3)?,
-                default_mode: row.get(4)?,
-                init_script: row.get(5)?,
-                default_instructions: row.get(6)?,
-                created_at: row.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![BUILTIN_WORKSPACE_PROJECT_ID], Self::map_project_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at FROM projects WHERE id = ?1",
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, kind, created_at
+             FROM projects
+             WHERE id = ?1",
         )?;
         Ok(stmt
-            .query_row(params![id], |row| {
-                Ok(Project {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    path: row.get(2)?,
-                    description: row.get(3)?,
-                    default_mode: row.get(4)?,
-                    init_script: row.get(5)?,
-                    default_instructions: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            })
+            .query_row(params![id], Self::map_project_row)
             .optional()?)
     }
 
     pub fn find_project_by_name_or_id(&self, query: &str) -> Result<Option<Project>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, name, path, description, default_mode, init_script, default_instructions, created_at
+            "SELECT id, name, path, description, default_mode, init_script, default_instructions, kind, created_at
              FROM projects
              WHERE id = ?1 OR lower(name) = lower(?1) OR path = ?1
+             ORDER BY CASE WHEN kind = 'workspace' THEN 1 ELSE 0 END ASC
              LIMIT 1",
         )?;
         Ok(stmt
-            .query_row(params![query], |row| {
-                Ok(Project {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    path: row.get(2)?,
-                    description: row.get(3)?,
-                    default_mode: row.get(4)?,
-                    init_script: row.get(5)?,
-                    default_instructions: row.get(6)?,
-                    created_at: row.get(7)?,
-                })
-            })
+            .query_row(params![query], Self::map_project_row)
             .optional()?)
+    }
+
+    /// Ensures the built-in general workspace directory and its single `projects` row exist.
+    pub fn ensure_builtin_workspace(&self) -> Result<Project> {
+        std::fs::create_dir_all(&self.workspace_root)?;
+        let canonical = std::fs::canonicalize(&self.workspace_root)
+            .unwrap_or_else(|_| self.workspace_root.clone());
+        let path_str = canonical.to_string_lossy().to_string();
+        let now = Utc::now().timestamp_millis();
+
+        let existing = self.get_project(BUILTIN_WORKSPACE_PROJECT_ID)?;
+        if let Some(mut proj) = existing {
+            if proj.path != path_str || proj.kind != PROJECT_KIND_WORKSPACE {
+                proj.path = path_str;
+                proj.kind = PROJECT_KIND_WORKSPACE.to_string();
+                self.upsert_project(&proj)?;
+            }
+            return Ok(proj);
+        }
+
+        let proj = Project {
+            id: BUILTIN_WORKSPACE_PROJECT_ID.to_string(),
+            name: "General".to_string(),
+            path: path_str,
+            description: "Built-in general workspace for tasks without a git repository"
+                .to_string(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: PROJECT_KIND_WORKSPACE.to_string(),
+            created_at: now,
+        };
+        self.upsert_project(&proj)?;
+        Ok(proj)
+    }
+
+    /// Resolves a project query (ID / name / path) or falls back to the built-in general
+    /// workspace when `query` is empty or explicitly refers to the general workspace.
+    pub fn resolve_project_or_workspace(&self, query: &str) -> Result<Option<Project>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || is_builtin_workspace_id(trimmed) {
+            return Ok(Some(self.ensure_builtin_workspace()?));
+        }
+        if let Some(found) = self.find_project_by_name_or_id(trimmed)? {
+            if found.is_builtin_workspace() {
+                return Ok(Some(self.ensure_builtin_workspace()?));
+            }
+            return Ok(Some(found));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if matches!(lower.as_str(), "general" | "workspace" | "通用" | "通用工作区") {
+            return Ok(Some(self.ensure_builtin_workspace()?));
+        }
+        Ok(None)
     }
 
     pub fn upsert_project(&self, p: &Project) -> Result<()> {
         let conn = self.lock_conn();
+        let kind = if p.kind.trim().is_empty() {
+            if is_builtin_workspace_id(&p.id) {
+                PROJECT_KIND_WORKSPACE
+            } else {
+                PROJECT_KIND_USER
+            }
+        } else {
+            p.kind.trim()
+        };
         conn.execute(
-            "INSERT INTO projects (id, name, path, description, default_mode, init_script, default_instructions, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO projects (id, name, path, description, default_mode, init_script, default_instructions, kind, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                path = excluded.path,
                description = excluded.description,
                default_mode = excluded.default_mode,
                init_script = excluded.init_script,
-               default_instructions = excluded.default_instructions",
+               default_instructions = excluded.default_instructions,
+               kind = excluded.kind",
             params![
                 p.id,
                 p.name,
@@ -163,6 +236,7 @@ impl Database {
                 p.default_mode,
                 p.init_script,
                 p.default_instructions,
+                kind,
                 p.created_at
             ],
         )?;
@@ -170,6 +244,9 @@ impl Database {
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
+        if is_builtin_workspace_id(id) {
+            anyhow::bail!("内置通用工作区不可删除");
+        }
         let conn = self.lock_conn();
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
         Ok(())
@@ -1866,6 +1943,7 @@ mod tests {
             default_mode: "turbo".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();
@@ -1931,6 +2009,7 @@ mod tests {
             default_mode: "turbo".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();
@@ -2067,6 +2146,7 @@ mod tests {
             default_mode: "turbo".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();
@@ -2161,6 +2241,7 @@ mod tests {
             default_mode: "turbo".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();
@@ -2230,6 +2311,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();

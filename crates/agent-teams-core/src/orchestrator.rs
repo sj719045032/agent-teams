@@ -2300,6 +2300,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1,
         }];
         let make_t = |id: &str, status: &str, team_id: Option<&str>| Task {
@@ -2699,6 +2700,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1,
         };
         db.upsert_project(&project).unwrap();

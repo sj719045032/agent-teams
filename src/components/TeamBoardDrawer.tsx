@@ -25,7 +25,11 @@ import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
 import { AttachmentGallery, PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
-import { isTeamRunning } from "../store/appStore";
+import {
+  formatTaskProjectLabel,
+  isTeamRunning,
+  isWorkspaceTask,
+} from "../store/appStore";
 import { useI18n } from "../i18n";
 
 interface TeamBoardDrawerProps {
@@ -348,8 +352,12 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                         @{roleName}
                       </span>
                       <ProviderBadge provider={m.provider} />
-                      <span className="text-[10.5px] text-slate-400">
-                        {m.projectName}
+                      <span
+                        className={`text-[10.5px] ${
+                          isWorkspaceTask(m) ? "text-teal-300/90" : "text-slate-400"
+                        }`}
+                      >
+                        {formatTaskProjectLabel(m, t("common.generalWorkspace"))}
                       </span>
                       {m.mode === "plan" && (
                         <span className="px-1 py-0.2 rounded bg-violet-500/15 text-violet-300 text-[10px]">

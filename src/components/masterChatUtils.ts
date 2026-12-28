@@ -1,5 +1,6 @@
 import type { Locale } from "../i18n";
 import type { MasterMessage, Task, TeamDetail } from "../types";
+import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
 import type { NextActionChip } from "./widgets/widgetDirectives";
 
 const UUID_RE =
@@ -99,39 +100,48 @@ export function inferFallbackActions(
   );
   const doneAny = related.find((t) => t.status === "done");
 
+  const generalLabel = isEn ? "General" : "通用";
   if (waiting) {
+    const label = formatTaskProjectLabel(waiting, generalLabel);
     chips.push({
       label: isEn ? "Approve & Continue" : "放行并继续执行",
       prompt: isEn
-        ? `Approve permissions for [${waiting.projectName}] task "${waiting.title}" and continue.`
-        : `批准 ${waiting.projectName} 的任务「${waiting.title}」权限请求并继续完成。`,
+        ? `Approve permissions for [${label}] task "${waiting.title}" and continue.`
+        : `批准 ${label} 的任务「${waiting.title}」权限请求并继续完成。`,
       send: true,
     });
   }
   if (errored) {
+    const label = formatTaskProjectLabel(errored, generalLabel);
     chips.push({
       label: isEn ? "Retry Task" : "重试该任务",
       prompt: isEn
-        ? `Please retry [${errored.projectName}] task "${errored.title}".`
-        : `请重试 ${errored.projectName} 的任务「${errored.title}」。`,
+        ? `Please retry [${label}] task "${errored.title}".`
+        : `请重试 ${label} 的任务「${errored.title}」。`,
       send: true,
     });
   }
   if (doneWorktree) {
+    const label = formatTaskProjectLabel(doneWorktree, generalLabel);
     chips.push({
       label: isEn ? "Review Diff & Merge" : "检查 Diff 并合回主分支",
       prompt: isEn
-        ? `Review the diff of [${doneWorktree.projectName}] task "${doneWorktree.title}" and merge into main if clean.`
-        : `检查 ${doneWorktree.projectName} 的任务「${doneWorktree.title}」改动，没问题就直接合回主分支。`,
+        ? `Review the diff of [${label}] task "${doneWorktree.title}" and merge into main if clean.`
+        : `检查 ${label} 的任务「${doneWorktree.title}」改动，没问题就直接合回主分支。`,
       send: true,
     });
   }
-  if (doneReadOnly && /P0|P1|优化|修复|清单|问题|fix|optimi|issue/i.test(text)) {
+  if (
+    doneReadOnly &&
+    !isWorkspaceTask(doneReadOnly) &&
+    /P0|P1|优化|修复|清单|问题|fix|optimi|issue/i.test(text)
+  ) {
+    const label = formatTaskProjectLabel(doneReadOnly, generalLabel);
     chips.push({
       label: isEn ? "Dispatch Fixes from Checklist" : "按清单派发优化任务",
       prompt: isEn
-        ? `Based on the findings of [${doneReadOnly.projectName}] task "${doneReadOnly.title}", dispatch prioritized fix tasks and verify with tests.`
-        : `基于 ${doneReadOnly.projectName} 的任务「${doneReadOnly.title}」结论，按优先级派发代码修复与优化任务并验证测试。`,
+        ? `Based on the findings of [${label}] task "${doneReadOnly.title}", dispatch prioritized fix tasks and verify with tests.`
+        : `基于 ${label} 的任务「${doneReadOnly.title}」结论，按优先级派发代码修复与优化任务并验证测试。`,
       send: true,
     });
   }

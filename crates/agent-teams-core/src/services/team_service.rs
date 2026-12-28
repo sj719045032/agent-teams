@@ -308,7 +308,7 @@ impl Orchestrator {
             }
             let project = self
                 .db
-                .find_project_by_name_or_id(&m.project)?
+                .resolve_project_or_workspace(&m.project)?
                 .ok_or_else(|| {
                     anyhow!(
                         "成员 @{} 指定的项目不存在: {}",
@@ -1527,6 +1527,7 @@ mod tests {
             default_mode: "accept-edits".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -1728,6 +1729,7 @@ mod tests {
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -1893,6 +1895,7 @@ mod tests {
             default_mode: "accept-edits".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -2107,6 +2110,7 @@ done
             default_mode: "turbo".into(),
             init_script: Some("sleep 0.35 && echo ok > init_ready.txt".into()),
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -2304,6 +2308,7 @@ done
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -2315,6 +2320,7 @@ done
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -2430,6 +2436,7 @@ done
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();

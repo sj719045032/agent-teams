@@ -1,5 +1,6 @@
 import React from "react";
 import { useI18n } from "../../i18n";
+import { formatTaskProjectLabel } from "../../store/appStore";
 import { MENTION_VISUAL_CONFIG } from "./MentionChip";
 import type {
   MentionEntityKind,
@@ -166,7 +167,11 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                       {entry.task.title}
                     </span>
                     <span className="text-[11px] text-slate-400 shrink-0">
-                      · {entry.task.projectName}
+                      ·{" "}
+                      {formatTaskProjectLabel(
+                        entry.task,
+                        t("common.generalWorkspace")
+                      )}
                     </span>
                   </div>
                   <span

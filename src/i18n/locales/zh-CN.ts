@@ -2,6 +2,7 @@ import type { TranslationDict } from "../types.ts";
 
 export const zhCN = {
   common: {
+    generalWorkspace: "通用",
     status: {
       queued: "排队中",
       running: "运行中",

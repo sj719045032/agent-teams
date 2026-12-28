@@ -20,6 +20,7 @@ import {
 import type { Task } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
+import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 
@@ -118,8 +119,14 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               <Archive className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             )}
 
-            <span className="text-[11px] font-medium px-1.5 py-0.2 rounded bg-indigo-500/18 text-indigo-300 shrink-0">
-              {task.projectName}
+            <span
+              className={`text-[11px] font-medium px-1.5 py-0.2 rounded shrink-0 ${
+                isWorkspaceTask(task)
+                  ? "bg-teal-500/16 text-teal-300"
+                  : "bg-indigo-500/18 text-indigo-300"
+              }`}
+            >
+              {formatTaskProjectLabel(task, t("common.generalWorkspace"))}
             </span>
 
             <ProviderBadge provider={task.provider} />

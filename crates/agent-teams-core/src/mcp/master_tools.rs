@@ -5,11 +5,27 @@
 use crate::i18n;
 use crate::mcp::result::ToolExecResult;
 use crate::models::{
-    normalize_provider_id, CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput,
+    is_builtin_workspace_id, normalize_provider_id, CreateTeamInput, CreateTeamMemberInput,
+    DispatchTaskInput,
 };
 use crate::orchestrator::Orchestrator;
 use serde_json::{json, Value};
 use std::sync::Arc;
+
+fn task_matches_project_filter(project_id: &str, project_name: &str, filter: &str) -> bool {
+    let pf = filter.trim();
+    if pf.is_empty() {
+        return true;
+    }
+    if project_id == pf || project_name.eq_ignore_ascii_case(pf) {
+        return true;
+    }
+    if is_builtin_workspace_id(project_id) {
+        let lower = pf.to_ascii_lowercase();
+        return matches!(lower.as_str(), "general" | "workspace" | "通用" | "通用工作区");
+    }
+    false
+}
 
 fn team_master_tool_definitions() -> Vec<Value> {
     vec![
@@ -29,14 +45,14 @@ fn team_master_tool_definitions() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "member_name": { "type": "string", "description": "成员角色名，如 backend-codex、reviewer-claude、frontend-agy" },
-                                "project": { "type": "string", "description": "项目 ID 或名称" },
+                                "project": { "type": "string", "description": "可选：项目 ID 或名称；不涉及特定本地代码仓库的通用调研/评审小队可省略，系统自动分配独立工作目录" },
                                 "title": { "type": "string", "description": "可选任务标题" },
                                 "prompt": { "type": "string", "description": "成员职责说明（提醒其在节点完成后用 team_post @队友）" },
                                 "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定该成员使用的 CLI 引擎" },
                                 "model": { "type": "string", "description": "可选模型 ID" },
                                 "read_only": { "type": "boolean", "description": "是否强制只读规划/审查模式（审查者建议 true）" },
                                 "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略" },
-                                "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的 Worktree 目录（非常适合异构 Code Review）" },
+                                "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的工作目录/Worktree（非常适合异构 Code Review 或调研-复核闭环）" },
                                 "native_team": { "type": "boolean", "description": "可选：该成员内部是否同时启用引擎原生多 Agent 模式" },
                                 "start_immediately": { "type": "boolean", "description": "是否立即启动；设为 false 可让审查者休眠待命，等实现者 @mention 时自动唤醒（默认 true）" },
                                 "depends_on_members": {
@@ -45,7 +61,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
                                     "description": "可选：前置依赖的同队成员名列表"
                                 }
                             },
-                            "required": ["member_name", "project", "prompt"]
+                            "required": ["member_name", "prompt"]
                         }
                     }
                 },
@@ -204,11 +220,11 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "dispatch_task",
-            "description": "向指定项目派发一个子 Agent 任务。权限级别严格遵循用户在界面配置的默认权限策略；仅当任务只需只读调研/方案评审且不改文件时传 read_only: true。",
+            "description": "派发一个子 Agent 任务（可绑定已接入项目，也可省略 project 派发无代码仓库的通用调研/方案任务）。权限级别严格遵循用户在界面配置的默认权限策略；仅当任务只需只读调研/方案评审且不改文件时传 read_only: true。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "项目 ID 或项目名称" },
+                    "project": { "type": "string", "description": "可选：项目 ID 或项目名称；不涉及特定本地代码仓库的通用调研/方案任务可省略，系统将自动分配独立工作目录" },
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
@@ -227,7 +243,7 @@ pub(crate) fn tool_definitions() -> Value {
                         "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
                     }
                 },
-                "required": ["project", "title", "prompt"]
+                "required": ["title", "prompt"]
             }
         },
         {
@@ -581,6 +597,9 @@ fn execute_tool_structured(
                 .db
                 .find_project_by_name_or_id(proj_key)?
                 .ok_or_else(|| anyhow::anyhow!("找不到项目: {}", proj_key))?;
+            if existing.is_builtin_workspace() {
+                return Err(anyhow::anyhow!("内置通用工作区不可修改"));
+            }
             let name = args
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -620,6 +639,9 @@ fn execute_tool_structured(
                 .db
                 .find_project_by_name_or_id(proj_key)?
                 .ok_or_else(|| anyhow::anyhow!("找不到项目: {}", proj_key))?;
+            if existing.is_builtin_workspace() {
+                return Err(anyhow::anyhow!("内置通用工作区不可删除"));
+            }
             orch.delete_project(&existing.id)?;
             Ok(ToolExecResult::mutation(format!(
                 "已移除项目「{}」({})。",
@@ -746,7 +768,8 @@ fn execute_tool_structured(
             let project = args
                 .get("project")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?
+                .unwrap_or("")
+                .trim()
                 .to_string();
             let title = args
                 .get("title")
@@ -861,7 +884,8 @@ fn execute_tool_structured(
                 let project = item
                     .get("project")
                     .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("成员 {} 缺少 project", member_name))?
+                    .unwrap_or("")
+                    .trim()
                     .to_string();
                 let prompt = item
                     .get("prompt")
@@ -1004,7 +1028,7 @@ fn execute_tool_structured(
                         }
                     }
                     if let Some(pf) = project_filter {
-                        if t.project_id != pf && !t.project_name.eq_ignore_ascii_case(pf) {
+                        if !task_matches_project_filter(&t.project_id, &t.project_name, pf) {
                             return false;
                         }
                     }
@@ -1037,7 +1061,7 @@ fn execute_tool_structured(
                     let members = orch.db.list_tasks_for_team(&team.id).unwrap_or_default();
                     if let Some(pf) = project_filter {
                         let matches_project = members.iter().any(|m| {
-                            m.project_id == pf || m.project_name.eq_ignore_ascii_case(pf)
+                            task_matches_project_filter(&m.project_id, &m.project_name, pf)
                         });
                         if !matches_project {
                             return None;
@@ -1277,7 +1301,7 @@ fn execute_tool_structured(
                     continue;
                 }
                 if let Some(pf) = project_filter {
-                    if t.project_id != pf && !t.project_name.eq_ignore_ascii_case(pf) {
+                    if !task_matches_project_filter(&t.project_id, &t.project_name, pf) {
                         continue;
                     }
                 }
@@ -1503,6 +1527,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1,
         };
         db.upsert_project(&project).unwrap();
@@ -1617,6 +1642,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1,
         };
         db.upsert_project(&project).unwrap();
@@ -1697,6 +1723,192 @@ mod tests {
         );
         assert!(orch.list_pending_approvals().is_empty());
 
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_builtin_general_workspace_supports_projectless_tasks_teams_and_isolation() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{
+            CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput,
+            BUILTIN_WORKSPACE_PROJECT_ID,
+        };
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        // Schema contract: neither dispatch_task nor create_team members require `project`
+        let defs = tool_definitions();
+        let dispatch_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "dispatch_task")
+            .unwrap();
+        let dispatch_req: Vec<&str> = dispatch_tool["inputSchema"]["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!dispatch_req.contains(&"project"));
+        assert!(dispatch_req.contains(&"title"));
+        assert!(dispatch_req.contains(&"prompt"));
+
+        let team_tool = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "create_team")
+            .unwrap();
+        let member_req: Vec<&str> = team_tool["inputSchema"]["properties"]["members"]["items"]
+            ["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!member_req.contains(&"project"));
+        assert!(member_req.contains(&"member_name"));
+        assert!(member_req.contains(&"prompt"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-workspace-test-{}.db",
+            Uuid::new_v4()
+        ));
+        let ws_root = tmp.with_extension("workspace");
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        // 1. Dispatch two projectless standalone tasks -> each gets its own clean subfolder
+        let t1 = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: String::new(),
+                title: "调研 Rust 状态机".to_string(),
+                prompt: "对比 Rust 状态机方案".to_string(),
+                isolation: None,
+                mode: Some("plan".to_string()),
+                model: None,
+                provider: Some("agy".to_string()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: false,
+            })
+            .unwrap();
+        let t2 = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "通用".to_string(),
+                title: "调研 Tauri 更新机制".to_string(),
+                prompt: "分析自动更新流程".to_string(),
+                isolation: None,
+                mode: Some("plan".to_string()),
+                model: None,
+                provider: Some("agy".to_string()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: false,
+            })
+            .unwrap();
+
+        assert_eq!(t1.project_id, BUILTIN_WORKSPACE_PROJECT_ID);
+        assert_eq!(t2.project_id, BUILTIN_WORKSPACE_PROJECT_ID);
+        assert_ne!(t1.workdir, t2.workdir);
+        assert!(std::path::Path::new(&t1.workdir).is_dir());
+        assert!(std::path::Path::new(&t2.workdir).is_dir());
+
+        // 2. Built-in workspace stays invisible in user `list_projects` and is protected from delete/update
+        assert!(db.list_projects().unwrap().is_empty());
+        assert!(execute_tool(
+            &orch,
+            "delete_project",
+            &json!({ "project": BUILTIN_WORKSPACE_PROJECT_ID })
+        )
+        .is_err());
+        assert!(execute_tool(
+            &orch,
+            "update_project",
+            &json!({ "project": BUILTIN_WORKSPACE_PROJECT_ID, "name": "hacked" })
+        )
+        .is_err());
+
+        // 3. Projectless research-review team shares one isolated workspace subfolder
+        let detail = orch
+            .create_team(CreateTeamInput {
+                title: "方案调研与复核".to_string(),
+                goal: "对比方案并复核".to_string(),
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "researcher".to_string(),
+                        project: String::new(),
+                        title: Some("调研员".to_string()),
+                        prompt: "做调研".to_string(),
+                        provider: Some("agy".to_string()),
+                        model: None,
+                        read_only: false,
+                        isolation: None,
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "reviewer".to_string(),
+                        project: String::new(),
+                        title: Some("复核员".to_string()),
+                        prompt: "复核调研结论".to_string(),
+                        provider: Some("agy".to_string()),
+                        model: None,
+                        read_only: true,
+                        isolation: None,
+                        share_workdir_with: Some("researcher".to_string()),
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(detail.members.len(), 2);
+        let shared_dir = detail.members[0].workdir.clone();
+        assert_eq!(detail.members[1].workdir, shared_dir);
+        assert_eq!(detail.members[1].isolation_type, "shared");
+        assert!(std::path::Path::new(&shared_dir).is_dir());
+
+        // 4. Deleting one member preserves the shared subfolder; deleting the last member cleans it up
+        orch.delete_task(&detail.members[0].id).unwrap();
+        assert!(std::path::Path::new(&shared_dir).is_dir());
+        orch.delete_task(&detail.members[1].id).unwrap();
+        assert!(!std::path::Path::new(&shared_dir).exists());
+
+        // Deleting standalone workspace tasks cleans up their dedicated subfolders
+        orch.delete_task(&t1.id).unwrap();
+        orch.delete_task(&t2.id).unwrap();
+        assert!(!std::path::Path::new(&t1.workdir).exists());
+        assert!(!std::path::Path::new(&t2.workdir).exists());
+
+        let _ = std::fs::remove_dir_all(ws_root);
         let _ = std::fs::remove_file(tmp);
     }
 }

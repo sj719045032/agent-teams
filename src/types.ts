@@ -30,6 +30,7 @@ export interface Project {
   defaultMode: WorkerMode;
   initScript: string | null;
   defaultInstructions: string;
+  kind?: "user" | "workspace" | string;
   createdAt: number;
 }
 

@@ -795,6 +795,7 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         default_mode: "auto".to_string(),
         init_script: None,
         default_instructions: String::new(),
+        kind: "user".to_string(),
         created_at: now,
     })
     .unwrap();

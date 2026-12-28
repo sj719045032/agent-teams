@@ -307,6 +307,24 @@ pub fn build_feature_branch_name(
     format!("{}/{}-{}", prefix, task_slug, suffix)
 }
 
+/// Builds a clean, collision-resistant per-task subfolder name inside the built-in
+/// general workspace (`~/.agent-teams/workspace/<slug>-<short_id>`).
+pub fn build_workspace_subdir_name(task_id: &str, task_title: &str) -> String {
+    let task_slug = slugify(task_title, 28);
+    let short_id: String = task_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let suffix = if short_id.is_empty() {
+        "00000000"
+    } else {
+        short_id.as_str()
+    };
+    format!("{}-{}", task_slug, suffix)
+}
+
 fn is_auto_feature_branch(branch: &str) -> bool {
     let b = branch.trim();
     const ALLOWED_PREFIXES: &[&str] = &[

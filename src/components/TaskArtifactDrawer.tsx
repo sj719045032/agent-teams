@@ -47,7 +47,12 @@ import type {
   TaskGitContext,
 } from "../types";
 import { api } from "../lib/api";
-import { appStoreActions, useAppStore } from "../store/appStore";
+import {
+  appStoreActions,
+  formatTaskProjectLabel,
+  isWorkspaceTask,
+  useAppStore,
+} from "../store/appStore";
 import { formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
@@ -628,8 +633,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               <Archive className="w-4 h-4 text-slate-500 shrink-0" />
             )}
 
-            <span className="px-1.5 py-0.5 rounded bg-indigo-500/18 text-indigo-300 text-[11px] font-medium shrink-0">
-              {task.projectName}
+            <span
+              className={`px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0 ${
+                isWorkspaceTask(task)
+                  ? "bg-teal-500/16 text-teal-300"
+                  : "bg-indigo-500/18 text-indigo-300"
+              }`}
+            >
+              {formatTaskProjectLabel(task, t("common.generalWorkspace"))}
             </span>
 
             <h3

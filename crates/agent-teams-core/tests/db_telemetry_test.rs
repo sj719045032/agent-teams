@@ -23,14 +23,14 @@ use uuid::Uuid;
 fn test_fresh_db_migrates_v0_to_latest() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 9);
+    assert_eq!(all_migrations().len(), 10);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    assert_eq!(report.applied_names.len(), 9);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(report.applied_names.len(), 10);
     assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
     // Core + v3 + v4 + v5 tables exist
@@ -191,7 +191,7 @@ fn test_legacy_db_upgrades_losslessly() {
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -263,7 +263,7 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
 
     let second = run_migrations(&conn).unwrap();
     assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
@@ -290,12 +290,13 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded = run_migrations(&pre_altered).unwrap();
     assert_eq!(upgraded.from_version, 5);
     assert_eq!(upgraded.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded.applied_versions, vec![6, 7, 8, 9]);
+    assert_eq!(upgraded.applied_versions, vec![6, 7, 8, 9, 10]);
     assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
     assert!(column_exists(&pre_altered, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_altered, "master_messages", "client_message_id").unwrap());
     assert!(column_exists(&pre_altered, "master_messages", "ui_cards_json").unwrap());
     assert!(column_exists(&pre_altered, "master_messages", "next_actions_json").unwrap());
+    assert!(column_exists(&pre_altered, "projects", "kind").unwrap());
 
     // Simulate a v6 database that ALREADY had `team_messages.attachments_json` added manually:
     // migration v6 -> v9 must succeed idempotently without failing on duplicate column.
@@ -317,7 +318,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v7 = run_migrations(&pre_v7).unwrap();
     assert_eq!(upgraded_v7.from_version, 6);
     assert_eq!(upgraded_v7.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v7.applied_versions, vec![7, 8, 9]);
+    assert_eq!(upgraded_v7.applied_versions, vec![7, 8, 9, 10]);
     assert!(column_exists(&pre_v7, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_v7, "master_messages", "client_message_id").unwrap());
     assert!(column_exists(&pre_v7, "master_messages", "ui_cards_json").unwrap());
@@ -338,7 +339,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v8 = run_migrations(&pre_v8).unwrap();
     assert_eq!(upgraded_v8.from_version, 7);
     assert_eq!(upgraded_v8.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v8.applied_versions, vec![8, 9]);
+    assert_eq!(upgraded_v8.applied_versions, vec![8, 9, 10]);
     assert!(column_exists(&pre_v8, "master_messages", "client_message_id").unwrap());
     assert!(column_exists(&pre_v8, "master_messages", "ui_cards_json").unwrap());
     assert!(column_exists(&pre_v8, "master_messages", "next_actions_json").unwrap());
@@ -379,7 +380,8 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v9 = run_migrations(&pre_v9).unwrap();
     assert_eq!(upgraded_v9.from_version, 8);
     assert_eq!(upgraded_v9.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v9.applied_versions, vec![9]);
+    assert_eq!(upgraded_v9.applied_versions, vec![9, 10]);
+    assert!(column_exists(&pre_v9, "projects", "kind").unwrap());
 
     let (a_content, a_cards_json, a_actions_json): (String, String, String) = pre_v9
         .query_row(

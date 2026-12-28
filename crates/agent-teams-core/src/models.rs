@@ -25,6 +25,22 @@ pub struct Attachment {
     pub created_at: i64,
 }
 
+pub const BUILTIN_WORKSPACE_PROJECT_ID: &str = "__workspace__";
+pub const PROJECT_KIND_USER: &str = "user";
+pub const PROJECT_KIND_WORKSPACE: &str = "workspace";
+
+pub fn default_project_kind() -> String {
+    PROJECT_KIND_USER.to_string()
+}
+
+pub fn is_builtin_workspace_id(project_id: &str) -> bool {
+    project_id.trim() == BUILTIN_WORKSPACE_PROJECT_ID
+}
+
+pub fn builtin_workspace_root() -> PathBuf {
+    data_dir().join("workspace")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -36,7 +52,17 @@ pub struct Project {
     pub init_script: Option<String>,
     #[serde(default)]
     pub default_instructions: String,
+    /// First-class project kind: `"user"` (registered local repo/folder) or `"workspace"`
+    /// (built-in non-git general workspace for research/planning tasks without a repo).
+    #[serde(default = "default_project_kind")]
+    pub kind: String,
     pub created_at: i64,
+}
+
+impl Project {
+    pub fn is_builtin_workspace(&self) -> bool {
+        self.kind == PROJECT_KIND_WORKSPACE || self.id == BUILTIN_WORKSPACE_PROJECT_ID
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -119,6 +145,7 @@ pub struct TeamDetail {
 #[serde(rename_all = "camelCase")]
 pub struct CreateTeamMemberInput {
     pub member_name: String,
+    #[serde(default)]
     pub project: String,
     pub title: Option<String>,
     pub prompt: String,
@@ -369,6 +396,7 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTaskInput {
+    #[serde(default)]
     pub project_id: String,
     pub title: String,
     pub prompt: String,

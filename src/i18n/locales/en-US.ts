@@ -2,6 +2,7 @@ import type { TranslationDict } from "../types.ts";
 
 export const enUS = {
   common: {
+    generalWorkspace: "General",
     status: {
       queued: "Queued",
       running: "Running",

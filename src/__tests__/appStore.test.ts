@@ -2,12 +2,15 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  BUILTIN_WORKSPACE_PROJECT_ID,
   DEFAULT_SETTINGS,
   MAX_TOASTS,
   appStore,
   createAppStore,
   createSelectorSnapshot,
+  formatTaskProjectLabel,
   isTeamRunning,
+  isWorkspaceTask,
   resolveMessageEntities,
   selectActiveTeams,
   selectDisbandedTeams,
@@ -567,6 +570,25 @@ describe("appStore", () => {
       // Historical message referencing ONLY a disbanded team still resolves it
       const historicalOnly = resolveMessageEntities(["team:team-old"], taskMap, teamMap);
       expect(historicalOnly.teams.map((d) => d.team.id)).toEqual(["team-old"]);
+    });
+
+    it("identifies built-in workspace tasks strictly by projectId and formats localized labels", () => {
+      const wsTask = makeTask({
+        id: "ws-1",
+        projectId: BUILTIN_WORKSPACE_PROJECT_ID,
+        projectName: "General",
+      });
+      const userTaskNamedGeneral = makeTask({
+        id: "user-1",
+        projectId: "proj-custom",
+        projectName: "General",
+      });
+
+      expect(isWorkspaceTask(wsTask)).toBe(true);
+      expect(isWorkspaceTask(userTaskNamedGeneral)).toBe(false);
+      expect(formatTaskProjectLabel(wsTask, "通用")).toBe("通用");
+      expect(formatTaskProjectLabel(wsTask, "General")).toBe("General");
+      expect(formatTaskProjectLabel(userTaskNamedGeneral, "通用")).toBe("General");
     });
   });
 });

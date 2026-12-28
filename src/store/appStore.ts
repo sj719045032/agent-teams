@@ -637,6 +637,19 @@ export function useAppStore<T = AppState>(
  * Canonical domain selectors (Single Source of Truth — see `AGENTS.md` §1.6).
  * Always use these helpers instead of scattering `!t.teamId` checks across components.
  */
+export const BUILTIN_WORKSPACE_PROJECT_ID = "__workspace__";
+
+export function isWorkspaceTask(task: Pick<Task, "projectId">): boolean {
+  return task.projectId === BUILTIN_WORKSPACE_PROJECT_ID;
+}
+
+export function formatTaskProjectLabel(
+  task: Pick<Task, "projectId" | "projectName">,
+  generalLabel: string
+): string {
+  return isWorkspaceTask(task) ? generalLabel : task.projectName;
+}
+
 export function selectStandaloneTasks(tasks: Task[]): Task[] {
   return tasks.filter((t) => !t.teamId);
 }

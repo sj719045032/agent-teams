@@ -423,6 +423,7 @@ mod tests {
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();

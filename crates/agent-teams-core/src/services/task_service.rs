@@ -255,7 +255,7 @@ impl Orchestrator {
     ) -> Result<Task> {
         let project = self
             .db
-            .find_project_by_name_or_id(&input.project_id)?
+            .resolve_project_or_workspace(&input.project_id)?
             .ok_or_else(|| anyhow!("找不到项目: {}", input.project_id))?;
 
         let settings = self.db.load_settings().unwrap_or_default();
@@ -427,6 +427,19 @@ impl Orchestrator {
                     owner.base_branch,
                     None,
                     Some((*share_tid).to_string()),
+                )
+            } else if project.is_builtin_workspace() {
+                let subdir_name = git::build_workspace_subdir_name(&task_id, &input.title);
+                let subdir = Path::new(&project.path).join(subdir_name);
+                std::fs::create_dir_all(&subdir)?;
+                let workdir_str = subdir.to_string_lossy().to_string();
+                (
+                    "direct".to_string(),
+                    workdir_str,
+                    None,
+                    None,
+                    None,
+                    None,
                 )
             } else {
                 let running_count = self.db.count_running_tasks_for_project(&project.id)?;
@@ -2436,6 +2449,32 @@ impl Orchestrator {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(task_id);
                 self.cancel_task_approvals(task_id);
+
+                // Clean up dedicated subfolder inside the built-in general workspace when no
+                // remaining peer task shares the same subfolder.
+                if crate::models::is_builtin_workspace_id(&locked_task.project_id) {
+                    let target_key = git::normalize_workdir_key(&locked_task.workdir);
+                    let peer_sharing = self
+                        .db
+                        .list_tasks_for_project(&locked_task.project_id)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .any(|other| {
+                            other.id != locked_task.id
+                                && git::normalize_workdir_key(&other.workdir) == target_key
+                        });
+                    if !peer_sharing {
+                        if let (Ok(ws_root), Ok(target_dir)) = (
+                            std::fs::canonicalize(self.db.workspace_root()),
+                            std::fs::canonicalize(&locked_task.workdir),
+                        ) {
+                            if target_dir != ws_root && target_dir.parent() == Some(ws_root.as_path())
+                            {
+                                let _ = std::fs::remove_dir_all(&target_dir);
+                            }
+                        }
+                    }
+                }
             }
             cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
             self.db.delete_task(task_id)?;
@@ -2908,6 +2947,7 @@ mod tests {
             default_mode: "turbo".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         };
         db.upsert_project(&proj).unwrap();
@@ -2986,6 +3026,7 @@ mod tests {
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3112,6 +3153,7 @@ mod tests {
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3240,6 +3282,7 @@ mod tests {
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3402,6 +3445,7 @@ done
             default_mode: "turbo".into(),
             init_script: Some("sleep 0.35 && echo ok > init_done.txt && echo warn_detail >&2 && exit 2".into()),
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3532,6 +3576,7 @@ done
             default_mode: "turbo".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3642,6 +3687,7 @@ done
             default_mode: "turbo".into(),
             init_script: Some("sleep 15".into()),
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -3753,6 +3799,7 @@ done
                 init_count_file.to_string_lossy()
             )),
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: now,
         })
         .unwrap();
@@ -4010,6 +4057,7 @@ done
             default_mode: "auto".into(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 1,
         };
         db.upsert_project(&proj).unwrap();

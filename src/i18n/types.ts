@@ -20,6 +20,7 @@ export interface ProviderCopy {
  */
 export interface TranslationDict {
   common: {
+    generalWorkspace: string;
     status: {
       queued: string;
       running: string;

@@ -150,6 +150,11 @@ impl SchedulerState {
         if self.running.len() >= self.config.max_global_concurrent {
             return false;
         }
+        // Built-in general workspace tasks run in isolated per-task subfolders, so they
+        // do not contend with one another and only obey the global concurrency ceiling.
+        if crate::models::is_builtin_workspace_id(project_id) {
+            return true;
+        }
         let proj_running = self
             .project_running_counts
             .get(project_id)
@@ -434,5 +439,36 @@ impl TaskScheduler {
             per_project_stats,
             queue: state.queue.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::BUILTIN_WORKSPACE_PROJECT_ID;
+
+    #[test]
+    fn test_builtin_workspace_bypasses_per_project_limit_up_to_global_cap() {
+        let sched = TaskScheduler::new(SchedulerConfig {
+            max_global_concurrent: 3,
+            max_per_project_concurrent: 1,
+        });
+        assert_eq!(
+            sched.enqueue("ws-1", BUILTIN_WORKSPACE_PROJECT_ID, TaskPriority::Normal),
+            ScheduleDecision::RunNow
+        );
+        assert_eq!(
+            sched.enqueue("ws-2", BUILTIN_WORKSPACE_PROJECT_ID, TaskPriority::Normal),
+            ScheduleDecision::RunNow
+        );
+        assert_eq!(
+            sched.enqueue("ws-3", BUILTIN_WORKSPACE_PROJECT_ID, TaskPriority::Normal),
+            ScheduleDecision::RunNow
+        );
+        // 4th hits global cap of 3
+        assert!(matches!(
+            sched.enqueue("ws-4", BUILTIN_WORKSPACE_PROJECT_ID, TaskPriority::Normal),
+            ScheduleDecision::Queued { .. }
+        ));
     }
 }

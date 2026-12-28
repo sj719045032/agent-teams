@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 9;
+pub const LATEST_SCHEMA_VERSION: u32 = 10;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +154,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "structured_master_directives",
         up: migrate_v9_structured_master_directives,
+    },
+    Migration {
+        version: 10,
+        name: "project_kind_workspace",
+        up: migrate_v10_project_kind,
     },
 ];
 
@@ -653,6 +658,11 @@ fn migrate_v9_structured_master_directives(conn: &Connection) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn migrate_v10_project_kind(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "projects", "kind", "TEXT NOT NULL DEFAULT 'user'")?;
     Ok(())
 }
 

@@ -330,6 +330,7 @@ mod tests {
             default_mode: "auto".to_string(),
             init_script: None,
             default_instructions: String::new(),
+            kind: "user".to_string(),
             created_at: 0,
         }
     }

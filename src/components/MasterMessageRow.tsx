@@ -28,7 +28,11 @@ import type {
 } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
-import { isTeamRunning, resolveMessageEntities } from "../store/appStore";
+import {
+  formatTaskProjectLabel,
+  isTeamRunning,
+  resolveMessageEntities,
+} from "../store/appStore";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
@@ -642,7 +646,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                           type="button"
                           onClick={() => onInspectTask(task.id, "summary")}
                           className="text-slate-200 hover:text-indigo-200 truncate max-w-[220px] cursor-pointer"
-                          title={`${task.projectName} · ${task.title}`}
+                          title={`${formatTaskProjectLabel(task, t("common.generalWorkspace"))} · ${task.title}`}
                         >
                           {task.title}
                         </button>

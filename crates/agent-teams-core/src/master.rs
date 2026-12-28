@@ -124,15 +124,16 @@ const MASTER_SYSTEM_RULES: &str = r#"# Agent Teams 总控大管家（Chief-of-St
    - **设置与模型**：
      - `get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?:"agy|codex|claude"}`
      - `update_settings`: `{"language"?:"zh-CN|en-US","default_worker_provider"?:"agy|codex|claude","master_provider"?:"agy|codex|claude","master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`（权限模式与 IDE 命令仅限 UI）
-   - **任务与多 CLI 编排**（可按 `installed_providers` 指定 `provider`，省略跟 `default_worker_provider`）：
-     - `dispatch_task`: `{"project":"<id|名称>","title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","read_only"?:false,"native_team"?:false,"model"?,"provider"?:"agy|codex|claude","attachment_ids"?:[...]}`
+   - **任务与多 CLI 编排**（可指定 `provider`，省略跟 `default_worker_provider`）：
+     - `dispatch_task`: `{"project"?:"<id|名称,无仓可省>","title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","read_only"?:false,"native_team"?:false,"model"?,"provider"?:"agy|codex|claude","attachment_ids"?:[...]}`
+     - 无仓深度调研/方案/复核可省 `project`（自动配独立目录）；简单问答总控直答。
      - 原生斜杠：`agy`（`/swarm` `/dev-swarm` `/teamwork` `/boost` `/goal`）、`claude`（`/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
-     - **协作小队自动识别（自然语言自动调 `create_team`）**：
+     - **协作小队自动识别（自然语言调 `create_team`）**：
        1. 写-审/查-核闭环 → 2 人小队：前排（`start_immediately:true`，完成后 `team_post` `@审查者`）+ 后排审查（`read_only:true`、`share_workdir_with:"<前排>"`、`start_immediately:false`，核查后 `team_post` `@前排` 返工或 `@user` 放行）。
-       2. 跨仓联动 → 每仓 1 角色，接口变更用 `team_post` `@队友` 同步（目录自动互挂只读）。
-       3. 单引擎深度攻坚/大重构 → `dispatch_task` + `native_team:true`。
-       4. 回复只用自然语言描述分工，**严禁暴露 `create_team`/`read_only`/`start_immediately`/`team_post`/`native_team` 等内部字段**。
-     - `create_team`: `{"title","goal","max_handoff_rounds"?:8,"members":[{"member_name","project","prompt","provider"?,"read_only"?,"share_workdir_with"?,"start_immediately"?:true}]}`
+       2. 跨仓联动 → 每仓 1 角色，接口变更用 `team_post` `@队友` 同步（目录互挂只读）。
+       3. 单引擎深度攻坚 → `dispatch_task` + `native_team:true`。
+       4. 回复只用自然语言，**禁暴露 `create_team`/`read_only`/`start_immediately`/`team_post`/`native_team`**。
+     - `create_team`: `{"title","goal","max_handoff_rounds"?:8,"members":[{"member_name","project"?,"prompt","provider"?,"read_only"?,"share_workdir_with"?,"start_immediately"?:true}]}`
      - `get_team_detail` / `disband_team`: `{"team_id"}` | `post_team_message`: `{"team_id","content":"@成员 ...","mentions"?:[...]}`
      - `send_to_task`: `{"task_id","message","model"?,"provider"?,"attachment_ids"?:[...]}`（支持跨 CLI 交接）
      - `request_task_elevation`: `{"task_id","message","attachment_ids"?:[...]}`（只读任务提权确认卡）

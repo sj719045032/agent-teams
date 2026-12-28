@@ -40,7 +40,9 @@ import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { TeamSummaryRow } from "./TeamSummaryRow";
 import {
+  formatTaskProjectLabel,
   isTeamRunning,
+  isWorkspaceTask,
   selectActiveTeams,
   selectDisbandedTeams,
   selectStandaloneTasks,
@@ -468,8 +470,17 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
                               <div className="mt-1 flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
-                                  <span className="text-indigo-300/90 font-medium shrink-0">
-                                    {task.projectName}
+                                  <span
+                                    className={`font-medium shrink-0 ${
+                                      isWorkspaceTask(task)
+                                        ? "text-teal-300/90"
+                                        : "text-indigo-300/90"
+                                    }`}
+                                  >
+                                    {formatTaskProjectLabel(
+                                      task,
+                                      t("common.generalWorkspace")
+                                    )}
                                   </span>
                                   <ProviderBadge provider={task.provider} />
                                   {hasDiff && (
