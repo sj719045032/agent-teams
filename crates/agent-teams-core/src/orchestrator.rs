@@ -99,6 +99,7 @@ pub struct Orchestrator {
     pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
+    pub shutting_down: Arc<AtomicBool>,
     master_auto_compacting: Arc<AtomicBool>,
     master_session_switched_in_turn: Arc<AtomicBool>,
     master_runtime: Mutex<MasterRuntimeState>,
@@ -174,6 +175,7 @@ impl Orchestrator {
             master_acp: Arc::new(AsyncMutex::new(None)),
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             master_cancel_requested: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             master_auto_compacting: Arc::new(AtomicBool::new(false)),
             master_session_switched_in_turn: Arc::new(AtomicBool::new(false)),
             master_runtime: Mutex::new(MasterRuntimeState::default()),
@@ -807,6 +809,7 @@ impl Orchestrator {
     // ---------- Lifecycle & Shutdown ----------
 
     pub fn shutdown_all(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         logging::info("orchestrator", "正在关闭所有 Worker 与常驻总控进程...");
         self.workers.stop_all();
         let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);
@@ -1074,6 +1077,23 @@ impl Orchestrator {
         )
         .await;
         let was_cancelled = self.master_cancel_requested.swap(false, Ordering::SeqCst);
+
+        // If the app is shutting down / restarting, NEVER persist a truncated, empty,
+        // or bogus "已处理完成。" assistant reply. Leaving the user's message cleanly
+        // unanswered allows seamless idempotent retry after restart.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            self.emit_master_stream(MasterStreamEvent {
+                active: false,
+                role: "assistant".to_string(),
+                text: String::new(),
+            });
+            self.emit_master_trace(MasterTraceEvent {
+                active: false,
+                steps: vec![],
+            });
+            self.emit_master_busy(false, "");
+            return Ok(user_msg);
+        }
 
         let reply_ok = reply_res.is_ok();
         let reply_text = match reply_res {
@@ -2144,6 +2164,9 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             };
 
             let extracted = crate::directives::extract_master_directives(&summary);
+            if self.shutting_down.load(Ordering::SeqCst) {
+                continue;
+            }
             let msg = MasterMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "system_event".to_string(),

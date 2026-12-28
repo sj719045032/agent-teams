@@ -743,6 +743,28 @@ pub fn build_master_acp_mcp_servers(mcp_url: &str) -> Value {
     }
 }
 
+/// Returns true when an ACP `stopReason` indicates the turn was aborted/cancelled
+/// rather than completed normally.
+pub(crate) fn is_aborted_stop_reason(stop_reason: &str) -> bool {
+    matches!(
+        stop_reason.trim().to_ascii_lowercase().as_str(),
+        "cancelled" | "canceled" | "aborted" | "interrupted"
+    )
+}
+
+/// Evaluates whether an empty Master response text is permissible (only when at least one
+/// tool call was executed during the turn; otherwise an empty reply indicates an aborted or
+/// corrupted turn and must NEVER be masked as "已处理完成。").
+pub(crate) fn finalize_master_response_text(clean: &str, saw_tool_call: bool) -> Result<String> {
+    if !clean.is_empty() {
+        Ok(clean.to_string())
+    } else if saw_tool_call {
+        Ok("已处理完成。".to_string())
+    } else {
+        Err(anyhow!("总控未返回有效回复内容（连接可能已中断）"))
+    }
+}
+
 pub struct PersistentMasterAcp {
     child: Child,
     pid: u32,
@@ -1291,8 +1313,9 @@ impl PersistentMasterAcp {
                     .and_then(|r| r.get("stopReason"))
                     .and_then(|s| s.as_str())
                     .unwrap_or("");
-                if stop_reason.eq_ignore_ascii_case("cancelled")
+                if is_aborted_stop_reason(stop_reason)
                     || orch.master_cancel_requested.load(Ordering::SeqCst)
+                    || orch.shutting_down.load(Ordering::SeqCst)
                 {
                     clear_live_events();
                     return Err(PromptError {
@@ -1317,12 +1340,19 @@ impl PersistentMasterAcp {
                     }
                 }
                 let clean = response_text.trim().to_string();
+                let text = match finalize_master_response_text(&clean, saw_tool_call) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        clear_live_events();
+                        return Err(PromptError {
+                            err,
+                            saw_tool_call,
+                            cancelled: false,
+                        });
+                    }
+                };
                 return Ok(PromptOutcome {
-                    text: if clean.is_empty() {
-                        "已处理完成。".to_string()
-                    } else {
-                        clean
-                    },
+                    text,
                     used_tokens: observed_used_tokens,
                     context_window: observed_context_window,
                 });
@@ -2742,6 +2772,9 @@ pub async fn run_master_turn(
                     client.kill();
                     orch.master_acp_pid.store(0, Ordering::SeqCst);
                     *guard = None;
+                    if orch.shutting_down.load(Ordering::SeqCst) {
+                        return Err(anyhow!("应用正在关闭，已中止本轮总控请求"));
+                    }
                     if pe.cancelled || orch.master_cancel_requested.load(Ordering::SeqCst) {
                         let loc = i18n::normalize_locale(&settings.language);
                         let msg = if pe.saw_tool_call {
@@ -2989,6 +3022,22 @@ mod tests {
         assert_eq!(arr[0]["name"], MASTER_ACP_MCP_SERVER_NAME);
         assert_eq!(arr[0]["url"], url);
         assert_eq!(build_master_acp_mcp_servers("   "), json!([]));
+
+        // Shutdown / abort stopReason and empty-reply guards must never fabricate "已处理完成。"
+        assert!(is_aborted_stop_reason("cancelled"));
+        assert!(is_aborted_stop_reason("Canceled"));
+        assert!(is_aborted_stop_reason("aborted"));
+        assert!(is_aborted_stop_reason("interrupted"));
+        assert!(!is_aborted_stop_reason("end_turn"));
+        assert!(finalize_master_response_text("", false).is_err());
+        assert_eq!(
+            finalize_master_response_text("", true).unwrap(),
+            "已处理完成。"
+        );
+        assert_eq!(
+            finalize_master_response_text("实际结论", false).unwrap(),
+            "实际结论"
+        );
 
         // 2. switch to claude -> only CLAUDE.md, stale GEMINI.md removed
         prepare_master_workspace_at(&tmp, url, "claude").unwrap();
