@@ -559,12 +559,13 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let orch = Arc::clone(&state.orch);
             let exec_res = tokio::task::spawn_blocking(move || {
-                master_tools::execute_tool(&orch, &tool_name, &args)
+                master_tools::execute_tool_structured(&orch, &tool_name, &args)
+                    .map(|res| res.into_mcp_content(&orch))
             })
             .await;
             match exec_res {
-                Ok(Ok(text)) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
+                Ok(Ok(content_blocks)) => Ok(json!({
+                    "content": content_blocks,
                     "isError": false
                 })),
                 Ok(Err(err)) => Ok(json!({
@@ -1168,10 +1169,20 @@ mod tests {
         assert_eq!(s1, s2);
         assert!(s1.len() >= 32);
 
-        // Preferred port is persisted and reused once freed
-        let l1 = bind_preferred_loopback_listener(&db).await.unwrap();
-        let port1 = l1.local_addr().unwrap().port();
-        drop(l1);
+        // Preferred port is persisted and reused once freed.
+        // Pick a free port outside the OS sequential ephemeral cursor so parallel tests
+        // cannot race to grab it between drop and rebind.
+        let mut chosen_port = None;
+        for candidate in 39_100u16..39_900u16 {
+            if let Ok(probe) = tokio::net::TcpListener::bind(("127.0.0.1", candidate)).await {
+                chosen_port = Some(probe.local_addr().unwrap().port());
+                drop(probe);
+                break;
+            }
+        }
+        let port1 = chosen_port.expect("find free test port in 39100..39900");
+        db.set_setting(MCP_PREFERRED_PORT_KEY, &port1.to_string())
+            .unwrap();
 
         let l2 = bind_preferred_loopback_listener(&db).await.unwrap();
         assert_eq!(l2.local_addr().unwrap().port(), port1);

@@ -384,7 +384,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "recall_past_sessions",
-            "description": "按关键词或时间回忆之前已自动归档的总控历史会话。注意：1) Baton 是极简单画布，无左侧历史列表，严禁引导去左侧列表；2) 命中时界面会自动渲染历史会话交互卡片（含一键恢复按钮），正文仅写 1 句总览（≤30字），禁止用文字列表逐条复述；3) 若用户明确要恢复某会话，直接再调 restore_past_session。",
+            "description": "按关键词或时间回忆之前已自动归档的总控历史会话。Baton 是极简单画布，无左侧历史列表；若用户明确要求恢复某段会话，先查出 session_id 再调 restore_past_session。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -519,6 +519,7 @@ fn parse_attachment_ids(args: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(crate) fn execute_tool(
     orch: &Arc<Orchestrator>,
     name: &str,
@@ -528,7 +529,7 @@ pub(crate) fn execute_tool(
     Ok(result.apply_to(orch))
 }
 
-fn execute_tool_structured(
+pub(super) fn execute_tool_structured(
     orch: &Arc<Orchestrator>,
     name: &str,
     args: &Value,
@@ -1391,20 +1392,12 @@ fn execute_tool_structured(
                 .map(|n| n as usize)
                 .unwrap_or(5);
             let sessions = orch.db.recall_archived_master_sessions(query, limit)?;
-            let has_card = !sessions.is_empty();
-            let mut payload = json!({
+            let mut result = ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "query": query.unwrap_or(""),
                 "count": sessions.len(),
-                "ui_card_attached": has_card,
                 "sessions": sessions
-            });
-            if has_card {
-                payload["reply_hint"] = json!(
-                    "界面已自动渲染历史归档会话交互卡片（每条自带一键恢复按钮），正文仅写 1 句简短总览（≤30字），严禁再用文字列表逐条复述会话。"
-                );
-            }
-            let mut result = ToolExecResult::query(serde_json::to_string_pretty(&payload)?);
-            if has_card {
+            }))?);
+            if !sessions.is_empty() {
                 result = result.with_card(json!({
                     "type": "sessions",
                     "query": query.unwrap_or(""),

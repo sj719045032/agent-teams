@@ -82,8 +82,34 @@ impl ToolExecResult {
     }
 
     /// Single centralized coordinator that applies all declared UI side-effects
-    /// to `Orchestrator` and returns the plain text payload for the MCP JSON-RPC response.
+    /// to `Orchestrator` and returns the pure tool output text (preserving valid JSON).
+    #[cfg(test)]
     pub fn apply_to(self, orch: &Orchestrator) -> String {
+        let (text, _) = self.apply_to_with_card_types(orch);
+        text
+    }
+
+    /// Applies all declared UI side-effects and builds MCP `tools/call` content blocks.
+    ///
+    /// Whenever a `Query` tool attaches one or more interactive UI cards, this single
+    /// dispatch boundary emits a separate protocol note block so the primary JSON data
+    /// block remains pure and NO individual tool needs per-tool `reply_hint` glue.
+    pub fn into_mcp_content(self, orch: &Orchestrator) -> Vec<Value> {
+        let (text, attached_types) = self.apply_to_with_card_types(orch);
+        let mut blocks = vec![serde_json::json!({ "type": "text", "text": text })];
+        if !attached_types.is_empty() {
+            blocks.push(serde_json::json!({
+                "type": "text",
+                "text": format!(
+                    "[UI_CARD_ATTACHED: {} — 界面已自动渲染交互卡片，正文只写 1 句总览（≤30字），禁止重复用文字列表复述卡片内容。]",
+                    attached_types.join(",")
+                )
+            }));
+        }
+        blocks
+    }
+
+    fn apply_to_with_card_types(self, orch: &Orchestrator) -> (String, Vec<String>) {
         for task_id in &self.dispatched_tasks {
             orch.record_turn_dispatched_task(task_id);
         }
@@ -93,10 +119,16 @@ impl ToolExecResult {
         for (kind, payload) in &self.ui_actions {
             orch.emit_ui_action(kind, payload.clone());
         }
+        let mut attached_types: Vec<String> = Vec::new();
         for card in self.effective_ui_cards() {
+            if let Some(ty) = card.get("type").and_then(|v| v.as_str()) {
+                if !attached_types.iter().any(|existing| existing == ty) {
+                    attached_types.push(ty.to_string());
+                }
+            }
             orch.record_turn_ui_card(card.clone());
         }
-        self.text
+        (self.text, attached_types)
     }
 }
 
@@ -114,5 +146,43 @@ mod tests {
         // Even if a mutation erroneously attaches a full card, centralized policy suppresses it
         let m = ToolExecResult::mutation("updated").with_card(json!({ "type": "projects" }));
         assert!(m.effective_ui_cards().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_apply_to_notifies_llm_centrally_when_query_attaches_ui_card() {
+        use crate::db::Database;
+        use crate::host::NoopHostBridge;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("baton-result-test-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            db,
+            Arc::new(NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let with_card_blocks = ToolExecResult::query("{\"count\":1}")
+            .with_card(json!({ "type": "sessions" }))
+            .into_mcp_content(&orch);
+        assert_eq!(with_card_blocks.len(), 2);
+        assert_eq!(with_card_blocks[0]["text"], "{\"count\":1}");
+        assert!(with_card_blocks[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[UI_CARD_ATTACHED: sessions"));
+
+        let no_card_blocks = ToolExecResult::query("{\"count\":0}").into_mcp_content(&orch);
+        assert_eq!(no_card_blocks.len(), 1);
+        assert_eq!(no_card_blocks[0]["text"], "{\"count\":0}");
+
+        let mutation_blocks = ToolExecResult::mutation("{\"ok\":true}")
+            .with_card(json!({ "type": "sessions" }))
+            .into_mcp_content(&orch);
+        assert_eq!(mutation_blocks.len(), 1);
+        assert_eq!(mutation_blocks[0]["text"], "{\"ok\":true}");
+
+        let _ = std::fs::remove_file(tmp);
     }
 }
