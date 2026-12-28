@@ -1,0 +1,92 @@
+<svg width="1200" height="630" viewBox="0 0 1200 630" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="glow1" cx="50%" cy="0%" r="75%">
+      <stop offset="0%" stop-color="#6366F1" stop-opacity="0.34" />
+      <stop offset="100%" stop-color="#070910" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="glow2" cx="85%" cy="20%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18" />
+      <stop offset="100%" stop-color="#070910" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="120" y1="260" x2="880" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A5B4FC" />
+      <stop offset="50%" stop-color="#BAE6FD" />
+      <stop offset="100%" stop-color="#A5B4FC" />
+    </linearGradient>
+    <linearGradient id="logoBg" x1="8" y1="0" x2="56" y2="64" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5952F2" />
+      <stop offset="55%" stop-color="#302BA3" />
+      <stop offset="100%" stop-color="#1F1C6B" />
+    </linearGradient>
+    <linearGradient id="logoUp" x1="24" y1="30" x2="48" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#B8F5FF" />
+    </linearGradient>
+    <linearGradient id="logoLow" x1="24" y1="52" x2="50" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.54" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.98" />
+    </linearGradient>
+    <linearGradient id="logoGrip" x1="15" y1="40" x2="22" y2="53" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B8F0FF" />
+      <stop offset="100%" stop-color="#EBF5FF" />
+    </linearGradient>
+    <mask id="logoNodes">
+      <rect width="64" height="64" fill="white" />
+      <circle cx="44.8" cy="21.4" r="4.6" fill="black" />
+      <circle cx="47.8" cy="42.6" r="4.6" fill="black" />
+    </mask>
+    <pattern id="grid" width="64" height="64" patternUnits="userSpaceOnUse">
+      <path d="M 64 0 L 0 0 0 64" fill="none" stroke="rgba(255,255,255,0.035)" stroke-width="1" />
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="630" fill="#070910" />
+  <rect width="1200" height="630" fill="url(#grid)" />
+  <rect width="1200" height="630" fill="url(#glow1)" />
+  <rect width="1200" height="630" fill="url(#glow2)" />
+
+  <!-- Outer subtle frame -->
+  <rect x="28" y="28" width="1144" height="574" rx="28" fill="rgba(12,15,24,0.62)" stroke="rgba(255,255,255,0.09)" stroke-width="1.5" />
+
+  <!-- Brand Lockup -->
+  <g transform="translate(88, 86) scale(1.18)">
+    <rect x="1" y="1" width="62" height="62" rx="15" fill="url(#logoBg)" stroke="rgba(255,255,255,0.22)" stroke-width="1.5" />
+    <g mask="url(#logoNodes)">
+      <path d="M25.5 13.6 H37.0 A7.8 7.8 0 0 1 37.0 29.2 H25.5" stroke="url(#logoUp)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M25.5 34.8 H40.0 A7.8 7.8 0 0 1 40.0 50.4 H25.5" stroke="url(#logoLow)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" />
+    </g>
+    <circle cx="44.8" cy="21.4" r="3.3" fill="#B8F5FF" />
+    <circle cx="47.8" cy="42.6" r="3.3" fill="#FFFFFF" />
+    <path d="M15.4 48.8 C15.4 45.4 16.4 43.2 16.5 41.2 A2.1 2.1 0 0 1 20.7 41.2 C20.8 43.2 21.8 45.4 21.8 48.8 A3.2 3.2 0 0 1 15.4 48.8 Z" fill="url(#logoGrip)" />
+    <rect x="16.3" y="37.2" width="4.6" height="1.8" rx="0.9" fill="#9EEEFF" />
+    <path d="M16.6 35.3 L17.6 12.6 A1.0 1.0 0 0 1 19.6 12.6 L20.6 35.3 A2.0 2.0 0 0 1 16.6 35.3 Z" fill="#FFFFFF" />
+  </g>
+  <text x="184" y="138" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="38" font-weight="700" letter-spacing="-0.8">Baton</text>
+
+  <!-- Pill Badge -->
+  <rect x="330" y="106" width="350" height="38" rx="19" fill="rgba(99,102,241,0.14)" stroke="rgba(129,140,248,0.35)" stroke-width="1" />
+  <text x="505" y="131" text-anchor="middle" fill="#C7D2FE" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="16" font-weight="500">macOS First · Open-Source Agent Workbench</text>
+
+  <!-- Main Headline -->
+  <text x="88" y="256" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="68" font-weight="700" letter-spacing="-1.6">One Baton.</text>
+  <text x="88" y="338" fill="url(#titleGrad)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="68" font-weight="700" letter-spacing="-1.6">Every Coding Agent.</text>
+
+  <!-- Subtitle -->
+  <text x="88" y="408" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="24" font-weight="400">Orchestrate Antigravity (agy), Codex &amp; Claude Code from one calm canvas.</text>
+  <text x="88" y="444" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="22" font-weight="400">Async Git worktrees · Cross-engine write-review teams · 1-click PR delivery</text>
+
+  <!-- Feature Pills -->
+  <g transform="translate(88, 496)">
+    <rect x="0" y="0" width="150" height="44" rx="12" fill="rgba(56,189,248,0.14)" stroke="rgba(56,189,248,0.32)" />
+    <text x="75" y="28" text-anchor="middle" fill="#7DD3FC" font-family="Menlo, Monaco, monospace" font-size="16" font-weight="500">agy · acp</text>
+
+    <rect x="168" y="0" width="186" height="44" rx="12" fill="rgba(167,139,250,0.14)" stroke="rgba(167,139,250,0.32)" />
+    <text x="261" y="28" text-anchor="middle" fill="#C4B5FD" font-family="Menlo, Monaco, monospace" font-size="16" font-weight="500">claude · stdio</text>
+
+    <rect x="372" y="0" width="222" height="44" rx="12" fill="rgba(52,211,153,0.14)" stroke="rgba(52,211,153,0.32)" />
+    <text x="483" y="28" text-anchor="middle" fill="#6EE7B7" font-family="Menlo, Monaco, monospace" font-size="16" font-weight="500">codex · app-server</text>
+
+    <rect x="612" y="0" width="246" height="44" rx="12" fill="rgba(255,255,255,0.05)" stroke="rgba(255,255,255,0.12)" />
+    <text x="735" y="28" text-anchor="middle" fill="#E2E8F0" font-family="Menlo, Monaco, monospace" font-size="16" font-weight="500">Rust Core · Local SQLite</text>
+  </g>
+</svg>

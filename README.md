@@ -54,11 +54,13 @@ Baton 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台�
 ### 2. 单画布卡片工作台与长会话管理
 - **极简顶栏浮层**：顶栏提供「独立任务」「协作小队」「已接入项目（支持实时搜索过滤）」浮层胶囊，独立任务与小队成员严格隔离展示。
 - **结构化交互卡片与快捷动作**：后端在持久化边界（`directives.rs`）单点提取 `<ui_cards>` 与 `<next_actions>` 为 SQLite 一等公民结构化字段，前端零字符串解析：
-  - `tasks`（`live-singleton`）：实时任务与小队状态总览，旧消息自动折叠为单行跳转存根避免重复订阅；
+  - `tasks`（`live-singleton`）：实时任务与小队状态总览，旧消息自动折叠为单行跳转存根避免重复订阅；同任务/同小队多轮对话自动「单活去重」仅在最新消息保留完整实时卡片；
   - `projects`（`live-singleton`）：已接入项目列表与快捷操作；
-  - `repos`（`snapshot`）：本地 `.git` 仓库扫描结果（1~3 层深度），支持卡片内一键接入。
-- **会话压缩**：长对话一键触发「压缩会话」，保留结构化要点并重建轻量底层会话上下文，同时完整保留历史聊天记录。
-- **侧滑抽屉与拖拽分屏**：任务抽屉与团队留言板均支持宽屏分屏钉住（Split-Pin，视口宽度 `≥ 1180px`）、**中间分隔条 60fps 自由拖拽调宽**（双击重置）及图片附件输入（粘贴截图 / 拖拽 / 选择）；支持 Finder 拖入目录接入项目、中英双语即时切换（`zh-CN` / `en-US`）及 `⌘M` 置顶迷你侧停模式（`430×780`）。
+  - `repos`（`snapshot`）：本地 `.git` 仓库扫描结果（1~3 层深度），支持卡片内一键接入；
+  - `sessions`（`snapshot`）：历史归档总控会话卡片，支持一键直接恢复历史对话；
+  - 所有交互卡片均支持折叠并按消息维度持久化折叠状态。
+- **按真实上下文比例自动压缩 & 历史会话恢复**：基于各 CLI 原生上报的真实 Token / Context Window 占用比例在空闲间隙静默触发三段式结构化压缩，并保留最近热尾上下文；重置/新会话自动静默归档旧会话，随时可按需召回或一键还原。
+- **语义化深浅双主题与侧滑抽屉**：支持 **深色 / 浅色 / 跟随系统** 三态切换（顶栏一键循环切换 + 偏好设置，联动 macOS 窗口标题栏与 Mermaid 图表主题）；任务抽屉与团队留言板均支持宽屏分屏钉住（Split-Pin，视口宽度 `≥ 1180px`）、**中间分隔条 60fps 自由拖拽调宽**（双击重置）、**通用图片与文件附件输入**（PNG/JPEG/WebP/GIF、PDF、Office 与文本代码，粘贴 / 拖拽 / 选择）以及**任务执行中排队追加与按住 `⌘`（`⌘+Enter`）一步立即插话**；支持 Finder 拖入目录接入项目、中英双语即时切换（`zh-CN` / `en-US`）及 `⌘M` 置顶迷你侧停模式（`430×780`）。
 
 ### 3. 可扩展 `/` 技能系统（SkillRegistry）
 后端 `crates/agent-teams-core/src/skills/` 统一管理 **5 个内置旗舰技能 + `~/.baton/skills/` 用户自定义技能**（支持独立设置页「技能」Tab 浏览、刷新与一键打开目录）；输入栏支持 `/` 技能面板与 **Skill Pill** 交互（配合 `@` 结构化引用项目、任务或小队）。聊天记录仅持久化纯净自然语言，`<SKILL_PLAYBOOK>` 执行约束仅在发送给总控 CLI 时动态注入：
@@ -129,7 +131,7 @@ agent-teams/
 │       ├── orchestrator.rs              # 薄协调门面
 │       ├── host.rs                      # HostBridge trait（解耦宿主壳）
 │       ├── directives.rs                # 总控 <ui_cards>/<next_actions> 单点解析器
-│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v10）
+│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v11）
 │       ├── master.rs                    # 总控会话管理、压缩与 AGY ACP 预热
 │       ├── dag.rs / scheduler.rs        # DAG 依赖检测与优先级并发调度池
 │       ├── git.rs / recovery.rs         # Worktree 管理、PR 推送与孤儿 GC
@@ -156,13 +158,15 @@ agent-teams/
     ├── store/appStore.ts                # 单一领域状态源与标准 Selector
     ├── hooks/useBackendBridge.ts        # 实时事件桥接
     ├── providers/                       # 前端引擎元数据与模型/推理强度分组
+    ├── theme/                           # 深色 / 浅色 / 跟随系统语义主题状态机
     ├── i18n/                            # 中英文双语（zh-CN / en-US）与校验脚本
     └── components/
         ├── TopBar.tsx / MasterChat.tsx / MasterComposer.tsx / EngineConfigPopover.tsx
         ├── TaskArtifactDrawer.tsx / TaskChangesPanel.tsx / CreatePrPopover.tsx
         ├── TeamBoardDrawer.tsx / NativeSwarmPanel.tsx / FilePreviewDrawer.tsx
         ├── ApprovalBanner.tsx / SettingsModal.tsx / UpdateBadge.tsx / settings/ / onboarding/
-        └── widgets/                     # 声明式插件卡片（WidgetRegistry + Tasks/Projects/Repos）
+        └── widgets/                     # 声明式插件卡片（WidgetRegistry + Tasks/Projects/Repos/Sessions）
+└── website/                             # Baton 官方展示站（Vite + React）
 ```
 
 ---
