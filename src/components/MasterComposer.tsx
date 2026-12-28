@@ -931,7 +931,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     onClick={() => void handleSubmit()}
                     disabled={!canSend}
                     title={t("composer.sendTitle")}
-                    className="w-8 h-8 rounded-full flex items-center justify-center bg-indigo-500 hover:bg-indigo-400 text-white disabled:opacity-30 disabled:hover:bg-indigo-500 transition-colors cursor-pointer"
+                    className="w-8 h-8 rounded-full flex items-center justify-center bg-indigo-500 hover:bg-indigo-400 text-white disabled:bg-tint-strong disabled:text-slate-400 disabled:hover:bg-tint-strong disabled:cursor-not-allowed transition-colors cursor-pointer"
                   >
                     <ArrowUp className="w-4 h-4" />
                   </button>

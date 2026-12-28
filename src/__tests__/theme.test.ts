@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { DEFAULT_SETTINGS } from "../store/appStore";
 import { PreferencesTab } from "../components/settings/PreferencesTab";
+import { MentionChip } from "../components/composer/MentionChip";
 import {
   THEME_STORAGE_KEY,
   ThemeProvider,
@@ -104,5 +105,27 @@ describe("Theme state machine & persistence", () => {
     expect(html).toContain("浅色");
     expect(html).toContain("跟随系统");
     expect(html).toContain('aria-pressed="true"');
+  });
+
+  it("renders bubble MentionChip with theme-adaptive semantic classes instead of dark-only fills", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(MentionChip, {
+          surface: "bubble",
+          mention: {
+            kind: "task",
+            id: "t-1",
+            label: "核查镜像并生成测试部署包",
+            subtitle: "cbdc-chain",
+          },
+          onClick: () => {},
+        }),
+      })
+    );
+    expect(html).toContain("user-mention-chip");
+    expect(html).toContain("user-mention-chip-sub");
+    expect(html).not.toContain("bg-teal-950");
+    expect(html).not.toContain("text-teal-200");
   });
 });

@@ -41,6 +41,21 @@
   --baton-card-grad-top-hover: rgba(28, 34, 50, 0.85);
   --baton-card-grad-bot-hover: rgba(19, 23, 35, 0.88);
   --baton-card-inset: rgba(255, 255, 255, 0.03);
+  --baton-user-bubble-bg: linear-gradient(135deg, rgba(79, 70, 229, 0.92), rgba(124, 58, 237, 0.86));
+  --baton-user-bubble-border: rgba(165, 180, 252, 0.22);
+  --baton-user-bubble-fg: #ffffff;
+  --baton-user-bubble-muted: rgba(224, 231, 255, 0.82);
+  --baton-user-skill-bg: rgba(255, 255, 255, 0.18);
+  --baton-user-skill-border: rgba(255, 255, 255, 0.26);
+  --baton-user-skill-fg: #ffffff;
+  --baton-user-chip-bg: rgba(15, 23, 42, 0.34);
+  --baton-user-chip-bg-hover: rgba(15, 23, 42, 0.48);
+  --baton-user-chip-border: rgba(255, 255, 255, 0.28);
+  --baton-user-chip-fg: #f8fafc;
+  --baton-user-chip-sub: rgba(226, 232, 240, 0.78);
+  --baton-user-chip-icon-project: #7dd3fc;
+  --baton-user-chip-icon-team: #ddd6fe;
+  --baton-user-chip-icon-task: #5eead4;
 }
 
 [data-theme="light"] {
@@ -66,6 +81,21 @@
   --baton-card-grad-top-hover: #ffffff;
   --baton-card-grad-bot-hover: rgba(241, 245, 249, 0.98);
   --baton-card-inset: rgba(255, 255, 255, 0.8);
+  --baton-user-bubble-bg: linear-gradient(135deg, #eef2ff, #ede9fe);
+  --baton-user-bubble-border: rgba(99, 102, 241, 0.22);
+  --baton-user-bubble-fg: #1e1b4b;
+  --baton-user-bubble-muted: #4338ca;
+  --baton-user-skill-bg: rgba(255, 255, 255, 0.84);
+  --baton-user-skill-border: rgba(99, 102, 241, 0.28);
+  --baton-user-skill-fg: #4338ca;
+  --baton-user-chip-bg: rgba(255, 255, 255, 0.88);
+  --baton-user-chip-bg-hover: #ffffff;
+  --baton-user-chip-border: rgba(99, 102, 241, 0.24);
+  --baton-user-chip-fg: #1e293b;
+  --baton-user-chip-sub: #475569;
+  --baton-user-chip-icon-project: #0284c7;
+  --baton-user-chip-icon-team: #7c3aed;
+  --baton-user-chip-icon-task: #0d9488;
 
   /* Light-mode semantic foreground polarity for neutral & status badge scales
      (keeps 500/600 saturated for solid buttons & subtle /12../20 tinted fills) */
@@ -231,6 +261,37 @@
 .card-surface:hover {
   border-color: rgba(99, 102, 241, 0.32);
   background: linear-gradient(180deg, var(--baton-card-grad-top-hover) 0%, var(--baton-card-grad-bot-hover) 100%);
+}
+
+/* Theme-adaptive Master user chat bubble & embedded skill/mention pills */
+.user-bubble-surface {
+  background: var(--baton-user-bubble-bg);
+  border-color: var(--baton-user-bubble-border);
+  color: var(--baton-user-bubble-fg);
+}
+
+.user-bubble-muted {
+  color: var(--baton-user-bubble-muted);
+}
+
+.user-skill-badge {
+  background: var(--baton-user-skill-bg);
+  border-color: var(--baton-user-skill-border);
+  color: var(--baton-user-skill-fg);
+}
+
+.user-mention-chip {
+  background: var(--baton-user-chip-bg);
+  border-color: var(--baton-user-chip-border);
+  color: var(--baton-user-chip-fg);
+}
+
+.user-mention-chip:hover {
+  background: var(--baton-user-chip-bg-hover);
+}
+
+.user-mention-chip-sub {
+  color: var(--baton-user-chip-sub);
 }
 
 /* Soften dark-tuned drop shadows in light mode for crisp Apple/Linear elevation */

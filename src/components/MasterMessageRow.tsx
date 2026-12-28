@@ -250,10 +250,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               ? `${matchedUserSkill.cmd} · ${matchedUserSkill.label}`
               : cmd
           }
-          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg bg-white/18 border border-white/25 font-mono text-[11.5px] font-semibold text-white leading-tight align-middle"
+          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-lg border font-mono text-[11.5px] font-semibold leading-tight align-middle user-skill-badge"
         >
           {matchedUserSkill && (
-            <SkillIcon icon={matchedUserSkill.icon} className="w-3 h-3 text-white/95" />
+            <SkillIcon icon={matchedUserSkill.icon} className="w-3 h-3 opacity-90" />
           )}
           <span>{cmd}</span>
         </span>
@@ -293,7 +293,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           className="cv-auto flex items-start justify-end gap-2.5"
         >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
-            <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] text-white border border-indigo-300/20 bg-gradient-to-br from-indigo-600/92 to-violet-600/86 break-words">
+            <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words">
               {hasHeaderMentions && parsedUser ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -309,7 +309,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                   <div className="flex items-center gap-1.5 flex-wrap">
                     {renderSkillBadge(parsedUser.skillCmd)}
                     {matchedUserSkill && (
-                      <span className="text-[11px] text-indigo-100/80">
+                      <span className="text-[11px] user-bubble-muted">
                         {matchedUserSkill.label}
                       </span>
                     )}
@@ -593,9 +593,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                           <button
                             type="button"
                             onClick={() => handleOpenTeam(detail.team.id)}
-                            className="px-1.5 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10.5px] font-mono text-indigo-200 cursor-pointer shrink-0"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-tint hover:bg-tint-strong border border-line-subtle text-[10.5px] font-mono tabular-nums cursor-pointer shrink-0"
                           >
-                            +{totalAdd} -{totalDel}
+                            <span className="text-emerald-400">+{totalAdd}</span>
+                            <span className="text-rose-400">-{totalDel}</span>
                           </button>
                         )}
                         {detail.team.status === "paused" &&
@@ -654,9 +655,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                           <button
                             type="button"
                             onClick={() => onInspectTask(task.id, "diff")}
-                            className="px-1.5 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10.5px] font-mono text-indigo-200 cursor-pointer shrink-0"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-tint hover:bg-tint-strong border border-line-subtle text-[10.5px] font-mono tabular-nums cursor-pointer shrink-0"
                           >
-                            +{task.diffAdditions} -{task.diffDeletions}
+                            <span className="text-emerald-400">+{task.diffAdditions}</span>
+                            <span className="text-rose-400">-{task.diffDeletions}</span>
                           </button>
                         )}
                         {task.prUrl && (

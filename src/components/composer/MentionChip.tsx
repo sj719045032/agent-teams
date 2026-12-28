@@ -28,9 +28,9 @@ export const MENTION_VISUAL_CONFIG: Record<
     composerIcon: "text-sky-300",
     composerSub: "text-sky-200/70",
     composerRemove: "text-sky-200/75 hover:text-slate-100 hover:bg-sky-400/20",
-    bubblePill: "bg-sky-950/38 border-sky-300/40 text-sky-50",
-    bubbleIcon: "text-sky-300",
-    bubbleSub: "text-sky-200/75",
+    bubblePill: "user-mention-chip",
+    bubbleIcon: "text-[var(--baton-user-chip-icon-project)]",
+    bubbleSub: "user-mention-chip-sub",
     paletteIcon: "text-sky-400",
     paletteBadge: "bg-sky-500/[0.12] text-sky-300 border-sky-400/25",
   },
@@ -41,9 +41,9 @@ export const MENTION_VISUAL_CONFIG: Record<
     composerSub: "text-violet-200/70",
     composerRemove:
       "text-violet-200/75 hover:text-slate-100 hover:bg-violet-400/20",
-    bubblePill: "bg-violet-950/42 border-violet-300/45 text-violet-50",
-    bubbleIcon: "text-violet-200",
-    bubbleSub: "text-violet-200/75",
+    bubblePill: "user-mention-chip",
+    bubbleIcon: "text-[var(--baton-user-chip-icon-team)]",
+    bubbleSub: "user-mention-chip-sub",
     paletteIcon: "text-violet-400",
     paletteBadge: "bg-violet-500/[0.14] text-violet-300 border-violet-400/25",
   },
@@ -53,9 +53,9 @@ export const MENTION_VISUAL_CONFIG: Record<
     composerIcon: "text-teal-300",
     composerSub: "text-teal-200/70",
     composerRemove: "text-teal-200/75 hover:text-slate-100 hover:bg-teal-400/20",
-    bubblePill: "bg-teal-950/38 border-teal-300/40 text-teal-50",
-    bubbleIcon: "text-teal-300",
-    bubbleSub: "text-teal-200/75",
+    bubblePill: "user-mention-chip",
+    bubbleIcon: "text-[var(--baton-user-chip-icon-task)]",
+    bubbleSub: "user-mention-chip-sub",
     paletteIcon: "text-teal-400",
     paletteBadge: "bg-teal-500/[0.12] text-teal-300 border-teal-400/25",
   },
@@ -120,7 +120,7 @@ export const MentionChip: React.FC<MentionChipProps> = React.memo(
           type="button"
           onClick={() => onClick(mention)}
           title={tooltip}
-          className={`inline-flex items-center gap-1.5 ${padding} rounded-lg border text-[11.5px] leading-tight max-w-full hover:brightness-115 transition-all cursor-pointer ${pillTone}`}
+          className={`inline-flex items-center gap-1.5 ${padding} rounded-lg border text-[11.5px] leading-tight max-w-full transition-colors cursor-pointer ${pillTone}`}
         >
           {inner}
         </button>
