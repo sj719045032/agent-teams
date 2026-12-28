@@ -39,6 +39,9 @@ jobs:
       - name: Run unit tests
         run: pnpm test
 
+      - name: Verify i18n dictionary symmetry
+        run: node src/i18n/verify.ts
+
       - name: Build frontend bundle
         run: pnpm build
 
@@ -60,7 +63,9 @@ jobs:
       - name: Ensure frontendDist placeholder exists for Tauri compile-time check
         run: mkdir -p dist
 
-      - name: Run Rust workspace unit & integration tests
+      - name: Run Rust workspace unit & integration tests (zero warnings)
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
 
       - name: Run Clippy lints (non-blocking)
