@@ -384,7 +384,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "recall_past_sessions",
-            "description": "按关键词或时间回忆之前已自动归档的总控历史会话摘要与关键对话片段。注意：Baton 是极简单画布，界面上没有左侧历史会话列表，严禁引导用户去“左侧列表”点击；若用户想恢复/切回某段历史对话记录，请先调用本工具查出 session_id，再调用 restore_past_session 直接切回。",
+            "description": "按关键词或时间回忆之前已自动归档的总控历史会话。注意：1) Baton 是极简单画布，无左侧历史列表，严禁引导去左侧列表；2) 命中时界面会自动渲染历史会话交互卡片（含一键恢复按钮），正文仅写 1 句总览（≤30字），禁止用文字列表逐条复述；3) 若用户明确要恢复某会话，直接再调 restore_past_session。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1391,12 +1391,20 @@ fn execute_tool_structured(
                 .map(|n| n as usize)
                 .unwrap_or(5);
             let sessions = orch.db.recall_archived_master_sessions(query, limit)?;
-            let mut result = ToolExecResult::query(serde_json::to_string_pretty(&json!({
+            let has_card = !sessions.is_empty();
+            let mut payload = json!({
                 "query": query.unwrap_or(""),
                 "count": sessions.len(),
+                "ui_card_attached": has_card,
                 "sessions": sessions
-            }))?);
-            if !sessions.is_empty() {
+            });
+            if has_card {
+                payload["reply_hint"] = json!(
+                    "界面已自动渲染历史归档会话交互卡片（每条自带一键恢复按钮），正文仅写 1 句简短总览（≤30字），严禁再用文字列表逐条复述会话。"
+                );
+            }
+            let mut result = ToolExecResult::query(serde_json::to_string_pretty(&payload)?);
+            if has_card {
                 result = result.with_card(json!({
                     "type": "sessions",
                     "query": query.unwrap_or(""),

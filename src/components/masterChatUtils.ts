@@ -56,7 +56,7 @@ export function splitCardLeadAndVerbose(
   ).length;
   const hasMarkdownTable = nonEmptyLines.some((l) => /^\|.*\|$/.test(l));
 
-  if (listLineCount < 2 && nonEmptyLines.length <= 3 && !hasMarkdownTable) {
+  if (listLineCount < 1 && nonEmptyLines.length <= 3 && !hasMarkdownTable) {
     return null;
   }
 

@@ -475,7 +475,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions`: `{"query"?,"limit"?}` | `restore_past_session`: `{"session_id"}`（无侧栏，直接回忆/恢复）
 5. **极简回复、`<ui_cards>` 与 `<next_actions>`**：
    - 2~5 行说清结论；`[系统事件自动回调]` 用 2~3 句总结进展/卡点与建议，禁贴日志墙。
-   - **防冗余**：附 `<ui_cards>`（仅 `tasks`/`projects`/`repos`）时，正文**禁列表/表格**，只写 **1 句总览（≤30字）**；调 `dispatch_task` / `send_to_task` 后**禁附 `tasks` 卡片**。
+   - **防冗余**：附卡片（`tasks`/`projects`/`repos`/`sessions`）时，正文**禁列表/表格**，只写 **1 句总览（≤30字）**；调 `dispatch_task` / `send_to_task` 后**禁附 `tasks` 卡片**。
    - 仅主动查任务/项目时末尾附（勿放代码块）：`<ui_cards>[{"type":"tasks","filter":"active"}]</ui_cards>`（`active|running|waiting_input|done|error|archived|all`，可选 `project`/`taskIds`）或 `<ui_cards>[{"type":"projects"}]</ui_cards>`。
    - **每次回复末尾**附 2~3 个动作（单行 JSON，勿放代码块）：`<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`。**禁出现原始 UUID 或内部字段名**（用项目名+标题指代）；需补参数设 `"send":false`。
 6. **`<SKILL_PLAYBOOK>` 铁律**：

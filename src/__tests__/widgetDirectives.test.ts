@@ -37,6 +37,12 @@ describe("splitCardLeadAndVerbose", () => {
       lead: "当前共有 3 个已接入项目：",
       hasLead: true,
     });
+
+    const singleBullet = "已找到 1 条历史归档会话：\n- 我看结论是不是不完整啊（459 条）";
+    expect(splitCardLeadAndVerbose(singleBullet)).toEqual({
+      lead: "已找到 1 条历史归档会话：",
+      hasLead: true,
+    });
   });
 
   it("returns empty lead when message begins immediately with a list or table", () => {
