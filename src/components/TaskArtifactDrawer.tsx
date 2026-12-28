@@ -1254,6 +1254,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   <MarkdownBlock
                     content={latestOutputText}
                     isStreaming={Boolean(liveStreamText && isRunning)}
+                    baseDir={task.workdir}
                   />
                 </div>
               </div>

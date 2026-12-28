@@ -891,6 +891,10 @@ export const enUS = {
     viewRendered: "Rendered",
     viewSource: "Source",
     clickToPreview: "Click to preview local file: {path}",
+    imageLoading: "Loading image...",
+    imageLoadFailed: "Unable to load image",
+    imageMissingBaseDir: "Missing base directory to resolve relative image path",
+    imageLightboxHint: "{name} · Click outside or press Esc to close",
   },
 
   updater: {

@@ -301,6 +301,11 @@ export const api = {
       path,
       baseDir: baseDir ?? null,
     }),
+  readLocalImageDataUrl: (path: string, baseDir?: string | null) =>
+    invoke<string>("read_local_image_data_url", {
+      path,
+      baseDir: baseDir ?? null,
+    }),
 
   pickDirectory: async (): Promise<string | null> => {
     const selected = await openDialog({
