@@ -3,7 +3,7 @@
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
     prepare_agy_acp_prompt, write_json_line, InteractiveWorkerRequest, StreamThrottle,
-    RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+    PROSE_IDLE_FLUSH_DELAY, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -884,6 +884,7 @@ pub(super) async fn run_agy_acp_worker(
 
     let mut accumulated_response = String::new();
     let mut last_flushed_response: Option<String> = None;
+    let mut prose_idle_deadline: Option<tokio::time::Instant> = None;
     let mut thought_buffer = String::new();
     let mut last_tokens: Option<i64> = None;
     let mut stream_throttle = StreamThrottle::new(STREAM_THROTTLE);
@@ -900,10 +901,34 @@ pub(super) async fn run_agy_acp_worker(
         tokio::select! {
             _ = &mut cancel_rx => {
                 cancelled = true;
+                stream_throttle.clear();
+                flush_intermediate_agent_response(
+                    &req,
+                    &event_tx,
+                    &mut accumulated_response,
+                    &mut last_flushed_response,
+                    last_tokens,
+                );
                 break;
             }
             _ = stream_throttle.next_flush() => {
                 stream_throttle.flush_if_dirty(&req, &event_tx, &accumulated_response);
+            }
+            _ = async {
+                match prose_idle_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                prose_idle_deadline = None;
+                stream_throttle.clear();
+                flush_intermediate_agent_response(
+                    &req,
+                    &event_tx,
+                    &mut accumulated_response,
+                    &mut last_flushed_response,
+                    last_tokens,
+                );
             }
             line_res = lines.next_line() => {
                 let Ok(Some(line)) = line_res else {
@@ -1088,6 +1113,8 @@ pub(super) async fn run_agy_acp_worker(
                                 thought_buffer.clear();
                                 last_thought_hint.clear();
                                 accumulated_response.push_str(text);
+                                prose_idle_deadline =
+                                    Some(tokio::time::Instant::now() + PROSE_IDLE_FLUSH_DELAY);
                                 stream_throttle.push(
                                     &req,
                                     &event_tx,
@@ -1100,6 +1127,7 @@ pub(super) async fn run_agy_acp_worker(
                             thought_buffer.clear();
                             last_thought_hint.clear();
                             if kind == "tool_call" {
+                                prose_idle_deadline = None;
                                 stream_throttle.clear();
                                 flush_intermediate_agent_response(
                                     &req,
@@ -1795,6 +1823,99 @@ done
                 .unwrap_or(false),
             "expected trailing-edge flush to deliver full sentence before pause ends, got: {:?}",
             active_streams
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_idle_prose_flushes_to_persisted_agent_response_while_parked() {
+        let dir = std::env::temp_dir().join(format!("acp-idle-flush-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("idle-flush-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"idle-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"idle-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已完成 86 / 121 个 Helm Release，正在等待 Stage 12 完成。"}}}}\n'
+      sleep 0.7
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-idle".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-idle".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "status".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let mut agent_responses = Vec::new();
+        let mut done_response = None;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::Step {
+                    step_type,
+                    raw_content,
+                    ..
+                } if step_type == "agent_response" => {
+                    agent_responses.push(raw_content);
+                }
+                WorkerEvent::Done { response, .. } => {
+                    done_response = Some(response);
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(
+            agent_responses,
+            vec!["已完成 86 / 121 个 Helm Release，正在等待 Stage 12 完成。"]
+        );
+        assert_eq!(
+            done_response.as_deref(),
+            Some("已完成 86 / 121 个 Helm Release，正在等待 Stage 12 完成。")
         );
 
         let _ = std::fs::remove_dir_all(&dir);

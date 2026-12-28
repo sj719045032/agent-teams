@@ -35,6 +35,13 @@ use claude_stdio::*;
 use codex_app_server::*;
 
 pub(super) const STREAM_THROTTLE: Duration = Duration::from_millis(90);
+/// Delay after the last `agent_message_chunk` before promoting buffered live prose
+/// into a persisted `agent_response` timeline step (critical when an agent finishes
+/// writing a progress update and parks waiting on a long-running background shell task).
+#[cfg(not(test))]
+pub(super) const PROSE_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(3500);
+#[cfg(test)]
+pub(super) const PROSE_IDLE_FLUSH_DELAY: Duration = Duration::from_millis(500);
 pub(super) const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]

@@ -1146,13 +1146,25 @@ pub(super) fn execute_tool_structured(
                 .get_task(&task_id)?
                 .ok_or_else(|| anyhow::anyhow!("找不到任务"))?;
             let events = orch.db.list_task_events(&task_id, 16)?;
+            let latest_agent_reply = events
+                .iter()
+                .rev()
+                .find(|e| e.step_type.as_deref() == Some("agent_response"))
+                .map(|e| truncate_task_detail_summary(&e.content, 1200));
             let recent_steps: Vec<String> = events
                 .into_iter()
                 .map(|e| {
+                    let is_reply = e.step_type.as_deref() == Some("agent_response");
+                    let tag = if is_reply {
+                        "agent_response"
+                    } else {
+                        e.event_type.as_str()
+                    };
+                    let limit = if is_reply { 800 } else { 320 };
                     format!(
                         "[{}] {}",
-                        e.event_type,
-                        e.content.chars().take(320).collect::<String>()
+                        tag,
+                        e.content.chars().take(limit).collect::<String>()
                     )
                 })
                 .collect();
@@ -1171,6 +1183,7 @@ pub(super) fn execute_tool_structured(
                 "branch_name": task.branch_name,
                 "workdir": task.workdir,
                 "latest_step": task.latest_step_text,
+                "latest_agent_reply": latest_agent_reply,
                 "waiting_reason": task.waiting_reason,
                 "error_message": task.error_message,
                 "final_summary": final_summary,
