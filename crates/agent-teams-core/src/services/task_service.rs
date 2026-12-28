@@ -3082,6 +3082,7 @@ pub(crate) fn apply_plan_mode_tool_guidance(
     const GUIDANCE: &str = "<READ_ONLY_TOOL_POLICY>\n\
 当前任务以只读 Plan 模式运行（严禁修改任何源码或提交改动）。\n\
 请优先使用内置只读文件与搜索工具（如 read_file / list_dir / grep_search / find_by_name / Read / Glob / Grep），避免调用 Shell（run_command / Bash）执行 ls、find、grep、cat 等常规只读查询，以减少不必要的权限审批弹窗。\n\
+若确需通过 Shell 执行搜索命令（如 grep / find），请务必限定源码子目录或排除 target/node_modules/.git 等大体积构建目录，且在结束前终止不再需要的后台命令，避免阻塞回合退出。\n\
 </READ_ONLY_TOOL_POLICY>";
     if prompt.contains("<READ_ONLY_TOOL_POLICY>") {
         return prompt;

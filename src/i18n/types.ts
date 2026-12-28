@@ -433,6 +433,7 @@ export interface TranslationDict {
       waitingBackgroundTool: string;
       waitingContinuation: string;
       quietElapsed: string;
+      backgroundToolElapsed: string;
       tools: {
         readFile: string;
         writeFile: string;

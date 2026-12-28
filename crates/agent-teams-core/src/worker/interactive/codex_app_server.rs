@@ -1205,6 +1205,33 @@ pub(super) async fn run_codex_app_server_worker(
                                     .get("status")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(if method == "item/completed" { "completed" } else { "running" });
+                                let item_call_id = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("command_execution:{}", cmd_str));
+                                if method == "item/completed"
+                                    || matches!(
+                                        status,
+                                        "completed" | "failed" | "declined" | "cancelled" | "canceled"
+                                    )
+                                {
+                                    workers.record_tool_finished(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &item_call_id,
+                                    );
+                                } else {
+                                    workers.record_tool_started(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &item_call_id,
+                                        "command_execution",
+                                        cmd_str,
+                                        chrono::Utc::now().timestamp_millis(),
+                                    );
+                                }
                                 let is_err = status == "failed" || status == "declined";
                                 let base_summary = if cmd_str.is_empty() {
                                     format!("执行命令 ({})", status)
@@ -1298,6 +1325,33 @@ pub(super) async fn run_codex_app_server_worker(
                                     .get("status")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or(if method == "item/completed" { "completed" } else { "inProgress" });
+                                let item_call_id = item
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .map(str::to_string)
+                                    .unwrap_or_else(|| format!("mcp:{}/{}", server, tool));
+                                if method == "item/completed"
+                                    || matches!(
+                                        status,
+                                        "completed" | "failed" | "declined" | "cancelled" | "canceled"
+                                    )
+                                {
+                                    workers.record_tool_finished(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &item_call_id,
+                                    );
+                                } else {
+                                    workers.record_tool_started(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &item_call_id,
+                                        &format!("mcp/{}/{}", server, tool),
+                                        &format!("{}/{}", server, tool),
+                                        chrono::Utc::now().timestamp_millis(),
+                                    );
+                                }
                                 let err_msg = item
                                     .get("error")
                                     .and_then(|e| {

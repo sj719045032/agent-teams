@@ -96,10 +96,26 @@ pub enum WorkerEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveToolCall {
+    pub call_id: String,
+    pub tool_name: String,
+    pub title: String,
+    pub started_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerRuntimeActivity {
+    pub active_tools: Vec<ActiveToolCall>,
+    pub last_prose_flushed_at_ms: Option<i64>,
+}
+
 struct RunningEntry {
     run_id: u64,
     pid: Option<u32>,
     cancel_tx: Option<oneshot::Sender<()>>,
+    active_tools: Vec<ActiveToolCall>,
+    last_prose_flushed_at_ms: Option<i64>,
 }
 
 pub struct WorkerPool {
@@ -176,6 +192,8 @@ impl WorkerPool {
                 run_id,
                 pid: None,
                 cancel_tx: Some(cancel_tx),
+                active_tools: Vec::new(),
+                last_prose_flushed_at_ms: None,
             },
         ) {
             if let Some(tx) = old.cancel_tx.take() {
@@ -195,6 +213,82 @@ impl WorkerPool {
                 entry.pid = Some(pid);
             }
         }
+    }
+
+    pub fn record_tool_started(
+        &self,
+        task_id: &str,
+        run_id: u64,
+        call_id: &str,
+        tool_name: &str,
+        title: &str,
+        started_at_ms: i64,
+    ) {
+        let trimmed_id = call_id.trim();
+        if trimmed_id.is_empty() {
+            return;
+        }
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id != run_id {
+                return;
+            }
+            if let Some(existing) = entry.active_tools.iter_mut().find(|t| t.call_id == trimmed_id)
+            {
+                if !title.trim().is_empty() {
+                    existing.title = title.trim().to_string();
+                }
+                return;
+            }
+            if entry.active_tools.len() >= 64 {
+                entry.active_tools.remove(0);
+            }
+            entry.active_tools.push(ActiveToolCall {
+                call_id: trimmed_id.to_string(),
+                tool_name: tool_name.trim().to_string(),
+                title: title.trim().to_string(),
+                started_at_ms,
+            });
+        }
+    }
+
+    pub fn record_tool_finished(&self, task_id: &str, run_id: u64, call_id: &str) {
+        let trimmed_id = call_id.trim();
+        if trimmed_id.is_empty() {
+            return;
+        }
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.active_tools.retain(|t| t.call_id != trimmed_id);
+            }
+        }
+    }
+
+    pub fn record_prose_flushed(&self, task_id: &str, run_id: u64, flushed_at_ms: i64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.last_prose_flushed_at_ms = Some(flushed_at_ms);
+            }
+        }
+    }
+
+    pub fn clear_prose_flushed(&self, task_id: &str, run_id: u64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.last_prose_flushed_at_ms = None;
+            }
+        }
+    }
+
+    pub fn runtime_activity(&self, task_id: &str) -> Option<WorkerRuntimeActivity> {
+        let map = self.lock_entries();
+        map.get(task_id).map(|entry| WorkerRuntimeActivity {
+            active_tools: entry.active_tools.clone(),
+            last_prose_flushed_at_ms: entry.last_prose_flushed_at_ms,
+        })
     }
 
     pub fn is_current_run(&self, task_id: &str, run_id: u64) -> bool {
@@ -299,4 +393,47 @@ pub fn enriched_path_env() -> String {
         }
     }
     parts.join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_worker_pool_tracks_active_tools_and_prose_flushed_per_run_id() {
+        let pool = WorkerPool::new();
+        let (tx1, _rx1) = oneshot::channel();
+        let run1 = pool.start_new_run("task-a".to_string(), tx1);
+
+        pool.record_tool_started(
+            "task-a",
+            run1,
+            "call_1",
+            "run_command",
+            "grep -rn foo crates/",
+            1_000,
+        );
+        pool.record_prose_flushed("task-a", run1, 5_000);
+
+        // Stale run_id updates must be ignored
+        pool.record_tool_finished("task-a", run1 + 99, "call_1");
+        pool.clear_prose_flushed("task-a", run1 + 99);
+
+        let snap = pool.runtime_activity("task-a").expect("active run snapshot");
+        assert_eq!(snap.active_tools.len(), 1);
+        assert_eq!(snap.active_tools[0].call_id, "call_1");
+        assert_eq!(snap.active_tools[0].started_at_ms, 1_000);
+        assert_eq!(snap.last_prose_flushed_at_ms, Some(5_000));
+
+        // Finishing tool and clearing prose updates snapshot cleanly
+        pool.record_tool_finished("task-a", run1, "call_1");
+        pool.clear_prose_flushed("task-a", run1);
+        let snap2 = pool.runtime_activity("task-a").expect("active run snapshot");
+        assert!(snap2.active_tools.is_empty());
+        assert_eq!(snap2.last_prose_flushed_at_ms, None);
+
+        // finish_run drops runtime state
+        pool.finish_run("task-a", run1);
+        assert!(pool.runtime_activity("task-a").is_none());
+    }
 }

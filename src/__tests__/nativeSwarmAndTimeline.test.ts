@@ -819,4 +819,72 @@ describe("StepActivityText and active ToolGroupCard polish", () => {
     const indicatorIdx = html.indexOf('data-testid="standalone-running-indicator"');
     expect(html.slice(indicatorIdx)).not.toContain(prose);
   });
+
+  it("surfaces true background tool elapsed time, renders stall_warning alert banner, and parses cancelled/timed_out tool statuses", () => {
+    expect(parseToolEvent("[tool:run_command cancelled] grep -rn foo crates/")).toMatchObject({
+      status: "warn",
+      severity: "warn",
+    });
+    expect(parseToolEvent("[tool:run_command timed_out] grep -rn foo crates/")).toMatchObject({
+      status: "error",
+      severity: "error",
+    });
+
+    const t0 = 1_700_000_000_000;
+    const proseAt = t0 + 201_000; // 3m 21s after grep started
+    const stallAt = t0 + 480_000; // 8m 00s after grep started
+    const nowTs = proseAt + 296_000; // 4m 56s quiet, 8m 17s total grep runtime
+
+    const task = makeTask({
+      status: "running",
+      lastActivityAt: proseAt,
+      latestStepText: "已完成前端 Markdown 渲染遗漏与性能风险评估",
+      latestStepKind: "step",
+    });
+
+    const events: TaskEvent[] = [
+      {
+        ...makeToolEvent(
+          1,
+          '[tool:run_command pending] grep -rn "task-stream" crates/ src-tauri/'
+        ),
+        createdAt: t0,
+      },
+      {
+        id: 2,
+        taskId: "task-1",
+        eventType: "step",
+        stepIndex: 2,
+        stepType: "agent_response",
+        content: "已完成前端 Markdown 渲染遗漏与性能风险评估。",
+        createdAt: proseAt,
+      },
+      {
+        id: 3,
+        taskId: "task-1",
+        eventType: "stall_warning",
+        stepIndex: null,
+        stepType: "stall_warning",
+        content:
+          "**疑似卡在后台命令**：子 Agent 已输出结论并静默 4 分钟，但更早启动的 `grep -rn` 已运行 **8 分钟** 仍未退出。",
+        createdAt: stallAt,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task,
+          events,
+          nowTs,
+        }),
+      })
+    );
+
+    expect(html).toContain("疑似卡在后台命令");
+    expect(html).toContain('data-testid="standalone-running-indicator"');
+    expect(html).toContain("border-amber-400/35");
+    expect(html).toContain("命令已运行 8m 17s · 静默 4m 56s");
+  });
 });
