@@ -26,6 +26,7 @@ import type {
   Project,
   ProviderBinaryStatus,
   PushBranchResult,
+  QueuedTaskFollowup,
   ResumeInterruptedResult,
   ScaffoldSkillResult,
   SchedulerSnapshot,
@@ -34,6 +35,7 @@ import type {
   Task,
   TaskEvent,
   TaskGitContext,
+  TaskQueuedFollowupsEvent,
   TaskStreamEvent,
   Team,
   TeamDetail,
@@ -123,6 +125,28 @@ export const api = {
       instruction: options?.instruction ?? null,
       overrideMode: options?.overrideMode ?? null,
       attachmentIds: options?.attachmentIds ?? [],
+    }),
+  listQueuedTaskFollowups: (taskId: string) =>
+    invoke<QueuedTaskFollowup[]>("list_queued_task_followups", { taskId }),
+  queueTaskFollowup: (
+    taskId: string,
+    message: string,
+    attachmentIds?: string[]
+  ) =>
+    invoke<QueuedTaskFollowup[]>("queue_task_followup", {
+      taskId,
+      message,
+      attachmentIds: attachmentIds ?? [],
+    }),
+  cancelQueuedTaskFollowup: (taskId: string, followupId: string) =>
+    invoke<QueuedTaskFollowup[]>("cancel_queued_task_followup", {
+      taskId,
+      followupId,
+    }),
+  sendQueuedTaskFollowupNow: (taskId: string, followupId?: string | null) =>
+    invoke<Task>("send_queued_task_followup_now", {
+      taskId,
+      followupId: followupId ?? null,
     }),
   listPendingApprovals: () =>
     invoke<PendingApproval[]>("list_pending_approvals"),
@@ -377,6 +401,12 @@ export const api = {
     listen<TaskEvent>("task-event", (e) => cb(e.payload)),
   onTaskStream: (cb: (evt: TaskStreamEvent) => void): Promise<UnlistenFn> =>
     listen<TaskStreamEvent>("task-stream", (e) => cb(e.payload)),
+  onTaskQueuedFollowups: (
+    cb: (evt: TaskQueuedFollowupsEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<TaskQueuedFollowupsEvent>("task-queued-followups", (e) =>
+      cb(e.payload)
+    ),
   onApprovalRequested: (
     cb: (approval: PendingApproval) => void
   ): Promise<UnlistenFn> =>

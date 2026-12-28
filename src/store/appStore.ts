@@ -11,6 +11,7 @@ import type {
   PendingApproval,
   Project,
   ProviderBinaryStatus,
+  QueuedTaskFollowup,
   SkillDef,
   Task,
   TaskStreamEvent,
@@ -54,6 +55,7 @@ export interface AppState {
   masterTrace: MasterTraceEvent;
   masterContextUsage: MasterContextUsage;
   taskStreams: Record<string, string>;
+  taskQueuedFollowups: Record<string, QueuedTaskFollowup[]>;
   toasts: AppToast[];
   previewFile: PreviewFileTarget | null;
 }
@@ -116,6 +118,7 @@ export function createInitialAppState(): AppState {
     },
     masterContextUsage: { ...DEFAULT_MASTER_CONTEXT_USAGE },
     taskStreams: {},
+    taskQueuedFollowups: {},
     toasts: [],
     previewFile: null,
   };
@@ -215,6 +218,7 @@ export interface AppStoreActions {
   setMasterTrace: (trace: MasterTraceEvent) => void;
   setMasterContextUsage: (usage: MasterContextUsage) => void;
   setTaskStream: (event: TaskStreamEvent) => void;
+  setTaskQueuedFollowups: (taskId: string, items: QueuedTaskFollowup[]) => void;
   pushToast: (toast: PushToastInput) => string;
   dismissToast: (id: string) => void;
   clearToasts: () => void;
@@ -493,6 +497,24 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     });
   };
 
+  const setTaskQueuedFollowups = (
+    taskId: string,
+    items: QueuedTaskFollowup[]
+  ) => {
+    setState((prev) => {
+      if (items.length === 0) {
+        if (!(taskId in prev.taskQueuedFollowups)) return prev;
+        const next = { ...prev.taskQueuedFollowups };
+        delete next[taskId];
+        return { ...prev, taskQueuedFollowups: next };
+      }
+      return {
+        ...prev,
+        taskQueuedFollowups: { ...prev.taskQueuedFollowups, [taskId]: items },
+      };
+    });
+  };
+
   const pushToast = (input: PushToastInput): string => {
     const id = input.id ?? `toast-${++toastSeq}-${Date.now()}`;
     const toast: AppToast = {
@@ -561,6 +583,7 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setMasterTrace,
     setMasterContextUsage,
     setTaskStream,
+    setTaskQueuedFollowups,
     pushToast,
     dismissToast,
     clearToasts,
@@ -594,6 +617,7 @@ export const appStoreActions: AppStoreActions = {
   setMasterTrace: appStore.setMasterTrace,
   setMasterContextUsage: appStore.setMasterContextUsage,
   setTaskStream: appStore.setTaskStream,
+  setTaskQueuedFollowups: appStore.setTaskQueuedFollowups,
   pushToast: appStore.pushToast,
   dismissToast: appStore.dismissToast,
   clearToasts: appStore.clearToasts,

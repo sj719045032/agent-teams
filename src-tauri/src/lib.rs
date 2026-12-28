@@ -177,6 +177,50 @@ fn promote_task_to_worktree(
 }
 
 #[tauri::command]
+fn list_queued_task_followups(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Vec<models::QueuedTaskFollowup> {
+    state.orch.list_queued_task_followups(&task_id)
+}
+
+#[tauri::command]
+fn queue_task_followup(
+    state: State<'_, AppState>,
+    task_id: String,
+    message: String,
+    attachment_ids: Option<Vec<String>>,
+) -> Result<Vec<models::QueuedTaskFollowup>, String> {
+    state
+        .orch
+        .queue_task_followup(&task_id, message, attachment_ids.unwrap_or_default())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_queued_task_followup(
+    state: State<'_, AppState>,
+    task_id: String,
+    followup_id: String,
+) -> Vec<models::QueuedTaskFollowup> {
+    state
+        .orch
+        .cancel_queued_task_followup(&task_id, &followup_id)
+}
+
+#[tauri::command]
+fn send_queued_task_followup_now(
+    state: State<'_, AppState>,
+    task_id: String,
+    followup_id: Option<String>,
+) -> Result<Task, String> {
+    state
+        .orch
+        .send_queued_task_followup_now(&task_id, followup_id.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn list_pending_approvals(
     state: State<'_, AppState>,
 ) -> Vec<approval::PendingApproval> {
@@ -1076,6 +1120,10 @@ pub fn run() {
             dispatch_task,
             send_to_task,
             promote_task_to_worktree,
+            list_queued_task_followups,
+            queue_task_followup,
+            cancel_queued_task_followup,
+            send_queued_task_followup_now,
             resume_task,
             list_pending_approvals,
             resolve_task_approval,

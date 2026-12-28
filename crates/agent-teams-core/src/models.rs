@@ -525,6 +525,26 @@ pub struct ModelInfo {
     pub label: String,
 }
 
+/// User-queued follow-up instruction waiting to execute automatically as soon as
+/// the currently running turn finishes (or immediately on explicit steer/interrupt).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedTaskFollowup {
+    pub id: String,
+    pub task_id: String,
+    pub message: String,
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskQueuedFollowupsEvent {
+    pub task_id: String,
+    pub items: Vec<QueuedTaskFollowup>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchTaskInput {

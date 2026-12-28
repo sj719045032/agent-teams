@@ -159,6 +159,7 @@ function createMockBridgeHarness(options?: {
     healthUpdated?: (h: HealthStatus) => void;
     settingsUpdated?: (s: AppSettings) => void;
     taskStream?: (evt: TaskStreamEvent) => void;
+    taskQueuedFollowups?: (evt: { taskId: string; items: import("../types").QueuedTaskFollowup[] }) => void;
     approvalRequested?: (a: PendingApproval) => void;
     approvalResolved?: (evt: ApprovalResolvedEvent) => void;
     teamsUpdated?: (teams: TeamDetail[]) => void;
@@ -272,6 +273,9 @@ function createMockBridgeHarness(options?: {
     onTaskStream: registerListener("task-stream", (cb) => {
       handlers.taskStream = cb;
     }),
+    onTaskQueuedFollowups: registerListener("task-queued-followups", (cb) => {
+      handlers.taskQueuedFollowups = cb;
+    }),
     onApprovalRequested: registerListener("approval-requested", (cb) => {
       handlers.approvalRequested = cb;
     }),
@@ -329,8 +333,8 @@ describe("backendBridge", () => {
     const startPromise = bridge.start();
     await flushMicrotasks();
 
-    // All 17 listeners must have been requested, while ZERO hydration calls started yet
-    expect(harness.listenerDeferreds).toHaveLength(17);
+    // All 18 listeners must have been requested, while ZERO hydration calls started yet
+    expect(harness.listenerDeferreds).toHaveLength(18);
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
     expect(harness.api.listMasterMessages).not.toHaveBeenCalled();
@@ -338,16 +342,16 @@ describe("backendBridge", () => {
     expect(harness.api.listTeams).not.toHaveBeenCalled();
     expect(harness.api.listPendingApprovals).not.toHaveBeenCalled();
 
-    // Resolve first 16 listeners — still must NOT call reloadAll yet
-    for (let i = 0; i < 16; i++) {
+    // Resolve first 17 listeners — still must NOT call reloadAll yet
+    for (let i = 0; i < 17; i++) {
       harness.listenerDeferreds[i].resolve(harness.unsubs[i]);
     }
     await flushMicrotasks();
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
 
-    // Resolve the 17th and final listener — now reloadAll runs
-    harness.listenerDeferreds[16].resolve(harness.unsubs[16]);
+    // Resolve the 18th and final listener — now reloadAll runs
+    harness.listenerDeferreds[17].resolve(harness.unsubs[17]);
     await startPromise;
 
     const firstFetchIdx = harness.callLog.findIndex((x) =>

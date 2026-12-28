@@ -8,7 +8,9 @@ use crate::master::{
     self, MasterBusyEvent, MasterContextUsage, MasterRuntimeState, MasterStreamEvent,
     MasterTraceEvent, PersistentMasterAcp, TaskStreamEvent,
 };
-use crate::models::{MasterMessage, ModelInfo, Project, Task, Team, UiActionEvent};
+use crate::models::{
+    MasterMessage, ModelInfo, Project, QueuedTaskFollowup, Task, Team, UiActionEvent,
+};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
 use crate::services::report_batch::ReportBatchTracker;
 pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
@@ -114,6 +116,7 @@ pub struct Orchestrator {
     report_batches: Mutex<ReportBatchTracker>,
     pub(crate) task_started_at: Mutex<HashMap<String, i64>>,
     pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
+    pub(crate) queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
     startup_recovery: Mutex<Option<StartupRecoveryState>>,
 }
 
@@ -188,6 +191,7 @@ impl Orchestrator {
             report_batches: Mutex::new(ReportBatchTracker::default()),
             task_started_at: Mutex::new(HashMap::new()),
             queued_launches: Mutex::new(HashMap::new()),
+            queued_followups: Mutex::new(HashMap::new()),
             startup_recovery: Mutex::new(initial_recovery),
         });
 
@@ -1773,6 +1777,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         total_tokens,
                         true,
                     );
+
+                    // Auto-drain any user-queued follow-up instructions seamlessly once the turn
+                    // finishes cleanly (`done`), skipping intermediate completion notifications.
+                    if new_status == "done" && self.drain_queued_followups_if_any(&task_id) {
+                        continue;
+                    }
                     if let Some(tid) = updated_task
                         .as_ref()
                         .and_then(|t| t.team_id.as_deref())

@@ -326,8 +326,16 @@ export const zhCN = {
     directChatPlaceholder:
       "直接追问此子 Agent（原地续跑 · Enter 发送，Shift+Enter 换行）…",
     directChatRunningPlaceholder:
-      "子 Agent 正在执行中，待完成或停止后即可继续追问…",
+      "追加指令（Enter 排队，当前轮完成后自动续跑）…",
     directChatSend: "发送",
+    directChatQueue: "排队",
+    queuedHeader: "待发送追问 ({count})",
+    queuedAutoHint: "本轮完成后自动续跑",
+    queuedSteerNow: "立即插话",
+    queuedSteerNowTitle: "中断当前执行轮次并立即发送此追问",
+    queuedSendNow: "立即发送",
+    queuedCancelTitle: "撤回此条排队追问",
+    queuedAttachmentsCount: "{count} 个附件",
     dropImagesHint: "松手附带图片或文件发送给此子 Agent",
     imageOnlyFallback: "请查看附带的图片并结合上下文继续处理。",
     switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",

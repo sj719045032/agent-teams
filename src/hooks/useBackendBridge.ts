@@ -39,6 +39,7 @@ export type BackendBridgeApi = Pick<
   | "onHealthUpdated"
   | "onSettingsUpdated"
   | "onTaskStream"
+  | "onTaskQueuedFollowups"
   | "onApprovalRequested"
   | "onApprovalResolved"
   | "onTeamsUpdated"
@@ -395,6 +396,12 @@ export function createBackendBridge(
           bridgeApi.onTaskStream((evt) => {
             if (cancelled) return;
             store.setTaskStream(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onTaskQueuedFollowups((evt) => {
+            if (cancelled) return;
+            store.setTaskQueuedFollowups(evt.taskId, evt.items);
           })
         ),
         attach(

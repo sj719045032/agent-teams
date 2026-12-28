@@ -329,6 +329,14 @@ export interface TranslationDict {
     directChatPlaceholder: string;
     directChatRunningPlaceholder: string;
     directChatSend: string;
+    directChatQueue: string;
+    queuedHeader: string;
+    queuedAutoHint: string;
+    queuedSteerNow: string;
+    queuedSteerNowTitle: string;
+    queuedSendNow: string;
+    queuedCancelTitle: string;
+    queuedAttachmentsCount: string;
     dropImagesHint: string;
     imageOnlyFallback: string;
     switchCliTitle: string;

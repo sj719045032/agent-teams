@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowLeft,
   CheckCircle2,
+  Clock,
   Code2,
   CornerDownLeft,
   ExternalLink,
@@ -37,12 +38,14 @@ import {
   Users,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type {
   CreatePrResult,
   DiffResult,
   NativeMultiAgentSnapshot,
   ProviderBinaryStatus,
+  QueuedTaskFollowup,
   Task,
   TaskEvent,
   TaskGitContext,
@@ -74,6 +77,8 @@ import {
   getProviderActiveButtonStyle,
   normalizeProviderId,
 } from "./ProviderBadge";
+
+const EMPTY_QUEUED_FOLLOWUPS: QueuedTaskFollowup[] = [];
 
 export type ArtifactTab = "summary" | "timeline" | "swarm" | "diff";
 
@@ -204,7 +209,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [planFollowupTarget, setPlanFollowupTarget] =
     useState<PlanFollowupTarget>("plan");
   const [sendingFollowup, setSendingFollowup] = useState(false);
+  const [steeringFollowupId, setSteeringFollowupId] = useState<string | null>(
+    null
+  );
   const [switchingProvider, setSwitchingProvider] = useState(false);
+  const queuedFollowups = useAppStore(
+    (s) => s.taskQueuedFollowups[task.id] ?? EMPTY_QUEUED_FOLLOWUPS
+  );
   const [feedback, setFeedback] = useState<{
     type: "ok" | "err";
     text: string;
@@ -229,8 +240,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const prevTaskIdRef = useRef(task.id);
 
   const imageAttachments = useImageAttachments({
-    disabled: isRunning || isArchived || sendingFollowup,
-    nativeDropEnabled: nativeDropEnabled && !isRunning && !isArchived,
+    disabled: isArchived || sendingFollowup,
+    nativeDropEnabled: nativeDropEnabled && !isArchived,
     dropTargetRef: pinned ? drawerContainerRef : undefined,
     resetKey: task.id,
   });
@@ -287,6 +298,18 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       setPlanFollowupTarget("plan");
     }
     void loadNativeSwarm(false);
+    let active = true;
+    void api
+      .listQueuedTaskFollowups(task.id)
+      .then((items) => {
+        if (active) {
+          appStoreActions.setTaskQueuedFollowups(task.id, items);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
   }, [task.id, loadNativeSwarm]);
 
   useEffect(() => {
@@ -477,10 +500,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const handleSendFollowup = async () => {
     const text = followupInput.trim();
     const attIds = imageAttachments.attachmentIds;
-    const allowEmptyForUpgrade = effectivePlanTarget !== "plan";
+    const allowEmptyForUpgrade = !isRunning && effectivePlanTarget !== "plan";
     if (
       (!text && attIds.length === 0 && !allowEmptyForUpgrade) ||
-      isRunning ||
       isArchived ||
       sendingFollowup ||
       imageAttachments.uploading
@@ -491,7 +513,17 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     setSendingFollowup(true);
     setFeedback(null);
     try {
-      if (effectivePlanTarget === "writable_worktree") {
+      if (isRunning) {
+        const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
+        const updated = await api.queueTaskFollowup(
+          task.id,
+          effectiveMessage,
+          attIds
+        );
+        appStoreActions.setTaskQueuedFollowups(task.id, updated);
+        setFollowupInput("");
+        imageAttachments.clearAttachments();
+      } else if (effectivePlanTarget === "writable_worktree") {
         const effectiveMessage =
           text || t("artifactDrawer.planUpgrade.defaultWorktreePrompt");
         const created = await api.promoteTaskToWorktree(task.id, {
@@ -552,6 +584,33 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       setFeedback({ type: "err", text: String(e) });
     } finally {
       setSendingFollowup(false);
+    }
+  };
+
+  const handleCancelQueuedFollowup = async (followupId: string) => {
+    try {
+      const updated = await api.cancelQueuedTaskFollowup(task.id, followupId);
+      appStoreActions.setTaskQueuedFollowups(task.id, updated);
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    }
+  };
+
+  const handleSteerQueuedNow = async (followupId: string) => {
+    if (steeringFollowupId) return;
+    setSteeringFollowupId(followupId);
+    setFeedback(null);
+    engageSticky();
+    try {
+      await api.sendQueuedTaskFollowupNow(task.id, followupId);
+      if (tab === "diff") {
+        setTab("timeline");
+      }
+      onRefreshEvents(task.id);
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+    } finally {
+      setSteeringFollowupId(null);
     }
   };
 
@@ -1332,10 +1391,89 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         )}
 
-        {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip) */}
+        {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip; queues safely while running) */}
         {!isArchived && (
           <div className="px-4 py-2.5 border-t border-line-subtle bg-panel shrink-0 space-y-2">
-            {isPlanMode && (
+            {queuedFollowups.length > 0 && (
+              <div
+                data-testid="queued-followups-panel"
+                className="rounded-xl border border-sky-400/25 bg-sky-500/[0.06] px-2.5 py-2 space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-sky-300">
+                    <Clock className="w-3 h-3 shrink-0" />
+                    <span>
+                      {t("artifactDrawer.queuedHeader", {
+                        count: queuedFollowups.length,
+                      })}
+                    </span>
+                  </span>
+                  {isRunning && (
+                    <span className="text-[10.5px] text-slate-400 truncate">
+                      {t("artifactDrawer.queuedAutoHint")}
+                    </span>
+                  )}
+                </div>
+                <div className="space-y-1 max-h-28 overflow-y-auto">
+                  {queuedFollowups.map((item) => (
+                    <div
+                      key={item.id}
+                      data-testid="queued-followup-item"
+                      className="flex items-center justify-between gap-2 rounded-lg bg-card/85 border border-line-subtle px-2 py-1 text-[11.5px]"
+                    >
+                      <div className="min-w-0 flex-1 flex items-center gap-1.5">
+                        <span className="truncate text-slate-200" title={item.message}>
+                          {item.message}
+                        </span>
+                        {item.attachmentIds.length > 0 && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-tint text-[10px] text-slate-400 shrink-0">
+                            <Paperclip className="w-2.5 h-2.5" />
+                            {t("artifactDrawer.queuedAttachmentsCount", {
+                              count: item.attachmentIds.length,
+                            })}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          disabled={steeringFollowupId !== null}
+                          onClick={() => void handleSteerQueuedNow(item.id)}
+                          title={
+                            isRunning
+                              ? t("artifactDrawer.queuedSteerNowTitle")
+                              : t("artifactDrawer.queuedSendNow")
+                          }
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 disabled:opacity-40 transition-colors cursor-pointer"
+                        >
+                          {steeringFollowupId === item.id ? (
+                            <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                          ) : (
+                            <Zap className="w-2.5 h-2.5" />
+                          )}
+                          <span>
+                            {isRunning
+                              ? t("artifactDrawer.queuedSteerNow")
+                              : t("artifactDrawer.queuedSendNow")}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={steeringFollowupId === item.id}
+                          onClick={() => void handleCancelQueuedFollowup(item.id)}
+                          title={t("artifactDrawer.queuedCancelTitle")}
+                          aria-label={t("artifactDrawer.queuedCancelTitle")}
+                          className="p-0.5 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            {isPlanMode && !isRunning && (
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div
                   role="radiogroup"
@@ -1439,7 +1577,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   type="button"
                   onClick={() => void imageAttachments.pickImages()}
                   disabled={
-                    isRunning ||
                     sendingFollowup ||
                     imageAttachments.uploading ||
                     !imageAttachments.canAddMore
@@ -1453,7 +1590,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 <textarea
                   rows={1}
                   value={followupInput}
-                  disabled={isRunning || sendingFollowup}
+                  disabled={sendingFollowup}
                   onChange={(e) => setFollowupInput(e.target.value)}
                   onPaste={imageAttachments.handlePaste}
                   onKeyDown={(e) => {
@@ -1478,15 +1615,16 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   type="button"
                   onClick={() => void handleSendFollowup()}
                   disabled={
-                    isRunning ||
                     sendingFollowup ||
                     imageAttachments.uploading ||
-                    (effectivePlanTarget === "plan" &&
+                    ((isRunning || effectivePlanTarget === "plan") &&
                       !followupInput.trim() &&
                       imageAttachments.attachments.length === 0)
                   }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-100 disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
-                    effectivePlanTarget === "writable_in_place"
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
+                    isRunning
+                      ? "bg-sky-600 hover:bg-sky-500"
+                      : effectivePlanTarget === "writable_in_place"
                       ? "bg-emerald-600 hover:bg-emerald-500"
                       : effectivePlanTarget === "writable_worktree"
                       ? "bg-violet-600 hover:bg-violet-500"
@@ -1495,6 +1633,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 >
                   {sendingFollowup ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : isRunning ? (
+                    <Clock className="w-3.5 h-3.5" />
                   ) : effectivePlanTarget === "writable_worktree" ? (
                     <GitBranch className="w-3.5 h-3.5" />
                   ) : effectivePlanTarget === "writable_in_place" ? (
@@ -1503,7 +1643,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     <Send className="w-3.5 h-3.5" />
                   )}
                   <span>
-                    {effectivePlanTarget === "writable_in_place"
+                    {isRunning
+                      ? t("artifactDrawer.directChatQueue")
+                      : effectivePlanTarget === "writable_in_place"
                       ? t("artifactDrawer.planUpgrade.sendInPlace")
                       : effectivePlanTarget === "writable_worktree"
                       ? t("artifactDrawer.planUpgrade.sendWorktree")

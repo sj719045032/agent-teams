@@ -332,8 +332,16 @@ export const enUS = {
     directChatPlaceholder:
       "Message this worker directly (resumes in place · Enter to send, Shift+Enter for newline)…",
     directChatRunningPlaceholder:
-      "Worker is running — wait for completion or stop before sending a follow-up…",
+      "Queue a follow-up (Enter to queue; runs automatically after this turn)…",
     directChatSend: "Send",
+    directChatQueue: "Queue",
+    queuedHeader: "Queued follow-ups ({count})",
+    queuedAutoHint: "Runs automatically after this turn",
+    queuedSteerNow: "Steer now",
+    queuedSteerNowTitle: "Interrupt current turn and send this follow-up immediately",
+    queuedSendNow: "Send now",
+    queuedCancelTitle: "Remove queued follow-up",
+    queuedAttachmentsCount: "{count} attachment(s)",
     dropImagesHint: "Drop images or files to attach to this worker",
     imageOnlyFallback: "Please inspect the attached image(s) and continue based on context.",
     switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",

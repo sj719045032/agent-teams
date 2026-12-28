@@ -249,6 +249,19 @@ export interface TaskStreamEvent {
   text: string;
 }
 
+export interface QueuedTaskFollowup {
+  id: string;
+  taskId: string;
+  message: string;
+  attachmentIds: string[];
+  createdAt: number;
+}
+
+export interface TaskQueuedFollowupsEvent {
+  taskId: string;
+  items: QueuedTaskFollowup[];
+}
+
 export type ApprovalDecisionAction =
   | "allow_once"
   | "allow_task"

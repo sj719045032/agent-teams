@@ -9,6 +9,7 @@ import {
 import { TeamBoardDrawer } from "../components/TeamBoardDrawer";
 import { TaskArtifactDrawer } from "../components/TaskArtifactDrawer";
 import { AgentTimeline } from "../components/AgentTimeline";
+import { appStoreActions } from "../store/appStore";
 import type { Attachment, Task, TaskEvent, TeamDetail } from "../types";
 
 function makeAttachment(overrides: Partial<Attachment> = {}): Attachment {
@@ -265,5 +266,54 @@ describe("Drawer image attachment rendering", () => {
 
     expect(html).toContain("followup-screen.png (2 KB)");
     expect(html).toContain("handoff-spec.webp (8 KB)");
+  });
+
+  it("keeps TaskArtifactDrawer follow-up input enabled while running and renders queued follow-ups with steer/cancel controls", () => {
+    const task = makeTask({ id: "task-running-queue", status: "running" });
+    appStoreActions.setTaskQueuedFollowups(task.id, [
+      {
+        id: "qf-1",
+        taskId: task.id,
+        message: "部署完后顺便验证健康检查接口",
+        attachmentIds: ["att-1"],
+        createdAt: 1_700_000_005_000,
+      },
+    ]);
+
+    try {
+      const html = renderToStaticMarkup(
+        React.createElement(I18nProvider, {
+          initialLocale: "zh-CN",
+          children: React.createElement(TaskArtifactDrawer, {
+            task,
+            events: [],
+            onClose: () => {},
+            onRefreshEvents: () => {},
+            onStopTask: () => {},
+            onResumeTask: () => {},
+            onQuickApprove: () => {},
+            onQuickMerge: () => {},
+            onArchiveTask: () => {},
+            onUnarchiveTask: () => {},
+            onDeleteTask: () => {},
+            onQuoteToMaster: () => {},
+          }),
+        })
+      );
+
+      // Textarea must NOT have HTML `disabled` attribute while running
+      expect(html).toContain("追加指令（Enter 排队，当前轮完成后自动续跑）…");
+      expect(html).not.toMatch(/<textarea[^>]*\sdisabled(?:=|\s|>)/);
+      // Button shows "排队" instead of locked "发送"
+      expect(html).toContain(">排队<");
+      // Queued follow-up panel shows queued item, attachment badge, and immediate steer action
+      expect(html).toContain('data-testid="queued-followups-panel"');
+      expect(html).toContain("待发送追问 (1)");
+      expect(html).toContain("部署完后顺便验证健康检查接口");
+      expect(html).toContain("1 个附件");
+      expect(html).toContain("立即插话");
+    } finally {
+      appStoreActions.setTaskQueuedFollowups(task.id, []);
+    }
   });
 });
