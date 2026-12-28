@@ -17,7 +17,7 @@ use std::sync::Arc;
 pub(crate) const STALL_TOOL_QUIET_GRACE_MS: i64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StallReason {
+pub enum StallReason {
     SilentInactivity {
         silent_ms: i64,
     },
@@ -31,7 +31,7 @@ pub(crate) enum StallReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct StallFinding {
+pub struct StallFinding {
     pub reason: StallReason,
     pub effective_threshold_ms: i64,
 }
@@ -43,7 +43,7 @@ pub(crate) struct StallFinding {
 ///    when the task is quiet (`>= 60s`), parked after flushing prose, or over `2x` threshold —
 ///    catching orphaned background commands even when intermediate prose bumped `last_activity_at`.
 /// 2. Classic silent inactivity (`now_ms - last_activity_at >= effective_threshold`).
-pub(crate) fn evaluate_task_stall(
+pub fn evaluate_task_stall(
     latest_step_text: &str,
     last_activity_at: i64,
     runtime_activity: Option<&WorkerRuntimeActivity>,
@@ -193,6 +193,209 @@ pub(crate) fn format_stall_messages(
 }
 
 impl Orchestrator {
+    /// Deterministic safe auto-settlement for a running task whose worker already flushed
+    /// its final prose conclusion (`prose_flushed_after_tool == true`) while an orphaned
+    /// background command remains open, provided `settings.auto_settle_stalled_tools == true`.
+    ///
+    /// - Returns `Ok(false)` (warning-only) when `prose_flushed_after_tool == false`,
+    ///   when the stall is plain `SilentInactivity`, when `auto_settle_stalled_tools == false`,
+    ///   or when the task is no longer `running`.
+    /// - When settled (`Ok(true)`): cleanly detaches & stops the stuck worker process group
+    ///   without losing the flushed prose summary, persists a clean `task_events` record
+    ///   (`event_type = "auto_settle"`), writes an `audit_logs` entry, marks the task `done`,
+    ///   and triggers normal terminal-state promotion / team reconciliation.
+    pub fn try_auto_settle_stalled_tool(
+        &self,
+        task_id: &str,
+        finding: &StallFinding,
+    ) -> Result<bool, String> {
+        let (tool_name, title, tool_elapsed_ms) = match &finding.reason {
+            StallReason::StalledBackgroundTool {
+                tool_name,
+                title,
+                tool_elapsed_ms,
+                prose_flushed_after_tool: true,
+                ..
+            } => (tool_name.as_str(), title.as_str(), *tool_elapsed_ms),
+            _ => return Ok(false),
+        };
+
+        let settings = self
+            .db
+            .load_settings()
+            .map_err(|e| format!("读取设置失败: {}", e))?;
+        if !settings.auto_settle_stalled_tools {
+            return Ok(false);
+        }
+
+        let Some(task) = self
+            .db
+            .get_task(task_id)
+            .map_err(|e| format!("读取任务失败: {}", e))?
+        else {
+            return Ok(false);
+        };
+        if task.status != "running" {
+            return Ok(false);
+        }
+
+        // Resolve the best flushed prose summary BEFORE stopping the worker.
+        let mut preserved_summary = String::new();
+        if let Ok(events) = self.db.list_task_events(task_id, 60) {
+            for ev in events.iter().rev() {
+                if (ev.step_type.as_deref() == Some("agent_response") || ev.event_type == "done")
+                    && !ev.content.trim().is_empty()
+                {
+                    preserved_summary = ev.content.trim().to_string();
+                    break;
+                }
+            }
+        }
+        if preserved_summary.is_empty() {
+            if let Some(s) = task
+                .final_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                preserved_summary = s.to_string();
+            } else {
+                preserved_summary = task.latest_step_text.trim().to_string();
+            }
+        }
+
+        // Detach & stop the stuck worker run BEFORE writing `done` so late WorkerEvent::Stopped
+        // cannot race and overwrite `done` with `stopped`.
+        self.cancel_task_approvals(task_id);
+        self.detach_and_stop_task_worker(task_id);
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+
+        // Best-effort refresh of git diff stats for writable tasks.
+        if task.tracks_code_diff() {
+            if let Ok(diff) = crate::git::get_diff(
+                &task.workdir,
+                task.base_branch.as_deref(),
+                &task.isolation_type,
+            ) {
+                let _ = self.db.update_task_diff_stats(
+                    task_id,
+                    diff.files.len() as i64,
+                    diff.total_additions,
+                    diff.total_deletions,
+                );
+            }
+        }
+
+        let loc = i18n::normalize_locale(&settings.language);
+        let tool_mins = (tool_elapsed_ms / 60_000).max(1);
+        let tool_desc = if title.trim().is_empty() {
+            tool_name.to_string()
+        } else {
+            truncate_hint(title.trim(), 120)
+        };
+
+        let step_text = if task.mode == "plan" {
+            "已完成（已自动收口阻塞后台命令）"
+        } else {
+            "已完成，待验收（已自动收口阻塞后台命令）"
+        };
+        let status_updated = self
+            .db
+            .update_task_status_if(
+                task_id,
+                &["running", "waiting_input"],
+                "done",
+                Some(step_text),
+                Some(&preserved_summary),
+                None,
+                None,
+            )
+            .map_err(|e| format!("更新任务状态失败: {}", e))?;
+        if !status_updated {
+            return Ok(false);
+        }
+
+        let event_content = match loc {
+            i18n::Locale::ZhCn => format!(
+                "已自动安全收口卡死的后台命令（`{}`，已运行 {} 分钟），已保留完整输出结论并将任务标记为完成。",
+                tool_desc, tool_mins
+            ),
+            i18n::Locale::EnUs => format!(
+                "Automatically settled stalled background command (`{}`, running for {}m) while preserving the flushed summary and marking the task done.",
+                tool_desc, tool_mins
+            ),
+        };
+        if let Ok(ev) = self.db.append_task_event(
+            task_id,
+            "auto_settle",
+            None,
+            Some("watchdog_auto_settle"),
+            &event_content,
+        ) {
+            self.emit_event("task-event", ev);
+        }
+
+        let _ = self.db.record_audit_log(
+            Some(task_id),
+            "watchdog_auto_settle",
+            &tool_desc,
+            "auto_settled",
+            &format!(
+                "tool={} elapsed_ms={} summary_len={}",
+                tool_name,
+                tool_elapsed_ms,
+                preserved_summary.len()
+            ),
+        );
+
+        self.emit_tasks_changed();
+        let updated_task = self.db.get_task(task_id).ok().flatten();
+        self.on_task_terminal_state(
+            updated_task.as_ref().or(Some(&task)),
+            task_id,
+            "done",
+            None,
+            true,
+        );
+
+        if let Some(tid) = updated_task.as_ref().and_then(|t| t.team_id.as_deref()) {
+            self.emit_teams_changed();
+            self.check_pending_team_mentions_on_idle(task_id);
+            self.reconcile_team_lifecycle(tid);
+        } else if let Some(t) = updated_task {
+            let notif = i18n::notification_text_with_detail(
+                "done",
+                &t.project_name,
+                &t.title,
+                Some(&event_content),
+                loc,
+            );
+            self.send_native_notification(&notif.title, &notif.body);
+            let summary_preview: String = preserved_summary.chars().take(1800).collect();
+            let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                SystemCallbackEvent {
+                    task_id: t.id,
+                    project_name: t.project_name,
+                    task_title: t.title,
+                    kind: "done".to_string(),
+                    detail: format!(
+                        "状态: done（自动收口阻塞后台命令: {}）\n子 Agent 输出摘要:\n{}",
+                        tool_desc, summary_preview
+                    ),
+                },
+            ));
+        }
+
+        Ok(true)
+    }
+
     pub(crate) async fn run_stall_watchdog(self: Arc<Self>) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
@@ -244,6 +447,12 @@ impl Orchestrator {
                 }
 
                 for (t, finding) in to_notify {
+                    if self
+                        .try_auto_settle_stalled_tool(&t.id, &finding)
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     let (detail, drawer_alert, stall_detail) =
                         format_stall_messages(&finding, &t.latest_step_text, loc);
                     if let Ok(ev) = self.db.append_task_event(
@@ -398,5 +607,185 @@ mod tests {
         assert!(
             evaluate_task_stall("等待团队成员回报", t0, None, 8 * MIN_MS, t0 + 24 * MIN_MS).is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn test_try_auto_settle_stalled_tool_settles_when_prose_flushed_and_guards_otherwise() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::{DeliveryPolicy, Project, Task};
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("baton-watchdog-settle-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-wd".into(),
+            name: "wd-demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let mk_running_task = |id: &str| Task {
+            id: id.into(),
+            project_id: "proj-wd".into(),
+            project_name: "wd-demo".into(),
+            title: "Long grep task".into(),
+            prompt: "audit repo".into(),
+            status: "running".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "正在等待后台命令结束".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Case 1: prose_flushed_after_tool == false -> warning-only, NOT settled
+        db.insert_task(&mk_running_task("wd-task-no-prose")).unwrap();
+        let finding_no_prose = StallFinding {
+            reason: StallReason::StalledBackgroundTool {
+                tool_name: "run_command".into(),
+                title: "grep -rn foo .".into(),
+                tool_elapsed_ms: 8 * MIN_MS,
+                silent_ms: 2 * MIN_MS,
+                prose_flushed_after_tool: false,
+            },
+            effective_threshold_ms: 8 * MIN_MS,
+        };
+        assert!(!orch
+            .try_auto_settle_stalled_tool("wd-task-no-prose", &finding_no_prose)
+            .unwrap());
+        assert_eq!(
+            db.get_task("wd-task-no-prose").unwrap().unwrap().status,
+            "running"
+        );
+
+        // Case 2: SilentInactivity -> warning-only, NOT settled
+        let finding_silent = StallFinding {
+            reason: StallReason::SilentInactivity {
+                silent_ms: 9 * MIN_MS,
+            },
+            effective_threshold_ms: 8 * MIN_MS,
+        };
+        assert!(!orch
+            .try_auto_settle_stalled_tool("wd-task-no-prose", &finding_silent)
+            .unwrap());
+        assert_eq!(
+            db.get_task("wd-task-no-prose").unwrap().unwrap().status,
+            "running"
+        );
+
+        // Case 3: prose_flushed_after_tool == true BUT auto_settle_stalled_tools == false -> NOT settled
+        let mut settings = db.load_settings().unwrap();
+        settings.auto_settle_stalled_tools = false;
+        db.save_settings(&settings).unwrap();
+
+        let finding_with_prose = StallFinding {
+            reason: StallReason::StalledBackgroundTool {
+                tool_name: "run_command".into(),
+                title: "grep -rn \"task-stream\" crates/".into(),
+                tool_elapsed_ms: 8 * MIN_MS,
+                silent_ms: 4 * MIN_MS,
+                prose_flushed_after_tool: true,
+            },
+            effective_threshold_ms: 8 * MIN_MS,
+        };
+        assert!(!orch
+            .try_auto_settle_stalled_tool("wd-task-no-prose", &finding_with_prose)
+            .unwrap());
+        assert_eq!(
+            db.get_task("wd-task-no-prose").unwrap().unwrap().status,
+            "running"
+        );
+
+        // Case 4: prose_flushed_after_tool == true AND auto_settle_stalled_tools == true -> safely settles!
+        settings.auto_settle_stalled_tools = true;
+        db.save_settings(&settings).unwrap();
+
+        db.insert_task(&mk_running_task("wd-task-settle")).unwrap();
+        db.append_task_event(
+            "wd-task-settle",
+            "step",
+            Some(1),
+            Some("agent_response"),
+            "完整排查结论：根因已定位在事件循环背压。",
+        )
+        .unwrap();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let _run_id = orch
+            .workers
+            .start_new_run("wd-task-settle".to_string(), cancel_tx);
+
+        assert!(orch
+            .try_auto_settle_stalled_tool("wd-task-settle", &finding_with_prose)
+            .unwrap());
+
+        // Worker cancel signal was fired and run was detached
+        assert!(cancel_rx.try_recv().is_ok());
+        assert!(orch.workers.runtime_activity("wd-task-settle").is_none());
+
+        // Task transitioned to `done` while preserving the flushed prose summary
+        let settled = db.get_task("wd-task-settle").unwrap().unwrap();
+        assert_eq!(settled.status, "done");
+        assert_eq!(
+            settled.final_summary.as_deref(),
+            Some("完整排查结论：根因已定位在事件循环背压。")
+        );
+
+        // Clean `auto_settle` domain event recorded (zero XML tags)
+        let events = db.list_task_events("wd-task-settle", 20).unwrap();
+        let settle_ev = events
+            .iter()
+            .find(|e| e.event_type == "auto_settle")
+            .expect("auto_settle task_event should be persisted");
+        assert!(!settle_ev.content.contains("<TEAM_"));
+        assert!(!settle_ev.content.contains("<LIVE_"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
