@@ -29,6 +29,7 @@ import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import {
+  computeLatestEntityOwners,
   computeLatestSingletonOwners,
   type NextActionChip,
 } from "./widgets/widgetDirectives";
@@ -219,6 +220,11 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const latestSingletonOwners = useMemo(
       () => computeLatestSingletonOwners(messages),
       [messages]
+    );
+
+    const latestEntityOwners = useMemo(
+      () => computeLatestEntityOwners(messages, taskMap, teamMap),
+      [messages, taskMap, teamMap]
     );
 
     const handleJumpToMessage = useCallback(
@@ -456,6 +462,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     teamMap={teamMap}
                     widgetContext={widgetContext}
                     latestSingletonOwners={latestSingletonOwners}
+                    latestEntityOwners={latestEntityOwners}
                     onJumpToMessage={handleJumpToMessage}
                     onInspectTask={onInspectTask}
                     onOpenTeamBoard={onOpenTeamBoard}

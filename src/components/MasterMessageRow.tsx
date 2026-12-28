@@ -126,6 +126,7 @@ interface MessageRowProps {
   teamMap: Map<string, TeamDetail>;
   widgetContext: WidgetContext;
   latestSingletonOwners?: Record<string, string>;
+  latestEntityOwners?: Record<string, string>;
   onJumpToMessage?: (msgId: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onOpenTeamBoard?: (teamId: string) => void;
@@ -148,6 +149,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     teamMap,
     widgetContext,
     latestSingletonOwners,
+    latestEntityOwners,
     onJumpToMessage,
     onInspectTask,
     onOpenTeamBoard,
@@ -169,6 +171,43 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           : { teams: [], tasks: [] },
       [msg.relatedTaskIds, taskMap, teamMap]
     );
+
+    const { liveTeams, supersededTeams, liveTasks, supersededTasks } = useMemo(() => {
+      if (!latestEntityOwners) {
+        return {
+          liveTeams: relatedTeams,
+          supersededTeams: [] as TeamDetail[],
+          liveTasks: relatedTasks,
+          supersededTasks: [] as Task[],
+        };
+      }
+      const nextLiveTeams: TeamDetail[] = [];
+      const nextSupersededTeams: TeamDetail[] = [];
+      for (const detail of relatedTeams) {
+        const owner = latestEntityOwners[`team:${detail.team.id}`];
+        if (!owner || owner === msg.id) {
+          nextLiveTeams.push(detail);
+        } else {
+          nextSupersededTeams.push(detail);
+        }
+      }
+      const nextLiveTasks: Task[] = [];
+      const nextSupersededTasks: Task[] = [];
+      for (const task of relatedTasks) {
+        const owner = latestEntityOwners[`task:${task.id}`];
+        if (!owner || owner === msg.id) {
+          nextLiveTasks.push(task);
+        } else {
+          nextSupersededTasks.push(task);
+        }
+      }
+      return {
+        liveTeams: nextLiveTeams,
+        supersededTeams: nextSupersededTeams,
+        liveTasks: nextLiveTasks,
+        supersededTasks: nextSupersededTasks,
+      };
+    }, [latestEntityOwners, msg.id, relatedTeams, relatedTasks]);
 
     const handleOpenTeam = onOpenTeamBoard ?? widgetContext.onOpenTeamBoard;
 
@@ -701,7 +740,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                 </div>
               ) : (
                 <div className="mt-2.5 space-y-2">
-                  {relatedTeams.map((detail) => (
+                  {liveTeams.map((detail) => (
                     <TeamSummaryRow
                       key={detail.team.id}
                       detail={detail}
@@ -711,9 +750,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                       onDisbandTeam={widgetContext.onDisbandTeam}
                     />
                   ))}
-                  {relatedTasks.length > 0 && (
+                  {liveTasks.length > 0 && (
                     <div className="rounded-xl border border-line-subtle bg-tint-subtle divide-y divide-white/[0.05] overflow-hidden">
-                      {relatedTasks.map((task) => (
+                      {liveTasks.map((task) => (
                         <InlineTaskCard
                           key={task.id}
                           task={task}
@@ -727,6 +766,48 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                           onArchiveTask={onArchiveTask}
                           onQuoteTaskToMaster={onQuoteTaskToMaster}
                         />
+                      ))}
+                    </div>
+                  )}
+                  {(supersededTeams.length > 0 || supersededTasks.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {supersededTeams.map((detail) => (
+                        <button
+                          key={detail.team.id}
+                          type="button"
+                          data-entity-superseded="true"
+                          onClick={() => handleOpenTeam?.(detail.team.id)}
+                          title={detail.team.title}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-tint-subtle hover:bg-tint border border-line-subtle text-[11.5px] text-slate-400 hover:text-indigo-200 transition-colors cursor-pointer max-w-full"
+                        >
+                          <Users className="w-3 h-3 text-violet-400/80 shrink-0" />
+                          <span className="truncate max-w-[260px]">
+                            {detail.team.title}
+                          </span>
+                          <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                        </button>
+                      ))}
+                      {supersededTasks.map((task) => (
+                        <button
+                          key={task.id}
+                          type="button"
+                          data-entity-superseded="true"
+                          onClick={() => onInspectTask(task.id, "summary")}
+                          title={`${formatTaskProjectLabel(task, t("common.generalWorkspace"))} · ${task.title}`}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-tint-subtle hover:bg-tint border border-line-subtle text-[11.5px] text-slate-400 hover:text-indigo-200 transition-colors cursor-pointer max-w-full"
+                        >
+                          <span className="text-[10.5px] font-mono text-slate-500 shrink-0">
+                            {formatTaskProjectLabel(
+                              task,
+                              t("common.generalWorkspace")
+                            )}
+                          </span>
+                          <span className="text-slate-600 shrink-0">·</span>
+                          <span className="truncate max-w-[260px]">
+                            {task.title}
+                          </span>
+                          <ExternalLink className="w-2.5 h-2.5 opacity-60 shrink-0" />
+                        </button>
                       ))}
                     </div>
                   )}
@@ -759,26 +840,73 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       );
     }
     if (
-      prev.msg.content.toLowerCase().includes("<ui_cards>") &&
+      ((prev.msg.uiCards?.length ?? 0) > 0 ||
+        prev.msg.content.toLowerCase().includes("<ui_cards>")) &&
       (prev.widgetContext !== next.widgetContext ||
         prev.latestSingletonOwners !== next.latestSingletonOwners)
     ) {
       return false;
     }
     if (prev.msg.relatedTaskIds.length === 0) return true;
+    const msgId = prev.msg.id;
     return prev.msg.relatedTaskIds.every((id) => {
       if (id.startsWith("team:")) {
         const teamId = id.slice(5);
-        return prev.teamMap.get(teamId) === next.teamMap.get(teamId);
+        const key = `team:${teamId}`;
+        const prevIsOwner =
+          !prev.latestEntityOwners ||
+          !prev.latestEntityOwners[key] ||
+          prev.latestEntityOwners[key] === msgId;
+        const nextIsOwner =
+          !next.latestEntityOwners ||
+          !next.latestEntityOwners[key] ||
+          next.latestEntityOwners[key] === msgId;
+        if (prevIsOwner !== nextIsOwner) return false;
+        const prevTeam = prev.teamMap.get(teamId);
+        const nextTeam = next.teamMap.get(teamId);
+        if (!nextIsOwner) {
+          return prevTeam?.team.title === nextTeam?.team.title;
+        }
+        return prevTeam === nextTeam;
       }
       const prevTask = prev.taskMap.get(id);
       const nextTask = next.taskMap.get(id);
-      if (prevTask !== nextTask) return false;
       const teamId = prevTask?.teamId ?? nextTask?.teamId;
       if (teamId) {
-        return prev.teamMap.get(teamId) === next.teamMap.get(teamId);
+        const key = `team:${teamId}`;
+        const prevIsOwner =
+          !prev.latestEntityOwners ||
+          !prev.latestEntityOwners[key] ||
+          prev.latestEntityOwners[key] === msgId;
+        const nextIsOwner =
+          !next.latestEntityOwners ||
+          !next.latestEntityOwners[key] ||
+          next.latestEntityOwners[key] === msgId;
+        if (prevIsOwner !== nextIsOwner) return false;
+        const prevTeam = prev.teamMap.get(teamId);
+        const nextTeam = next.teamMap.get(teamId);
+        if (!nextIsOwner) {
+          return prevTeam?.team.title === nextTeam?.team.title;
+        }
+        return prevTeam === nextTeam;
       }
-      return true;
+      const key = `task:${id}`;
+      const prevIsOwner =
+        !prev.latestEntityOwners ||
+        !prev.latestEntityOwners[key] ||
+        prev.latestEntityOwners[key] === msgId;
+      const nextIsOwner =
+        !next.latestEntityOwners ||
+        !next.latestEntityOwners[key] ||
+        next.latestEntityOwners[key] === msgId;
+      if (prevIsOwner !== nextIsOwner) return false;
+      if (!nextIsOwner) {
+        return (
+          prevTask?.title === nextTask?.title &&
+          prevTask?.projectName === nextTask?.projectName
+        );
+      }
+      return prevTask === nextTask;
     });
   }
 );

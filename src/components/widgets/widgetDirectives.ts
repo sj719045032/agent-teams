@@ -1,4 +1,4 @@
-import type { NextActionChip, UiCardSpec } from "../../types";
+import type { NextActionChip, Task, TeamDetail, UiCardSpec } from "../../types";
 
 export type { NextActionChip, UiCardSpec };
 
@@ -66,6 +66,54 @@ export function computeLatestSingletonOwners(
         !(card.type in owners)
       ) {
         owners[card.type] = m.id;
+      }
+    }
+  }
+  return owners;
+}
+
+/**
+ * Computes, for every task (`task:<id>`) and team (`team:<id>`) referenced in
+ * `messages[*].relatedTaskIds`, the ID of the newest message that should mount
+ * the live interactive `InlineTaskCard` / `TeamSummaryRow`.
+ *
+ * Older messages referencing the same entity downgrade to a zero-churn 1-line
+ * static reference chip, eliminating duplicate pulsing cards across multi-turn
+ * discussions around the same task or team.
+ */
+export function computeLatestEntityOwners(
+  messages: ReadonlyArray<{
+    id: string;
+    role: string;
+    relatedTaskIds?: ReadonlyArray<string>;
+  }>,
+  taskMap: ReadonlyMap<string, Pick<Task, "id" | "teamId">>,
+  teamMap: ReadonlyMap<string, Pick<TeamDetail, "team">>
+): Record<string, string> {
+  const owners: Record<string, string> = {};
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === "user") continue;
+    const ids = m.relatedTaskIds;
+    if (!ids || ids.length === 0) continue;
+    for (const rawId of ids) {
+      if (!rawId) continue;
+      if (rawId.startsWith("team:")) {
+        const teamId = rawId.slice(5);
+        if (teamMap.has(teamId)) {
+          const key = `team:${teamId}`;
+          if (!(key in owners)) owners[key] = m.id;
+        }
+        continue;
+      }
+      const task = taskMap.get(rawId);
+      if (!task) continue;
+      if (task.teamId && teamMap.has(task.teamId)) {
+        const key = `team:${task.teamId}`;
+        if (!(key in owners)) owners[key] = m.id;
+      } else {
+        const key = `task:${task.id}`;
+        if (!(key in owners)) owners[key] = m.id;
       }
     }
   }
