@@ -105,12 +105,14 @@ pub(crate) struct AcpPermissionRequest {
     pub mcp_server: Option<String>,
     pub mcp_tool: Option<String>,
     pub shell_command: Option<String>,
+    pub raw_input: Option<Value>,
 }
 
 pub(crate) fn parse_acp_permission_request(params: &Value) -> AcpPermissionRequest {
     let tc = params.get("toolCall").unwrap_or(params);
     let tool_name = tc
         .get("name")
+        .or_else(|| tc.get("toolName"))
         .and_then(|v| v.as_str())
         .unwrap_or("tool")
         .to_string();
@@ -149,6 +151,8 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> AcpPermissionReque
         .and_then(|i| {
             i.get("CommandLine")
                 .or_else(|| i.get("command"))
+                .or_else(|| i.get("commandLine"))
+                .or_else(|| i.get("cmd"))
                 .and_then(|v| v.as_str())
         })
         .unwrap_or("");
@@ -229,6 +233,7 @@ pub(crate) fn parse_acp_permission_request(params: &Value) -> AcpPermissionReque
         } else {
             Some(cmd_str.to_string())
         },
+        raw_input: input.cloned(),
     }
 }
 
@@ -1013,10 +1018,11 @@ pub(super) async fn run_agy_acp_worker(
                         d
                     } else {
                         let parsed_req = parse_acp_permission_request(&params);
-                        let desc = ToolDescriptor::normalize(
+                        let desc = ToolDescriptor::normalize_with_input(
                             &parsed_req.tool_name,
                             parsed_req.mcp_server.as_deref(),
                             parsed_req.mcp_tool.as_deref(),
+                            parsed_req.raw_input.as_ref(),
                         );
                         let Some(d) = decide_tool_permission(
                             &req,

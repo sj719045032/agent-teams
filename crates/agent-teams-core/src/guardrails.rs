@@ -681,62 +681,40 @@ fn check_destructive_sql(segment: &str) -> Option<RuleMatch> {
     None
 }
 
+/// Canonical home-relative sensitive paths protected across both shell guardrails
+/// (`guardrails.rs`) and read-only permission approval classification
+/// (`worker::permission::tool_descriptor`).
+pub(crate) const SENSITIVE_HOME_REL_PATHS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".baton/data.db",
+    ".baton/data.db-wal",
+    ".baton/data.db-shm",
+    ".agent-teams/data.db",
+    ".agent-teams/data.db-wal",
+    ".agent-teams/data.db-shm",
+    ".gemini/config/mcp_config.json",
+];
+
 fn check_sensitive_path_access(
     command: &str,
     workdir: &Path,
     policy: &GuardrailPolicy,
 ) -> Option<RuleMatch> {
-    let mut sensitive_markers: Vec<String> = vec![
-        "~/.ssh".to_string(),
-        "$HOME/.ssh".to_string(),
-        "${HOME}/.ssh".to_string(),
-        "/.ssh".to_string(),
-        "~/.aws".to_string(),
-        "$HOME/.aws".to_string(),
-        "${HOME}/.aws".to_string(),
-        "/.aws".to_string(),
-        "~/.gnupg".to_string(),
-        "$HOME/.gnupg".to_string(),
-        "${HOME}/.gnupg".to_string(),
-        "/.gnupg".to_string(),
-        "~/.baton/data.db".to_string(),
-        "~/.baton/data.db-wal".to_string(),
-        "~/.baton/data.db-shm".to_string(),
-        "$HOME/.baton/data.db".to_string(),
-        "$HOME/.baton/data.db-wal".to_string(),
-        "$HOME/.baton/data.db-shm".to_string(),
-        "${HOME}/.baton/data.db".to_string(),
-        "/.baton/data.db".to_string(),
-        "/.baton/data.db-wal".to_string(),
-        "/.baton/data.db-shm".to_string(),
-        "~/.agent-teams/data.db".to_string(),
-        "~/.agent-teams/data.db-wal".to_string(),
-        "~/.agent-teams/data.db-shm".to_string(),
-        "$HOME/.agent-teams/data.db".to_string(),
-        "$HOME/.agent-teams/data.db-wal".to_string(),
-        "$HOME/.agent-teams/data.db-shm".to_string(),
-        "${HOME}/.agent-teams/data.db".to_string(),
-        "/.agent-teams/data.db".to_string(),
-        "/.agent-teams/data.db-wal".to_string(),
-        "/.agent-teams/data.db-shm".to_string(),
-        "~/.gemini/config/mcp_config.json".to_string(),
-        "$HOME/.gemini/config/mcp_config.json".to_string(),
-        "${HOME}/.gemini/config/mcp_config.json".to_string(),
-        "/.gemini/config/mcp_config.json".to_string(),
-    ];
+    let mut sensitive_markers: Vec<String> = Vec::with_capacity(SENSITIVE_HOME_REL_PATHS.len() * 5);
+    for rel in SENSITIVE_HOME_REL_PATHS {
+        sensitive_markers.push(format!("~/{}", rel));
+        sensitive_markers.push(format!("$HOME/{}", rel));
+        sensitive_markers.push(format!("${{HOME}}/{}", rel));
+        sensitive_markers.push(format!("/{}", rel));
+    }
 
     if let Some(home) = dirs::home_dir() {
         let h = home.to_string_lossy().trim_end_matches('/').to_string();
-        sensitive_markers.push(format!("{}/.ssh", h));
-        sensitive_markers.push(format!("{}/.aws", h));
-        sensitive_markers.push(format!("{}/.gnupg", h));
-        sensitive_markers.push(format!("{}/.baton/data.db", h));
-        sensitive_markers.push(format!("{}/.baton/data.db-wal", h));
-        sensitive_markers.push(format!("{}/.baton/data.db-shm", h));
-        sensitive_markers.push(format!("{}/.agent-teams/data.db", h));
-        sensitive_markers.push(format!("{}/.agent-teams/data.db-wal", h));
-        sensitive_markers.push(format!("{}/.agent-teams/data.db-shm", h));
-        sensitive_markers.push(format!("{}/.gemini/config/mcp_config.json", h));
+        for rel in SENSITIVE_HOME_REL_PATHS {
+            sensitive_markers.push(format!("{}/{}", h, rel));
+        }
     }
 
     for extra in &policy.extra_sensitive_paths {

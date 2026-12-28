@@ -158,6 +158,18 @@ pub(crate) struct CodexApprovalRequest {
     pub shell_command: Option<String>,
 }
 
+fn shell_quote_argv_token(tok: &str) -> String {
+    if !tok.is_empty()
+        && tok.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@' | '+' | '%')
+        })
+    {
+        tok.to_string()
+    } else {
+        format!("'{}'", tok.replace('\'', "'\\''"))
+    }
+}
+
 pub(crate) fn parse_codex_approval_request(
     method: &str,
     params: &Value,
@@ -175,6 +187,7 @@ pub(crate) fn parse_codex_approval_request(
                         .map(|arr| {
                             arr.iter()
                                 .filter_map(|x| x.as_str())
+                                .map(shell_quote_argv_token)
                                 .collect::<Vec<_>>()
                                 .join(" ")
                         })
@@ -187,7 +200,12 @@ pub(crate) fn parse_codex_approval_request(
             } else {
                 "执行终端命令".to_string()
             };
-            let shell_command = if cmd.trim().is_empty() {
+            // Never auto-allow managed-network escalation approvals as local read-only shell commands.
+            let is_network_escalation = params
+                .get("networkApprovalContext")
+                .map(|v| !v.is_null())
+                .unwrap_or(false);
+            let shell_command = if cmd.trim().is_empty() || is_network_escalation {
                 None
             } else {
                 Some(cmd.clone())
@@ -1046,7 +1064,12 @@ pub(super) async fn run_codex_app_server_worker(
                     );
                     if is_approval {
                         let parsed = parse_codex_approval_request(method, &params);
-                        let desc = ToolDescriptor::normalize(&parsed.tool_name, None, None);
+                        let desc = ToolDescriptor::normalize_with_input(
+                            &parsed.tool_name,
+                            None,
+                            None,
+                            Some(&params),
+                        );
                         let Some(decision) = decide_tool_permission(
                             &req,
                             &approvals,
