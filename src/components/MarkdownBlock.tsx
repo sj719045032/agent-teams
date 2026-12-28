@@ -19,6 +19,8 @@ interface MarkdownBlockProps {
   content: string;
   className?: string;
   isStreaming?: boolean;
+  /** Visual density: `"quote"` renders compact inline-friendly Markdown for quote previews & bubble headers. */
+  density?: "default" | "quote";
   /** Optional base directory used to resolve relative local file links inside Markdown. */
   baseDir?: string;
 }
@@ -293,19 +295,109 @@ function buildMarkdownComponents(
 const MD_COMPONENTS_STATIC = buildMarkdownComponents(false);
 const MD_COMPONENTS_STREAMING = buildMarkdownComponents(true);
 
+function buildQuoteMarkdownComponents(baseDir?: string): Components {
+  return {
+    h1: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
+    h2: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
+    h3: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
+    h4: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
+    p: ({ children }) => (
+      <p className="my-0.5 first:mt-0 last:mb-0 text-inherit">{children}</p>
+    ),
+    ul: ({ children }) => (
+      <ul className="my-0.5 pl-4 space-y-0.5 list-disc">{children}</ul>
+    ),
+    ol: ({ children }) => (
+      <ol className="my-0.5 pl-4 space-y-0.5 list-decimal">{children}</ol>
+    ),
+    li: ({ children }) => <li className="text-inherit">{children}</li>,
+    strong: ({ children }) => (
+      <strong className="font-semibold text-inherit">{children}</strong>
+    ),
+    blockquote: ({ children }) => (
+      <span className="italic opacity-90">{children}</span>
+    ),
+    hr: () => null,
+    img: ({ alt }) => <span>{alt ? `[${alt}]` : "[image]"}</span>,
+    a: ({ href, children }) => {
+      const trimmedHref = href?.trim() || "";
+      const isHttp = /^https?:\/\//i.test(trimmedHref);
+      const isLocalFile = !isHttp && isLocalFileHref(trimmedHref, baseDir);
+      if (isLocalFile) {
+        return (
+          <a
+            href={trimmedHref}
+            title={trimmedHref}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              appStoreActions.setPreviewFile({ path: trimmedHref, baseDir });
+            }}
+            className="underline decoration-current/50 underline-offset-2 hover:opacity-85 cursor-pointer"
+          >
+            {children}
+          </a>
+        );
+      }
+      const safeHref = isHttp ? trimmedHref : undefined;
+      return (
+        <a
+          href={safeHref}
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (safeHref) {
+              api.openExternalUrl(safeHref).catch(() => {});
+            }
+          }}
+          rel="noreferrer"
+          className="underline decoration-current/50 underline-offset-2 hover:opacity-85 cursor-pointer"
+        >
+          {children}
+        </a>
+      );
+    },
+    pre: ({ children }) => <>{children}</>,
+    code: ({ children, ...props }) => (
+      <code
+        className="rounded px-1 py-0.5 text-[0.92em] font-mono bg-tint-strong border border-line-subtle text-inherit"
+        {...props}
+      >
+        {children}
+      </code>
+    ),
+  };
+}
+
+const MD_COMPONENTS_QUOTE = buildQuoteMarkdownComponents();
+
 export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(
-  ({ content, className = "", isStreaming = false, baseDir }) => {
+  ({
+    content,
+    className = "",
+    isStreaming = false,
+    density = "default",
+    baseDir,
+  }) => {
     const components = useMemo(() => {
+      if (density === "quote") {
+        return baseDir
+          ? buildQuoteMarkdownComponents(baseDir)
+          : MD_COMPONENTS_QUOTE;
+      }
       if (!baseDir) {
         return isStreaming ? MD_COMPONENTS_STREAMING : MD_COMPONENTS_STATIC;
       }
       return buildMarkdownComponents(isStreaming, baseDir);
-    }, [isStreaming, baseDir]);
+    }, [density, isStreaming, baseDir]);
+
+    const rootClass =
+      density === "quote"
+        ? `break-words ${className}`
+        : `text-[13.5px] leading-[1.7] text-slate-200 break-words ${className}`;
 
     return (
-      <div
-        className={`text-[13.5px] leading-[1.7] text-slate-200 break-words ${className}`}
-      >
+      <div className={rootClass}>
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
           urlTransform={safeMarkdownUrlTransform}

@@ -32,6 +32,7 @@ import {
   type PendingAttachment,
 } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
+import { MarkdownBlock } from "./MarkdownBlock";
 import { filterSkills, groupSkills } from "./composer/skillHelpers";
 import { MentionChipBar } from "./composer/MentionChip";
 import { MentionPalette } from "./composer/MentionPalette";
@@ -995,9 +996,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                         })}
                       </span>
                     </div>
-                    <p className="text-[11.5px] leading-[1.5] text-slate-300 line-clamp-2 whitespace-pre-wrap break-words">
-                      {quote.excerpt}
-                    </p>
+                    <MarkdownBlock
+                      content={quote.excerpt}
+                      density="quote"
+                      className="text-[11.5px] leading-[1.55] text-slate-300 line-clamp-2"
+                    />
                   </div>
                   <button
                     type="button"

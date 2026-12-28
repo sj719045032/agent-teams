@@ -390,9 +390,11 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                       {leadingUserQuote.quote.sourceLabel}
                     </div>
                   )}
-                  <div className="line-clamp-3 whitespace-pre-wrap break-words">
-                    {leadingUserQuote.quote.excerpt}
-                  </div>
+                  <MarkdownBlock
+                    content={leadingUserQuote.quote.excerpt}
+                    density="quote"
+                    className="line-clamp-3"
+                  />
                 </div>
               )}
               {hasHeaderMentions && parsedUser ? (
@@ -589,7 +591,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       <div
         data-msg-id={msg.id}
         data-msg-template={template.kind}
-        className="cv-auto flex items-start gap-2.5"
+        className="group/msg cv-auto flex items-start gap-2.5"
       >
         <div
           className={`w-7 h-7 rounded-full flex items-center justify-center shrink-0 mt-0.5 border ${
@@ -610,26 +612,52 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         </div>
 
         <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-1 text-[11.5px] flex-wrap">
-            <span
-              className={`font-medium ${
-                isSystem
-                  ? systemToneStyle.label
-                  : isError
-                  ? "text-rose-300"
-                  : "text-indigo-300"
-              }`}
-            >
-              {headerLabel}
-            </span>
-            {dispatchBadge && (
-              <span className="inline-flex items-center px-1.5 py-0.2 rounded-md text-[10.5px] font-medium bg-indigo-500/14 text-indigo-200 border border-indigo-400/25">
-                {dispatchBadge}
+          <div className="flex items-center justify-between gap-2 mb-1 text-[11.5px]">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
+              <span
+                className={`font-medium ${
+                  isSystem
+                    ? systemToneStyle.label
+                    : isError
+                    ? "text-rose-300"
+                    : "text-indigo-300"
+                }`}
+              >
+                {headerLabel}
               </span>
-            )}
-            <span className="text-[10.5px] text-slate-500">
-              {formatRelativeTime(msg.createdAt)}
-            </span>
+              {dispatchBadge && (
+                <span className="inline-flex items-center px-1.5 py-0.2 rounded-md text-[10.5px] font-medium bg-indigo-500/14 text-indigo-200 border border-indigo-400/25">
+                  {dispatchBadge}
+                </span>
+              )}
+              <span className="text-[10.5px] text-slate-500">
+                {formatRelativeTime(msg.createdAt)}
+              </span>
+            </div>
+            <div className="flex items-center gap-1 shrink-0 opacity-60 group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
+              {onQuoteMessage && template.cleanText.trim().length > 0 && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    triggerQuoteMessage(headerLabel, template.cleanText);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      triggerQuoteMessage(headerLabel, template.cleanText);
+                    }
+                  }}
+                  title={t("masterChat.quoteReplyTitle")}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+                >
+                  <CornerUpLeft className="w-3 h-3 shrink-0" />
+                  <span>{t("masterChat.quoteReply")}</span>
+                </button>
+              )}
+              <CopyButton text={template.cleanText} />
+            </div>
           </div>
 
           <div ref={bubbleRef} className={bubbleClass}>
@@ -902,31 +930,6 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                   )}
                 </div>
               ))}
-          </div>
-
-          <div className="mt-1 flex items-center gap-2 pl-0.5">
-            <CopyButton text={template.cleanText} />
-            {onQuoteMessage && template.cleanText.trim().length > 0 && (
-              <button
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  triggerQuoteMessage(headerLabel, template.cleanText);
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    triggerQuoteMessage(headerLabel, template.cleanText);
-                  }
-                }}
-                title={t("masterChat.quoteReplyTitle")}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
-              >
-                <CornerUpLeft className="w-3 h-3 shrink-0" />
-                <span>{t("masterChat.quoteReply")}</span>
-              </button>
-            )}
           </div>
         </div>
       </div>

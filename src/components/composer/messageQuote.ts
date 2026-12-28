@@ -17,8 +17,9 @@ export interface ParsedUserQuote {
 const DEFAULT_EXCERPT_MAX_CHARS = 280;
 
 /**
- * Normalizes a message or user selection into a compact, readable quote excerpt
- * without dumping huge raw markdown walls into the composer or context window.
+ * Normalizes whitespace and caps length for a quoted message excerpt while preserving
+ * authentic Markdown formatting (bold, inline code, links) for compact Markdown rendering
+ * and faithful context handoff to Master.
  */
 export function extractQuoteExcerpt(
   rawText: string,
@@ -26,23 +27,36 @@ export function extractQuoteExcerpt(
 ): string {
   const cleaned = rawText
     .replace(/\r\n?/g, "\n")
-    .replace(/^```[\w-]*[ \t]*$/gm, "")
-    .replace(/\[([^\]]+)\]\((?:file:\/\/|https?:\/\/)[^)]+\)/g, "$1")
-    .replace(/^#{1,6}[ \t]+/gm, "")
-    .replace(/^[ \t]*>[ \t]?/gm, "")
-    .replace(/^[ \t]*[-*+][ \t]+/gm, "• ")
-    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
-    .replace(/~~([^~\n]+)~~/g, "$1")
-    .replace(/`([^`\n]+)`/g, "$1")
-    .replace(/(?<![\w*])\*([^*\n]+)\*(?![\w*])/g, "$1")
-    .replace(/[ \t]+/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
   if (!cleaned) return "";
   const chars = Array.from(cleaned);
   if (chars.length <= maxChars) return cleaned;
-  return `${chars.slice(0, Math.max(1, maxChars - 1)).join("").trimEnd()}…`;
+
+  let truncated = chars
+    .slice(0, Math.max(1, maxChars - 1))
+    .join("")
+    .trimEnd();
+
+  // If truncation cut inside a trailing unclosed inline code span or bold marker, trim back
+  // to the start of that unclosed token so rendered Markdown never leaks half a delimiter.
+  const backticks = (truncated.match(/`/g) ?? []).length;
+  if (backticks % 2 === 1) {
+    const lastTick = truncated.lastIndexOf("`");
+    if (lastTick > 0) {
+      truncated = truncated.slice(0, lastTick).trimEnd();
+    }
+  }
+  const boldMarkers = (truncated.match(/\*\*/g) ?? []).length;
+  if (boldMarkers % 2 === 1) {
+    const lastBold = truncated.lastIndexOf("**");
+    if (lastBold > 0) {
+      truncated = truncated.slice(0, lastBold).trimEnd();
+    }
+  }
+
+  return `${truncated}…`;
 }
 
 /**

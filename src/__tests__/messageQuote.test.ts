@@ -6,17 +6,24 @@ import {
 } from "../components/composer/messageQuote";
 
 describe("messageQuote helpers", () => {
-  it("extracts clean concise excerpts and strips inline markdown syntax without touching underscores", () => {
+  it("preserves markdown semantics and avoids leaking half-open tokens when truncating", () => {
     const raw =
-      "已通知 **cbdc-chain**「部署测试环境」Worker 修改 `cbdc-tool`（跳过 `dockery`），报告已保存至 [dsi_unassigned_triage_plan.md](file:///tmp/dsi_unassigned_triage_plan.md)。\n\n\n- 建议优先处理 ~~旧方案~~ *新方案*";
+      "已通知 **cbdc-chain**「部署测试环境」Worker 修改 `cbdc-tool`（跳过 `dockery`），报告已保存至 [dsi_unassigned_triage_plan.md](file:///tmp/dsi_unassigned_triage_plan.md)。\n\n\n- 建议优先处理 `DSI-30`";
     expect(extractQuoteExcerpt(raw)).toBe(
-      "已通知 cbdc-chain「部署测试环境」Worker 修改 cbdc-tool（跳过 dockery），报告已保存至 dsi_unassigned_triage_plan.md。\n\n• 建议优先处理 旧方案 新方案"
+      "已通知 **cbdc-chain**「部署测试环境」Worker 修改 `cbdc-tool`（跳过 `dockery`），报告已保存至 [dsi_unassigned_triage_plan.md](file:///tmp/dsi_unassigned_triage_plan.md)。\n\n- 建议优先处理 `DSI-30`"
     );
 
-    const long = "a".repeat(320);
-    const truncated = extractQuoteExcerpt(long, 60);
-    expect(truncated.length).toBe(60);
-    expect(truncated.endsWith("…")).toBe(true);
+    // Truncating mid-code-span trims back cleanly instead of leaving an unmatched backtick
+    const midCode = "Prefix text before `very_long_identifier_name` tail";
+    const clipped = extractQuoteExcerpt(midCode, 30);
+    expect(clipped).toBe("Prefix text before…");
+    expect((clipped.match(/`/g) ?? []).length % 2).toBe(0);
+
+    // Truncating mid-bold trims back cleanly instead of leaving an unmatched `**`
+    const midBold = "Prefix text before **very long bold segment** tail";
+    const clippedBold = extractQuoteExcerpt(midBold, 30);
+    expect(clippedBold).toBe("Prefix text before…");
+    expect((clippedBold.match(/\*\*/g) ?? []).length % 2).toBe(0);
   });
 
   it("round-trips zh-CN and en-US quoted user messages cleanly", () => {
