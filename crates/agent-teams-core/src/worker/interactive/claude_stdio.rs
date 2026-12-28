@@ -4,7 +4,7 @@
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
     prompt_starts_with_native_team_slash, write_json_line, InteractiveWorkerRequest,
-    STREAM_THROTTLE,
+    StreamThrottle, STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -23,7 +23,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
@@ -636,7 +635,7 @@ pub(super) async fn run_claude_interactive_worker(
     let mut accumulated_response = String::new();
     let mut last_flushed_response: Option<String> = None;
     let mut last_tokens: Option<i64> = None;
-    let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut stream_throttle = StreamThrottle::new(STREAM_THROTTLE);
     let mut allow_all_for_run = false;
     let mut cancelled = false;
     let mut saw_terminal = false;
@@ -648,6 +647,9 @@ pub(super) async fn run_claude_interactive_worker(
             _ = &mut cancel_rx => {
                 cancelled = true;
                 break;
+            }
+            _ = stream_throttle.next_flush() => {
+                stream_throttle.flush_if_dirty(&req, &event_tx, &accumulated_response);
             }
             line_res = lines.next_line() => {
                 let Ok(Some(line)) = line_res else {
@@ -778,15 +780,12 @@ pub(super) async fn run_claude_interactive_worker(
                             }
                             if !delta.is_empty() {
                                 accumulated_response.push_str(&delta);
-                                if is_final || last_stream_emit.elapsed() >= STREAM_THROTTLE {
-                                    last_stream_emit = Instant::now();
-                                    let _ = event_tx.send(WorkerEvent::Stream {
-                                        task_id: req.task_id.clone(),
-                                        run_id: req.run_id,
-                                        active: true,
-                                        text: accumulated_response.clone(),
-                                    });
-                                }
+                                stream_throttle.push(
+                                    &req,
+                                    &event_tx,
+                                    &accumulated_response,
+                                    is_final,
+                                );
                             }
                         }
                         NormalizedStreamEvent::ToolUse {
@@ -800,6 +799,7 @@ pub(super) async fn run_claude_interactive_worker(
                                 last_tokens = total_tokens;
                             }
                             if parent_subagent_key.is_none() {
+                                stream_throttle.clear();
                                 flush_intermediate_agent_response(
                                     &req,
                                     &event_tx,
@@ -866,6 +866,7 @@ pub(super) async fn run_claude_interactive_worker(
                                     });
                                 }
                             }
+                            stream_throttle.clear();
                             let _ = event_tx.send(WorkerEvent::Stream {
                                 task_id: req.task_id.clone(),
                                 run_id: req.run_id,

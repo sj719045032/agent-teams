@@ -2,8 +2,8 @@
 
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
-    prepare_agy_acp_prompt, write_json_line, InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT,
-    STREAM_THROTTLE,
+    prepare_agy_acp_prompt, write_json_line, InteractiveWorkerRequest, StreamThrottle,
+    RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -886,7 +886,7 @@ pub(super) async fn run_agy_acp_worker(
     let mut last_flushed_response: Option<String> = None;
     let mut thought_buffer = String::new();
     let mut last_tokens: Option<i64> = None;
-    let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut stream_throttle = StreamThrottle::new(STREAM_THROTTLE);
     let mut last_thought_emit = Instant::now() - THOUGHT_PREVIEW_THROTTLE;
     let mut last_thought_hint = String::new();
     let mut last_milestone_text = String::new();
@@ -901,6 +901,9 @@ pub(super) async fn run_agy_acp_worker(
             _ = &mut cancel_rx => {
                 cancelled = true;
                 break;
+            }
+            _ = stream_throttle.next_flush() => {
+                stream_throttle.flush_if_dirty(&req, &event_tx, &accumulated_response);
             }
             line_res = lines.next_line() => {
                 let Ok(Some(line)) = line_res else {
@@ -917,6 +920,7 @@ pub(super) async fn run_agy_acp_worker(
                 // Check prompt completion RPC response
                 if val.get("id").and_then(|v| v.as_u64()) == Some(prompt_rpc_id) {
                     emitted_terminal = true;
+                    stream_throttle.clear();
                     let _ = event_tx.send(WorkerEvent::Stream {
                         task_id: req.task_id.clone(),
                         run_id: req.run_id,
@@ -1084,21 +1088,19 @@ pub(super) async fn run_agy_acp_worker(
                                 thought_buffer.clear();
                                 last_thought_hint.clear();
                                 accumulated_response.push_str(text);
-                                if last_stream_emit.elapsed() >= STREAM_THROTTLE {
-                                    last_stream_emit = Instant::now();
-                                    let _ = event_tx.send(WorkerEvent::Stream {
-                                        task_id: req.task_id.clone(),
-                                        run_id: req.run_id,
-                                        active: true,
-                                        text: accumulated_response.clone(),
-                                    });
-                                }
+                                stream_throttle.push(
+                                    &req,
+                                    &event_tx,
+                                    &accumulated_response,
+                                    false,
+                                );
                             }
                         }
                         "tool_call" | "tool_call_update" => {
                             thought_buffer.clear();
                             last_thought_hint.clear();
                             if kind == "tool_call" {
+                                stream_throttle.clear();
                                 flush_intermediate_agent_response(
                                     &req,
                                     &event_tx,
@@ -1199,6 +1201,7 @@ pub(super) async fn run_agy_acp_worker(
                                     prompt_rpc_id = next_id;
                                     next_id += 1;
                                     accumulated_response.clear();
+                                    stream_throttle.clear();
                                     if let Err(e) = write_json_line(
                                         &mut stdin,
                                         &json!({
@@ -1710,6 +1713,89 @@ done
         assert_eq!(steps[2].0, "tool");
         assert!(steps[2].1.contains("MasterChat.tsx"));
         assert_eq!(final_response, "Final summary: fixed auto-scroll.");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_stream_throttle_flushes_trailing_tail_when_model_pauses() {
+        let dir = std::env::temp_dir().join(format!("acp-trail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("trail-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"trail-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"trail-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"已启动容器状态监听，等待单"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"trail-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"集群部署完成后立即汇报。"}}}}\n'
+      sleep 0.2
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-trail".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-trail".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let mut active_streams: Vec<String> = Vec::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            if let WorkerEvent::Stream { active: true, text, .. } = ev {
+                active_streams.push(text);
+            }
+        }
+
+        assert!(
+            active_streams
+                .last()
+                .map(|s| s == "已启动容器状态监听，等待单集群部署完成后立即汇报。")
+                .unwrap_or(false),
+            "expected trailing-edge flush to deliver full sentence before pause ends, got: {:?}",
+            active_streams
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

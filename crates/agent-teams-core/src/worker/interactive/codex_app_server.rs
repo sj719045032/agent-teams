@@ -2,7 +2,8 @@
 
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
-    write_json_line, InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+    write_json_line, InteractiveWorkerRequest, StreamThrottle, RPC_HANDSHAKE_TIMEOUT,
+    STREAM_THROTTLE,
 };
 use crate::logging;
 use crate::worker::approval::{
@@ -18,7 +19,6 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Instant;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot};
@@ -929,7 +929,7 @@ pub(super) async fn run_codex_app_server_worker(
     let mut current_root_msg_item_id: Option<String> = None;
     let mut last_root_final_answer: Option<String> = None;
     let mut last_tokens: Option<i64> = None;
-    let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
+    let mut stream_throttle = StreamThrottle::new(STREAM_THROTTLE);
     let mut allow_all_for_run = false;
     let mut cancelled = false;
     let mut saw_terminal = false;
@@ -943,6 +943,9 @@ pub(super) async fn run_codex_app_server_worker(
             _ = &mut cancel_rx => {
                 cancelled = true;
                 break;
+            }
+            _ = stream_throttle.next_flush() => {
+                stream_throttle.flush_if_dirty(&req, &event_tx, &accumulated_response);
             }
             line_res = lines.next_line() => {
                 let Ok(Some(line)) = line_res else {
@@ -1110,15 +1113,12 @@ pub(super) async fn run_codex_app_server_worker(
                                 current_root_msg_item_id = item_id;
                             }
                             accumulated_response.push_str(delta);
-                            if last_stream_emit.elapsed() >= STREAM_THROTTLE {
-                                last_stream_emit = Instant::now();
-                                let _ = event_tx.send(WorkerEvent::Stream {
-                                    task_id: req.task_id.clone(),
-                                    run_id: req.run_id,
-                                    active: true,
-                                    text: accumulated_response.clone(),
-                                });
-                            }
+                            stream_throttle.push(
+                                &req,
+                                &event_tx,
+                                &accumulated_response,
+                                false,
+                            );
                         }
                     }
                     "item/started" | "item/completed" => {
@@ -1165,6 +1165,7 @@ pub(super) async fn run_codex_app_server_worker(
                             }
                             "commandExecution" | "command_execution" => {
                                 if is_root_thread {
+                                    stream_throttle.clear();
                                     flush_intermediate_agent_response(
                                         &req,
                                         &event_tx,
@@ -1214,6 +1215,7 @@ pub(super) async fn run_codex_app_server_worker(
                             }
                             "fileChange" | "file_change" => {
                                 if is_root_thread {
+                                    stream_throttle.clear();
                                     flush_intermediate_agent_response(
                                         &req,
                                         &event_tx,
@@ -1252,6 +1254,7 @@ pub(super) async fn run_codex_app_server_worker(
                             }
                             "mcpToolCall" | "mcp_tool_call" => {
                                 if is_root_thread {
+                                    stream_throttle.clear();
                                     flush_intermediate_agent_response(
                                         &req,
                                         &event_tx,
@@ -1452,6 +1455,7 @@ pub(super) async fn run_codex_app_server_worker(
                             continue;
                         }
                         saw_terminal = true;
+                        stream_throttle.clear();
                         let _ = event_tx.send(WorkerEvent::Stream {
                             task_id: req.task_id.clone(),
                             run_id: req.run_id,
@@ -1600,7 +1604,7 @@ mod handshake_cancel_tests {
             native_team: false,
         };
 
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         let handle = tokio::spawn(async move {
             run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
         });

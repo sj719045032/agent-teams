@@ -123,6 +123,85 @@ pub(super) async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> 
     Ok(())
 }
 
+/// Leading + trailing edge throttler for live `WorkerEvent::Stream` updates.
+///
+/// Guarantees that the final `< STREAM_THROTTLE` tail of a streamed message is
+/// always flushed to the UI within `interval` instead of freezing mid-sentence
+/// when the model pauses (e.g., waiting on a background tool or thinking).
+pub(super) struct StreamThrottle {
+    interval: Duration,
+    last_emit: std::time::Instant,
+    dirty: bool,
+}
+
+impl StreamThrottle {
+    pub(super) fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_emit: std::time::Instant::now() - interval,
+            dirty: false,
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        req: &InteractiveWorkerRequest,
+        event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+        text: &str,
+        force: bool,
+    ) {
+        if force || self.last_emit.elapsed() >= self.interval {
+            self.emit_now(req, event_tx, text);
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn flush_if_dirty(
+        &mut self,
+        req: &InteractiveWorkerRequest,
+        event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+        text: &str,
+    ) {
+        if self.dirty && !text.is_empty() {
+            self.emit_now(req, event_tx, text);
+        } else {
+            self.dirty = false;
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.dirty = false;
+    }
+
+    pub(super) async fn next_flush(&self) {
+        if !self.dirty {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let elapsed = self.last_emit.elapsed();
+        if let Some(remaining) = self.interval.checked_sub(elapsed) {
+            tokio::time::sleep(remaining).await;
+        }
+    }
+
+    fn emit_now(
+        &mut self,
+        req: &InteractiveWorkerRequest,
+        event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+        text: &str,
+    ) {
+        self.last_emit = std::time::Instant::now();
+        self.dirty = false;
+        let _ = event_tx.send(WorkerEvent::Stream {
+            task_id: req.task_id.clone(),
+            run_id: req.run_id,
+            active: true,
+            text: text.to_string(),
+        });
+    }
+}
+
 /// Flushes any accumulated intermediate assistant prose into a persisted
 /// `WorkerEvent::Step { step_type: "agent_response", ... }` right before a tool call,
 /// clears the live stream buffer, and remembers the flushed text as a turn-end fallback
