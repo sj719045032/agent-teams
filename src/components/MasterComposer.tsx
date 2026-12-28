@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AutonomyLevel,
   ModelInfo,
   Project,
   ProviderBinaryStatus,
@@ -80,6 +81,7 @@ interface MasterComposerProps {
   defaultWorkerProvider: string;
   workerModel?: string;
   defaultWorkerMode?: string;
+  defaultAutonomyLevel?: AutonomyLevel;
   hasMessages: boolean;
   isWorking: boolean;
   nativeDropEnabled: boolean;
@@ -93,6 +95,7 @@ interface MasterComposerProps {
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
+  onChangeAutonomyLevel?: (level: AutonomyLevel) => void;
   onSend: (
     text: string,
     attachmentIds: string[],
@@ -119,6 +122,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     defaultWorkerProvider,
     workerModel = "",
     defaultWorkerMode = "turbo",
+    defaultAutonomyLevel = "milestone",
     hasMessages,
     isWorking,
     nativeDropEnabled,
@@ -132,6 +136,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
+    onChangeAutonomyLevel,
     onSend,
     onCancelMaster,
     onReset,
@@ -1173,11 +1178,13 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     providerId={defaultWorkerProvider}
                     modelValue={workerModel}
                     modeValue={defaultWorkerMode}
+                    autonomyValue={defaultAutonomyLevel}
                     providers={providers}
                     agyModels={models}
                     onChangeProvider={onChangeDefaultWorkerProvider}
                     onChangeModel={onChangeWorkerModel ?? (() => {})}
                     onChangeMode={onChangeWorkerMode}
+                    onChangeAutonomyLevel={onChangeAutonomyLevel}
                   />
                 )}
 

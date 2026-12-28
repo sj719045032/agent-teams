@@ -64,6 +64,7 @@ import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AgentTimeline } from "./AgentTimeline";
 import { TaskChangesPanel } from "./TaskChangesPanel";
+import { VerificationReceiptBadge } from "./VerificationReceiptBadge";
 import { CreatePrPopover, UpdatePrPopover } from "./CreatePrPopover";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
@@ -291,6 +292,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [gitCtx, setGitCtx] = useState<TaskGitContext | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [merging, setMerging] = useState(false);
+  const [delivering, setDelivering] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [followupInput, setFollowupInput] = useState("");
@@ -441,6 +443,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       .then((items) => {
         if (active) {
           appStoreActions.setTaskQueuedFollowups(task.id, items);
+        }
+      })
+      .catch(() => {});
+    void api
+      .listTaskVerifications(task.id)
+      .then((receipts) => {
+        if (active) {
+          appStoreActions.setTaskVerifications(task.id, receipts);
         }
       })
       .catch(() => {});
@@ -648,6 +658,39 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       void loadGitContext();
     } finally {
       setMerging(false);
+    }
+  };
+
+  const handleAtomicMergeAndCleanup = async () => {
+    if (delivering) return;
+    setDelivering(true);
+    setFeedback(null);
+    try {
+      const outcome = await api.deliverTask(
+        task.id,
+        "merge_and_cleanup",
+        true
+      );
+      if (outcome.downgradedReason) {
+        const msg = t("delivery.downgradedNotice", {
+          reason: outcome.downgradedReason,
+        });
+        setFeedback({ type: "err", text: msg });
+        appStoreActions.pushToast({ type: "info", text: msg });
+      } else if (outcome.merged) {
+        const msg = outcome.cleanedUp
+          ? t("delivery.mergedAndCleanedToast")
+          : t("delivery.mergedOnlyToast");
+        setFeedback({ type: "ok", text: msg });
+        appStoreActions.pushToast({ type: "success", text: msg });
+      }
+      void loadDiff();
+      void loadGitContext();
+    } catch (e) {
+      setFeedback({ type: "err", text: String(e) });
+      appStoreActions.pushToast({ type: "error", text: String(e) });
+    } finally {
+      setDelivering(false);
     }
   };
 
@@ -1078,6 +1121,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 <span className="max-w-[200px] truncate">{task.branchName}</span>
               </span>
             )}
+
+            <VerificationReceiptBadge taskId={task.id} compact />
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap shrink-0">
@@ -1526,6 +1571,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         {/* Main Pure Read-Only Content Area */}
         {tab === "diff" ? (
           <TaskChangesPanel
+            taskId={task.id}
             diff={diff}
             loading={diffLoading}
             workdir={task.workdir}
@@ -1893,6 +1939,35 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {canMerge && !isArchived && (
+              <ConfirmPopover
+                title={t("delivery.mergeAndCleanupTitle")}
+                description={t("delivery.mergeAndCleanupDesc")}
+                okText={t("delivery.mergeAndCleanupBtn")}
+                cancelText={t("common.actions.cancel")}
+                disabled={delivering}
+                onConfirm={handleAtomicMergeAndCleanup}
+              >
+                <button
+                  type="button"
+                  data-testid="atomic-merge-cleanup-btn"
+                  disabled={delivering}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 shadow-[0_2px_10px_rgba(16,185,129,0.25)] transition-colors cursor-pointer"
+                >
+                  {delivering ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <GitMerge className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {delivering
+                      ? t("delivery.deliveringBtn")
+                      : t("delivery.mergeAndCleanupBtn")}
+                  </span>
+                </button>
+              </ConfirmPopover>
+            )}
+
             {task.isolationType === "worktree" && !isRunning && (
               <ConfirmPopover
                 title={t("common.confirm.cleanupWorktreeTitle")}

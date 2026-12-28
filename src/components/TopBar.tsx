@@ -31,7 +31,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
-import type { Project, Task, TeamDetail } from "../types";
+import type { AutonomyLevel, Project, Task, TeamDetail } from "../types";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { filterProjects } from "../utils/projectFilter";
@@ -45,6 +45,7 @@ import { ProviderBadge } from "./ProviderBadge";
 import { StepActivityText } from "./StepActivityText";
 import { BatonLogo } from "./BatonLogo";
 import { TeamSummaryRow } from "./TeamSummaryRow";
+import { getAutonomyLevelLabelKey } from "./settings/AutonomySettingsSection";
 import {
   formatTaskProjectLabel,
   isTeamRunning,
@@ -58,6 +59,8 @@ interface TopBarProps {
   tasks: Task[];
   projects: Project[];
   teams?: TeamDetail[];
+  defaultAutonomyLevel?: AutonomyLevel;
+  onChangeAutonomyLevel?: (level: AutonomyLevel) => void;
   runningCount: number;
   attentionCount: number;
   compact: boolean;
@@ -87,6 +90,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     tasks,
     projects,
     teams = [],
+    defaultAutonomyLevel = "milestone",
+    onChangeAutonomyLevel,
     runningCount,
     attentionCount,
     compact,
@@ -119,7 +124,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         ? t("topBar.theme.system")
         : t("topBar.theme.dark");
     const [openMenu, setOpenMenu] = useState<
-      "tasks" | "teams" | "projects" | null
+      "tasks" | "teams" | "projects" | "autonomy" | null
     >(null);
     const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
     const [taskSearch, setTaskSearch] = useState("");
@@ -965,6 +970,114 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   </div>
                 )}
               </div>
+              )}
+
+              {/* Capsule 3: Compact Dual-Axis Autonomy Level Selector */}
+              {!compact && onChangeAutonomyLevel && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    data-testid="topbar-autonomy-toggle"
+                    onClick={() =>
+                      setOpenMenu((cur) =>
+                        cur === "autonomy" ? null : "autonomy"
+                      )
+                    }
+                    title={t("autonomy.topBarTooltip", {
+                      level: t(getAutonomyLevelLabelKey(defaultAutonomyLevel)),
+                    })}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
+                      openMenu === "autonomy"
+                        ? "bg-indigo-500/20 text-indigo-100 border-indigo-400/40"
+                        : defaultAutonomyLevel === "hands_free"
+                        ? "bg-emerald-500/12 text-emerald-200 border-emerald-400/30 hover:bg-emerald-500/20"
+                        : defaultAutonomyLevel === "milestone"
+                        ? "bg-indigo-500/10 text-indigo-200 border-indigo-400/25 hover:bg-indigo-500/18"
+                        : "bg-tint text-slate-300 border-line hover:bg-tint-strong"
+                    }`}
+                  >
+                    <Sparkles
+                      className={`w-3 h-3 shrink-0 ${
+                        defaultAutonomyLevel === "hands_free"
+                          ? "text-emerald-400"
+                          : defaultAutonomyLevel === "milestone"
+                          ? "text-indigo-400"
+                          : "text-slate-400"
+                      }`}
+                    />
+                    <span>
+                      {t(getAutonomyLevelLabelKey(defaultAutonomyLevel))}
+                    </span>
+                    <ChevronDown
+                      className={`w-3 h-3 opacity-70 transition-transform ${
+                        openMenu === "autonomy" ? "rotate-180" : ""
+                      }`}
+                    />
+                  </button>
+
+                  {openMenu === "autonomy" && (
+                    <div className="absolute left-0 top-full mt-2 w-[300px] max-w-[90vw] rounded-2xl bg-card border border-line-strong shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
+                      <div className="px-3.5 py-2.5 border-b border-line-subtle bg-card-header">
+                        <p className="text-[12px] font-semibold text-slate-100">
+                          {t("autonomy.levelLabel")}
+                        </p>
+                        <p className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
+                          {t("autonomy.dualAxisHint")}
+                        </p>
+                      </div>
+                      <div className="p-2 space-y-1">
+                        {(
+                          [
+                            {
+                              value: "supervised" as const,
+                              label: t("autonomy.levelSupervised"),
+                              desc: t("autonomy.levelSupervisedDesc"),
+                            },
+                            {
+                              value: "milestone" as const,
+                              label: t("autonomy.levelMilestone"),
+                              desc: t("autonomy.levelMilestoneDesc"),
+                            },
+                            {
+                              value: "hands_free" as const,
+                              label: t("autonomy.levelHandsFree"),
+                              desc: t("autonomy.levelHandsFreeDesc"),
+                            },
+                          ] as const
+                        ).map((opt) => {
+                          const active = defaultAutonomyLevel === opt.value;
+                          return (
+                            <button
+                              key={opt.value}
+                              type="button"
+                              onClick={() => {
+                                onChangeAutonomyLevel(opt.value);
+                                setOpenMenu(null);
+                              }}
+                              className={`w-full text-left px-2.5 py-2 rounded-xl border transition-colors cursor-pointer ${
+                                active
+                                  ? "bg-indigo-500/18 border-indigo-400/40 text-indigo-100"
+                                  : "bg-tint-subtle hover:bg-tint border-transparent text-slate-200"
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[12px] font-medium">
+                                  {opt.label}
+                                </span>
+                                {active && (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-indigo-300 shrink-0" />
+                                )}
+                              </div>
+                              <p className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
+                                {opt.desc}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
         </div>
 

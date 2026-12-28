@@ -40,6 +40,15 @@ export interface VerificationReceipt {
   createdAt: number;
 }
 
+export interface TaskVerificationUpdatedEvent {
+  taskId: string;
+  receipt: VerificationReceipt;
+}
+
+export interface WorkflowRunUpdatedEvent {
+  workflowRun: WorkflowRun;
+}
+
 export type WorkflowRunStatus =
   | "running"
   | "verifying"
@@ -426,6 +435,9 @@ export type ApprovalDecisionAction =
   | "answer"
   | "upgrade_in_place"
   | "upgrade_worktree"
+  | "approve"
+  | "edit"
+  | "cancel"
   | "approve_gate"
   | "edit_and_continue"
   | "cancel_gate"

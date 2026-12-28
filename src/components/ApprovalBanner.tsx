@@ -24,6 +24,7 @@ import type {
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
+import { WorkflowGateCard } from "./WorkflowGateCard";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../store/appStore";
 
@@ -33,7 +34,8 @@ interface ApprovalBannerProps {
     approvalId: string,
     decision: ApprovalDecisionAction,
     reason?: string,
-    answers?: Record<string, string[]>
+    answers?: Record<string, string[]>,
+    overrides?: Record<string, unknown>
   ) => Promise<void>;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
 }
@@ -103,6 +105,9 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
       current?.interactionType === "question" && questions.length > 0;
     const isElevation =
       current?.interactionType === "elevation" || current?.kind === "elevation";
+    const isWorkflowGate =
+      current?.interactionType === "workflow_gate" ||
+      current?.kind === "workflow_gate";
 
     const selectedMap = useMemo(
       () => (currentId ? selectedByApproval[currentId] ?? {} : {}),
@@ -149,7 +154,8 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
 
     const handleAction = async (
       decision: ApprovalDecisionAction,
-      answers?: Record<string, string[]>
+      answers?: Record<string, string[]>,
+      overrides?: Record<string, unknown>
     ) => {
       if (isBusy) return;
       setSubmittingId(currentId);
@@ -162,7 +168,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
         }
       }
       try {
-        await onResolve(currentId, decision, undefined, answers);
+        await onResolve(currentId, decision, undefined, answers, overrides);
       } finally {
         setSubmittingId((prev) => (prev === currentId ? null : prev));
       }
@@ -191,6 +197,12 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
     };
 
     const kindMeta = (() => {
+      if (isWorkflowGate) {
+        return {
+          label: t("approval.kindWorkflowGate"),
+          icon: <ShieldAlert className="w-3 h-3 text-violet-300" />,
+        };
+      }
       if (isElevation) {
         return {
           label: t("approval.kindElevation"),
@@ -280,7 +292,9 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
         <div className="max-w-[880px] mx-auto w-full">
           <div
             className={`rounded-xl border shadow-[0_10px_30px_rgba(0,0,0,0.45)] overflow-hidden ${
-              isElevation
+              isWorkflowGate
+                ? "border-violet-400/45 bg-elevated"
+                : isElevation
                 ? "border-emerald-400/40 bg-elevated"
                 : isQuestion
                 ? "border-indigo-400/40 bg-elevated"
@@ -290,7 +304,9 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
             {/* Header row */}
             <div
               className={`px-3 py-2 border-b flex items-center justify-between gap-2 flex-wrap ${
-                isElevation
+                isWorkflowGate
+                  ? "border-violet-400/20 bg-violet-500/[0.11]"
+                  : isElevation
                   ? "border-emerald-400/18 bg-emerald-500/[0.09]"
                   : isQuestion
                   ? "border-indigo-400/15 bg-indigo-500/[0.1]"
@@ -298,7 +314,9 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
               }`}
             >
               <div className="flex items-center gap-2 min-w-0 flex-1">
-                {isElevation ? (
+                {isWorkflowGate ? (
+                  <ShieldAlert className="w-4 h-4 text-violet-300 shrink-0" />
+                ) : isElevation ? (
                   <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                 ) : isQuestion ? (
                   <HelpCircle className="w-4 h-4 text-indigo-400 shrink-0" />
@@ -307,14 +325,18 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                 )}
                 <span
                   className={`text-[12px] font-semibold shrink-0 ${
-                    isElevation
+                    isWorkflowGate
+                      ? "text-violet-200"
+                      : isElevation
                       ? "text-emerald-200"
                       : isQuestion
                       ? "text-indigo-200"
                       : "text-amber-200"
                   }`}
                 >
-                  {isElevation
+                  {isWorkflowGate
+                    ? t("approval.workflowGateBannerTitle")
+                    : isElevation
                     ? t("approval.elevationBannerTitle")
                     : isQuestion
                     ? t("approval.questionBannerTitle")
@@ -391,11 +413,14 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   {kindMeta.icon}
                   <span>{kindMeta.label}</span>
                 </span>
-                {current.toolName && !isQuestion && !isElevation && (
-                  <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-400">
-                    {current.toolName}
-                  </span>
-                )}
+                {current.toolName &&
+                  !isQuestion &&
+                  !isElevation &&
+                  !isWorkflowGate && (
+                    <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-400">
+                      {current.toolName}
+                    </span>
+                  )}
               </div>
             </div>
 
@@ -444,7 +469,16 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
             )}
 
             {/* Body */}
-            {isElevation ? (
+            {isWorkflowGate ? (
+              <WorkflowGateCard
+                key={currentId}
+                approval={current}
+                isBusy={isBusy}
+                onDecide={(decision, overrides) =>
+                  handleAction(decision, undefined, overrides)
+                }
+              />
+            ) : isElevation ? (
               <div className="px-3 py-2.5 flex flex-col gap-2.5">
                 {detailText && (
                   <div className="rounded-lg bg-canvas border border-line px-3 py-2 space-y-1">

@@ -533,6 +533,32 @@ export interface TranslationDict {
       restoreBtn: string;
       restoredToast: string;
     };
+    workflow: {
+      title: string;
+      empty: string;
+      hopsLabel: string;
+      pauseBtn: string;
+      resumeBtn: string;
+      cancelBtn: string;
+      pausedToast: string;
+      resumedToast: string;
+      cancelledToast: string;
+      statusRunning: string;
+      statusVerifying: string;
+      statusAwaitingGate: string;
+      statusDelivering: string;
+      statusPaused: string;
+      statusCompleted: string;
+      statusCancelled: string;
+      stepKindResearch: string;
+      stepKindImplement: string;
+      stepKindTeamReview: string;
+      stepKindVerifyGate: string;
+      stepKindDeliver: string;
+      stepKindReleaseCheckpoint: string;
+      openLinkedTask: string;
+      openLinkedTeam: string;
+    };
   };
 
   settings: {
@@ -834,6 +860,26 @@ export interface TranslationDict {
     toastUpgradedInPlace: string;
     toastUpgradedWorktree: string;
     toastDenied: string;
+    workflowGateBannerTitle: string;
+    kindWorkflowGate: string;
+    gateIrreversibleBadge: string;
+    gateTargetVersionLabel: string;
+    gateSummaryLabel: string;
+    gatePrepareStepsLabel: string;
+    gateVerificationReceiptsLabel: string;
+    gateDryRunArtifactsLabel: string;
+    gateCommitCommandLabel: string;
+    gateApproveContinue: string;
+    gateEditContinue: string;
+    gateCancelStop: string;
+    gateEditParamsTitle: string;
+    gateEditParamsPlaceholder: string;
+    gateEditInvalidJson: string;
+    gateSubmitEdited: string;
+    gateBackToSummary: string;
+    toastGateApproved: string;
+    toastGateEdited: string;
+    toastGateCancelled: string;
   };
 
   team: {
@@ -909,6 +955,86 @@ export interface TranslationDict {
     statusReady: string;
     statusError: string;
     runningTasksWarning: string;
+  };
+
+  autonomy: {
+    sectionTitle: string;
+    dualAxisHint: string;
+    levelLabel: string;
+    levelSupervised: string;
+    levelSupervisedDesc: string;
+    levelMilestone: string;
+    levelMilestoneDesc: string;
+    levelHandsFree: string;
+    levelHandsFreeDesc: string;
+    maxVerifyRetriesLabel: string;
+    maxVerifyRetriesHint: string;
+    maxOrchestratorHopsLabel: string;
+    maxOrchestratorHopsHint: string;
+    autoSettleStalledLabel: string;
+    autoSettleStalledDesc: string;
+    levelSwitchedToast: string;
+    topBarTooltip: string;
+    project: {
+      sectionTitle: string;
+      selectProjectLabel: string;
+      configureBtn: string;
+      verifyCommandLabel: string;
+      verifyCommandPlaceholder: string;
+      autoDetectBtn: string;
+      detectingBtn: string;
+      detectedToast: string;
+      detectNotFoundToast: string;
+      deliveryPolicyLabel: string;
+      policyKeepWorktree: string;
+      policyCreateDraftPr: string;
+      policyCreateReadyPr: string;
+      policyLocalMergeCleanup: string;
+      autonomyOverrideLabel: string;
+      overrideInheritGlobal: string;
+      savedToast: string;
+      runbooksTitle: string;
+      discoverRunbooksBtn: string;
+      discoveringRunbooksBtn: string;
+      noRunbooksHint: string;
+      runbookPrepareCount: string;
+      runbookCommitPreview: string;
+      runbookAuthorizedBadge: string;
+      runbookUnauthorizedBadge: string;
+      authorizeBtn: string;
+      revokeBtn: string;
+      runBtn: string;
+      runningBtn: string;
+      authorizedToast: string;
+      revokedToast: string;
+      runStartedToast: string;
+    };
+  };
+
+  verification: {
+    passedBadge: string;
+    failedBadge: string;
+    notVerifiedBadge: string;
+    runningBadge: string;
+    hashMatchedHint: string;
+    exitCodeLabel: string;
+    reverifyBtn: string;
+    verifyNowBtn: string;
+    showFailureLog: string;
+    hideFailureLog: string;
+    runSuccessToast: string;
+    runFailedToast: string;
+  };
+
+  delivery: {
+    mergeAndCleanupBtn: string;
+    mergeAndCleanupTitle: string;
+    mergeAndCleanupDesc: string;
+    createPrBtn: string;
+    deliveringBtn: string;
+    mergedAndCleanedToast: string;
+    mergedOnlyToast: string;
+    downgradedNotice: string;
   };
 }
 
