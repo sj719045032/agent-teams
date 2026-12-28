@@ -74,10 +74,10 @@ export const enUS = {
       cleanupWorktreeDesc:
         "This deletes the isolated worktree and temporary branch. Make sure changes are merged or no longer needed.",
       cleanupWorktreeOk: "Clean Up",
-      resetMasterTitle: "Reset Master conversation context?",
+      resetMasterTitle: "Start a new chat?",
       resetMasterDesc:
-        "Only clears the chat history. All projects and worker task progress are preserved.",
-      resetMasterOk: "Reset",
+        "Current conversation will be archived automatically for on-demand recall while starting a clean chat. Projects and tasks stay untouched.",
+      resetMasterOk: "Start New Chat",
     },
     toast: {
       initFailed: "Failed to initialize data: {error}",
@@ -268,7 +268,7 @@ export const enUS = {
     slashMenuTitle: "Browse quick skills (/)",
     attachImageTitle: "Attach images (or paste with Cmd+V / drag & drop)",
     newSession: "New Chat",
-    newSessionTitle: "Reset Master context",
+    newSessionTitle: "Archive current chat and start fresh",
     compactSession: "Compact Session",
     compactingSession: "Compacting...",
     compactSessionTitle:
@@ -663,8 +663,8 @@ export const enUS = {
       exportFailed: "Failed to export diagnostics: {error}",
       noRuns: "No telemetry runs recorded yet",
     },
-    resetMaster: "Reset Master Context",
-    resetMasterDesc: "Clear Master conversation history and memory without affecting connected projects or background tasks.",
+    resetMaster: "Start New Chat",
+    resetMasterDesc: "Automatically archive current conversation notes (recallable on demand) and start a clean Master context without affecting projects or tasks.",
     footerSummary: "Master: {masterProvider} · Worker: {workerProvider} · {mode}",
   },
 

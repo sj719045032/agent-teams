@@ -195,6 +195,8 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("获取可用模型列表", "List available models"))
     } else if lower.contains("set_default_worker_mode") {
         Some(("更新默认权限模式", "Update default worker mode"))
+    } else if lower.contains("recall_past_sessions") {
+        Some(("回忆历史归档会话", "Recall archived sessions"))
     } else if lower.contains("open_in_ide") {
         Some(("在 IDE 中打开目录", "Open in IDE"))
     } else if lower.contains("open_in_terminal") {

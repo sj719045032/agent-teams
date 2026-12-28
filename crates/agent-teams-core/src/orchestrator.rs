@@ -1010,14 +1010,83 @@ impl Orchestrator {
         Ok(assistant_msg)
     }
 
+fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Locale) -> String {
+    for m in messages {
+        if m.role != "user" {
+            continue;
+        }
+        let first_line = m
+            .content
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        // Strip leading `[/cmd]` skill pill tag if present
+        let stripped = if let Some(rest) = first_line.strip_prefix("[/") {
+            rest.split_once(']')
+                .map(|(_, after)| after.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(first_line)
+        } else {
+            first_line
+        };
+        if !stripped.is_empty() {
+            let mut title: String = stripped.chars().take(28).collect();
+            if stripped.chars().count() > 28 {
+                title.push('…');
+            }
+            return title;
+        }
+    }
+    match locale {
+        i18n::Locale::EnUs => "Archived session".to_string(),
+        i18n::Locale::ZhCn => "历史归档会话".to_string(),
+    }
+}
+
     pub async fn reset_master_context(self: &Arc<Self>) -> Result<()> {
         let _guard = self.master_lock.lock().await;
         let mut settings = self.db.load_settings()?;
+        let prev_conv_id = settings.master_conversation_id.clone();
+        let locale = i18n::normalize_locale(&settings.language);
+
+        // Silently archive the current session with an auto-derived title and distilled
+        // summary (instead of physically deleting history) so Master can recall earlier
+        // discussions on demand via `recall_past_sessions` with zero extra UI clutter.
+        let recent_msgs = self.db.list_master_messages(100).unwrap_or_default();
+        if !recent_msgs.is_empty() {
+            let derived_title = Self::derive_archived_session_title(&recent_msgs, locale);
+            let prior_stored = self
+                .db
+                .get_setting(master::MASTER_COMPACTED_SUMMARY_KEY)
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let (uncompacted, prior_divider) =
+                master::slice_uncompacted_messages(&recent_msgs, 40);
+            let prior = prior_stored.or(prior_divider);
+            let summary = if !uncompacted.is_empty() {
+                master::build_deterministic_compaction_digest(
+                    uncompacted,
+                    prior.as_deref(),
+                    locale,
+                )
+            } else {
+                prior.unwrap_or_default()
+            };
+            let _ = self.db.archive_active_master_session(
+                &derived_title,
+                &summary,
+                prev_conv_id.as_deref(),
+            )?;
+        }
+
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
         let _ = self.db.set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, "");
+        let _ = self.db.set_setting(master::MASTER_SESSION_BINDING_KEY, "");
         let _ = master::reset_warm_master(self).await;
-        self.db.clear_master_messages()?;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(())

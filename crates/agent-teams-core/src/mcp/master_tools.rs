@@ -383,6 +383,17 @@ pub(crate) fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "recall_past_sessions",
+            "description": "按关键词或时间回忆之前已自动归档的总控历史会话摘要与关键对话片段。平时无需调用；仅当用户提及之前/上次讨论过的方案、结论或历史约定时按需调用。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "可选：检索关键词（支持中英文多词空格分隔）；省略则返回最近归档的历史会话摘要" },
+                    "limit": { "type": "integer", "description": "可选：最多返回条数（1~10，默认 5）" }
+                }
+            }
+        },
+        {
             "name": "delete_task",
             "description": "永久删除指定任务记录（若是 worktree 任务会一并安全清理隔离目录与临时分支）。",
             "inputSchema": {
@@ -1357,6 +1368,24 @@ fn execute_tool_structured(
             }
             Ok(res)
         }
+        "recall_past_sessions" => {
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(5);
+            let sessions = orch.db.recall_archived_master_sessions(query, limit)?;
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
+                "query": query.unwrap_or(""),
+                "count": sessions.len(),
+                "sessions": sessions
+            }))?))
+        }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }
 }
@@ -1909,6 +1938,85 @@ mod tests {
         assert!(!std::path::Path::new(&t2.workdir).exists());
 
         let _ = std::fs::remove_dir_all(ws_root);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_reset_master_context_archives_silently_and_recall_past_sessions_retrieves_it() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use crate::models::MasterMessage;
+        use uuid::Uuid;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "baton-silent-archive-recall-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Arc::new(Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        ));
+
+        // 1. Seed a real discussion in the initial session
+        db.append_master_message(&MasterMessage {
+            id: "u1".to_string(),
+            role: "user".to_string(),
+            content: "[/audit] 帮我评估 Baton 自动更新的签名方案".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            created_at: 1000,
+        })
+        .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: "a1".to_string(),
+            role: "assistant".to_string(),
+            content: "最终结论：采用 Tauri Updater + minisign 私钥签名并发布 latest.json 到 GitHub Releases。".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            created_at: 2000,
+        })
+        .unwrap();
+
+        // 2. Clicking "New Chat" silently archives the session and clears the active canvas
+        orch.reset_master_context().await.unwrap();
+        assert!(db.list_master_messages(50).unwrap().is_empty());
+
+        // Idempotent: resetting again on an empty session must NOT create an empty archived row
+        orch.reset_master_context().await.unwrap();
+
+        // 3. On-demand recall via MCP tool (keyword search) finds the archived discussion with zero UI cards
+        let res = execute_tool_structured(
+            &orch,
+            "recall_past_sessions",
+            &json!({ "query": "minisign latest.json", "limit": 5 }),
+        )
+        .unwrap();
+        assert!(res.ui_cards.is_empty());
+        let parsed: Value = serde_json::from_str(&res.text).unwrap();
+        assert_eq!(parsed["count"], 1);
+        let s0 = &parsed["sessions"][0];
+        assert_eq!(s0["title"], "帮我评估 Baton 自动更新的签名方案");
+        assert_eq!(s0["messageCount"], 2);
+        assert!(s0["summary"].as_str().unwrap().contains("minisign"));
+        assert!(!s0["matchedSnippets"].as_array().unwrap().is_empty());
+
+        // 4. Recent overview mode (empty query) also lists the archived session cleanly
+        let overview_raw = execute_tool(&orch, "recall_past_sessions", &json!({})).unwrap();
+        let overview: Value = serde_json::from_str(&overview_raw).unwrap();
+        assert_eq!(overview["count"], 1);
+
         let _ = std::fs::remove_file(tmp);
     }
 }

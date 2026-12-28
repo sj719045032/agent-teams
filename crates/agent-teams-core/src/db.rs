@@ -55,6 +55,34 @@ fn master_user_payload_matches(existing: &MasterMessage, content: &str, att_ids:
         && normalized_attachment_id_list(&existing.attachments) == att_ids
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecalledMasterMessageSnippet {
+    pub role: String,
+    pub content: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecalledMasterSession {
+    pub session_id: String,
+    pub title: String,
+    pub summary: String,
+    pub message_count: i64,
+    pub archived_at: i64,
+    pub matched_snippets: Vec<RecalledMasterMessageSnippet>,
+}
+
+fn truncate_snippet(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.trim();
+    if cleaned.chars().count() <= max_chars {
+        return cleaned.to_string();
+    }
+    let prefix: String = cleaned.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", prefix)
+}
+
 impl Database {
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
@@ -1659,6 +1687,271 @@ impl Database {
             params![conversation_id, now, session_id],
         )?;
         Ok(())
+    }
+
+    /// Archives the current active Master session (with an auto-derived title and distilled
+    /// summary) WITHOUT deleting its messages, and atomically switches `active_master_session_id`
+    /// to a brand-new empty session so the UI canvas clears cleanly while history remains
+    /// recallable on demand.
+    ///
+    /// Returns `Ok(None)` when the active session has zero messages (idempotent no-op).
+    pub fn archive_active_master_session(
+        &self,
+        title: &str,
+        summary: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<Option<MasterSession>> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+
+        let active_sid: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'active_master_session_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let msg_count: i64 = if let Some(ref sid) = active_sid {
+            conn.query_row(
+                "SELECT COUNT(*) FROM master_messages WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM master_messages WHERE session_id IS NULL OR TRIM(session_id) = ''",
+                [],
+                |r| r.get(0),
+            )?
+        };
+
+        if msg_count == 0 {
+            return Ok(None);
+        }
+
+        let clean_title = title.trim();
+        let effective_title = if clean_title.is_empty() {
+            "历史会话"
+        } else {
+            clean_title
+        };
+        let clean_summary = summary.trim();
+
+        let archived_session_id = if let Some(ref sid) = active_sid {
+            if migrations::get_master_session(&conn, sid)?.is_some() {
+                conn.execute(
+                    "UPDATE master_sessions
+                     SET title = ?1, summary = ?2, conversation_id = COALESCE(?3, conversation_id), archived = 1, updated_at = ?4
+                     WHERE id = ?5",
+                    params![effective_title, clean_summary, conversation_id, now, sid],
+                )?;
+                sid.clone()
+            } else {
+                let created =
+                    migrations::create_master_session(&conn, effective_title, conversation_id)?;
+                conn.execute(
+                    "UPDATE master_messages SET session_id = ?1 WHERE session_id = ?2 OR session_id IS NULL",
+                    params![created.id, sid],
+                )?;
+                conn.execute(
+                    "UPDATE master_sessions SET summary = ?1, archived = 1, updated_at = ?2 WHERE id = ?3",
+                    params![clean_summary, now, created.id],
+                )?;
+                created.id
+            }
+        } else {
+            let created =
+                migrations::create_master_session(&conn, effective_title, conversation_id)?;
+            migrations::assign_unscoped_messages_to_session(&conn, &created.id)?;
+            conn.execute(
+                "UPDATE master_sessions SET summary = ?1, archived = 1, updated_at = ?2 WHERE id = ?3",
+                params![clean_summary, now, created.id],
+            )?;
+            created.id
+        };
+
+        // Create a fresh active session and point `active_master_session_id` to it
+        let next_active = migrations::create_master_session(&conn, "当前会话", None)?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('active_master_session_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next_active.id],
+        )?;
+
+        Ok(migrations::get_master_session(&conn, &archived_session_id)?)
+    }
+
+    /// Recalls archived Master sessions on demand by optional keyword query (supports
+    /// space-separated multi-term case-insensitive search across title, summary, and
+    /// archived message content). When `query` is omitted/empty, returns the most recently
+    /// archived sessions with their distilled summaries.
+    pub fn recall_archived_master_sessions(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RecalledMasterSession>> {
+        let cap = limit.clamp(1, 10);
+        let terms: Vec<String> = query
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .take(8)
+            .collect();
+
+        let conn = self.lock_conn();
+        let active_sid: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'active_master_session_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut stmt = conn.prepare(
+            "SELECT id, title, summary, updated_at
+             FROM master_sessions
+             WHERE archived = 1
+             ORDER BY updated_at DESC, id ASC
+             LIMIT 60",
+        )?;
+        let raw_sessions: Vec<(String, String, String, i64)> = stmt
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut scored: Vec<(usize, i64, RecalledMasterSession)> = Vec::new();
+
+        for (sid, title, summary, archived_at) in raw_sessions {
+            if active_sid.as_deref() == Some(sid.as_str()) {
+                continue;
+            }
+            let message_count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM master_messages WHERE session_id = ?1",
+                params![sid],
+                |r| r.get(0),
+            )?;
+            if message_count == 0 && summary.trim().is_empty() {
+                continue;
+            }
+
+            let mut msg_stmt = conn.prepare(
+                "SELECT role, content, created_at
+                 FROM master_messages
+                 WHERE session_id = ?1
+                 ORDER BY created_at ASC, rowid ASC
+                 LIMIT 200",
+            )?;
+            let msgs: Vec<(String, String, i64)> = msg_stmt
+                .query_map(params![sid], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+
+            if terms.is_empty() {
+                // Recent overview mode: attach up to 2 concise user/assistant highlights
+                let snippets: Vec<RecalledMasterMessageSnippet> = msgs
+                    .iter()
+                    .rev()
+                    .filter(|(role, content, _)| {
+                        role != "system_event" && !content.trim().is_empty()
+                    })
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .map(|(role, content, ts)| RecalledMasterMessageSnippet {
+                        role: role.clone(),
+                        content: truncate_snippet(content, 240),
+                        created_at: *ts,
+                    })
+                    .collect();
+
+                scored.push((
+                    1,
+                    archived_at,
+                    RecalledMasterSession {
+                        session_id: sid,
+                        title,
+                        summary: truncate_snippet(&summary, 600),
+                        message_count,
+                        archived_at,
+                        matched_snippets: snippets,
+                    },
+                ));
+                continue;
+            }
+
+            let title_lower = title.to_ascii_lowercase();
+            let summary_lower = summary.to_ascii_lowercase();
+            let mut session_score = 0usize;
+            for term in &terms {
+                if title_lower.contains(term) {
+                    session_score += 4;
+                }
+                if summary_lower.contains(term) {
+                    session_score += 2;
+                }
+            }
+
+            let mut matched_msgs: Vec<(usize, RecalledMasterMessageSnippet)> = Vec::new();
+            for (role, content, ts) in &msgs {
+                let c_lower = content.to_ascii_lowercase();
+                let mut hits = 0usize;
+                for term in &terms {
+                    if c_lower.contains(term) {
+                        hits += 1;
+                    }
+                }
+                if hits > 0 {
+                    session_score += hits;
+                    matched_msgs.push((
+                        hits,
+                        RecalledMasterMessageSnippet {
+                            role: role.clone(),
+                            content: truncate_snippet(content, 360),
+                            created_at: *ts,
+                        },
+                    ));
+                }
+            }
+
+            if session_score == 0 {
+                continue;
+            }
+
+            // Keep up to 4 most relevant (then most recent) snippets in chronological order
+            matched_msgs.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.created_at.cmp(&a.1.created_at))
+            });
+            let mut top_snippets: Vec<RecalledMasterMessageSnippet> = matched_msgs
+                .into_iter()
+                .take(4)
+                .map(|(_, s)| s)
+                .collect();
+            top_snippets.sort_by_key(|s| s.created_at);
+
+            scored.push((
+                session_score,
+                archived_at,
+                RecalledMasterSession {
+                    session_id: sid,
+                    title,
+                    summary: truncate_snippet(&summary, 600),
+                    message_count,
+                    archived_at,
+                    matched_snippets: top_snippets,
+                },
+            ));
+        }
+
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        Ok(scored.into_iter().take(cap).map(|(_, _, s)| s).collect())
     }
 
     pub fn export_diagnostics(
