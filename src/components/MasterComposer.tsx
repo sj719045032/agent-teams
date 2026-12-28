@@ -32,7 +32,6 @@ import {
 } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
 import { filterSkills, groupSkills } from "./composer/skillHelpers";
-import { CompactSessionToolbarButton } from "./composer/CompactSessionButton";
 import { MentionChipBar } from "./composer/MentionChip";
 import { MentionPalette } from "./composer/MentionPalette";
 import {
@@ -82,7 +81,6 @@ interface MasterComposerProps {
   ) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
-  onCompact: () => Promise<void>;
   onSendingChange: (sending: boolean) => void;
   onBeforeSendScroll: () => void;
   onDragOverChange: (over: boolean) => void;
@@ -112,7 +110,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     onSend,
     onCancelMaster,
     onReset,
-    onCompact,
     onSendingChange,
     onBeforeSendScroll,
     onDragOverChange,
@@ -126,7 +123,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const [mentions, setMentions] = useState<ComposerMention[]>([]);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
     const [uploadingImage, setUploadingImage] = useState(false);
-    const [compacting, setCompacting] = useState(false);
     const [attachError, setAttachError] = useState<string | null>(null);
     const [paletteIdx, setPaletteIdx] = useState(0);
     const [paletteDismissedFor, setPaletteDismissedFor] = useState<string | null>(
@@ -384,16 +380,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         skills,
       ]
     );
-
-    const handleCompactSession = useCallback(async () => {
-      if (isWorking || compacting) return;
-      setCompacting(true);
-      try {
-        await onCompact();
-      } finally {
-        setCompacting(false);
-      }
-    }, [isWorking, compacting, onCompact]);
 
     const handlePickImages = async () => {
       setUploadingImage(true);
@@ -902,33 +888,26 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                 </button>
 
                 {hasMessages && (
-                  <>
-                    <CompactSessionToolbarButton
-                      isWorking={isWorking}
-                      compacting={compacting}
-                      onCompact={handleCompactSession}
-                    />
-                    <ConfirmPopover
-                      title={t("common.confirm.resetMasterTitle")}
-                      description={t("common.confirm.resetMasterDesc")}
-                      okText={t("common.confirm.resetMasterOk")}
-                      cancelText={t("common.actions.cancel")}
-                      onConfirm={onReset}
-                      disabled={isWorking || compacting}
+                  <ConfirmPopover
+                    title={t("common.confirm.resetMasterTitle")}
+                    description={t("common.confirm.resetMasterDesc")}
+                    okText={t("common.confirm.resetMasterOk")}
+                    cancelText={t("common.actions.cancel")}
+                    onConfirm={onReset}
+                    disabled={isWorking}
+                  >
+                    <button
+                      type="button"
+                      disabled={isWorking}
+                      title={t("composer.newSessionTitle")}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] text-slate-500 hover:text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                     >
-                      <button
-                        type="button"
-                        disabled={isWorking || compacting}
-                        title={t("composer.newSessionTitle")}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] text-slate-500 hover:text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
-                      >
-                        <RotateCcw className="w-3 h-3" />
-                        <span className="hidden sm:inline">
-                          {t("composer.newSession")}
-                        </span>
-                      </button>
-                    </ConfirmPopover>
-                  </>
+                      <RotateCcw className="w-3 h-3" />
+                      <span className="hidden sm:inline">
+                        {t("composer.newSession")}
+                      </span>
+                    </button>
+                  </ConfirmPopover>
                 )}
               </div>
 

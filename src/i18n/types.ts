@@ -103,7 +103,6 @@ export interface TranslationDict {
       workerProviderSwitched: string;
       taskProviderSwitched: string;
       masterReset: string;
-      masterCompacted: string;
       taskStopRequested: string;
       taskResumed: string;
       tasksArchivedAll: string;
@@ -268,15 +267,6 @@ export interface TranslationDict {
     attachImageTitle: string;
     newSession: string;
     newSessionTitle: string;
-    compactSession: string;
-    compactingSession: string;
-    compactSessionTitle: string;
-    compactSessionMinHint: string;
-    compactAutoEnabledHint: string;
-    compactUsageHeadline: string;
-    compactUsageHeadlineNoWindow: string;
-    compactUsageAutoPolicy: string;
-    compactUsageClickHint: string;
     shortcutHint: string;
     stopTurnTitle: string;
     sendTitle: string;

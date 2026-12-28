@@ -90,8 +90,7 @@ export const enUS = {
         "Default Worker CLI switched to {provider} (you can still assign any CLI per task in chat)",
       taskProviderSwitched:
         "Task Worker CLI switched to {provider}; context will hand off automatically on resume",
-      masterReset: "Master chat reset. Projects and tasks are preserved.",
-      masterCompacted: "Master session context compacted for faster replies.",
+      masterReset: "Previous chat archived silently; started a fresh session.",
       taskStopRequested: "Stop requested for this task.",
       taskResumed: "Resumed task \"{title}\"",
       tasksArchivedAll: "Archived {count} completed tasks",
@@ -269,19 +268,6 @@ export const enUS = {
     attachImageTitle: "Attach images (or paste with Cmd+V / drag & drop)",
     newSession: "New Chat",
     newSessionTitle: "Archive current chat and start fresh",
-    compactSession: "Compact",
-    compactingSession: "Compacting...",
-    compactSessionTitle:
-      "Auto-compaction enabled · Click to compact now while preserving recent turns",
-    compactSessionMinHint:
-      "Auto-compaction enabled (manual trigger unlocks after {min} messages)",
-    compactAutoEnabledHint:
-      "Auto-compacts silently during idle gaps at {ratio}% or {cap} tokens",
-    compactUsageHeadline: "Session context {used} / {window} ({percent}%)",
-    compactUsageHeadlineNoWindow: "Session context ~{used} tokens used",
-    compactUsageAutoPolicy:
-      "Auto-compacts silently at {ratio}% or {cap} tokens (preserves structured summary & recent turns)",
-    compactUsageClickHint: "Click to compact manually now",
     shortcutHint: "⌘K focus · Drop folder to add",
     stopTurnTitle: "Cancel current Master turn",
     sendTitle: "Send (Enter)",

@@ -535,15 +535,6 @@ function AppWorkspace({
     }
   }, [showToast]);
 
-  const handleCompactMaster = useCallback(async () => {
-    try {
-      await api.compactMasterContext();
-      showToast("success", tRef.current("common.toast.masterCompacted"));
-    } catch (e) {
-      showToast("error", String(e));
-    }
-  }, [showToast]);
-
   const handleInspectTask = useCallback(
     (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
       if (compactRef.current) {
@@ -1139,7 +1130,6 @@ function AppWorkspace({
           onSend={handleSendMaster}
           onCancelMaster={handleCancelMaster}
           onReset={handleResetMaster}
-          onCompact={handleCompactMaster}
           onInspectTask={handleInspectTask}
           onOpenTeamBoard={handleOpenTeamBoard}
           onStopTask={handleStopTask}
