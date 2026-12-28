@@ -1252,4 +1252,131 @@ mod tests {
         }
         assert!(saw_policy_step);
     }
+
+    #[tokio::test]
+    async fn test_codex_plan_mode_zsh_wrapper_array_command_and_network_escalation_guard() {
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let mut allow_all = false;
+        let req = InteractiveWorkerRequest {
+            task_id: "task-codex-plan".to_string(),
+            run_id: 12,
+            project_name: "demo".to_string(),
+            task_title: "Codex 只读审查".to_string(),
+            provider_id: "codex".to_string(),
+            binary_path: "/opt/homebrew/bin/codex".to_string(),
+            workdir: "/tmp".to_string(),
+            prompt: "audit".to_string(),
+            mode: PermissionMode::Plan,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        // 1. Codex wrapped `/bin/zsh -lc '...'` read-only command auto-allows without prompting
+        let wrapped_params = json!({
+            "command": "/bin/zsh -lc 'git status --short && rg -n PermissionPolicy crates/ | head -n 5'",
+            "cwd": "/tmp"
+        });
+        let parsed_wrapped =
+            parse_codex_approval_request("item/commandExecution/requestApproval", &wrapped_params);
+        let desc_wrapped = ToolDescriptor::normalize_with_input(
+            &parsed_wrapped.tool_name,
+            None,
+            None,
+            Some(&wrapped_params),
+        );
+        let d1 = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            desc_wrapped,
+            parsed_wrapped.kind,
+            parsed_wrapped.title,
+            parsed_wrapped.detail,
+            parsed_wrapped.shell_command.as_deref(),
+        )
+        .await;
+        assert!(matches!(d1, Some(ApprovalDecision::AllowOnce)));
+        assert!(approvals.list_pending().is_empty());
+
+        // 2. Codex array argv `["/bin/zsh", "-lc", "..."]` preserves quoting and auto-allows
+        let argv_params = json!({
+            "command": ["/bin/zsh", "-lc", "git log -n 3 --oneline && awk '{print $1}' Cargo.toml"],
+            "cwd": "/tmp"
+        });
+        let parsed_argv =
+            parse_codex_approval_request("execCommandApproval", &argv_params);
+        let desc_argv = ToolDescriptor::normalize_with_input(
+            &parsed_argv.tool_name,
+            None,
+            None,
+            Some(&argv_params),
+        );
+        let d2 = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            desc_argv,
+            parsed_argv.kind,
+            parsed_argv.title,
+            parsed_argv.detail,
+            parsed_argv.shell_command.as_deref(),
+        )
+        .await;
+        assert!(matches!(d2, Some(ApprovalDecision::AllowOnce)));
+        assert!(approvals.list_pending().is_empty());
+
+        // 3. Codex `networkApprovalContext` disables read-only shell auto-allow (must prompt!)
+        let net_params = json!({
+            "command": "/bin/zsh -lc 'git ls-remote origin'",
+            "cwd": "/tmp",
+            "networkApprovalContext": { "host": "github.com", "protocol": "https" }
+        });
+        let parsed_net =
+            parse_codex_approval_request("item/commandExecution/requestApproval", &net_params);
+        assert!(
+            parsed_net.shell_command.is_none(),
+            "network escalation request must NOT auto-allow as local read-only shell"
+        );
+
+        // 4. Codex read-only `item/permissions/requestApproval` auto-allows in Plan mode
+        let perm_ro = json!({
+            "permissions": {
+                "fileSystem": { "read": ["/tmp/sibling-repo"] }
+            },
+            "reason": "Inspect sibling repo docs"
+        });
+        let parsed_perm =
+            parse_codex_approval_request("item/permissions/requestApproval", &perm_ro);
+        let desc_perm = ToolDescriptor::normalize_with_input(
+            &parsed_perm.tool_name,
+            None,
+            None,
+            Some(&perm_ro),
+        );
+        let d4 = decide_tool_permission(
+            &req,
+            &approvals,
+            &event_tx,
+            &mut allow_all,
+            &mut cancel_rx,
+            desc_perm,
+            parsed_perm.kind,
+            parsed_perm.title,
+            parsed_perm.detail,
+            parsed_perm.shell_command.as_deref(),
+        )
+        .await;
+        assert!(matches!(d4, Some(ApprovalDecision::AllowOnce)));
+        assert!(approvals.list_pending().is_empty());
+    }
 }

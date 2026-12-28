@@ -708,7 +708,12 @@ pub(super) async fn run_claude_interactive_worker(
                                 let raw_cmd = original_input
                                     .get("command")
                                     .and_then(|v| v.as_str());
-                                let desc = ToolDescriptor::normalize(&tool_name, None, None);
+                                let desc = ToolDescriptor::normalize_with_input(
+                                    &tool_name,
+                                    None,
+                                    None,
+                                    Some(&original_input),
+                                );
                                 let Some(decision) = decide_tool_permission(
                                     &req,
                                     &approvals,
