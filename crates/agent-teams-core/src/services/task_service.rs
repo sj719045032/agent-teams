@@ -273,8 +273,9 @@ fn create_worktree_from_upstream_branch(
     task_title: &str,
     task_prompt: &str,
     upstream_branch: &str,
+    worktrees_root: &Path,
 ) -> Result<(String, String)> {
-    let plan = git::plan_workdir_with_prompt(
+    let plan = git::plan_workdir_with_prompt_in_root(
         project_path,
         project_name,
         task_id,
@@ -282,6 +283,7 @@ fn create_worktree_from_upstream_branch(
         Some(task_prompt),
         "worktree",
         1,
+        worktrees_root,
     )?;
     let new_branch = plan
         .branch_name
@@ -749,6 +751,7 @@ impl Orchestrator {
                         &input.title,
                         &input.prompt,
                         up_branch,
+                        self.worktrees_root(),
                     )?;
                     let base = upstream
                         .base_branch
@@ -766,7 +769,7 @@ impl Orchestrator {
                     // Upstream ran in `direct` mode (e.g. read-only research): plan a normal
                     // workspace for the downstream task while preserving `inherit_workdir_from` lineage.
                     let running_count = self.db.count_running_tasks_for_project(&project.id)?;
-                    let plan = git::plan_workdir_with_prompt(
+                    let plan = git::plan_workdir_with_prompt_in_root(
                         &project.path,
                         &project.name,
                         &task_id,
@@ -774,6 +777,7 @@ impl Orchestrator {
                         Some(&input.prompt),
                         req_iso,
                         running_count,
+                        self.worktrees_root(),
                     )?;
                     let pending = if plan.needs_materialization {
                         Some(PendingWorktreeSpec {
@@ -811,7 +815,7 @@ impl Orchestrator {
                 )
             } else {
                 let running_count = self.db.count_running_tasks_for_project(&project.id)?;
-                let plan = git::plan_workdir_with_prompt(
+                let plan = git::plan_workdir_with_prompt_in_root(
                     &project.path,
                     &project.name,
                     &task_id,
@@ -819,6 +823,7 @@ impl Orchestrator {
                     Some(&input.prompt),
                     req_iso,
                     running_count,
+                    self.worktrees_root(),
                 )?;
                 let pending = if plan.needs_materialization {
                     Some(PendingWorktreeSpec {
@@ -3777,7 +3782,13 @@ mod tests {
         run_git(&["add", "-A"]);
         run_git(&["commit", "-m", "init"]);
 
-        let wt = git::prepare_workdir(
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let wt = git::prepare_workdir_in_root(
             &repo_str,
             "del-demo",
             "99990000-dirty",
@@ -3785,17 +3796,11 @@ mod tests {
             "worktree",
             0,
             None,
+            orch.worktrees_root(),
         )
         .unwrap();
         let dirty_file = Path::new(&wt.workdir).join("unsaved.txt");
         std::fs::write(&dirty_file, "important uncommitted work\n").unwrap();
-
-        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
-        let orch = Orchestrator::new(
-            Arc::clone(&db),
-            Arc::new(NoopHost),
-            tokio::runtime::Handle::current(),
-        );
         let now = chrono::Utc::now().timestamp_millis();
         db.upsert_project(&Project {
             id: "proj-del".into(),

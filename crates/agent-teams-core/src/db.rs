@@ -22,6 +22,8 @@ use std::sync::{Mutex, MutexGuard};
 pub struct Database {
     conn: Mutex<Connection>,
     workspace_root: PathBuf,
+    worktrees_root: PathBuf,
+    uses_primary_data_dir: bool,
 }
 
 /// Result of attempting to persist a Master user message with idempotency & dedup guards.
@@ -93,13 +95,26 @@ impl Database {
 
     pub fn open(db_path: PathBuf) -> Result<Self> {
         if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
         let app_data = data_dir();
-        let workspace_root = if db_path.parent() == Some(app_data.as_path()) {
-            builtin_workspace_root()
+        let db_parent_canon = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+        let app_data_canon = std::fs::canonicalize(&app_data).unwrap_or_else(|_| app_data.clone());
+        let uses_primary_data_dir = db_parent_canon.as_deref() == Some(app_data_canon.as_path())
+            && db_path.file_name().and_then(|n| n.to_str()) == Some("data.db");
+
+        let (workspace_root, worktrees_root) = if uses_primary_data_dir {
+            (builtin_workspace_root(), app_data.join("worktrees"))
         } else {
-            db_path.with_extension("workspace")
+            (
+                db_path.with_extension("workspace"),
+                db_path.with_extension("worktrees"),
+            )
         };
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
@@ -117,11 +132,21 @@ impl Database {
         Ok(Self {
             conn: Mutex::new(conn),
             workspace_root,
+            worktrees_root,
+            uses_primary_data_dir,
         })
     }
 
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
+    }
+
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
+    pub fn uses_primary_data_dir(&self) -> bool {
+        self.uses_primary_data_dir
     }
 
     // ---------- Projects ----------
@@ -1732,19 +1757,28 @@ impl Database {
         let conn = self.lock_conn();
         let mut dirs = HashSet::new();
         {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT workdir FROM tasks WHERE isolation_type IN ('worktree', 'shared') AND TRIM(workdir) != ''",
-            )?;
+            // Protect every task workdir recorded in the database regardless of isolation_type
+            // so even direct/shared/legacy tasks pointing inside worktrees_root are never GC'd.
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT workdir FROM tasks WHERE TRIM(workdir) != ''")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                dirs.insert(PathBuf::from(row?));
+                let trimmed = row?;
+                let trimmed = trimmed.trim();
+                if !trimmed.is_empty() {
+                    dirs.insert(PathBuf::from(trimmed));
+                }
             }
         }
         {
             let mut stmt = conn.prepare("SELECT path FROM projects WHERE TRIM(path) != ''")?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             for row in rows {
-                dirs.insert(PathBuf::from(row?));
+                let trimmed = row?;
+                let trimmed = trimmed.trim();
+                if !trimmed.is_empty() {
+                    dirs.insert(PathBuf::from(trimmed));
+                }
             }
         }
         Ok(dirs)

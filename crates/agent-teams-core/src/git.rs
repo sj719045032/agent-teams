@@ -481,9 +481,9 @@ pub struct PreparedWorkdir {
 }
 
 /// Fast, read-only workspace planning without running `git worktree add` or `init_script`.
-/// Computes deterministic worktree path and conventional feature branch name so task
-/// insertion and MCP responses never block on slow filesystem/script setup.
-pub fn plan_workdir_with_prompt(
+/// Computes deterministic worktree path under `worktrees_root` and conventional feature branch
+/// name so task insertion and MCP responses never block on slow filesystem/script setup.
+pub fn plan_workdir_with_prompt_in_root(
     project_path: &str,
     project_name: &str,
     task_id: &str,
@@ -491,6 +491,7 @@ pub fn plan_workdir_with_prompt(
     task_prompt: Option<&str>,
     requested_isolation: &str,
     running_tasks_count: i64,
+    worktrees_root: &Path,
 ) -> Result<WorkdirPlan> {
     if !Path::new(project_path).exists() {
         return Err(anyhow!("项目目录不存在: {}", project_path));
@@ -542,7 +543,7 @@ pub fn plan_workdir_with_prompt(
     let proj_slug = slugify(project_name, 24);
     let branch_name = build_feature_branch_name(task_title, task_prompt, task_id);
 
-    let base_dir: PathBuf = data_dir().join("worktrees").join(&proj_slug);
+    let base_dir: PathBuf = worktrees_root.join(&proj_slug);
     let wt_path = base_dir.join(&short_id);
     let wt_path_str = wt_path.to_string_lossy().to_string();
 
@@ -553,6 +554,28 @@ pub fn plan_workdir_with_prompt(
         base_branch: Some(base_branch),
         needs_materialization: true,
     })
+}
+
+pub fn plan_workdir_with_prompt(
+    project_path: &str,
+    project_name: &str,
+    task_id: &str,
+    task_title: &str,
+    task_prompt: Option<&str>,
+    requested_isolation: &str,
+    running_tasks_count: i64,
+) -> Result<WorkdirPlan> {
+    let default_root = data_dir().join("worktrees");
+    plan_workdir_with_prompt_in_root(
+        project_path,
+        project_name,
+        task_id,
+        task_title,
+        task_prompt,
+        requested_isolation,
+        running_tasks_count,
+        &default_root,
+    )
 }
 
 /// Materializes the git worktree directory on disk for a planned worktree (without running
@@ -623,6 +646,43 @@ pub fn run_worktree_init_script(
         return None;
     }
     run_init_script_with_timeout(trimmed, Path::new(workdir), project_path, timeout, cancel_flag)
+}
+
+pub fn prepare_workdir_in_root(
+    project_path: &str,
+    project_name: &str,
+    task_id: &str,
+    task_title: &str,
+    requested_isolation: &str,
+    running_tasks_count: i64,
+    init_script: Option<&str>,
+    worktrees_root: &Path,
+) -> Result<PreparedWorkdir> {
+    let plan = plan_workdir_with_prompt_in_root(
+        project_path,
+        project_name,
+        task_id,
+        task_title,
+        None,
+        requested_isolation,
+        running_tasks_count,
+        worktrees_root,
+    )?;
+
+    let mut prepared = create_worktree_dir(project_path, &plan)?;
+    if plan.needs_materialization {
+        if let Some(script) = init_script {
+            prepared.init_warning = run_worktree_init_script(
+                script,
+                &prepared.workdir,
+                project_path,
+                Duration::from_secs(60),
+                None,
+            );
+        }
+    }
+
+    Ok(prepared)
 }
 
 pub fn prepare_workdir(
@@ -2131,15 +2191,16 @@ mod tests {
     #[test]
     fn test_flexible_worktree_diff_merge_and_cleanup() {
         let repo = init_temp_repo("agent-teams-git-test");
+        let wt_root = repo.with_extension("worktrees");
         let repo_str = repo.to_string_lossy().to_string();
 
         // 1. Single clean task -> direct
-        let p1 = prepare_workdir(&repo_str, "demo", "11112222-aaaa", "direct task", "auto", 0, None).unwrap();
+        let p1 = prepare_workdir_in_root(&repo_str, "demo", "11112222-aaaa", "direct task", "auto", 0, None, &wt_root).unwrap();
         assert_eq!(p1.isolation_type, "direct");
         assert_eq!(p1.workdir, repo_str);
 
         // 2. Concurrent task (running_tasks_count = 1) -> auto worktree
-        let p2 = prepare_workdir(&repo_str, "demo", "33334444-bbbb", "parallel feature", "auto", 1, None).unwrap();
+        let p2 = prepare_workdir_in_root(&repo_str, "demo", "33334444-bbbb", "parallel feature", "auto", 1, None, &wt_root).unwrap();
         assert_eq!(p2.isolation_type, "worktree");
         assert!(Path::new(&p2.workdir).exists());
         let br = p2.branch_name.clone().unwrap();
@@ -2167,6 +2228,7 @@ mod tests {
         cleanup_worktree(&repo_str, &p2.workdir, Some(&br), true).unwrap();
         assert!(!Path::new(&p2.workdir).exists());
 
+        let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -2319,7 +2381,8 @@ mod tests {
         }
 
         // Create worktree branch
-        let wt = prepare_workdir(
+        let wt_root = repo.with_extension("worktrees");
+        let wt = prepare_workdir_in_root(
             &repo_str,
             "demo",
             "aaaa1111-pr",
@@ -2327,6 +2390,7 @@ mod tests {
             "worktree",
             0,
             None,
+            &wt_root,
         )
         .unwrap();
         let br = wt.branch_name.clone().unwrap();
@@ -2356,6 +2420,7 @@ mod tests {
         assert!(!is_dirty(&repo_str));
 
         let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
     }
@@ -2363,9 +2428,10 @@ mod tests {
     #[test]
     fn test_merge_worktree_leaves_worktree_uncommitted_when_main_repo_is_dirty() {
         let repo = init_temp_repo("agent-teams-dirty-main-merge");
+        let wt_root = repo.with_extension("worktrees");
         let repo_str = repo.to_string_lossy().to_string();
 
-        let wt = prepare_workdir(
+        let wt = prepare_workdir_in_root(
             &repo_str,
             "demo",
             "55556666-cccc",
@@ -2373,6 +2439,7 @@ mod tests {
             "worktree",
             0,
             None,
+            &wt_root,
         )
         .unwrap();
         let br = wt.branch_name.clone().unwrap();
@@ -2407,15 +2474,17 @@ mod tests {
         );
 
         let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
     }
 
     #[test]
     fn test_cleanup_worktree_does_not_swallow_locked_worktree_failure() {
         let repo = init_temp_repo("agent-teams-locked-wt");
+        let wt_root = repo.with_extension("worktrees");
         let repo_str = repo.to_string_lossy().to_string();
 
-        let wt = prepare_workdir(
+        let wt = prepare_workdir_in_root(
             &repo_str,
             "demo",
             "77778888-dddd",
@@ -2423,6 +2492,7 @@ mod tests {
             "worktree",
             0,
             None,
+            &wt_root,
         )
         .unwrap();
         let br = wt.branch_name.clone().unwrap();
@@ -2451,6 +2521,7 @@ mod tests {
         cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true).unwrap();
         assert!(!Path::new(&wt.workdir).exists());
 
+        let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
     }
 
@@ -2636,7 +2707,8 @@ mod tests {
         assert!(push_worktree_branch_update(&repo_str, "main", "master", None).is_err());
 
         let unique_id = uuid::Uuid::new_v4().to_string();
-        let wt = prepare_workdir(
+        let wt_root = repo.with_extension("worktrees");
+        let wt = prepare_workdir_in_root(
             &repo_str,
             "demo",
             &unique_id,
@@ -2644,6 +2716,7 @@ mod tests {
             "worktree",
             0,
             None,
+            &wt_root,
         )
         .unwrap();
         let br = wt.branch_name.clone().unwrap();
@@ -2680,6 +2753,7 @@ mod tests {
         assert_eq!(fallback_msg, "Update PR changes");
 
         let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
     }

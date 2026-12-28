@@ -20,6 +20,7 @@ use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
@@ -119,6 +120,7 @@ pub struct Orchestrator {
     pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
     pub(crate) queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
     startup_recovery: Mutex<Option<StartupRecoveryState>>,
+    worktrees_root: PathBuf,
 }
 
 impl Orchestrator {
@@ -163,6 +165,9 @@ impl Orchestrator {
             max_workers,
         )));
 
+        let worktrees_root = db.worktrees_root().to_path_buf();
+        let enable_startup_gc = db.uses_primary_data_dir();
+
         let orch = Arc::new(Self {
             db,
             workers: Arc::new(WorkerPool::new()),
@@ -197,6 +202,7 @@ impl Orchestrator {
             queued_launches: Mutex::new(HashMap::new()),
             queued_followups: Mutex::new(HashMap::new()),
             startup_recovery: Mutex::new(initial_recovery),
+            worktrees_root,
         });
 
         {
@@ -222,8 +228,12 @@ impl Orchestrator {
             });
         }
 
-        // 3. Background safe orphan worktree GC scan (min_age_secs = 3600)
-        {
+        // 3. Background safe orphan worktree GC scan (min_age_secs = 3600).
+        // ONLY runs automatically for the primary app database (`<data_dir>/data.db`) so
+        // unit tests, integration tests, and ephemeral databases NEVER scan or clean
+        // `~/.baton/worktrees/`. Explicit `orch.run_worktree_gc(...)` calls remain strictly
+        // scoped to `orch.worktrees_root()`.
+        if enable_startup_gc {
             let orch_clone = Arc::clone(&orch);
             runtime.spawn(async move {
                 let res =
@@ -256,6 +266,10 @@ impl Orchestrator {
         let _ = orch.compute_master_context_usage();
 
         orch
+    }
+
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
     }
 
     pub fn list_pending_approvals(&self) -> Vec<PendingApproval> {

@@ -504,7 +504,7 @@ mod tests {
         ) -> Task {
             let task_id = Uuid::new_v4().to_string();
             let repo_str = self.repo_dir.to_string_lossy().to_string();
-            let wt = git::prepare_workdir(
+            let wt = git::prepare_workdir_in_root(
                 &repo_str,
                 &self.project_name,
                 &task_id,
@@ -512,6 +512,7 @@ mod tests {
                 "worktree",
                 0,
                 None,
+                self.db.worktrees_root(),
             )
             .unwrap();
             self.worktrees_to_clean
@@ -564,10 +565,7 @@ mod tests {
             for (wt, br) in &self.worktrees_to_clean {
                 let _ = git::cleanup_worktree(&repo_str, wt, br.as_deref(), true);
             }
-            let wt_parent = crate::models::data_dir()
-                .join("worktrees")
-                .join(&self.project_name);
-            let _ = std::fs::remove_dir_all(&wt_parent);
+            let _ = std::fs::remove_dir_all(self.db.worktrees_root());
             let _ = std::fs::remove_dir_all(&self.repo_dir);
             let _ = std::fs::remove_dir_all(&self.db_dir);
         }

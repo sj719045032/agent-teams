@@ -1874,31 +1874,6 @@ mod tests {
         run_git(&["add", "-A"]);
         run_git(&["commit", "-m", "init"]);
 
-        let dirty_wt = git::prepare_workdir(
-            &repo_str,
-            "disband-demo",
-            "aaaa1111-shared",
-            "shared dirty worktree",
-            "worktree",
-            0,
-            None,
-        )
-        .unwrap();
-        let clean_wt = git::prepare_workdir(
-            &repo_str,
-            "disband-demo",
-            "bbbb2222-clean",
-            "clean worktree",
-            "worktree",
-            1,
-            None,
-        )
-        .unwrap();
-
-        // Dirty the shared worktree
-        let dirty_file = Path::new(&dirty_wt.workdir).join("wip.rs");
-        std::fs::write(&dirty_file, "pub fn wip() {}\n").unwrap();
-
         let db_path = repo_dir.join("test.db");
         let db = Arc::new(Database::open(db_path).unwrap());
         let orch = Orchestrator::new(
@@ -1906,6 +1881,33 @@ mod tests {
             Arc::new(NoopHost),
             tokio::runtime::Handle::current(),
         );
+
+        let dirty_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "disband-demo",
+            "aaaa1111-shared",
+            "shared dirty worktree",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let clean_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "disband-demo",
+            "bbbb2222-clean",
+            "clean worktree",
+            "worktree",
+            1,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+
+        // Dirty the shared worktree
+        let dirty_file = Path::new(&dirty_wt.workdir).join("wip.rs");
+        std::fs::write(&dirty_file, "pub fn wip() {}\n").unwrap();
 
         let now = Utc::now().timestamp_millis();
         db.upsert_project(&crate::models::Project {
