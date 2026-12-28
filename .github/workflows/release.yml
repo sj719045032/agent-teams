@@ -69,9 +69,11 @@ jobs:
         run: |
           if [ -n "$TAURI_KEY" ]; then
             echo "updater_enabled=true" >> "$GITHUB_OUTPUT"
+            echo "extra_args=" >> "$GITHUB_OUTPUT"
             echo "Updater signing enabled: latest.json will be generated."
           else
             echo "updater_enabled=false" >> "$GITHUB_OUTPUT"
+            echo 'extra_args=--config {"bundle":{"createUpdaterArtifacts":false}}' >> "$GITHUB_OUTPUT"
             echo "TAURI_SIGNING_PRIVATE_KEY not set: skipping updater signature & latest.json."
           fi
 
@@ -101,5 +103,5 @@ jobs:
           releaseBody: "Desktop build for macOS (Apple Silicon & Intel). See release assets below."
           releaseDraft: true
           prerelease: false
-          args: --target ${{ matrix.target }}
+          args: --target ${{ matrix.target }} ${{ steps.signing.outputs.extra_args }}
           includeUpdaterJson: ${{ steps.signing.outputs.updater_enabled == 'true' }}

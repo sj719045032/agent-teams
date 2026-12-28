@@ -190,7 +190,10 @@ pnpm install
 # 2. 启动桌面端开发模式（Vite 热更新 + Rust 后端）
 pnpm tauri dev
 
-# 3. 打包 macOS 原生 .app 与 .dmg
+# 3. 本地打包 macOS 原生 .app 与 .dmg（无需更新签名私钥）
+pnpm run tauri:build:local
+
+# （带自动更新签名产物，需配置 TAURI_SIGNING_PRIVATE_KEY）
 pnpm tauri build
 ```
 
