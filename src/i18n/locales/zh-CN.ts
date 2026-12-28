@@ -878,6 +878,10 @@ export const zhCN = {
     viewRendered: "渲染视图",
     viewSource: "源码",
     clickToPreview: "点击预览本地文件：{path}",
+    imageLoading: "正在加载图片...",
+    imageLoadFailed: "无法加载图片",
+    imageMissingBaseDir: "缺少参考目录，无法解析相对图片路径",
+    imageLightboxHint: "{name} · 点击空白处或按 Esc 关闭",
   },
 
   updater: {

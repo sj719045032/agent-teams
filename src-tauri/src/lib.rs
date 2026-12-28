@@ -857,6 +857,21 @@ fn read_local_file_preview(
 }
 
 #[tauri::command]
+async fn read_local_image_data_url(
+    state: State<'_, AppState>,
+    path: String,
+    base_dir: Option<String>,
+) -> Result<String, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || {
+        orch.read_authorized_image_data_url(&path, base_dir.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn export_diagnostics(
     state: State<'_, AppState>,
 ) -> Result<DiagnosticExportResult, String> {
@@ -1060,6 +1075,7 @@ pub fn run() {
             open_in_ide,
             get_task_native_swarm,
             read_local_file_preview,
+            read_local_image_data_url,
             export_diagnostics,
             get_telemetry_summary,
             get_scheduler_snapshot,

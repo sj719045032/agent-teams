@@ -65,7 +65,7 @@ function extractBaseName(path: string): string {
 }
 
 function parentDirOf(filePath: string): string | undefined {
-  const idx = filePath.lastIndexOf("/");
+  const idx = Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\"));
   if (idx <= 0) return undefined;
   return filePath.slice(0, idx);
 }

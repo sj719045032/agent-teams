@@ -827,6 +827,10 @@ export interface TranslationDict {
     viewRendered: string;
     viewSource: string;
     clickToPreview: string;
+    imageLoading: string;
+    imageLoadFailed: string;
+    imageMissingBaseDir: string;
+    imageLightboxHint: string;
   };
 
   updater: {

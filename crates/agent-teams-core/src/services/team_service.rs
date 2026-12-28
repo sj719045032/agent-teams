@@ -2449,6 +2449,37 @@ done
             .read_authorized_file_preview(&outside_file.to_string_lossy(), None)
             .is_err());
 
+        // Authorized local image preview allows images inside registered project (absolute, file://, sibling relative)
+        // and rejects outside images.
+        let docs_dir = dir.join("docs");
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let inside_img = assets_dir.join("board.png");
+        let outside_img = outside_dir.join("outside.png");
+        std::fs::write(&inside_img, png_bytes).unwrap();
+        std::fs::write(&outside_img, png_bytes).unwrap();
+
+        let img_abs = orch
+            .read_authorized_image_data_url(&inside_img.to_string_lossy(), None)
+            .unwrap();
+        assert!(img_abs.starts_with("data:image/png;base64,"));
+        let img_file_url = orch
+            .read_authorized_image_data_url(&format!("file://{}", inside_img.display()), None)
+            .unwrap();
+        assert_eq!(img_file_url, img_abs);
+        let img_rel = orch
+            .read_authorized_image_data_url(
+                "../assets/board.png",
+                Some(&docs_dir.to_string_lossy()),
+            )
+            .unwrap();
+        assert_eq!(img_rel, img_abs);
+        assert!(orch
+            .read_authorized_image_data_url(&outside_img.to_string_lossy(), None)
+            .is_err());
+
         // P1-5: create_team pre-validation fails cleanly with zero orphan team rows when a member project is invalid
         let bad_team = orch.create_team(CreateTeamInput {
             title: "Bad Team".to_string(),

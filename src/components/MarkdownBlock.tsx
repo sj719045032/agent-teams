@@ -7,9 +7,11 @@ import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
 import { api } from "../lib/api";
 import { hljs } from "../lib/hljs";
+import { isSafeInlineRasterDataUrl } from "../lib/markdownImage";
 import { appStoreActions } from "../store/appStore";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { CopyButton } from "./CopyButton";
+import { MarkdownImage } from "./MarkdownImage";
 
 const LazyMermaid = lazy(() => import("./LazyMermaid"));
 
@@ -25,14 +27,19 @@ const LOCAL_FILE_EXT_RE =
   /\.(?:md|markdown|mdx|txt|rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|json|jsonl|jsonc|toml|yaml|yml|py|go|sh|zsh|bash|sql|css|scss|less|html|htm|xml|svg|diff|patch|c|h|cc|cpp|hpp|java|kt|swift|rb|php|vue|svelte|graphql|proto|ini|cfg|conf|log|csv)$/i;
 
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[\\/]/;
 
 /**
- * Preserves `file://` URLs for local document preview while delegating all other
- * schemes to `react-markdown`'s built-in sanitizer (which strips `javascript:`, `data:`, etc.).
+ * Preserves `file://` URLs, Windows drive paths, and safe inline raster `data:image/...;base64`
+ * URLs (for `<img src>` only) while delegating all other schemes to `react-markdown`'s built-in
+ * sanitizer (which strips `javascript:`, `data:text/html`, `data:image/svg+xml`, etc.).
  */
-export function safeMarkdownUrlTransform(url: string): string {
+export function safeMarkdownUrlTransform(url: string, key?: string): string {
   const trimmed = url.trim();
-  if (/^file:\/\//i.test(trimmed)) {
+  if (/^file:\/\//i.test(trimmed) || WINDOWS_DRIVE_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (key === "src" && isSafeInlineRasterDataUrl(trimmed)) {
     return trimmed;
   }
   return defaultUrlTransform(url);
@@ -169,6 +176,9 @@ function buildMarkdownComponents(
       </blockquote>
     ),
     hr: () => <hr className="my-4 border-white/[0.08]" />,
+    img: ({ src, alt, title }) => (
+      <MarkdownImage src={src} alt={alt} title={title} baseDir={baseDir} />
+    ),
     a: ({ href, children }) => {
       const trimmedHref = href?.trim() || "";
       const isHttp = /^https?:\/\//i.test(trimmedHref);

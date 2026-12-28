@@ -47,6 +47,7 @@ impl Orchestrator {
                 home.join(".claude").join("plans"),
                 home.join(".gemini").join("antigravity").join("brain"),
                 home.join(".gemini").join("antigravity-cli").join("brain"),
+                data_dir().join("attachments"),
                 data_dir().join("diagnostics"),
             ];
             for root in artifact_roots {
@@ -67,6 +68,20 @@ impl Orchestrator {
         base_dir: Option<&str>,
     ) -> Result<crate::services::file_preview::LocalFilePreview> {
         crate::services::file_preview::read_authorized_local_file_preview(
+            raw_ref,
+            base_dir,
+            |target| self.validate_authorized_path(&target.to_string_lossy()),
+        )
+    }
+
+    /// Reads a local image as a `data:<mime>;base64,...` URL after authorizing the target path
+    /// via `validate_authorized_path`.
+    pub fn read_authorized_image_data_url(
+        &self,
+        raw_ref: &str,
+        base_dir: Option<&str>,
+    ) -> Result<String> {
+        crate::services::file_preview::read_authorized_local_image_data_url(
             raw_ref,
             base_dir,
             |target| self.validate_authorized_path(&target.to_string_lossy()),

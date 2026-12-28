@@ -504,7 +504,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                     </span>
                   </div>
                   <div className="rounded-2xl rounded-tl-sm px-4 py-3 bg-violet-500/[0.07] border border-violet-400/25 text-[13px] text-slate-200">
-                    <MarkdownBlock content={item.text} />
+                    <MarkdownBlock content={item.text} baseDir={task.workdir} />
                     <AttachmentGallery attachments={item.attachments} />
                   </div>
                 </div>
@@ -575,7 +575,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                     </span>
                   </div>
                   <div className="rounded-2xl px-4 py-3 bg-[#121623] border border-white/[0.07]">
-                    <MarkdownBlock content={item.text.trim()} />
+                    <MarkdownBlock content={item.text.trim()} baseDir={task.workdir} />
                   </div>
                   <div className="mt-1">
                     <CopyButton text={item.text.trim()} label="复制输出" />
@@ -602,7 +602,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                     <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   )}
                   <div className="flex-1 min-w-0">
-                    <MarkdownBlock content={item.text} />
+                    <MarkdownBlock content={item.text} baseDir={task.workdir} />
                   </div>
                   <CopyButton text={item.text} iconOnly className="shrink-0" />
                 </div>
@@ -639,7 +639,11 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                 子 Agent 实时输出中…
               </div>
               <div className="rounded-2xl px-4 py-3 bg-[#121726] border border-sky-400/28">
-                <MarkdownBlock content={liveStreamText} isStreaming />
+                <MarkdownBlock
+                  content={liveStreamText}
+                  isStreaming
+                  baseDir={task.workdir}
+                />
               </div>
             </div>
           </div>
