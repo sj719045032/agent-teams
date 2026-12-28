@@ -43,6 +43,7 @@ import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
 import { BatonLogo } from "./BatonLogo";
 import type { ComposerPrefill } from "./composer/mentionHelpers";
 import { MasterComposer } from "./MasterComposer";
+import { useStickyAutoScroll } from "../hooks/useStickyAutoScroll";
 
 interface MasterChatProps {
   messages: MasterMessage[];
@@ -158,16 +159,23 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const masterBusy = useAppStore((s) => s.masterBusy);
     const [dragOver, setDragOver] = useState(false);
     const [sending, setSending] = useState(false);
-    const [showScrollBottom, setShowScrollBottom] = useState(false);
     const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
     const [localPrefill, setLocalPrefill] = useState<string | undefined>(
       undefined
     );
 
-    const scrollRef = useRef<HTMLDivElement>(null);
-    const stickToBottomRef = useRef(true);
-    const scrollRafRef = useRef<number | null>(null);
     const quickSendingRef = useRef(false);
+    const {
+      scrollContainerRef,
+      contentContainerRef,
+      scrollElRef,
+      handleScroll,
+      showScrollToBottom,
+      scrollToBottom,
+      engageSticky,
+      disengageSticky,
+      scheduleStickToBottom,
+    } = useStickyAutoScroll();
 
     const activeTasks = useMemo(
       () => selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
@@ -213,76 +221,34 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       [messages]
     );
 
-    const handleJumpToMessage = useCallback((msgId: string) => {
-      const container = scrollRef.current;
-      if (!container) return;
-      const escaped =
-        typeof CSS !== "undefined" && typeof CSS.escape === "function"
-          ? CSS.escape(msgId)
-          : msgId.replace(/["\\]/g, "\\$&");
-      const target = container.querySelector<HTMLElement>(
-        `[data-msg-id="${escaped}"]`
-      );
-      if (target) {
-        stickToBottomRef.current = false;
-        target.scrollIntoView({ behavior: "smooth", block: "center" });
-      }
-    }, []);
-
-    const handleScroll = useCallback(() => {
-      const el = scrollRef.current;
-      if (!el) return;
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      const nearBottom = dist < 90;
-      stickToBottomRef.current = nearBottom;
-      setShowScrollBottom(
-        !nearBottom && el.scrollHeight > el.clientHeight + 120
-      );
-    }, []);
-
-    const scheduleStickToBottom = useCallback(() => {
-      const el = scrollRef.current;
-      if (!el || !stickToBottomRef.current) return;
-      if (scrollRafRef.current !== null) {
-        cancelAnimationFrame(scrollRafRef.current);
-      }
-      scrollRafRef.current = requestAnimationFrame(() => {
-        scrollRafRef.current = null;
-        if (scrollRef.current && stickToBottomRef.current) {
-          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const handleJumpToMessage = useCallback(
+      (msgId: string) => {
+        const container = scrollElRef.current;
+        if (!container) return;
+        const escaped =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(msgId)
+            : msgId.replace(/["\\]/g, "\\$&");
+        const target = container.querySelector<HTMLElement>(
+          `[data-msg-id="${escaped}"]`
+        );
+        if (target) {
+          disengageSticky();
+          target.scrollIntoView({ behavior: "smooth", block: "center" });
         }
-      });
-    }, []);
+      },
+      [disengageSticky, scrollElRef]
+    );
 
     useEffect(() => {
       scheduleStickToBottom();
     }, [messages.length, masterBusy, scheduleStickToBottom]);
 
-    useEffect(() => {
-      return () => {
-        if (scrollRafRef.current !== null) {
-          cancelAnimationFrame(scrollRafRef.current);
-        }
-      };
-    }, []);
-
-    const scrollToBottom = useCallback(() => {
-      const el = scrollRef.current;
-      if (!el) return;
-      stickToBottomRef.current = true;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-      setShowScrollBottom(false);
-    }, []);
-
-    const handleBeforeSendScroll = useCallback(() => {
-      stickToBottomRef.current = true;
-    }, []);
-
     const handleQuickSend = useCallback(
       async (text: string) => {
         if (sending || masterBusy || quickSendingRef.current) return;
         quickSendingRef.current = true;
-        stickToBottomRef.current = true;
+        engageSticky();
         setSending(true);
         try {
           await onSend(text, []);
@@ -291,7 +257,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           setSending(false);
         }
       },
-      [sending, masterBusy, onSend]
+      [sending, masterBusy, onSend, engageSticky]
     );
 
     const handlePickFolderAndRegister = async () => {
@@ -383,12 +349,15 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
 
         {/* Centered Single-Canvas Message Stream */}
         <div
-          ref={scrollRef}
+          ref={scrollContainerRef}
           onScroll={handleScroll}
           data-onboarding-target={ONBOARDING_TARGETS.CHAT_CANVAS}
           className="flex-1 overflow-y-auto px-5 py-6 min-h-0 scroll-stable no-scroll-anchor"
         >
-          <div className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full space-y-5">
+          <div
+            ref={contentContainerRef}
+            className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full space-y-5"
+          >
             {onboardingSlot}
 
             {messages.length === 0 ? (
@@ -509,10 +478,10 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
         </div>
 
         {/* Floating Scroll-to-Bottom Pill */}
-        {showScrollBottom && (
+        {showScrollToBottom && (
           <button
             type="button"
-            onClick={scrollToBottom}
+            onClick={() => scrollToBottom({ smooth: true })}
             className="absolute bottom-[132px] right-6 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
           >
             <ArrowDown className="w-3 h-3" />
@@ -552,7 +521,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onCancelMaster={onCancelMaster}
           onReset={onReset}
           onSendingChange={setSending}
-          onBeforeSendScroll={handleBeforeSendScroll}
+          onBeforeSendScroll={engageSticky}
           onDragOverChange={setDragOver}
           onOpenOnboarding={onOpenOnboarding}
           onOpenSettings={onOpenSettings}

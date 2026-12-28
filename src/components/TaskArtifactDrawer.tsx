@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  ArrowDown,
   ArrowLeft,
   CheckCircle2,
   Code2,
@@ -65,6 +66,7 @@ import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
+import { useStickyAutoScroll } from "../hooks/useStickyAutoScroll";
 import {
   KNOWN_PROVIDERS,
   ProviderBadge,
@@ -207,8 +209,18 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     text: string;
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
-  const scrollRef = useRef<HTMLDivElement>(null);
   const drawerContainerRef = useRef<HTMLDivElement>(null);
+  const {
+    scrollContainerRef,
+    contentContainerRef,
+    handleScroll: handleContentScroll,
+    showScrollToBottom,
+    scrollToBottom,
+    engageSticky,
+  } = useStickyAutoScroll({
+    resetKey: `${task.id}:${tab}`,
+    enabled: tab === "timeline" || tab === "summary",
+  });
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const swarmReqSeqRef = useRef(0);
   const gitCtxReqSeqRef = useRef(0);
@@ -474,6 +486,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     ) {
       return;
     }
+    engageSticky();
     setSendingFollowup(true);
     setFeedback(null);
     try {
@@ -1223,61 +1236,94 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             onRefresh={() => void loadNativeSwarm(true)}
           />
         ) : tab === "timeline" ? (
-          <div className="flex-1 overflow-y-auto px-5 py-4 min-h-0">
-            <AgentTimeline
-              task={task}
-              events={events}
-              liveStreamText={liveStreamText}
-            />
+          <div className="relative flex-1 min-h-0 flex flex-col">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleContentScroll}
+              className="flex-1 overflow-y-auto px-5 py-4 min-h-0 scroll-stable no-scroll-anchor"
+            >
+              <div ref={contentContainerRef}>
+                <AgentTimeline
+                  task={task}
+                  events={events}
+                  liveStreamText={liveStreamText}
+                />
+              </div>
+            </div>
+            {showScrollToBottom && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom({ smooth: true })}
+                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+              >
+                <ArrowDown className="w-3 h-3" />
+                {t("masterChat.latestMessages")}
+              </button>
+            )}
           </div>
         ) : (
-          <div
-            ref={scrollRef}
-            className="flex-1 overflow-y-auto px-6 py-5 min-h-0"
-          >
-            {latestOutputText ? (
-              <div className="max-w-[760px] mx-auto">
-                <div className="flex items-center justify-between mb-3 text-[11px] text-slate-500">
-                  <span className="inline-flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
-                    {isRunning
-                      ? t("artifactDrawer.livePreview")
-                      : t("artifactDrawer.finalOutput")}
-                  </span>
-                  <span>
-                    {t("artifactDrawer.updatedAt", {
-                      time: formatRelativeTime(task.lastActivityAt),
-                    })}
-                  </span>
-                </div>
-                <div className="rounded-2xl border border-white/[0.07] bg-[#121624] p-5">
-                  <MarkdownBlock
-                    content={latestOutputText}
-                    isStreaming={Boolean(liveStreamText && isRunning)}
-                    baseDir={task.workdir}
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 py-16 space-y-2">
-                {isRunning ? (
-                  <>
-                    <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-                    <p className="text-[13px] text-slate-300">
-                      {task.latestStepText ||
-                        t("artifactDrawer.runningNoSummary")}
-                    </p>
-                    <button
-                      onClick={() => handleSwitchTab("timeline")}
-                      className="text-[12px] text-indigo-300 hover:underline cursor-pointer"
-                    >
-                      {t("artifactDrawer.switchToTimeline")}
-                    </button>
-                  </>
+          <div className="relative flex-1 min-h-0 flex flex-col">
+            <div
+              ref={scrollContainerRef}
+              onScroll={handleContentScroll}
+              className="flex-1 overflow-y-auto px-6 py-5 min-h-0 scroll-stable no-scroll-anchor"
+            >
+              <div ref={contentContainerRef}>
+                {latestOutputText ? (
+                  <div className="max-w-[760px] mx-auto">
+                    <div className="flex items-center justify-between mb-3 text-[11px] text-slate-500">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
+                        {isRunning
+                          ? t("artifactDrawer.livePreview")
+                          : t("artifactDrawer.finalOutput")}
+                      </span>
+                      <span>
+                        {t("artifactDrawer.updatedAt", {
+                          time: formatRelativeTime(task.lastActivityAt),
+                        })}
+                      </span>
+                    </div>
+                    <div className="rounded-2xl border border-white/[0.07] bg-[#121624] p-5">
+                      <MarkdownBlock
+                        content={latestOutputText}
+                        isStreaming={Boolean(liveStreamText && isRunning)}
+                        baseDir={task.workdir}
+                      />
+                    </div>
+                  </div>
                 ) : (
-                  <p className="text-[13px]">{t("artifactDrawer.noSummary")}</p>
+                  <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 py-16 space-y-2">
+                    {isRunning ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
+                        <p className="text-[13px] text-slate-300">
+                          {task.latestStepText ||
+                            t("artifactDrawer.runningNoSummary")}
+                        </p>
+                        <button
+                          onClick={() => handleSwitchTab("timeline")}
+                          className="text-[12px] text-indigo-300 hover:underline cursor-pointer"
+                        >
+                          {t("artifactDrawer.switchToTimeline")}
+                        </button>
+                      </>
+                    ) : (
+                      <p className="text-[13px]">{t("artifactDrawer.noSummary")}</p>
+                    )}
+                  </div>
                 )}
               </div>
+            </div>
+            {showScrollToBottom && (
+              <button
+                type="button"
+                onClick={() => scrollToBottom({ smooth: true })}
+                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+              >
+                <ArrowDown className="w-3 h-3" />
+                {t("masterChat.latestMessages")}
+              </button>
             )}
           </div>
         )}
