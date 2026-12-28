@@ -406,7 +406,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
         ref={cardRef}
         style={popoverStyle}
         onClick={(e) => e.stopPropagation()}
-        className="fixed z-[71] rounded-2xl bg-[#111522]/98 border border-indigo-400/35 shadow-[0_24px_70px_rgba(0,0,0,0.82),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-xl overflow-hidden transition-[top,left] duration-300 ease-out"
+        className="fixed z-[71] rounded-2xl bg-card/98 border border-indigo-400/35 shadow-[0_24px_70px_rgba(0,0,0,0.82),inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-xl overflow-hidden transition-[top,left] duration-300 ease-out"
       >
         {/* Top Accent Line */}
         <div className="h-[2px] w-full bg-gradient-to-r from-indigo-500 via-violet-500 to-sky-400" />
@@ -427,7 +427,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
               type="button"
               onClick={onClose}
               title={t("onboarding.tour.closeTitle")}
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] transition-colors cursor-pointer"
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -435,11 +435,11 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
 
           {/* Title & Body */}
           <div className="flex items-start gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-white/[0.05] border border-white/[0.08] flex items-center justify-center shrink-0 mt-0.5">
+            <div className="w-8 h-8 rounded-xl bg-tint border border-line flex items-center justify-center shrink-0 mt-0.5">
               {renderStepIcon(step.target)}
             </div>
             <div className="min-w-0">
-              <h3 className="text-[14px] font-semibold text-white leading-snug">
+              <h3 className="text-[14px] font-semibold text-slate-100 leading-snug">
                 {stepCopy.title}
               </h3>
               <p className="text-[12.5px] text-slate-300/95 leading-relaxed mt-1">
@@ -461,7 +461,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
           )}
 
           {/* Footer: Step Dots + Navigation Buttons */}
-          <div className="mt-4 pt-3 border-t border-white/[0.07] flex items-center justify-between gap-2">
+          <div className="mt-4 pt-3 border-t border-line-subtle flex items-center justify-between gap-2">
             {/* Step Dots */}
             <div
               className="flex items-center gap-1.5"
@@ -499,7 +499,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                className="px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-tint transition-colors cursor-pointer"
               >
                 {t("onboarding.tour.skipBtn")}
               </button>
@@ -508,7 +508,7 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
                 <button
                   type="button"
                   onClick={handlePrev}
-                  className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-0.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-tint hover:bg-white/[0.11] border border-line transition-colors cursor-pointer"
                 >
                   <ChevronLeft className="w-3.5 h-3.5" />
                   {t("onboarding.tour.prevBtn")}

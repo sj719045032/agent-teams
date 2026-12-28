@@ -829,6 +829,7 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         workdir: "/tmp/demo".to_string(),
         agy_conversation_id: None,
         latest_step_text: String::new(),
+        latest_step_kind: agent_teams_core::models::default_step_kind(),
         waiting_reason: None,
         final_summary: None,
         error_message: None,

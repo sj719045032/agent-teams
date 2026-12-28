@@ -73,13 +73,13 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
   return (
     <>
       {/* Software Update Row */}
-      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-2.5">
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-2.5">
         <div className="flex items-center justify-between gap-3 flex-wrap">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-[13px] font-medium text-slate-100">
               <ArrowUpCircle className="w-3.5 h-3.5 text-indigo-400" />
               <span>{t("updater.sectionTitle")}</span>
-              <span className="px-1.5 py-0.5 rounded bg-white/[0.06] font-mono text-[10.5px] text-slate-300">
+              <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-300">
                 v{updater.currentVersion}
               </span>
             </div>
@@ -160,7 +160,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
       </div>
 
       {/* Telemetry & Diagnostics Bundle */}
-      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-3.5">
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3.5">
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <div className="flex items-center gap-1.5 text-[13px] font-medium text-slate-100">
             <Activity className="w-3.5 h-3.5 text-sky-400" />
@@ -181,7 +181,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
 
         {telemetry && telemetry.totalRuns > 0 ? (
           <div className="grid grid-cols-3 gap-3">
-            <div className="px-3.5 py-3 rounded-xl bg-[#0a0d14] border border-white/[0.06]">
+            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
               <p className="text-[11px] text-slate-500">
                 {t("settings.diagnostics.totalRuns")}
               </p>
@@ -192,7 +192,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                 </span>
               </p>
             </div>
-            <div className="px-3.5 py-3 rounded-xl bg-[#0a0d14] border border-white/[0.06]">
+            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
               <p className="text-[11px] text-slate-500">
                 {t("settings.diagnostics.totalTokens")}
               </p>
@@ -200,7 +200,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                 {formatTokensCompact(telemetry.totalTokens)}
               </p>
             </div>
-            <div className="px-3.5 py-3 rounded-xl bg-[#0a0d14] border border-white/[0.06]">
+            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
               <p className="text-[11px] text-slate-500">
                 {t("settings.diagnostics.avgDuration")}
               </p>

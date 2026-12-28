@@ -26,6 +26,8 @@ pub enum WorkerEvent {
         task_id: String,
         run_id: u64,
         summary_text: String,
+        /// Semantic kind of this preview: `"step"` (default) or `"thinking"`.
+        step_kind: String,
         total_tokens: Option<i64>,
     },
     /// Pure in-memory live text stream for the focused Task modal (zero DB writes!)

@@ -63,6 +63,7 @@ import { TaskChangesPanel } from "./TaskChangesPanel";
 import { CreatePrPopover, UpdatePrPopover } from "./CreatePrPopover";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { StepActivityText } from "./StepActivityText";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
@@ -608,7 +609,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         )}
         {/* Crisp 1-Row Header */}
-        <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-3 border-b border-line-subtle bg-card flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
             {(onBackToTeam || (task.teamId && onOpenTeamBoard)) && (
               <button
@@ -657,7 +658,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             </span>
 
             <h3
-              className="text-[13.5px] font-semibold text-white truncate min-w-0"
+              className="text-[13.5px] font-semibold text-slate-100 truncate min-w-0"
               title={task.title}
             >
               {task.title}
@@ -680,7 +681,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                   pinned
                     ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/40"
-                    : "bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.09] border-white/[0.08]"
+                    : "bg-tint text-slate-300 hover:text-slate-100 hover:bg-tint-strong border-line"
                 }`}
               >
                 <PanelRight className="w-3.5 h-3.5" />
@@ -699,7 +700,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     ? t("artifactDrawer.restoreWidth")
                     : t("artifactDrawer.expandWidth")
                 }
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
               >
                 {expanded ? (
                   <Minimize2 className="w-3.5 h-3.5" />
@@ -711,7 +712,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             <button
               onClick={requestClose}
               title={t("common.actions.closeEsc")}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -719,12 +720,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         </div>
 
         {/* Row 2: Engine / Team / Branch Meta (Left) + Task & Git Actions (Right) */}
-        <div className="px-4 py-2 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-2 flex-wrap shrink-0">
+        <div className="px-4 py-2 border-b border-line-subtle bg-panel flex items-center justify-between gap-2 flex-wrap shrink-0">
           <div className="flex items-center gap-2 min-w-0 flex-wrap">
             {(isError || isStopped) && onChangeTaskProvider ? (
               <div
                 title={t("artifactDrawer.switchCliTitle")}
-                className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0"
+                className="inline-flex items-center p-0.5 rounded-lg bg-canvas border border-line shrink-0"
               >
                 {(providers.length > 0
                   ? providers.map((p) => p.providerId)
@@ -895,7 +896,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       <button
                         type="button"
                         disabled={updatingPr}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-white/[0.05] hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-tint hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
                       >
                         {updatingPr ? (
                           <Loader2 className="w-3 h-3 animate-spin" />
@@ -968,7 +969,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               >
                 <button
                   disabled={pushing}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-white/[0.05] hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-tint hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
                 >
                   {pushing ? (
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -983,14 +984,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             <button
               onClick={() => api.openInIde(task.workdir)}
               title={t("artifactDrawer.openIdeTitle")}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <Code2 className="w-3.5 h-3.5" />
             </button>
             <button
               onClick={() => api.openInTerminal(task.workdir)}
               title={t("artifactDrawer.openTerminalTitle")}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <Terminal className="w-3.5 h-3.5" />
             </button>
@@ -1003,14 +1004,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   aria-label={t("artifactDrawer.git.moreActions")}
                   className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
                     moreMenuOpen
-                      ? "text-white bg-white/[0.12]"
-                      : "text-slate-400 hover:text-white hover:bg-white/[0.08]"
+                      ? "text-slate-100 bg-tint-strong"
+                      : "text-slate-400 hover:text-slate-100 hover:bg-tint-strong"
                   }`}
                 >
                   <MoreHorizontal className="w-3.5 h-3.5" />
                 </button>
                 {moreMenuOpen && (
-                  <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[196px] rounded-xl bg-[#151a2a] border border-white/[0.12] shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-1">
+                  <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[196px] rounded-xl bg-elevated border border-line-strong shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-1">
                     <ConfirmPopover
                       title={t("artifactDrawer.git.localMergeLabel", {
                         branch: effectiveBaseBranch,
@@ -1029,7 +1030,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       <button
                         type="button"
                         disabled={merging}
-                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-200 hover:text-emerald-200 hover:bg-white/[0.08] disabled:opacity-40 transition-colors cursor-pointer text-left"
+                        className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-200 hover:text-emerald-200 hover:bg-tint-strong disabled:opacity-40 transition-colors cursor-pointer text-left"
                       >
                         {merging ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
@@ -1051,14 +1052,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         </div>
 
         {/* Clean Tab Bar */}
-        <div className="px-4 h-9 border-b border-white/[0.06] bg-[#0b0e16] flex items-center justify-between gap-2 shrink-0">
+        <div className="px-4 h-9 border-b border-line-subtle bg-chrome flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1">
             <button
               onClick={() => handleSwitchTab("summary")}
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                 tab === "summary"
                   ? "bg-indigo-500/20 text-indigo-200"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-tint"
               }`}
             >
               <FileText className="w-3.5 h-3.5" />
@@ -1070,7 +1071,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                 tab === "timeline"
                   ? "bg-indigo-500/20 text-indigo-200"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-tint"
               }`}
             >
               <ScrollText className="w-3.5 h-3.5" />
@@ -1088,7 +1089,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                   tab === "swarm"
                     ? "bg-indigo-500/20 text-indigo-200"
-                    : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                    : "text-slate-400 hover:text-slate-200 hover:bg-tint"
                 }`}
               >
                 <Network className="w-3.5 h-3.5" />
@@ -1104,7 +1105,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                 tab === "diff"
                   ? "bg-indigo-500/20 text-indigo-200"
-                  : "text-slate-400 hover:text-slate-200 hover:bg-white/[0.05]"
+                  : "text-slate-400 hover:text-slate-200 hover:bg-tint"
               }`}
             >
               <FileDiff className="w-3.5 h-3.5" />
@@ -1144,7 +1145,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
         {/* Optional Status Feedback & Created PR Banner */}
         {(prResult || feedback || task.errorMessage || task.waitingReason) && (
-          <div className="px-4 py-2 border-b border-white/[0.06] bg-[#121623] text-[12px] space-y-1.5 shrink-0">
+          <div className="px-4 py-2 border-b border-line-subtle bg-card text-[12px] space-y-1.5 shrink-0">
             {prResult && (
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2 min-w-0 flex-wrap">
@@ -1254,7 +1255,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => scrollToBottom({ smooth: true })}
-                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-elevated text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-slate-100 transition-colors cursor-pointer"
               >
                 <ArrowDown className="w-3 h-3" />
                 {t("masterChat.latestMessages")}
@@ -1284,7 +1285,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                         })}
                       </span>
                     </div>
-                    <div className="rounded-2xl border border-white/[0.07] bg-[#121624] p-5">
+                    <div className="rounded-2xl border border-line-subtle bg-card p-5">
                       <MarkdownBlock
                         content={latestOutputText}
                         isStreaming={Boolean(liveStreamText && isRunning)}
@@ -1297,10 +1298,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     {isRunning ? (
                       <>
                         <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
-                        <p className="text-[13px] text-slate-300">
-                          {task.latestStepText ||
-                            t("artifactDrawer.runningNoSummary")}
-                        </p>
+                        <div className="text-[13px] text-slate-300 max-w-md px-4 flex justify-center">
+                          <StepActivityText
+                            text={task.latestStepText}
+                            kind={task.latestStepKind}
+                            fallback={t("artifactDrawer.runningNoSummary")}
+                          />
+                        </div>
                         <button
                           onClick={() => handleSwitchTab("timeline")}
                           className="text-[12px] text-indigo-300 hover:underline cursor-pointer"
@@ -1319,7 +1323,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               <button
                 type="button"
                 onClick={() => scrollToBottom({ smooth: true })}
-                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+                className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-elevated text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-slate-100 transition-colors cursor-pointer"
               >
                 <ArrowDown className="w-3 h-3" />
                 {t("masterChat.latestMessages")}
@@ -1330,13 +1334,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
         {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip) */}
         {!isArchived && (
-          <div className="px-4 py-2.5 border-t border-white/[0.07] bg-[#0e121e] shrink-0 space-y-2">
+          <div className="px-4 py-2.5 border-t border-line-subtle bg-panel shrink-0 space-y-2">
             {isPlanMode && (
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div
                   role="radiogroup"
                   aria-label={t("artifactDrawer.planUpgrade.modePlan")}
-                  className="inline-flex items-center p-0.5 rounded-lg bg-[#090c13] border border-white/[0.09] gap-0.5"
+                  className="inline-flex items-center p-0.5 rounded-lg bg-canvas border border-line gap-0.5"
                 >
                   <button
                     type="button"
@@ -1409,12 +1413,12 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </p>
             )}
             <div
-              className={`rounded-xl bg-[#090c13] border overflow-hidden transition-colors ${
+              className={`rounded-xl bg-canvas border overflow-hidden transition-colors ${
                 effectivePlanTarget === "writable_in_place"
                   ? "border-emerald-400/35 focus-within:border-emerald-400/65"
                   : effectivePlanTarget === "writable_worktree"
                   ? "border-violet-400/35 focus-within:border-violet-400/65"
-                  : "border-white/[0.09] focus-within:border-indigo-400/55"
+                  : "border-line focus-within:border-indigo-400/55"
               }`}
             >
               {(imageAttachments.attachments.length > 0 ||
@@ -1442,7 +1446,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   }
                   title={t("composer.attachImageTitle")}
                   aria-label={t("composer.attachImageTitle")}
-                  className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+                  className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-tint disabled:opacity-35 transition-colors cursor-pointer shrink-0"
                 >
                   <Paperclip className="w-4 h-4" />
                 </button>
@@ -1481,7 +1485,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       !followupInput.trim() &&
                       imageAttachments.attachments.length === 0)
                   }
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-100 disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
                     effectivePlanTarget === "writable_in_place"
                       ? "bg-emerald-600 hover:bg-emerald-500"
                       : effectivePlanTarget === "writable_worktree"
@@ -1512,7 +1516,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         )}
 
         {/* Slim Utility Footer */}
-        <div className="px-4 h-11 border-t border-white/[0.06] bg-[#0a0d14] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 h-11 border-t border-line-subtle bg-field flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <span
               className="text-[11px] font-mono text-slate-500 truncate max-w-[260px]"
@@ -1538,7 +1542,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               >
                 <button
                   disabled={cleaning}
-                  className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-amber-200 hover:bg-white/[0.06] cursor-pointer"
+                  className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-amber-200 hover:bg-tint cursor-pointer"
                 >
                   {t("common.actions.cleanupWorktree")}
                 </button>
@@ -1548,7 +1552,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             {isArchived ? (
               <button
                 onClick={() => onUnarchiveTask(task.id)}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-300 hover:bg-white/[0.07] cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-300 hover:bg-tint cursor-pointer"
               >
                 <ArchiveRestore className="w-3.5 h-3.5" />
                 {t("common.actions.unarchive")}
@@ -1559,7 +1563,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   onArchiveTask(task.id);
                   onClose();
                 }}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-tint cursor-pointer"
               >
                 <Archive className="w-3.5 h-3.5" />
                 {t("common.actions.archive")}

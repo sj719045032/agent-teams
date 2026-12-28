@@ -15,6 +15,8 @@ import {
   HelpCircle,
   Maximize2,
   Minimize2,
+  Monitor,
+  Moon,
   PauseCircle,
   Play,
   Radar,
@@ -23,6 +25,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  Sun,
   Trash2,
   Users,
   X,
@@ -33,11 +36,13 @@ import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { filterProjects } from "../utils/projectFilter";
 import { useI18n } from "../i18n";
+import { useTheme } from "../theme";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { StepActivityText } from "./StepActivityText";
 import { BatonLogo } from "./BatonLogo";
 import { TeamSummaryRow } from "./TeamSummaryRow";
 import {
@@ -106,6 +111,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onPromptMaster,
   }) => {
     const { t, locale, formatRelativeTime } = useI18n();
+    const { theme, cycleTheme } = useTheme();
+    const themeModeLabel =
+      theme === "light"
+        ? t("topBar.theme.light")
+        : theme === "system"
+        ? t("topBar.theme.system")
+        : t("topBar.theme.dark");
     const [openMenu, setOpenMenu] = useState<
       "tasks" | "teams" | "projects" | null
     >(null);
@@ -263,7 +275,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     return (
       <header
         data-tauri-drag-region
-        className="h-11 shrink-0 flex items-center justify-between pl-[80px] pr-3.5 border-b border-white/[0.06] bg-[#0b0e15] select-none relative z-30"
+        className="h-11 shrink-0 flex items-center justify-between pl-[80px] pr-3.5 border-b border-line-subtle bg-chrome select-none relative z-30"
       >
         {/* Left: Brand + 2 Transparent AI-Native Capsules */}
         <div
@@ -273,7 +285,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         >
           <div className="flex items-center gap-2 mr-1 shrink-0">
             <BatonLogo className="w-5 h-5 shrink-0 drop-shadow-[0_1px_4px_rgba(99,102,241,0.35)]" />
-            <span className="text-[13px] font-semibold tracking-tight text-white">
+            <span className="text-[13px] font-semibold tracking-tight text-slate-100">
               {t("topBar.brand")}
             </span>
           </div>
@@ -295,7 +307,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
                       : runningCount > 0
                       ? "bg-sky-500/10 text-sky-200 border-sky-400/30 hover:bg-sky-500/18"
-                      : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
+                      : "bg-tint text-slate-300 border-line hover:bg-tint-strong"
                   }`}
                 >
                   {attentionCount > 0 ? (
@@ -334,9 +346,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 </button>
 
                 {openMenu === "tasks" && (
-                  <div className="absolute left-0 top-full mt-2 w-[450px] max-w-[92vw] rounded-2xl bg-[#111522] border border-white/[0.11] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
+                  <div className="absolute left-0 top-full mt-2 w-[450px] max-w-[92vw] rounded-2xl bg-card border border-line-strong shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
                     {/* Popover Header */}
-                    <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#141928]">
+                    <div className="px-3.5 py-2.5 border-b border-line-subtle flex items-center justify-between gap-2 bg-card-header">
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
@@ -371,7 +383,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           <button
                             type="button"
                             onClick={() => onArchiveAllDone(doneTasks)}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] cursor-pointer"
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint cursor-pointer"
                           >
                             <Archive className="w-3 h-3" />
                             {t("topBar.tasks.archiveAllDone")}
@@ -382,8 +394,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
                     {/* Optional Search */}
                     {(activeTasks.length > 5 || archivedTasks.length > 5) && (
-                      <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0e121d]">
-                        <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                      <div className="px-3 py-2 border-b border-line-subtle bg-panel">
+                        <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-tint border border-line-subtle">
                           <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                           <input
                             value={taskSearch}
@@ -432,7 +444,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   ? "bg-rose-500/[0.06] border-rose-500/25 hover:border-rose-400/45"
                                   : isRun
                                   ? "bg-sky-500/[0.05] border-sky-400/25 hover:border-sky-400/45"
-                                  : "bg-white/[0.02] border-white/[0.05] hover:bg-white/[0.05] hover:border-white/[0.12]"
+                                  : "bg-tint-subtle border-line-subtle hover:bg-tint hover:border-line-strong"
                               }`}
                             >
                               <div className="flex items-center justify-between gap-2">
@@ -493,15 +505,25 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     </span>
                                   )}
                                   {(isRun || isWait || isErr) && (
-                                    <span className="text-slate-400 truncate">
-                                      ·{" "}
-                                      {isErr
-                                        ? task.errorMessage ||
-                                          task.latestStepText
-                                        : isWait
-                                        ? task.waitingReason ||
-                                          task.latestStepText
-                                        : task.latestStepText}
+                                    <span className="inline-flex items-center gap-1 text-slate-400 min-w-0">
+                                      <span className="shrink-0">·</span>
+                                      <StepActivityText
+                                        text={
+                                          isErr
+                                            ? task.errorMessage ||
+                                              task.latestStepText
+                                            : isWait
+                                            ? task.waitingReason ||
+                                              task.latestStepText
+                                            : task.latestStepText
+                                        }
+                                        kind={
+                                          isErr || isWait
+                                            ? "step"
+                                            : task.latestStepKind
+                                        }
+                                        iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
+                                      />
                                     </span>
                                   )}
                                 </div>
@@ -571,7 +593,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                       onQuoteTaskToMaster(task);
                                     }}
                                     title={t("topBar.tasks.quoteTitle")}
-                                    className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
+                                    className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
                                   >
                                     <CornerDownLeft className="w-3.5 h-3.5" />
                                   </button>
@@ -579,7 +601,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     <button
                                       onClick={() => onUnarchiveTask(task.id)}
                                       title={t("topBar.tasks.unarchiveTitle")}
-                                      className="p-1 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                                      className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                                     >
                                       <ArchiveRestore className="w-3.5 h-3.5" />
                                     </button>
@@ -587,7 +609,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     <button
                                       onClick={() => onArchiveTask(task.id)}
                                       title={t("topBar.tasks.archiveTitle")}
-                                      className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-white/[0.08] cursor-pointer"
+                                      className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-tint-strong cursor-pointer"
                                     >
                                       <Archive className="w-3.5 h-3.5" />
                                     </button>
@@ -643,7 +665,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
                           : hasRunning
                           ? "bg-violet-500/15 text-violet-200 border-violet-400/35 hover:bg-violet-500/25"
-                          : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
+                          : "bg-tint text-slate-300 border-line hover:bg-tint-strong"
                       }`}
                     >
                       {hasPaused ? (
@@ -666,9 +688,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </button>
 
                     {openMenu === "teams" && (
-                      <div className="absolute left-0 top-full mt-2 w-[450px] max-w-[92vw] rounded-2xl bg-[#111522] border border-white/[0.11] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
+                      <div className="absolute left-0 top-full mt-2 w-[450px] max-w-[92vw] rounded-2xl bg-card border border-line-strong shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
                         {/* Popover Header: Active vs Disbanded Tabs */}
-                        <div className="px-3.5 py-2.5 border-b border-white/[0.07] flex items-center justify-between gap-2 bg-[#141928]">
+                        <div className="px-3.5 py-2.5 border-b border-line-subtle flex items-center justify-between gap-2 bg-card-header">
                           <div className="flex items-center gap-1">
                             <button
                               type="button"
@@ -702,8 +724,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         {/* Optional Search */}
                         {(activeTeams.length > 5 ||
                           disbandedTeams.length > 5) && (
-                          <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0e121d]">
-                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07]">
+                          <div className="px-3 py-2 border-b border-line-subtle bg-panel">
+                            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-tint border border-line-subtle">
                               <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                               <input
                                 value={teamSearch}
@@ -761,7 +783,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
                     openMenu === "projects"
                       ? "bg-indigo-500/20 text-indigo-100 border-indigo-400/40"
-                      : "bg-white/[0.04] text-slate-300 border-white/[0.08] hover:bg-white/[0.08]"
+                      : "bg-tint text-slate-300 border-line hover:bg-tint-strong"
                   }`}
                 >
                   <FolderGit2 className="w-3 h-3 text-indigo-400 shrink-0" />
@@ -778,8 +800,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 </button>
 
                 {openMenu === "projects" && (
-                  <div className="absolute left-0 top-full mt-2 w-[390px] max-w-[90vw] rounded-2xl bg-[#111522] border border-white/[0.11] shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
-                    <div className="px-3.5 py-2.5 border-b border-white/[0.07] bg-[#141928] flex items-center justify-between">
+                  <div className="absolute left-0 top-full mt-2 w-[390px] max-w-[90vw] rounded-2xl bg-card border border-line-strong shadow-[0_20px_60px_rgba(0,0,0,0.75)] overflow-hidden z-50">
+                    <div className="px-3.5 py-2.5 border-b border-line-subtle bg-card-header flex items-center justify-between">
                       <span className="text-[12px] font-medium text-slate-200">
                         {t("topBar.projects.header", { count: projects.length })}
                       </span>
@@ -789,8 +811,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </div>
 
                     {projects.length > 0 && (
-                      <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0e121d]">
-                        <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] border border-white/[0.07] focus-within:border-indigo-400/40 transition-colors">
+                      <div className="px-3 py-2 border-b border-line-subtle bg-panel">
+                        <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-tint border border-line-subtle focus-within:border-indigo-400/40 transition-colors">
                           <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                           <input
                             value={projectSearch}
@@ -804,7 +826,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                               onClick={() => setProjectSearch("")}
                               aria-label={t("topBar.projects.clearSearch")}
                               title={t("topBar.projects.clearSearch")}
-                              className="p-0.5 rounded text-slate-500 hover:text-slate-200 hover:bg-white/[0.08] cursor-pointer shrink-0"
+                              className="p-0.5 rounded text-slate-500 hover:text-slate-200 hover:bg-tint-strong cursor-pointer shrink-0"
                             >
                               <X className="w-3 h-3" />
                             </button>
@@ -835,7 +857,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                 setOpenMenu(null);
                                 onQuoteProjectToMaster(p);
                               }}
-                              className="group rounded-xl px-3 py-2 bg-white/[0.02] hover:bg-white/[0.05] border border-white/[0.05] hover:border-indigo-400/30 transition-colors cursor-pointer"
+                              className="group rounded-xl px-3 py-2 bg-tint-subtle hover:bg-tint border border-line-subtle hover:border-indigo-400/30 transition-colors cursor-pointer"
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-1.5 min-w-0">
@@ -869,7 +891,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   <button
                                     onClick={() => api.openInIde(p.path)}
                                     title={t("topBar.projects.openIde")}
-                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] text-slate-300 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] text-slate-300 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                                   >
                                     <Code2 className="w-3.5 h-3.5" />
                                     <span>{t("widgets.projects.openIde")}</span>
@@ -915,7 +937,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </div>
 
                     {/* AI-Native Project Actions Footer */}
-                    <div className="px-3 py-2 border-t border-white/[0.07] bg-[#0e121d] flex items-center justify-between gap-2">
+                    <div className="px-3 py-2 border-t border-line-subtle bg-panel flex items-center justify-between gap-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -931,7 +953,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <button
                         type="button"
                         onClick={() => void handlePickFolderToMaster()}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 hover:text-white bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] cursor-pointer"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong border border-line cursor-pointer"
                       >
                         <FolderPlus className="w-3.5 h-3.5 text-slate-400" />
                         {t("topBar.projects.pickFolder")}
@@ -947,6 +969,23 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         <div className="flex items-center gap-1.5 shrink-0">
           <UpdateBadge />
 
+          <button
+            type="button"
+            onClick={cycleTheme}
+            data-testid="topbar-theme-toggle"
+            title={t("topBar.theme.toggleTitle", { mode: themeModeLabel })}
+            aria-label={t("topBar.theme.toggleTitle", { mode: themeModeLabel })}
+            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
+          >
+            {theme === "light" ? (
+              <Sun className="w-4 h-4 text-amber-400" />
+            ) : theme === "system" ? (
+              <Monitor className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+
           {onOpenOnboarding && (
             <button
               type="button"
@@ -956,7 +995,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   ? "Quickstart Guide & Tour"
                   : "新手指引与功能导览"
               }
-              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] border border-transparent hover:border-white/[0.07] transition-colors cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
             >
               <HelpCircle className="w-4 h-4" />
             </button>
@@ -972,7 +1011,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[12px] font-medium border transition-colors cursor-pointer ${
               compact
                 ? "bg-indigo-500/20 text-indigo-200 border-indigo-400/35 hover:bg-indigo-500/30"
-                : "text-slate-400 hover:text-slate-200 bg-white/[0.03] hover:bg-white/[0.08] border-white/[0.06]"
+                : "text-slate-400 hover:text-slate-200 bg-tint-subtle hover:bg-tint-strong border-line-subtle"
             }`}
           >
             {compact ? (
@@ -988,7 +1027,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           <button
             onClick={onOpenSettings}
             title={t("topBar.settings.title")}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] border border-transparent hover:border-white/[0.07] transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
           >
             <Settings className="w-4 h-4" />
           </button>

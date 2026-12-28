@@ -184,6 +184,12 @@ export interface TranslationDict {
       expandTitle: string;
       collapseTitle: string;
     };
+    theme: {
+      toggleTitle: string;
+      dark: string;
+      light: string;
+      system: string;
+    };
     settings: {
       title: string;
     };
@@ -516,6 +522,13 @@ export interface TranslationDict {
       desc: string;
       zhCN: string;
       enUS: string;
+    };
+    theme: {
+      label: string;
+      desc: string;
+      dark: string;
+      light: string;
+      system: string;
     };
     provider: {
       sectionTitle: string;

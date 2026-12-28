@@ -112,7 +112,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
       actions={
         <>
           {!taskIds?.length && (
-            <div className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-tint-subtle border border-line-subtle">
               {filterPills.map((p) => (
                 <button
                   key={p.key}
@@ -134,7 +134,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
             <button
               type="button"
               onClick={() => ctx.onArchiveAllDone(doneInView)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-300 hover:text-white bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] cursor-pointer"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong border border-line cursor-pointer"
             >
               <Archive className="w-3 h-3" />
               {t("widgets.tasks.archiveAllDone")} ({doneInView.length})

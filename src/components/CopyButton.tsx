@@ -63,7 +63,7 @@ export const CopyButton: React.FC<CopyButtonProps> = ({
       className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer ${
         copied
           ? "text-emerald-300 bg-emerald-500/15"
-          : "text-slate-400 hover:text-slate-100 hover:bg-white/[0.08]"
+          : "text-slate-400 hover:text-slate-100 hover:bg-tint-strong"
       } ${className}`}
     >
       {copied ? (

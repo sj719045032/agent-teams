@@ -61,8 +61,8 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                     }}
                     className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
                       active
-                        ? "bg-indigo-500/20 text-white"
-                        : "text-slate-300 hover:bg-white/[0.05]"
+                        ? "bg-indigo-500/20 text-slate-100"
+                        : "text-slate-300 hover:bg-tint"
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -104,8 +104,8 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                     }}
                     className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
                       active
-                        ? "bg-indigo-500/20 text-white"
-                        : "text-slate-300 hover:bg-white/[0.05]"
+                        ? "bg-indigo-500/20 text-slate-100"
+                        : "text-slate-300 hover:bg-tint"
                     }`}
                   >
                     <div className="flex items-center gap-2 min-w-0">
@@ -152,8 +152,8 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                   }}
                   className={`w-full flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
                     active
-                      ? "bg-indigo-500/20 text-white"
-                      : "text-slate-300 hover:bg-white/[0.05]"
+                      ? "bg-indigo-500/20 text-slate-100"
+                      : "text-slate-300 hover:bg-tint"
                   }`}
                 >
                   <div className="flex items-center gap-2 min-w-0">

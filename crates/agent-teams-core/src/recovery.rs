@@ -92,20 +92,39 @@ pub fn reconcile_interrupted_tasks(
     let mut recovered_from_running = 0usize;
     let mut recovered_from_queued = 0usize;
 
+    let has_latest_step_kind_col = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'latest_step_kind'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+
     if !to_recover.is_empty() {
         conn.execute_batch("SAVEPOINT recovery_reconcile;")
             .context("Failed to open recovery savepoint")?;
 
         let tx_result: Result<()> = (|| {
-            let mut update_stmt = conn.prepare(
+            let update_sql = if has_latest_step_kind_col {
+                "UPDATE tasks
+                 SET status = 'stopped',
+                     latest_step_text = ?1,
+                     latest_step_kind = 'step',
+                     waiting_reason = NULL,
+                     last_activity_at = ?2,
+                     updated_at = ?2
+                 WHERE id = ?3 AND status IN ('running', 'queued', 'waiting_input')"
+            } else {
                 "UPDATE tasks
                  SET status = 'stopped',
                      latest_step_text = ?1,
                      waiting_reason = NULL,
                      last_activity_at = ?2,
                      updated_at = ?2
-                 WHERE id = ?3 AND status IN ('running', 'queued', 'waiting_input')",
-            )?;
+                 WHERE id = ?3 AND status IN ('running', 'queued', 'waiting_input')"
+            };
+            let mut update_stmt = conn.prepare(update_sql)?;
 
             let mut event_stmt = conn.prepare(
                 "INSERT INTO task_events (

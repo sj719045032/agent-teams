@@ -75,7 +75,7 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             style={{ position: "fixed", top: pos.top, left: pos.left, width: 264 }}
-            className="z-[9999] rounded-xl bg-[#161b2a] border border-white/[0.12] shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-3.5 text-slate-200"
+            className="z-[9999] rounded-xl bg-elevated border border-line-strong shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-3.5 text-slate-200"
           >
             <div className="flex items-start gap-2">
               <AlertTriangle
@@ -84,7 +84,7 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
                 }`}
               />
               <div className="min-w-0">
-                <p className="text-[12.5px] font-semibold text-white leading-snug">
+                <p className="text-[12.5px] font-semibold text-slate-100 leading-snug">
                   {title}
                 </p>
                 {description && (
@@ -98,7 +98,7 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-white/[0.06] hover:bg-white/[0.12] transition-colors cursor-pointer"
+                className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-tint hover:bg-tint-strong transition-colors cursor-pointer"
               >
                 {cancelText}
               </button>

@@ -23,6 +23,7 @@ import { useI18n } from "../i18n";
 import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { StepActivityText } from "./StepActivityText";
 
 interface InlineTaskCardProps {
   task: Task;
@@ -74,12 +75,12 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
       : isRunning
       ? "border-sky-400/30 bg-sky-500/[0.05]"
       : isDone
-      ? "border-emerald-400/20 bg-white/[0.03]"
-      : "border-white/[0.08] bg-white/[0.025]";
+      ? "border-emerald-400/20 bg-tint-subtle"
+      : "border-line bg-tint-subtle";
 
     const containerClass =
       variant === "row"
-        ? `px-2.5 py-1.5 transition-colors hover:bg-white/[0.04] cursor-pointer ${
+        ? `px-2.5 py-1.5 transition-colors hover:bg-tint cursor-pointer ${
             isWaiting
               ? "bg-amber-500/[0.04]"
               : isError
@@ -238,7 +239,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             {isDone && (
               <button
                 onClick={() => onInspectTask(task.id, "summary")}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
               >
                 <Eye className="w-3 h-3" />
                 看结论
@@ -258,7 +259,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             <button
               onClick={() => onQuoteTaskToMaster(task)}
               title="引用给总控继续指挥"
-              className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] transition-colors cursor-pointer"
+              className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-tint-strong transition-colors cursor-pointer"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
             </button>
@@ -267,7 +268,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               <button
                 onClick={() => onArchiveTask(task.id)}
                 title="归档任务"
-                className="p-1 rounded-md text-slate-500 hover:text-slate-100 hover:bg-white/[0.08] transition-colors cursor-pointer"
+                className="p-1 rounded-md text-slate-500 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
               >
                 <Archive className="w-3 h-3" />
               </button>
@@ -281,8 +282,8 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
 
         {/* Live 1-line status subtitle ONLY when active / attention needed */}
         {(isRunning || isWaiting || isError) && (
-          <p
-            className={`mt-1 text-[11.5px] truncate pl-4 ${
+          <div
+            className={`mt-1 text-[11.5px] pl-4 flex items-center min-w-0 ${
               isError
                 ? "text-rose-300/90"
                 : isWaiting
@@ -290,12 +291,18 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
                 : "text-slate-400"
             }`}
           >
-            {isError
-              ? task.errorMessage || task.latestStepText
-              : isWaiting
-              ? task.waitingReason || task.latestStepText
-              : task.latestStepText}
-          </p>
+            <StepActivityText
+              text={
+                isError
+                  ? task.errorMessage || task.latestStepText
+                  : isWaiting
+                  ? task.waitingReason || task.latestStepText
+                  : task.latestStepText
+              }
+              kind={isError || isWaiting ? "step" : task.latestStepKind}
+              iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
+            />
+          </div>
         )}
       </div>
     );

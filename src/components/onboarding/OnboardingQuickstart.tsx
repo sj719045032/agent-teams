@@ -226,7 +226,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
             className={`w-5 h-5 rounded-full text-[11px] font-semibold tabular-nums flex items-center justify-center shrink-0 border ${
               isActive
                 ? "bg-indigo-500/25 text-indigo-200 border-indigo-400/50 shadow-[0_0_12px_rgba(99,102,241,0.3)]"
-                : "bg-white/[0.04] text-slate-400 border-white/[0.1]"
+                : "bg-tint text-slate-400 border-line"
             }`}
           >
             {stepNum}
@@ -237,10 +237,10 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       return (
         <section
           aria-label={t("onboarding.quickstart.ariaLabel")}
-          className={`rounded-2xl border border-indigo-400/22 bg-gradient-to-b from-[#151a2a]/92 via-[#121625]/92 to-[#0f1320]/95 backdrop-blur-md shadow-[0_14px_44px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden transition-all ${className}`}
+          className={`rounded-2xl border border-indigo-400/22 bg-gradient-to-b from-elevated/92 via-card/92 to-panel/95 backdrop-blur-md shadow-[0_14px_44px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden transition-all ${className}`}
         >
           {/* Header Bar */}
-          <div className="px-4 py-3 flex items-center justify-between gap-3 flex-wrap border-b border-white/[0.06] bg-white/[0.015]">
+          <div className="px-4 py-3 flex items-center justify-between gap-3 flex-wrap border-b border-line-subtle bg-tint-subtle">
             <div className="flex items-center gap-2.5 min-w-0">
               <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-500 via-violet-500 to-sky-400 flex items-center justify-center shadow-[0_0_20px_rgba(99,102,241,0.38)] shrink-0">
                 <Sparkles className="w-4 h-4 text-white" />
@@ -248,7 +248,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
 
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <h2 className="text-[13.5px] font-semibold text-white tracking-tight">
+                  <h2 className="text-[13.5px] font-semibold text-slate-100 tracking-tight">
                     {t("onboarding.quickstart.title")}
                   </h2>
                   <span
@@ -294,7 +294,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                       ? t("onboarding.quickstart.expandTitle")
                       : t("onboarding.quickstart.collapseTitle")
                   }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-tint transition-colors cursor-pointer"
                 >
                   {collapsed ? (
                     <>
@@ -313,7 +313,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
               <button
                 type="button"
                 onClick={onDismiss}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-tint transition-colors cursor-pointer"
               >
                 <span>
                   {progress.allCompleted
@@ -326,7 +326,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
           </div>
 
           {/* Slim Progress Bar */}
-          <div className="h-[2.5px] w-full bg-white/[0.05] overflow-hidden">
+          <div className="h-[2.5px] w-full bg-tint overflow-hidden">
             <div
               className={`h-full transition-all duration-500 ease-out ${
                 progress.allCompleted
@@ -347,7 +347,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     ? "bg-emerald-500/[0.04] border-emerald-400/20"
                     : progress.activeStep === 1
                     ? "bg-indigo-500/[0.06] border-indigo-400/30"
-                    : "bg-white/[0.02] border-white/[0.06]"
+                    : "bg-tint-subtle border-line-subtle"
                 }`}
               >
                 <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -400,7 +400,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     type="button"
                     disabled={pickingFolder || busy}
                     onClick={() => void handlePick()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] transition-colors cursor-pointer disabled:opacity-45"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer disabled:opacity-45"
                   >
                     {pickingFolder ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-300" />
@@ -410,7 +410,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     {t("onboarding.quickstart.pickFolderBtn")}
                   </button>
 
-                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] text-slate-400 bg-white/[0.03] border border-dashed border-white/[0.12]">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] text-slate-400 bg-tint-subtle border border-dashed border-line-strong">
                     <FolderInput className="w-3 h-3 text-indigo-300/80 shrink-0" />
                     {t("onboarding.quickstart.dragDropHint")}
                   </span>
@@ -426,7 +426,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     ? "bg-amber-500/[0.06] border-amber-400/30"
                     : progress.activeStep === 2
                     ? "bg-indigo-500/[0.06] border-indigo-400/30"
-                    : "bg-white/[0.02] border-white/[0.06]"
+                    : "bg-tint-subtle border-line-subtle"
                 }`}
               >
                 <div className="flex items-start justify-between gap-3 flex-wrap">
@@ -443,7 +443,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                         </span>
 
                         {detectingCli ? (
-                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-white/[0.05] text-slate-400 border border-white/[0.08]">
+                          <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] bg-tint text-slate-400 border border-line">
                             <Loader2 className="w-2.5 h-2.5 animate-spin" />
                             {t("onboarding.quickstart.detectingCli")}
                           </span>
@@ -456,7 +456,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] border ${
                                   p.installed
                                     ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
-                                    : "bg-white/[0.03] text-slate-500 border-white/[0.07]"
+                                    : "bg-tint-subtle text-slate-500 border-line-subtle"
                                 }`}
                               >
                                 <span
@@ -514,7 +514,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                   </div>
 
                   {/* 1-Click Auto / Accept-Edits Mode Switch */}
-                  <div className="pl-7 sm:pl-0 flex items-center gap-1 p-0.5 rounded-xl bg-[#0a0d14] border border-white/[0.08] shrink-0 self-start">
+                  <div className="pl-7 sm:pl-0 flex items-center gap-1 p-0.5 rounded-xl bg-field border border-line shrink-0 self-start">
                     <button
                       type="button"
                       disabled={switchingMode}
@@ -552,7 +552,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     ? "bg-emerald-500/[0.04] border-emerald-400/20"
                     : progress.activeStep === 3
                     ? "bg-indigo-500/[0.06] border-indigo-400/30"
-                    : "bg-white/[0.02] border-white/[0.06]"
+                    : "bg-tint-subtle border-line-subtle"
                 }`}
               >
                 <div className="flex items-start gap-2.5">
@@ -584,8 +584,8 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                         key={tpl.id}
                         className={`group relative rounded-xl border transition-all flex flex-col justify-between ${
                           locked
-                            ? "bg-white/[0.015] border-white/[0.05] opacity-60"
-                            : "bg-[#111522]/85 border-white/[0.07] hover:border-indigo-400/40 hover:bg-[#161c2e]"
+                            ? "bg-tint-subtle border-line-subtle opacity-60"
+                            : "bg-card/85 border-line-subtle hover:border-indigo-400/40 hover:bg-elevated"
                         }`}
                       >
                         <button
@@ -625,7 +625,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                         </button>
 
                         {!locked && (
-                          <div className="px-2.5 pb-2 pt-0.5 flex items-center justify-end border-t border-white/[0.04]">
+                          <div className="px-2.5 pb-2 pt-0.5 flex items-center justify-end border-t border-line-subtle">
                             <button
                               type="button"
                               disabled={busy}
@@ -634,7 +634,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                                 onFillPrompt(tpl.prompt);
                               }}
                               title={t("onboarding.quickstart.tplFillTitle")}
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-40"
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-indigo-200 hover:bg-tint transition-colors cursor-pointer disabled:opacity-40"
                             >
                               <PenLine className="w-2.5 h-2.5" />
                               {t("onboarding.quickstart.tplFillBtn")}
@@ -651,25 +651,25 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
               <div className="pt-0.5 px-1 flex items-center justify-between gap-2 flex-wrap text-[11px] text-slate-500">
                 <div className="flex items-center gap-3 flex-wrap">
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-indigo-300">
+                    <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-indigo-300">
                       @
                     </kbd>
                     <span>{t("onboarding.quickstart.cheatMention")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-indigo-300">
+                    <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-indigo-300">
                       /
                     </kbd>
                     <span>{t("onboarding.quickstart.cheatSkills")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-slate-300">
+                    <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-slate-300">
                       ⌘K
                     </kbd>
                     <span>{t("onboarding.quickstart.cheatFocus")}</span>
                   </span>
                   <span className="inline-flex items-center gap-1">
-                    <kbd className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] font-mono text-[10px] text-slate-300">
+                    <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-slate-300">
                       ⌘M
                     </kbd>
                     <span>{t("onboarding.quickstart.cheatCompact")}</span>

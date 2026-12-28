@@ -497,6 +497,7 @@ impl Orchestrator {
                 pr_url: None,
                 agy_conversation_id: None,
                 latest_step_text: initial_step_text,
+                latest_step_kind: crate::models::default_step_kind(),
                 final_summary: None,
                 error_message: None,
                 waiting_reason: None,
@@ -2067,6 +2068,7 @@ impl Orchestrator {
                         task_id: interactive_req.task_id.clone(),
                         run_id,
                         summary_text: format!("正在启动 {} 子 Agent...", interactive_req.provider_id),
+                        step_kind: crate::models::STEP_KIND_STEP.to_string(),
                         total_tokens: None,
                     });
                 }
@@ -2099,6 +2101,7 @@ impl Orchestrator {
                         task_id: interactive_req.task_id.clone(),
                         run_id,
                         summary_text: format!("正在启动 {} 子 Agent...", interactive_req.provider_id),
+                        step_kind: crate::models::STEP_KIND_STEP.to_string(),
                         total_tokens: None,
                     });
                 }
@@ -2116,6 +2119,7 @@ impl Orchestrator {
                         task_id: interactive_req.task_id.clone(),
                         run_id,
                         summary_text: wait_msg.to_string(),
+                        step_kind: crate::models::STEP_KIND_STEP.to_string(),
                         total_tokens: None,
                     });
                     loop {
@@ -2148,6 +2152,7 @@ impl Orchestrator {
                                         "正在启动 {} 子 Agent...",
                                         interactive_req.provider_id
                                     ),
+                                    step_kind: crate::models::STEP_KIND_STEP.to_string(),
                                     total_tokens: None,
                                 });
                                 break;
@@ -2532,6 +2537,7 @@ async fn run_async_worktree_materialization(
         task_id: launcher_task_id.clone(),
         run_id,
         summary_text: "正在准备隔离工作区 (Worktree)...".to_string(),
+        step_kind: crate::models::STEP_KIND_STEP.to_string(),
         total_tokens: None,
     });
 
@@ -2968,6 +2974,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: Some("agy-sess-123".to_string()),
             latest_step_text: "done".to_string(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: Some("ok".to_string()),
             error_message: None,
             waiting_reason: None,
@@ -3047,6 +3054,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "stopped".into(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -3174,6 +3182,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: Some("ok".into()),
             error_message: None,
             waiting_reason: None,
@@ -3944,6 +3953,7 @@ done
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: Some("已定位根因".into()),
             error_message: None,
             waiting_reason: None,
@@ -4079,6 +4089,7 @@ done
             pr_url: None,
             agy_conversation_id: Some("sess-elev-1".into()),
             latest_step_text: "已完成（只读）".into(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: Some("已定位到缺失 key 导致重渲染".into()),
             error_message: None,
             waiting_reason: None,

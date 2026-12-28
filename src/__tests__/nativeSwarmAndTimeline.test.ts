@@ -3,6 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { AgentTimeline, parseToolEvent } from "../components/AgentTimeline";
+import {
+  StepActivityText,
+  normalizeStepActivity,
+} from "../components/StepActivityText";
 import { resolveLatestTaskOutput } from "../components/TaskArtifactDrawer";
 import { NativeSwarmPanel } from "../components/NativeSwarmPanel";
 import type { NativeMultiAgentSnapshot, Task, TaskEvent } from "../types";
@@ -24,6 +28,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     baseBranch: overrides.baseBranch ?? null,
     agyConversationId: overrides.agyConversationId ?? null,
     latestStepText: overrides.latestStepText ?? "",
+    latestStepKind: overrides.latestStepKind,
     finalSummary: overrides.finalSummary ?? null,
     errorMessage: overrides.errorMessage ?? null,
     waitingReason: overrides.waitingReason ?? null,
@@ -598,5 +603,129 @@ describe("NativeSwarmPanel", () => {
       })
     );
     expect(htmlEmpty).toContain("暂未捕获该成员的独立执行步骤或汇报");
+  });
+});
+
+describe("StepActivityText and active ToolGroupCard polish", () => {
+  it("normalizes structured thinking kind and legacy emoji without leaking color emoji", () => {
+    expect(
+      normalizeStepActivity("CoreDNS regex rewrite rules", "thinking")
+    ).toEqual({
+      isThinking: true,
+      text: "CoreDNS regex rewrite rules",
+    });
+
+    expect(normalizeStepActivity("💭 Legacy thinking hint", "step")).toEqual({
+      isThinking: true,
+      text: "Legacy thinking hint",
+    });
+
+    expect(normalizeStepActivity("执行命令: cargo test", "step")).toEqual({
+      isThinking: false,
+      text: "执行命令: cargo test",
+    });
+
+    const thinkingHtml = renderToStaticMarkup(
+      React.createElement(StepActivityText, {
+        text: "CoreDNS regex rewrite rules",
+        kind: "thinking",
+      })
+    );
+    expect(thinkingHtml).toContain('data-testid="thinking-step-icon"');
+    expect(thinkingHtml).toContain("CoreDNS regex rewrite rules");
+    expect(thinkingHtml).not.toContain("💭");
+  });
+
+  it("deduplicates running->completed commands across intermediate tools, filters update_steps, and embeds live thinking footer inside active ToolGroupCard", () => {
+    const task = makeTask({
+      status: "running",
+      latestStepText: "CoreDNS regex rewrite rules cleanly map internal hosts",
+      latestStepKind: "thinking",
+    });
+
+    const events: TaskEvent[] = [
+      makeToolEvent(1, "[tool:run_command completed] bash test-packages.sh"),
+      makeToolEvent(2, '[tool:run_command in_progress] echo "=== COREDNS ==="'),
+      makeToolEvent(3, "[tool:update_steps running] Run update_steps"),
+      makeToolEvent(4, '[tool:run_command completed] echo "=== COREDNS ==="'),
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, { task, events }),
+      })
+    );
+
+    // update_steps noise is completely filtered out
+    expect(html).not.toContain("update_steps");
+    // echo "=== COREDNS ===" was updated in place from in_progress -> completed (rendered once, not twice)
+    const corednsMatches = html.match(/=== COREDNS ===/g) ?? [];
+    expect(corednsMatches.length).toBe(2); // title attribute + text content for 1 single row
+    // Completed tool rows must NOT show spinning loaders
+    expect(html).not.toContain('data-testid="tool-row-spinner"');
+    // Live thinking status is integrated into the active ToolGroupCard footer (no duplicate standalone bottom card)
+    expect(html).toContain('data-testid="tool-group-live-footer"');
+    expect(html).toContain('data-testid="thinking-step-icon"');
+    expect(html).toContain("CoreDNS regex rewrite rules cleanly map internal hosts");
+    expect(html).not.toContain('data-testid="standalone-running-indicator"');
+    expect(html).not.toContain("💭");
+  });
+
+  it("shows spinning loader only on genuinely running tool rows and omits redundant footer while tool runs", () => {
+    const task = makeTask({
+      status: "running",
+      latestStepText: "执行命令: cargo test",
+      latestStepKind: "step",
+    });
+
+    const events: TaskEvent[] = [
+      makeToolEvent(1, "[tool:read_file completed] src/App.tsx"),
+      makeToolEvent(2, "[tool:run_command in_progress] cargo test --workspace"),
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, { task, events }),
+      })
+    );
+
+    const spinnerMatches = html.match(/data-testid="tool-row-spinner"/g) ?? [];
+    expect(spinnerMatches.length).toBe(1);
+    expect(html).not.toContain('data-testid="tool-group-live-footer"');
+    expect(html).not.toContain('data-testid="standalone-running-indicator"');
+  });
+
+  it("renders standalone running indicator with monochrome thinking icon when last item is not a tool group", () => {
+    const task = makeTask({
+      status: "running",
+      latestStepText: "Analyzing deployment topology",
+      latestStepKind: "thinking",
+    });
+
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: "task-1",
+        eventType: "step",
+        stepIndex: 1,
+        stepType: "agent_response",
+        content: "Starting cluster check.",
+        createdAt: 1_700_000_001_000,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, { task, events }),
+      })
+    );
+
+    expect(html).toContain('data-testid="standalone-running-indicator"');
+    expect(html).toContain('data-testid="thinking-step-icon"');
+    expect(html).toContain("Analyzing deployment topology");
+    expect(html).not.toContain("💭");
   });
 });

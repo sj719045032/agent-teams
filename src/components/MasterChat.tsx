@@ -331,7 +331,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           e.preventDefault();
           setDragOver(false);
         }}
-        className="flex flex-col h-full min-h-0 bg-[#0b0e15] bg-[radial-gradient(ellipse_70%_38%_at_50%_0%,rgba(99,102,241,0.048),transparent_72%)] relative"
+        className="flex flex-col h-full min-h-0 bg-chrome bg-[radial-gradient(ellipse_70%_38%_at_50%_0%,rgba(99,102,241,0.048),transparent_72%)] relative"
       >
         {dragOver && (
           <div className="absolute inset-0 z-30 bg-indigo-950/88 border-2 border-dashed border-indigo-400/70 flex flex-col items-center justify-center pointer-events-none gap-2">
@@ -369,7 +369,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                 <div className="flex items-start gap-3.5">
                   <BatonLogo className="w-11 h-11 shrink-0 drop-shadow-[0_4px_20px_rgba(99,102,241,0.35)]" />
                   <div>
-                    <h2 className="text-[18px] font-semibold text-white">
+                    <h2 className="text-[18px] font-semibold text-slate-100">
                       {t("masterChat.welcomeTitle")}
                     </h2>
                     <p className="text-[13px] text-slate-400 mt-1 leading-relaxed">
@@ -391,7 +391,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     </button>
                     <button
                       onClick={() => void handlePickFolderAndRegister()}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-[13px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
                     >
                       <FolderPlus className="w-4 h-4 text-indigo-400" />
                       {t("masterChat.pickFolderBtn")}
@@ -411,7 +411,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                             ? void handleQuickSend(p.description)
                             : setLocalPrefill(p.description)
                         }
-                        className="w-full text-left flex items-start gap-3 p-3 rounded-xl bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] hover:border-indigo-400/30 transition-colors cursor-pointer"
+                        className="w-full text-left flex items-start gap-3 p-3 rounded-xl bg-tint-subtle hover:bg-tint border border-line-subtle hover:border-indigo-400/30 transition-colors cursor-pointer"
                       >
                         <div className="mt-0.5 shrink-0">{p.icon}</div>
                         <div className="min-w-0">
@@ -436,7 +436,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                       onClick={() =>
                         setVisibleCount((c) => c + LOAD_MORE_STEP)
                       }
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] text-slate-400 hover:text-indigo-200 bg-white/[0.04] hover:bg-indigo-500/15 border border-white/[0.07] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11.5px] text-slate-400 hover:text-indigo-200 bg-tint hover:bg-indigo-500/15 border border-line-subtle transition-colors cursor-pointer"
                     >
                       <History className="w-3 h-3" />
                       {t("masterChat.loadEarlier", { count: hiddenCount })}
@@ -482,7 +482,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           <button
             type="button"
             onClick={() => scrollToBottom({ smooth: true })}
-            className="absolute bottom-[132px] right-6 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+            className="absolute bottom-[132px] right-6 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-elevated text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-slate-100 transition-colors cursor-pointer"
           >
             <ArrowDown className="w-3 h-3" />
             {t("masterChat.latestMessages")}

@@ -312,24 +312,32 @@ impl Database {
             team_id: row.get(25).unwrap_or(None),
             member_name: row.get(26).unwrap_or_default(),
             pr_url: row.get(27).unwrap_or(None),
+            latest_step_kind: row
+                .get::<_, String>(28)
+                .unwrap_or_else(|_| crate::models::default_step_kind()),
         })
     }
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         let conn = self.lock_conn();
+        let step_kind = if t.latest_step_kind.trim().is_empty() {
+            crate::models::STEP_KIND_STEP
+        } else {
+            t.latest_step_kind.as_str()
+        };
         conn.execute(
             "INSERT INTO tasks (
                 id, project_id, title, prompt, status, mode, model, provider, isolation_type,
                 workdir, branch_name, base_branch, agy_conversation_id,
                 latest_step_text, final_summary, error_message, waiting_reason,
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
-                last_activity_at, created_at, updated_at, team_id, member_name, pr_url
+                last_activity_at, created_at, updated_at, team_id, member_name, pr_url, latest_step_kind
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21,
-                ?22, ?23, ?24, ?25, ?26, ?27
+                ?22, ?23, ?24, ?25, ?26, ?27, ?28
             )",
             params![
                 t.id,
@@ -359,6 +367,7 @@ impl Database {
                 t.team_id,
                 t.member_name,
                 t.pr_url,
+                step_kind,
             ],
         )?;
         Ok(())
@@ -371,7 +380,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
@@ -380,7 +389,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.status != 'archived'
@@ -398,7 +407,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
@@ -413,7 +422,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.project_id = ?1",
@@ -429,7 +438,7 @@ impl Database {
                     t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
-                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.team_id = ?1
@@ -802,19 +811,25 @@ impl Database {
         &self,
         id: &str,
         latest_step_text: &str,
+        latest_step_kind: &str,
         total_tokens: Option<i64>,
     ) -> Result<()> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
+        let kind = if latest_step_kind.trim().is_empty() {
+            crate::models::STEP_KIND_STEP
+        } else {
+            latest_step_kind
+        };
         if let Some(tok) = total_tokens {
             conn.execute(
-                "UPDATE tasks SET latest_step_text = ?1, total_tokens = ?2, last_activity_at = ?3, updated_at = ?3 WHERE id = ?4",
-                params![latest_step_text, tok, now, id],
+                "UPDATE tasks SET latest_step_text = ?1, latest_step_kind = ?2, total_tokens = ?3, last_activity_at = ?4, updated_at = ?4 WHERE id = ?5",
+                params![latest_step_text, kind, tok, now, id],
             )?;
         } else {
             conn.execute(
-                "UPDATE tasks SET latest_step_text = ?1, last_activity_at = ?2, updated_at = ?2 WHERE id = ?3",
-                params![latest_step_text, now, id],
+                "UPDATE tasks SET latest_step_text = ?1, latest_step_kind = ?2, last_activity_at = ?3, updated_at = ?3 WHERE id = ?4",
+                params![latest_step_text, kind, now, id],
             )?;
         }
         Ok(())
@@ -846,6 +861,7 @@ impl Database {
             "UPDATE tasks SET
                 status = ?1,
                 latest_step_text = COALESCE(?2, latest_step_text),
+                latest_step_kind = CASE WHEN ?2 IS NOT NULL THEN 'step' ELSE latest_step_kind END,
                 final_summary = COALESCE(?3, final_summary),
                 error_message = ?4,
                 waiting_reason = ?5,
@@ -891,6 +907,7 @@ impl Database {
             "UPDATE tasks SET
                 status = ?1,
                 latest_step_text = COALESCE(?2, latest_step_text),
+                latest_step_kind = CASE WHEN ?2 IS NOT NULL THEN 'step' ELSE latest_step_kind END,
                 final_summary = COALESCE(?3, final_summary),
                 error_message = ?4,
                 waiting_reason = ?5,
@@ -2408,6 +2425,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -2474,6 +2492,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -2611,6 +2630,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "working".to_string(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -2706,6 +2726,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "done".to_string(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -2794,6 +2815,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: "waiting approval".to_string(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: Some("approval".to_string()),

@@ -2788,6 +2788,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,

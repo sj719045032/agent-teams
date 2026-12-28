@@ -175,6 +175,12 @@ export const enUS = {
       expandTitle: "Expand full view (⌘M)",
       collapseTitle: "Toggle mini always-on-top mode (⌘M)",
     },
+    theme: {
+      toggleTitle: "Switch theme (current: {mode})",
+      dark: "Dark",
+      light: "Light",
+      system: "System",
+    },
     settings: {
       title: "Global settings (also editable via Master chat)",
     },
@@ -531,6 +537,13 @@ export const enUS = {
       desc: "Switch UI copy and instruct Master to reply in the selected language",
       zhCN: "简体中文 (Simplified Chinese)",
       enUS: "English",
+    },
+    theme: {
+      label: "Appearance Theme",
+      desc: "Switch between Dark, Light, or follow your OS appearance",
+      dark: "Dark",
+      light: "Light",
+      system: "System",
     },
     provider: {
       sectionTitle: "Detected Local CLI Engines",

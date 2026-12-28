@@ -103,7 +103,7 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
       />
 
       {/* Symmetrical Master & Worker Engine + Model Config */}
-      <section className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] space-y-3">
+      <section className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-[13px] font-medium text-slate-100">
             <Cpu className="w-3.5 h-3.5 text-indigo-400" />
@@ -113,7 +113,7 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
             type="button"
             disabled={refreshingModels}
             onClick={onRefreshModels}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] text-indigo-300 hover:bg-indigo-500/15 border border-white/[0.07] cursor-pointer disabled:opacity-40 transition-colors"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] text-indigo-300 hover:bg-indigo-500/15 border border-line-subtle cursor-pointer disabled:opacity-40 transition-colors"
           >
             <RefreshCw
               className={`w-3 h-3 ${refreshingModels ? "animate-spin" : ""}`}
@@ -169,7 +169,7 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
                 className={`text-left p-2.5 rounded-xl border transition-all cursor-pointer ${
                   active
                     ? activeClasses
-                    : "bg-[#0a0d14] border-white/[0.07] text-slate-300 hover:border-white/[0.15] hover:bg-white/[0.03]"
+                    : "bg-field border-line-subtle text-slate-300 hover:border-line-strong hover:bg-tint-subtle"
                 }`}
               >
                 <div className="flex items-center justify-between gap-1">

@@ -103,8 +103,8 @@ const FastCodeBlock: React.FC<{
   }, [lang, code, isStreaming]);
 
   return (
-    <div className="my-2.5 rounded-xl overflow-hidden border border-white/[0.08] bg-[#0a0d14]">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-white/[0.03] border-b border-white/[0.06] text-[11px] text-slate-400">
+    <div className="my-2.5 rounded-xl overflow-hidden border border-line bg-field">
+      <div className="flex items-center justify-between px-3 py-1.5 bg-tint-subtle border-b border-line-subtle text-[11px] text-slate-400">
         <span className="font-mono uppercase tracking-wider text-[10px] text-slate-400">
           {lang || "text"}
         </span>
@@ -132,12 +132,12 @@ function buildMarkdownComponents(
 ): Components {
   return {
     h1: ({ children }) => (
-      <h1 className="text-[17px] font-semibold text-white mt-4 mb-2 pb-1.5 border-b border-white/[0.08]">
+      <h1 className="text-[17px] font-semibold text-slate-100 mt-4 mb-2 pb-1.5 border-b border-line">
         {children}
       </h1>
     ),
     h2: ({ children }) => (
-      <h2 className="text-[15.5px] font-semibold text-white mt-4 mb-2">
+      <h2 className="text-[15.5px] font-semibold text-slate-100 mt-4 mb-2">
         {children}
       </h2>
     ),
@@ -168,14 +168,14 @@ function buildMarkdownComponents(
       <li className="text-slate-200 leading-[1.65]">{children}</li>
     ),
     strong: ({ children }) => (
-      <strong className="font-semibold text-white">{children}</strong>
+      <strong className="font-semibold text-slate-100">{children}</strong>
     ),
     blockquote: ({ children }) => (
       <blockquote className="my-2.5 pl-3.5 py-1 border-l-2 border-indigo-400/60 bg-indigo-500/[0.05] rounded-r-lg text-slate-300">
         {children}
       </blockquote>
     ),
-    hr: () => <hr className="my-4 border-white/[0.08]" />,
+    hr: () => <hr className="my-4 border-line" />,
     img: ({ src, alt, title }) => (
       <MarkdownImage src={src} alt={alt} title={title} baseDir={baseDir} />
     ),
@@ -221,14 +221,14 @@ function buildMarkdownComponents(
       );
     },
     table: ({ children }) => (
-      <div className="my-3 overflow-x-auto rounded-xl border border-white/[0.08]">
+      <div className="my-3 overflow-x-auto rounded-xl border border-line">
         <table className="w-full text-left border-collapse text-[12.5px]">
           {children}
         </table>
       </div>
     ),
     thead: ({ children }) => (
-      <thead className="bg-white/[0.04] text-slate-200 border-b border-white/[0.08]">
+      <thead className="bg-tint text-slate-200 border-b border-line">
         {children}
       </thead>
     ),
@@ -238,7 +238,7 @@ function buildMarkdownComponents(
       </th>
     ),
     td: ({ children }) => (
-      <td className="px-3 py-2 border-t border-white/[0.05] text-slate-300 align-top">
+      <td className="px-3 py-2 border-t border-line-subtle text-slate-300 align-top">
         {children}
       </td>
     ),
@@ -252,7 +252,7 @@ function buildMarkdownComponents(
       if (isBlock && lang.toLowerCase() === "mermaid") {
         if (isStreaming) {
           return (
-            <pre className="my-2.5 rounded-xl border border-white/[0.08] bg-[#0b0e15] p-3 text-[12px] font-mono text-slate-400 overflow-x-auto">
+            <pre className="my-2.5 rounded-xl border border-line bg-chrome p-3 text-[12px] font-mono text-slate-400 overflow-x-auto">
               {raw}
             </pre>
           );
@@ -261,7 +261,7 @@ function buildMarkdownComponents(
           <ErrorBoundary fallbackTitle="Mermaid 图表渲染失败">
             <Suspense
               fallback={
-                <div className="my-3 rounded-xl border border-white/[0.08] bg-[#0b0e15] p-3 text-[12px] text-slate-400">
+                <div className="my-3 rounded-xl border border-line bg-chrome p-3 text-[12px] text-slate-400">
                   正在渲染 Mermaid 图表...
                 </div>
               }
@@ -280,7 +280,7 @@ function buildMarkdownComponents(
 
       return (
         <code
-          className="rounded-md bg-white/[0.08] px-1.5 py-0.5 text-[12px] font-mono text-indigo-200 border border-white/[0.06]"
+          className="rounded-md bg-tint-strong px-1.5 py-0.5 text-[12px] font-mono text-indigo-200 border border-line-subtle"
           {...props}
         >
           {children}

@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 10;
+pub const LATEST_SCHEMA_VERSION: u32 = 11;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +159,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "project_kind_workspace",
         up: migrate_v10_project_kind,
+    },
+    Migration {
+        version: 11,
+        name: "task_latest_step_kind",
+        up: migrate_v11_task_latest_step_kind,
     },
 ];
 
@@ -663,6 +668,25 @@ fn migrate_v9_structured_master_directives(conn: &Connection) -> Result<()> {
 
 fn migrate_v10_project_kind(conn: &Connection) -> Result<()> {
     ensure_column(conn, "projects", "kind", "TEXT NOT NULL DEFAULT 'user'")?;
+    Ok(())
+}
+
+fn migrate_v11_task_latest_step_kind(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "tasks",
+        "latest_step_kind",
+        "TEXT NOT NULL DEFAULT 'step'",
+    )?;
+    // Lossless backfill: strip legacy baked-in `"💭 "` emoji chrome from existing
+    // `latest_step_text` values and promote their semantic kind to `'thinking'`.
+    conn.execute(
+        "UPDATE tasks
+         SET latest_step_text = LTRIM(SUBSTR(latest_step_text, 2)),
+             latest_step_kind = 'thinking'
+         WHERE latest_step_text LIKE '💭%'",
+        [],
+    )?;
     Ok(())
 }
 

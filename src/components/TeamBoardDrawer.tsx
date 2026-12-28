@@ -154,7 +154,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
       case "disbanded":
         return {
           label: t("team.statusDisbanded"),
-          cls: "bg-slate-500/20 text-slate-400 border-white/[0.1]",
+          cls: "bg-slate-500/20 text-slate-400 border-line",
         };
       default:
         return {
@@ -193,10 +193,10 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
           </div>
         )}
         {/* Header */}
-        <div className="px-4 py-3 border-b border-white/[0.07] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
+        <div className="px-4 py-3 border-b border-line-subtle bg-card flex items-center justify-between gap-3 shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Users className="w-4 h-4 text-indigo-400 shrink-0" />
-            <h3 className="text-[13.5px] font-semibold text-white truncate">
+            <h3 className="text-[13.5px] font-semibold text-slate-100 truncate">
               {current ? current.team.title : t("team.drawerTitle")}
             </h3>
             {current && (
@@ -208,7 +208,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 >
                   {statusBadge(current.team.status).label}
                 </span>
-                <span className="px-1.5 py-0.2 rounded bg-white/[0.05] text-[10.5px] font-mono text-slate-400 shrink-0">
+                <span className="px-1.5 py-0.2 rounded bg-tint text-[10.5px] font-mono text-slate-400 shrink-0">
                   {t("team.rounds", {
                     used: current.team.handoffRoundsUsed,
                     max: current.team.maxHandoffRounds,
@@ -265,7 +265,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                   pinned
                     ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/40"
-                    : "bg-white/[0.04] text-slate-300 hover:text-white hover:bg-white/[0.09] border-white/[0.08]"
+                    : "bg-tint text-slate-300 hover:text-slate-100 hover:bg-tint-strong border-line"
                 }`}
               >
                 <PanelRight className="w-3.5 h-3.5" />
@@ -285,7 +285,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                     ? t("artifactDrawer.restoreWidth")
                     : t("artifactDrawer.expandWidth")
                 }
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
               >
                 {expanded ? (
                   <Minimize2 className="w-3.5 h-3.5" />
@@ -298,7 +298,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
               type="button"
               onClick={requestClose}
               title={t("common.actions.closeEsc")}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -313,7 +313,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
         ) : (
           <>
             {/* Roster Strip */}
-            <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#0e121e] shrink-0 space-y-2">
+            <div className="px-4 py-2.5 border-b border-line-subtle bg-panel shrink-0 space-y-2">
               {current.team.goal && (
                 <p className="text-[11.5px] text-slate-400 line-clamp-2">
                   {current.team.goal}
@@ -339,7 +339,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   return (
                     <div
                       key={m.id}
-                      className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg bg-white/[0.035] border border-white/[0.08] text-[11.5px]"
+                      className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg bg-tint-subtle border border-line text-[11.5px]"
                     >
                       <span
                         className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -385,7 +385,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                         type="button"
                         onClick={() => insertMention(roleName)}
                         title={`@${roleName}`}
-                        className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-white/[0.08] cursor-pointer"
+                        className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
                       >
                         <AtSign className="w-3 h-3" />
                       </button>
@@ -395,7 +395,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                           onInspectTask(m.id, isRunning ? "timeline" : "summary")
                         }
                         title={m.title}
-                        className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                        className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                       >
                         <Eye className="w-3 h-3" />
                       </button>
@@ -436,10 +436,10 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                           key={msg.seq}
                           className={`rounded-xl px-3 py-2 border ${
                             isSystem
-                              ? "bg-white/[0.02] border-white/[0.06] text-slate-400"
+                              ? "bg-tint-subtle border-line-subtle text-slate-400"
                               : isUser
                               ? "bg-indigo-500/12 border-indigo-400/30"
-                              : "bg-[#131826] border-white/[0.08]"
+                              : "bg-card-header border-line"
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2 mb-1 text-[11px]">
@@ -499,7 +499,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                                 <span>{t("team.artifactToggle")}</span>
                               </button>
                               {artOpen && (
-                                <pre className="mt-1.5 rounded-lg bg-[#080b12] border border-white/[0.07] p-2.5 text-[11px] font-mono text-slate-300 max-h-56 overflow-y-auto whitespace-pre-wrap break-all">
+                                <pre className="mt-1.5 rounded-lg bg-field border border-line-subtle p-2.5 text-[11px] font-mono text-slate-300 max-h-56 overflow-y-auto whitespace-pre-wrap break-all">
                                   {msg.artifactSummary}
                                 </pre>
                               )}
@@ -515,7 +515,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 <button
                   type="button"
                   onClick={() => scrollToBottom({ smooth: true })}
-                  className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-[#181e30] text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-white transition-colors cursor-pointer"
+                  className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-elevated text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-slate-100 transition-colors cursor-pointer"
                 >
                   <ArrowDown className="w-3 h-3" />
                   {t("masterChat.latestMessages")}
@@ -527,14 +527,14 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             {current.team.status !== "disbanded" && (
               <form
                 onSubmit={(e) => void handleSubmit(e)}
-                className="px-4 py-2.5 border-t border-white/[0.07] bg-[#101421] shrink-0 space-y-1.5"
+                className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 space-y-1.5"
               >
                 {imageAttachments.error && (
                   <p className="text-[11.5px] text-rose-300 px-1">
                     {imageAttachments.error}
                   </p>
                 )}
-                <div className="rounded-xl bg-[#090c13] border border-white/[0.09] focus-within:border-indigo-400/55 overflow-hidden transition-colors">
+                <div className="rounded-xl bg-canvas border border-line focus-within:border-indigo-400/55 overflow-hidden transition-colors">
                   {(imageAttachments.attachments.length > 0 ||
                     imageAttachments.uploading) && (
                     <PendingAttachmentBar
@@ -559,7 +559,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                       }
                       title={t("composer.attachImageTitle")}
                       aria-label={t("composer.attachImageTitle")}
-                      className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] disabled:opacity-35 transition-colors cursor-pointer shrink-0"
+                      className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-tint disabled:opacity-35 transition-colors cursor-pointer shrink-0"
                     >
                       <Paperclip className="w-4 h-4" />
                     </button>

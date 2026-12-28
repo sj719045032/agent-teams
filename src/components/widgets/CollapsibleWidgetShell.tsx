@@ -157,11 +157,11 @@ export const CollapsibleWidgetShell: React.FC<CollapsibleWidgetShellProps> = ({
   return (
     <div
       data-widget-collapsed={collapsed ? "true" : "false"}
-      className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden"
+      className="rounded-xl border border-line bg-panel overflow-hidden"
     >
       <div
-        className={`px-3 py-2 bg-[#111625] flex items-center justify-between gap-2 flex-wrap ${
-          collapsed ? "" : "border-b border-white/[0.06]"
+        className={`px-3 py-2 bg-card flex items-center justify-between gap-2 flex-wrap ${
+          collapsed ? "" : "border-b border-line-subtle"
         }`}
       >
         <button
@@ -169,7 +169,7 @@ export const CollapsibleWidgetShell: React.FC<CollapsibleWidgetShellProps> = ({
           onClick={handleToggle}
           aria-expanded={!collapsed}
           title={toggleLabel}
-          className="group flex items-center gap-2 min-w-0 text-left cursor-pointer hover:text-white transition-colors"
+          className="group flex items-center gap-2 min-w-0 text-left cursor-pointer hover:text-slate-100 transition-colors"
         >
           <span className="text-slate-500 group-hover:text-slate-300 transition-colors shrink-0">
             {collapsed ? (
@@ -179,11 +179,11 @@ export const CollapsibleWidgetShell: React.FC<CollapsibleWidgetShellProps> = ({
             )}
           </span>
           <span className="shrink-0 flex items-center">{icon}</span>
-          <span className="text-[12px] font-medium text-slate-200 group-hover:text-white shrink-0">
+          <span className="text-[12px] font-medium text-slate-200 group-hover:text-slate-100 shrink-0">
             {title}
           </span>
           {badge !== undefined && badge !== null && (
-            <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
+            <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-tint text-slate-400 shrink-0">
               {badge}
             </span>
           )}
@@ -201,7 +201,7 @@ export const CollapsibleWidgetShell: React.FC<CollapsibleWidgetShellProps> = ({
             onClick={handleToggle}
             aria-label={toggleLabel}
             title={toggleLabel}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] text-slate-500 hover:text-slate-200 hover:bg-white/[0.07] transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] text-slate-500 hover:text-slate-200 hover:bg-tint transition-colors cursor-pointer shrink-0"
           >
             <span>{toggleLabel}</span>
           </button>

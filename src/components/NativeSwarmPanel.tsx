@@ -129,7 +129,7 @@ function getEngineMeta(
     default:
       return {
         label: engine,
-        badgeClass: "bg-slate-500/18 text-slate-200 border-white/[0.12]",
+        badgeClass: "bg-slate-500/18 text-slate-200 border-line-strong",
       };
   }
 }
@@ -189,7 +189,7 @@ function getRoleMeta(
     default:
       return {
         label: role,
-        cls: "bg-white/[0.06] text-slate-300 border-white/[0.1]",
+        cls: "bg-tint text-slate-300 border-line",
       };
   }
 }
@@ -209,8 +209,8 @@ function getMessageKindMeta(
   if (normalized === "system") {
     return {
       label: t("artifactDrawer.swarm.kindSystem"),
-      badgeClass: "bg-white/[0.06] text-slate-400 border-white/[0.08]",
-      cardClass: "bg-white/[0.02] border-white/[0.06]",
+      badgeClass: "bg-tint text-slate-400 border-line",
+      cardClass: "bg-tint-subtle border-line-subtle",
     };
   }
   return {
@@ -218,8 +218,8 @@ function getMessageKindMeta(
       normalized === "message" || !normalized
         ? t("artifactDrawer.swarm.kindMessage")
         : kind,
-    badgeClass: "bg-white/[0.05] text-slate-300 border-white/[0.09]",
-    cardClass: "bg-[#131826] border-white/[0.08]",
+    badgeClass: "bg-tint text-slate-300 border-line",
+    cardClass: "bg-card-header border-line",
   };
 }
 
@@ -264,7 +264,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
   return (
     <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
       {/* Sticky Header + Compact Perspective Switcher Strip */}
-      <div className="shrink-0 border-b border-white/[0.07] bg-[#0e121e]/95 px-5 py-3 space-y-2.5">
+      <div className="shrink-0 border-b border-line-subtle bg-panel/95 px-5 py-3 space-y-2.5">
         <div className="max-w-[860px] mx-auto flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
             <span
@@ -274,7 +274,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
               <span>{engineMeta.label}</span>
             </span>
             <h4
-              className="text-[13px] font-semibold text-white truncate min-w-0"
+              className="text-[13px] font-semibold text-slate-100 truncate min-w-0"
               title={snapshot.title}
             >
               {snapshot.title}
@@ -286,7 +286,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
               type="button"
               onClick={onRefresh}
               disabled={loading}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-300 hover:text-white bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer disabled:opacity-50 shrink-0"
             >
               <RefreshCw
                 className={`w-3 h-3 ${loading ? "animate-spin" : ""}`}
@@ -307,7 +307,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium border transition-colors cursor-pointer shrink-0 ${
                   selectedAgent === null
                     ? "bg-indigo-500/20 text-indigo-100 border-indigo-400/50 ring-1 ring-indigo-400/35"
-                    : "bg-white/[0.03] text-slate-300 border-white/[0.08] hover:bg-white/[0.07] hover:text-white"
+                    : "bg-tint-subtle text-slate-300 border-line hover:bg-tint hover:text-slate-100"
                 }`}
               >
                 <MessageSquare className="w-3 h-3 text-indigo-300" />
@@ -318,7 +318,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
               </button>
               <span
                 aria-hidden="true"
-                className="h-4 w-px bg-white/[0.09] mx-0.5 shrink-0"
+                className="h-4 w-px bg-tint-strong mx-0.5 shrink-0"
               />
             </>
           )}
@@ -346,7 +346,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] border transition-colors cursor-pointer max-w-full ${
                   isSelected
                     ? "bg-violet-500/18 text-violet-100 border-violet-400/55 ring-1 ring-violet-400/40"
-                    : "bg-white/[0.03] text-slate-300 border-white/[0.07] hover:bg-white/[0.07] hover:border-white/[0.14]"
+                    : "bg-tint-subtle text-slate-300 border-line-subtle hover:bg-tint hover:border-line-strong"
                 }`}
               >
                 <span
@@ -380,7 +380,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
               return (
                 <div className="space-y-4">
                   {/* Member Metadata Header */}
-                  <div className="rounded-xl border border-violet-400/25 bg-[#101424] px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                  <div className="rounded-xl border border-violet-400/25 bg-card px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
                     <div className="flex items-center gap-2 min-w-0 flex-wrap">
                       <span
                         className={`w-2 h-2 rounded-full shrink-0 ${detailStatusMeta.dotClass}`}
@@ -399,7 +399,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                         {detailStatusMeta.label}
                       </span>
                       {selectedAgent.model && (
-                        <span className="px-1.5 py-0.5 rounded bg-[#090c14] border border-white/[0.06] font-mono text-[10.5px] text-slate-400 truncate max-w-[220px]">
+                        <span className="px-1.5 py-0.5 rounded bg-canvas border border-line-subtle font-mono text-[10.5px] text-slate-400 truncate max-w-[220px]">
                           {selectedAgent.model}
                         </span>
                       )}
@@ -417,7 +417,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                       <button
                         type="button"
                         onClick={() => setSelectedName(null)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-indigo-200 hover:text-white bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 transition-colors cursor-pointer shrink-0"
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-indigo-200 hover:text-slate-100 bg-indigo-500/12 hover:bg-indigo-500/22 border border-indigo-400/25 transition-colors cursor-pointer shrink-0"
                       >
                         <ArrowLeft className="w-3 h-3" />
                         <span>{t("artifactDrawer.swarm.backToBoard")}</span>
@@ -434,7 +434,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                           {t("artifactDrawer.swarm.memberOutputTitle")}
                         </span>
                       </div>
-                      <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] px-4 py-3 text-[12.5px] text-slate-200 overflow-x-auto">
+                      <div className="rounded-xl bg-field border border-line-subtle px-4 py-3 text-[12.5px] text-slate-200 overflow-x-auto">
                         <MarkdownBlock content={selectedAgent.output} />
                       </div>
                     </div>
@@ -452,7 +452,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
                           ({steps.length})
                         </span>
                       </div>
-                      <div className="rounded-xl bg-[#0c101b] border border-white/[0.07] divide-y divide-white/[0.04]">
+                      <div className="rounded-xl bg-field border border-line-subtle divide-y divide-white/[0.04]">
                         {steps.map((step, idx) => (
                           <div
                             key={`${idx}-${step.label}-${step.detail}`}
@@ -478,14 +478,14 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
 
                   {/* Empty hint for historical or pre-tool subagents */}
                   {!hasOutput && !hasSteps && (
-                    <div className="rounded-xl px-4 py-3 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
+                    <div className="rounded-xl px-4 py-3 bg-tint-subtle border border-line-subtle flex items-start gap-2 text-[12px] text-slate-400">
                       <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
                       <span>{t("artifactDrawer.swarm.memberEmptyHint")}</span>
                     </div>
                   )}
 
                   {!hasBoard && (
-                    <div className="rounded-xl px-3.5 py-2 bg-white/[0.02] border border-white/[0.05] flex items-start gap-2 text-[11.5px] text-slate-500">
+                    <div className="rounded-xl px-3.5 py-2 bg-tint-subtle border border-line-subtle flex items-start gap-2 text-[11.5px] text-slate-500">
                       <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
                       <span>{t("artifactDrawer.swarm.noBoardNote")}</span>
                     </div>
@@ -557,7 +557,7 @@ export const NativeSwarmPanel: React.FC<NativeSwarmPanelProps> = ({
               })}
             </div>
           ) : (
-            <div className="rounded-xl px-4 py-3 bg-white/[0.025] border border-white/[0.06] flex items-start gap-2 text-[12px] text-slate-400">
+            <div className="rounded-xl px-4 py-3 bg-tint-subtle border border-line-subtle flex items-start gap-2 text-[12px] text-slate-400">
               <Info className="w-3.5 h-3.5 text-slate-500 shrink-0 mt-0.5" />
               <span>
                 {hasBoard

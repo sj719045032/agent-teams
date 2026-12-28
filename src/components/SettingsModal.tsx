@@ -180,17 +180,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <form
         onSubmit={handleSave}
         onClick={(e) => e.stopPropagation()}
-        className="w-[94vw] max-w-[740px] max-h-[84vh] rounded-2xl bg-[#101420] border border-white/[0.1] shadow-[0_24px_70px_rgba(0,0,0,0.7)] overflow-hidden flex flex-col"
+        className="w-[94vw] max-w-[740px] max-h-[84vh] rounded-2xl bg-card border border-line shadow-[0_24px_70px_rgba(0,0,0,0.7)] overflow-hidden flex flex-col"
       >
         {/* Fixed Top Header */}
-        <div className="px-6 py-4 border-b border-white/[0.07] flex items-center justify-between gap-4 shrink-0 bg-[#121726]">
+        <div className="px-6 py-4 border-b border-line-subtle flex items-center justify-between gap-4 shrink-0 bg-card-header">
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <Settings className="w-4 h-4 text-indigo-400 shrink-0" />
-              <h3 className="text-[15px] font-semibold text-white">
+              <h3 className="text-[15px] font-semibold text-slate-100">
                 {t("settings.title")}
               </h3>
-              <span className="px-1.5 py-0.5 rounded-md bg-white/[0.06] border border-white/[0.08] font-mono text-[10.5px] text-slate-300">
+              <span className="px-1.5 py-0.5 rounded-md bg-tint border border-line font-mono text-[10.5px] text-slate-300">
                 v{updater.currentVersion}
               </span>
             </div>
@@ -201,15 +201,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer shrink-0 transition-colors"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer shrink-0 transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Fixed Tab Bar */}
-        <div className="px-6 pt-3 pb-2.5 border-b border-white/[0.06] shrink-0 bg-[#101420]">
-          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#090c14] border border-white/[0.07]">
+        <div className="px-6 pt-3 pb-2.5 border-b border-line-subtle shrink-0 bg-card">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-canvas border border-line-subtle">
             {(
               [
                 {
@@ -302,7 +302,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Fixed Sticky Footer */}
-        <div className="px-6 py-3.5 border-t border-white/[0.07] bg-[#121726] flex items-center justify-between gap-4 shrink-0">
+        <div className="px-6 py-3.5 border-t border-line-subtle bg-card-header flex items-center justify-between gap-4 shrink-0">
           <div className="text-[11.5px] text-slate-400 font-mono truncate">
             {t("settings.footerSummary", {
               masterProvider: activeMasterProvider,
@@ -315,7 +315,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-[12.5px] text-slate-300 hover:bg-white/[0.06] cursor-pointer transition-colors"
+              className="px-4 py-2 rounded-xl text-[12.5px] text-slate-300 hover:bg-tint cursor-pointer transition-colors"
             >
               {t("common.actions.cancel")}
             </button>

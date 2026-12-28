@@ -327,13 +327,13 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
   if (items.length === 0 && !uploading) return null;
 
   return (
-    <div className="flex items-center gap-2 flex-wrap px-2.5 py-2 border-b border-white/[0.06] bg-[#101420]/90">
+    <div className="flex items-center gap-2 flex-wrap px-2.5 py-2 border-b border-line-subtle bg-card/90">
       {items.map((item) => {
         const isImg = isImageAttachment(item.meta) && Boolean(item.previewUrl);
         return (
           <div
             key={item.meta.id}
-            className="relative group flex items-center gap-2 pl-1.5 pr-6 py-1 rounded-lg bg-white/[0.05] border border-white/[0.09] max-w-[210px]"
+            className="relative group flex items-center gap-2 pl-1.5 pr-6 py-1 rounded-lg bg-tint border border-line max-w-[210px]"
           >
             {isImg ? (
               <img
@@ -379,7 +379,7 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
         <button
           type="button"
           onClick={onAddClick}
-          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] border border-dashed border-white/[0.12] cursor-pointer"
+          className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint border border-dashed border-line-strong cursor-pointer"
         >
           <Paperclip className="w-3.5 h-3.5" />
           {t("composer.attachments.addMore", {
@@ -452,7 +452,7 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
                 key={att.id}
                 type="button"
                 onClick={() => src && setLightbox({ src, name: att.fileName })}
-                className="rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/50 bg-black/30 w-[84px] h-[64px] flex items-center justify-center cursor-pointer transition-colors"
+                className="rounded-lg overflow-hidden border border-line-strong hover:border-indigo-400/50 bg-black/30 w-[84px] h-[64px] flex items-center justify-center cursor-pointer transition-colors"
                 title={`${att.fileName} (${formatBytes(att.byteSize)})`}
               >
                 {src ? (
@@ -478,9 +478,9 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
                   appStore.setPreviewFile({ path: att.storagePath });
                 }
               }}
-              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-white/[0.12] bg-white/[0.04] max-w-[230px] text-left transition-colors ${
+              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-line-strong bg-tint max-w-[230px] text-left transition-colors ${
                 canPreview
-                  ? "hover:border-indigo-400/50 hover:bg-white/[0.08] cursor-pointer"
+                  ? "hover:border-indigo-400/50 hover:bg-tint-strong cursor-pointer"
                   : "cursor-default"
               }`}
               title={`${att.fileName} (${formatBytes(att.byteSize)})`}
@@ -509,7 +509,7 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
               src={lightbox.src}
               alt={lightbox.name}
               onClick={(e) => e.stopPropagation()}
-              className="max-w-[90vw] max-h-[84vh] rounded-xl border border-white/[0.12] shadow-2xl object-contain cursor-default"
+              className="max-w-[90vw] max-h-[84vh] rounded-xl border border-line-strong shadow-2xl object-contain cursor-default"
             />
             <span className="mt-3 text-[12px] text-slate-400">
               {t("composer.attachments.lightboxHint", { name: lightbox.name })}

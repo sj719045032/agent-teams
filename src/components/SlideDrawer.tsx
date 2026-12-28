@@ -361,12 +361,12 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
             ? "transform 190ms cubic-bezier(0.4, 0, 1, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out"
             : "transform 250ms cubic-bezier(0.22, 1, 0.36, 1), width 220ms cubic-bezier(0.22, 1, 0.36, 1), filter 220ms ease-out",
         }}
-        className={`split-drawer-panel relative h-full max-w-full bg-[#0d111b] border-l flex flex-col will-change-transform pointer-events-auto ${
+        className={`split-drawer-panel relative h-full max-w-full bg-panel border-l flex flex-col will-change-transform pointer-events-auto ${
           stacked
             ? "border-indigo-400/25 shadow-[-28px_0_72px_rgba(0,0,0,0.85)]"
             : pinned
-            ? "border-white/[0.09] shadow-[-12px_0_32px_rgba(0,0,0,0.4)]"
-            : "border-white/[0.09] shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
+            ? "border-line shadow-[-12px_0_32px_rgba(0,0,0,0.4)]"
+            : "border-line shadow-[-20px_0_60px_rgba(0,0,0,0.7)]"
         }`}
       >
         {showResizeHandle && (

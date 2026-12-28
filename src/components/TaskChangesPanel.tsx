@@ -362,7 +362,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
           <button
             type="button"
             onClick={() => void api.openInIde(workdir)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
           >
             <Code2 className="w-3.5 h-3.5 text-indigo-300" />
             {t("artifactDrawer.changes.openInIde")}
@@ -381,7 +381,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
           <button
             type="button"
             onClick={() => void api.openInIde(workdir)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
           >
             <Code2 className="w-3.5 h-3.5 text-indigo-300" />
             {t("artifactDrawer.changes.openInIde")}
@@ -394,9 +394,9 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   const isTruncated = isRawDiffTruncated(rawDiff);
 
   return (
-    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-[#0b0e15]">
+    <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-chrome">
       {/* Summary Header Strip */}
-      <div className="px-4 py-2.5 border-b border-white/[0.06] bg-[#0e121d] flex items-center justify-between gap-3 flex-wrap shrink-0">
+      <div className="px-4 py-2.5 border-b border-line-subtle bg-panel flex items-center justify-between gap-3 flex-wrap shrink-0">
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           <span className="text-[12.5px] font-medium text-slate-200 tabular-nums">
             {t("artifactDrawer.changes.filesCount", { count: files.length })}
@@ -420,7 +420,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
               </span>
             </span>
           ) : (
-            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-400 text-[10.5px] shrink-0">
+            <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-tint text-slate-400 text-[10.5px] shrink-0">
               {t("artifactDrawer.changes.vsBase", { base: diffBaseline })}
             </span>
           )}
@@ -430,7 +430,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
           <button
             type="button"
             onClick={() => void api.openInIde(workdir)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.09] transition-colors cursor-pointer shrink-0"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer shrink-0"
           >
             <Code2 className="w-3.5 h-3.5 text-indigo-300" />
             {t("artifactDrawer.changes.openInIde")}
@@ -440,7 +440,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 
       {/* Scrollable Changed-Files List + Optional Collapsed Raw Patch */}
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-0">
-        <div className="rounded-xl border border-white/[0.07] bg-[#101420] divide-y divide-white/[0.05] overflow-hidden">
+        <div className="rounded-xl border border-line-subtle bg-card divide-y divide-white/[0.05] overflow-hidden">
           {files.map((file) => {
             const badge = STATUS_BADGE_STYLE[file.status];
             const { dir, name } = splitPathParts(file.path);
@@ -455,7 +455,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
                     baseDir: workdir,
                   })
                 }
-                className="group w-full flex items-center justify-between gap-3 px-3 py-2 text-left hover:bg-white/[0.045] transition-colors cursor-pointer"
+                className="group w-full flex items-center justify-between gap-3 px-3 py-2 text-left hover:bg-tint transition-colors cursor-pointer"
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <span
@@ -493,7 +493,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 
         {/* Optional Collapsed-by-Default Raw Patch Sanity Check */}
         {rawDiff.trim().length > 0 && (
-          <div className="rounded-xl border border-white/[0.07] bg-[#0e121c] overflow-hidden">
+          <div className="rounded-xl border border-line-subtle bg-panel overflow-hidden">
             <div className="px-3 py-2 flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -521,13 +521,13 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
             </div>
 
             {rawOpen && (
-              <div className="border-t border-white/[0.06]">
+              <div className="border-t border-line-subtle">
                 {isTruncated && (
                   <div className="px-3 py-1.5 bg-amber-500/10 border-b border-amber-400/20 text-[11px] text-amber-200">
                     {t("artifactDrawer.changes.truncatedNotice")}
                   </div>
                 )}
-                <pre className="p-3 text-[11.5px] leading-[1.55] font-mono bg-[#080a10] overflow-x-auto max-h-[420px] overflow-y-auto whitespace-pre">
+                <pre className="p-3 text-[11.5px] leading-[1.55] font-mono bg-field overflow-x-auto max-h-[420px] overflow-y-auto whitespace-pre">
                   {renderedRawDiffLines.map((line, idx) => {
                     const cls = line.startsWith("@@")
                       ? "text-sky-300 bg-sky-500/10 block px-1 -mx-1"
@@ -549,7 +549,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
                   })}
                 </pre>
                 {rawDiffLines.length > visibleRawLines && (
-                  <div className="px-3 py-2 border-t border-white/[0.06] bg-[#0b0e16] flex items-center gap-2.5 text-[11px] text-slate-400">
+                  <div className="px-3 py-2 border-t border-line-subtle bg-chrome flex items-center gap-2.5 text-[11px] text-slate-400">
                     <span className="font-mono tabular-nums">
                       {visibleRawLines} / {rawDiffLines.length}
                     </span>
@@ -560,7 +560,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
                           Math.min(rawDiffLines.length, n + RAW_DIFF_LINES_STEP)
                         )
                       }
-                      className="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                      className="px-2 py-0.5 rounded bg-tint hover:bg-tint-strong text-slate-200 transition-colors cursor-pointer"
                     >
                       +{Math.min(RAW_DIFF_LINES_STEP, rawDiffLines.length - visibleRawLines)}
                     </button>

@@ -61,7 +61,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
     <div className={`grid grid-cols-1 sm:grid-cols-2 ${gridGap}`}>
       {/* Master Engine + Model Card */}
       <div
-        className={`${cardPad} rounded-xl bg-[#0a0d14] border border-white/[0.07]`}
+        className={`${cardPad} rounded-xl bg-field border border-line-subtle`}
       >
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[12px] font-medium text-slate-200">
@@ -77,7 +77,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
+        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-card border border-line-subtle">
           {statuses.map((p) => {
             const active = activeMaster === p.providerId;
             return (
@@ -115,7 +115,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
 
       {/* Worker Engine + Model Card */}
       <div
-        className={`${cardPad} rounded-xl bg-[#0a0d14] border border-white/[0.07]`}
+        className={`${cardPad} rounded-xl bg-field border border-line-subtle`}
       >
         <div className="flex items-center justify-between gap-2">
           <span className="flex items-center gap-1.5 text-[12px] font-medium text-slate-200">
@@ -131,7 +131,7 @@ export const EngineModelPairSection: React.FC<EngineModelPairSectionProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#101420] border border-white/[0.07]">
+        <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-card border border-line-subtle">
           {statuses.map((p) => {
             const active = activeWorker === p.providerId;
             return (

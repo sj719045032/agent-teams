@@ -195,7 +195,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
       {({ requestClose }) => (
         <>
           {/* Header */}
-          <div className="px-4 py-3 border-b border-white/[0.08] bg-[#101421] flex items-center justify-between gap-3 shrink-0">
+          <div className="px-4 py-3 border-b border-line bg-card flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 min-w-0 flex-1">
               {preview?.isMarkdown ? (
                 <FileText className="w-4 h-4 text-indigo-400 shrink-0" />
@@ -203,7 +203,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 <FileCode2 className="w-4 h-4 text-indigo-400 shrink-0" />
               )}
               <h3
-                className="text-[13.5px] font-semibold text-white truncate"
+                className="text-[13.5px] font-semibold text-slate-100 truncate"
                 title={displayPath}
               >
                 {displayFileName}
@@ -214,7 +214,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 </span>
               )}
               {preview && (
-                <span className="px-1.5 py-0.5 rounded bg-white/[0.06] text-slate-400 text-[10.5px] font-mono uppercase shrink-0">
+                <span className="px-1.5 py-0.5 rounded bg-tint text-slate-400 text-[10.5px] font-mono uppercase shrink-0">
                   {preview.language}
                 </span>
               )}
@@ -222,7 +222,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
 
             <div className="flex items-center gap-1.5 shrink-0">
               {preview?.isMarkdown && (
-                <div className="inline-flex items-center rounded-lg border border-white/[0.08] bg-white/[0.03] p-0.5 mr-0.5">
+                <div className="inline-flex items-center rounded-lg border border-line bg-tint-subtle p-0.5 mr-0.5">
                   <button
                     type="button"
                     onClick={() => setViewMode("rendered")}
@@ -255,7 +255,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 label={t("filePreview.copyPath")}
                 copiedLabel={t("common.actions.copied")}
                 title={t("filePreview.copyPathTitle")}
-                className="px-2 py-1 border border-white/[0.08] bg-white/[0.03]"
+                className="px-2 py-1 border border-line bg-tint-subtle"
               />
 
               <button
@@ -276,7 +276,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                     ? t("filePreview.restoreWidth")
                     : t("filePreview.expandWidth")
                 }
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
               >
                 {expanded ? (
                   <Minimize2 className="w-3.5 h-3.5" />
@@ -289,7 +289,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 type="button"
                 onClick={requestClose}
                 title={t("common.actions.closeEsc")}
-                className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -318,7 +318,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
           )}
 
           {/* Main Body */}
-          <div className="flex-1 min-h-0 overflow-auto bg-[#0b0e16]">
+          <div className="flex-1 min-h-0 overflow-auto bg-chrome">
             {loading ? (
               <div className="h-full flex flex-col items-center justify-center gap-2.5 text-slate-400 text-[12.5px]">
                 <Loader2 className="w-5 h-5 animate-spin text-indigo-400" />
@@ -352,7 +352,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                     <button
                       type="button"
                       onClick={() => void loadPreview()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-slate-300 hover:text-white bg-white/[0.06] hover:bg-white/[0.1] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong transition-colors cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>{t("common.actions.retry")}</span>
@@ -389,7 +389,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                           className={`border-l-2 ${
                             isHighlighted
                               ? "bg-indigo-500/18 border-indigo-400"
-                              : "border-transparent hover:bg-white/[0.025]"
+                              : "border-transparent hover:bg-tint-subtle"
                           }`}
                         >
                           <td
@@ -419,7 +419,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                   </tbody>
                 </table>
                 {rawLines.length > visibleLines && (
-                  <div className="px-4 py-3 border-t border-white/[0.06] flex items-center gap-3 text-[11.5px] text-slate-400">
+                  <div className="px-4 py-3 border-t border-line-subtle flex items-center gap-3 text-[11.5px] text-slate-400">
                     <span className="font-mono tabular-nums">
                       {visibleLines} / {rawLines.length}
                     </span>
@@ -430,7 +430,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                           Math.min(rawLines.length, n + VISIBLE_LINES_STEP)
                         )
                       }
-                      className="px-2.5 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-slate-200 transition-colors cursor-pointer"
+                      className="px-2.5 py-1 rounded-lg bg-tint hover:bg-tint-strong text-slate-200 transition-colors cursor-pointer"
                     >
                       +{Math.min(VISIBLE_LINES_STEP, rawLines.length - visibleLines)}
                     </button>
@@ -448,7 +448,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
           </div>
 
           {/* Slim Footer */}
-          <div className="px-4 h-10 border-t border-white/[0.07] bg-[#0a0d14] flex items-center justify-between gap-3 shrink-0">
+          <div className="px-4 h-10 border-t border-line-subtle bg-field flex items-center justify-between gap-3 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <span
                 className="text-[11px] font-mono text-slate-500 truncate"

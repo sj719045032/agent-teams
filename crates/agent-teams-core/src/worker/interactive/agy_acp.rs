@@ -1065,7 +1065,9 @@ pub(super) async fn run_agy_acp_worker(
                                         let _ = event_tx.send(WorkerEvent::Preview {
                                             task_id: req.task_id.clone(),
                                             run_id: req.run_id,
-                                            summary_text: format!("💭 {}", hint),
+                                            summary_text: hint,
+                                            step_kind: crate::models::STEP_KIND_THINKING
+                                                .to_string(),
                                             total_tokens: last_tokens,
                                         });
                                     }
@@ -1122,6 +1124,13 @@ pub(super) async fn run_agy_acp_worker(
                                 .get("title")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+
+                            // Suppress internal checklist/todo bookkeeping (`update_steps`) so it
+                            // does not clutter the engineering tool timeline or split adjacent
+                            // command deduplication.
+                            if name.eq_ignore_ascii_case("update_steps") {
+                                continue;
+                            }
 
                             // Promote lightweight `update_focus` tool calls into clean deduplicated
                             // timeline stage milestones instead of raw tool clutter.
@@ -1579,12 +1588,16 @@ done
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
 
-        let mut previews = Vec::new();
+        let mut previews: Vec<(String, String)> = Vec::new();
         let mut saw_step = false;
         let mut saw_done = false;
         while let Ok(ev) = event_rx.try_recv() {
             match ev {
-                WorkerEvent::Preview { summary_text, .. } => previews.push(summary_text),
+                WorkerEvent::Preview {
+                    summary_text,
+                    step_kind,
+                    ..
+                } => previews.push((summary_text, step_kind)),
                 WorkerEvent::Step { .. } => saw_step = true,
                 WorkerEvent::Done { .. } => saw_done = true,
                 _ => {}
@@ -1596,10 +1609,16 @@ done
         assert_eq!(
             previews,
             vec![
-                "💭 Analyzing architecture".to_string(),
-                "💭 Implementing async worktree".to_string()
+                (
+                    "Analyzing architecture".to_string(),
+                    crate::models::STEP_KIND_THINKING.to_string()
+                ),
+                (
+                    "Implementing async worktree".to_string(),
+                    crate::models::STEP_KIND_THINKING.to_string()
+                )
             ],
-            "expected throttled thought previews with latest bold titles"
+            "expected throttled thought previews with clean text and thinking step_kind"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1626,6 +1645,7 @@ while IFS= read -r line; do
     *'"method":"session/prompt"'*)
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"f1","name":"update_focus","status":"running","rawInput":{"focus":"Inspecting scroll hook"}}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"f2","name":"update_focus","status":"running","rawInput":{"focus":"Inspecting scroll hook"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"s1","name":"update_steps","status":"running","title":"Run update_steps"}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"First I will inspect MasterChat."}}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","status":"running","title":"src/components/MasterChat.tsx"}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Final summary: fixed auto-scroll."}}}}\n'

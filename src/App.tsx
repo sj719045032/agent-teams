@@ -1002,7 +1002,7 @@ function AppWorkspace({
     : null;
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#090b10] text-slate-100">
+    <div className="h-screen w-screen flex flex-col overflow-hidden bg-canvas text-slate-100">
       <TopBar
         tasks={tasks}
         projects={projects}
@@ -1071,7 +1071,7 @@ function AppWorkspace({
               <button
                 type="button"
                 onClick={handleDismissStartupRecovery}
-                className="px-2 py-0.5 rounded hover:bg-white/[0.08] text-[11px] text-slate-300 cursor-pointer"
+                className="px-2 py-0.5 rounded hover:bg-tint-strong text-[11px] text-slate-300 cursor-pointer"
                 title={t("common.recovery.dismissBtn")}
               >
                 {t("common.recovery.dismissBtn")}
@@ -1096,7 +1096,7 @@ function AppWorkspace({
             </button>
             <button
               onClick={() => setHealthDismissed(true)}
-              className="p-0.5 rounded hover:bg-white/[0.1] cursor-pointer"
+              className="p-0.5 rounded hover:bg-tint-strong cursor-pointer"
               title={t("common.health.dismiss")}
             >
               <X className="w-3.5 h-3.5" />
@@ -1298,7 +1298,7 @@ function AppWorkspace({
               ? "bg-emerald-950/95 text-emerald-200 border-emerald-500/35"
               : toast.type === "error"
               ? "bg-rose-950/95 text-rose-200 border-rose-500/35"
-              : "bg-[#151a28] text-slate-200 border-indigo-400/30"
+              : "bg-elevated text-slate-200 border-indigo-400/30"
           }`}
         >
           <span className="leading-snug">{toast.text}</span>

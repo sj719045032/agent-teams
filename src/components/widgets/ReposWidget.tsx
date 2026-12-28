@@ -81,7 +81,7 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
     >
 
       {repos.length > 6 && (
-        <div className="px-2.5 py-1.5 border-b border-white/[0.05] bg-[#0c101b]">
+        <div className="px-2.5 py-1.5 border-b border-line-subtle bg-field">
           <div className="relative flex items-center">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-2.5 pointer-events-none" />
             <input
@@ -89,7 +89,7 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
               value={filterQuery}
               onChange={(e) => setFilterQuery(e.target.value)}
               placeholder={t("widgets.repos.filterPlaceholder")}
-              className="w-full pl-7 pr-7 py-1 text-[11.5px] rounded-md bg-white/[0.04] border border-white/[0.07] text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/50 transition-colors"
+              className="w-full pl-7 pr-7 py-1 text-[11.5px] rounded-md bg-tint border border-line-subtle text-slate-200 placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/50 transition-colors"
             />
             {filterQuery && (
               <button
@@ -123,7 +123,7 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
             return (
               <div
                 key={r.path}
-                className="flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-lg bg-white/[0.02] hover:bg-white/[0.045] border border-white/[0.05] transition-colors"
+                className="flex items-center justify-between gap-2.5 px-2.5 py-1.5 rounded-lg bg-tint-subtle hover:bg-tint border border-line-subtle transition-colors"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2">

@@ -176,11 +176,11 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             style={{ position: "fixed", top: pos.top, left: pos.left, width: 348 }}
-            className="z-[9999] rounded-xl bg-[#151a2a] border border-indigo-400/30 shadow-[0_18px_46px_rgba(0,0,0,0.8)] p-3.5 text-slate-200"
+            className="z-[9999] rounded-xl bg-elevated border border-indigo-400/30 shadow-[0_18px_46px_rgba(0,0,0,0.8)] p-3.5 text-slate-200"
           >
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-3">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-100">
                   <GitPullRequest className="w-4 h-4 text-indigo-400 shrink-0" />
                   <span>{t("artifactDrawer.pr.popoverTitle")}</span>
                 </div>
@@ -188,14 +188,14 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
                   type="button"
                   disabled={submitting}
                   onClick={() => setOpen(false)}
-                  className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer disabled:opacity-40"
+                  className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer disabled:opacity-40"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
 
               {/* Branch -> Target Branch Selector */}
-              <div className="px-2.5 py-1.5 rounded-lg bg-[#0c101b] border border-white/[0.07] flex items-center gap-1.5 text-[11px] font-mono overflow-hidden">
+              <div className="px-2.5 py-1.5 rounded-lg bg-field border border-line-subtle flex items-center gap-1.5 text-[11px] font-mono overflow-hidden">
                 <GitBranch className="w-3 h-3 text-violet-400 shrink-0" />
                 <span
                   className="text-violet-200 truncate flex-1 min-w-0"
@@ -211,13 +211,13 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
                     value={selectedBase}
                     disabled={submitting}
                     onChange={(e) => setSelectedBase(e.target.value)}
-                    className="appearance-none pl-2 pr-5 py-0.5 rounded-md bg-[#151a2a] hover:bg-[#1c2338] border border-emerald-400/25 focus:border-emerald-400/60 focus:outline-none text-[11px] font-mono text-emerald-300 cursor-pointer disabled:opacity-50 max-w-[136px] truncate"
+                    className="appearance-none pl-2 pr-5 py-0.5 rounded-md bg-elevated hover:bg-tint-strong border border-emerald-400/25 focus:border-emerald-400/60 focus:outline-none text-[11px] font-mono text-emerald-300 cursor-pointer disabled:opacity-50 max-w-[136px] truncate"
                   >
                     {branchOptions.map((branch) => (
                       <option
                         key={branch}
                         value={branch}
-                        className="bg-[#151a2a] text-slate-100"
+                        className="bg-elevated text-slate-100"
                       >
                         {branch}
                       </option>
@@ -239,7 +239,7 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
                   disabled={submitting}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={t("artifactDrawer.pr.titlePlaceholder")}
-                  className="w-full px-2.5 py-1.5 rounded-lg bg-[#0c101b] border border-white/[0.1] focus:border-indigo-400/60 focus:outline-none text-[12px] text-slate-100 placeholder:text-slate-500"
+                  className="w-full px-2.5 py-1.5 rounded-lg bg-field border border-line focus:border-indigo-400/60 focus:outline-none text-[12px] text-slate-100 placeholder:text-slate-500"
                 />
               </div>
 
@@ -250,7 +250,7 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
                   checked={draft}
                   disabled={submitting}
                   onChange={(e) => setDraft(e.target.checked)}
-                  className="rounded border-white/20 bg-[#0c101b] text-indigo-500 focus:ring-indigo-500/40"
+                  className="rounded border-white/20 bg-field text-indigo-500 focus:ring-indigo-500/40"
                 />
                 <span>{t("artifactDrawer.pr.draftLabel")}</span>
               </label>
@@ -261,7 +261,7 @@ export const CreatePrPopover: React.FC<CreatePrPopoverProps> = ({
                   type="button"
                   disabled={submitting}
                   onClick={() => setOpen(false)}
-                  className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-white/[0.06] hover:bg-white/[0.12] transition-colors cursor-pointer disabled:opacity-40"
+                  className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-tint hover:bg-tint-strong transition-colors cursor-pointer disabled:opacity-40"
                 >
                   {t("common.actions.cancel")}
                 </button>
@@ -382,11 +382,11 @@ export const UpdatePrPopover: React.FC<UpdatePrPopoverProps> = ({
             onMouseDown={(e) => e.stopPropagation()}
             onClick={(e) => e.stopPropagation()}
             style={{ position: "fixed", top: pos.top, left: pos.left, width: 320 }}
-            className="z-[9999] rounded-xl bg-[#151a2a] border border-sky-400/30 shadow-[0_18px_46px_rgba(0,0,0,0.8)] p-3.5 text-slate-200"
+            className="z-[9999] rounded-xl bg-elevated border border-sky-400/30 shadow-[0_18px_46px_rgba(0,0,0,0.8)] p-3.5 text-slate-200"
           >
             <form onSubmit={(e) => void handleSubmit(e)} className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-white">
+                <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-100">
                   <Upload className="w-3.5 h-3.5 text-sky-400 shrink-0" />
                   <span>{t("artifactDrawer.pr.updatePrTitle")}</span>
                 </div>
@@ -394,14 +394,14 @@ export const UpdatePrPopover: React.FC<UpdatePrPopoverProps> = ({
                   type="button"
                   disabled={submitting}
                   onClick={() => setOpen(false)}
-                  className="p-0.5 rounded text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer disabled:opacity-40"
+                  className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer disabled:opacity-40"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
 
               {branchName && (
-                <div className="px-2 py-1 rounded-md bg-[#0c101b] border border-white/[0.06] flex items-center gap-1.5 text-[10.5px] font-mono text-violet-200 truncate">
+                <div className="px-2 py-1 rounded-md bg-field border border-line-subtle flex items-center gap-1.5 text-[10.5px] font-mono text-violet-200 truncate">
                   <GitBranch className="w-3 h-3 text-violet-400 shrink-0" />
                   <span className="truncate" title={branchName}>
                     {branchName}
@@ -416,7 +416,7 @@ export const UpdatePrPopover: React.FC<UpdatePrPopoverProps> = ({
                 disabled={submitting}
                 onChange={(e) => setCommitMessage(e.target.value)}
                 placeholder={t("artifactDrawer.pr.updatePrPlaceholder")}
-                className="w-full px-2.5 py-1.5 rounded-lg bg-[#0c101b] border border-white/[0.1] focus:border-sky-400/60 focus:outline-none text-[12px] text-slate-100 placeholder:text-slate-500"
+                className="w-full px-2.5 py-1.5 rounded-lg bg-field border border-line focus:border-sky-400/60 focus:outline-none text-[12px] text-slate-100 placeholder:text-slate-500"
               />
 
               <div className="pt-0.5 flex items-center justify-end gap-1.5">
@@ -424,7 +424,7 @@ export const UpdatePrPopover: React.FC<UpdatePrPopoverProps> = ({
                   type="button"
                   disabled={submitting}
                   onClick={() => setOpen(false)}
-                  className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-white/[0.06] hover:bg-white/[0.12] transition-colors cursor-pointer disabled:opacity-40"
+                  className="px-2.5 py-1 rounded-lg text-[11.5px] text-slate-300 bg-tint hover:bg-tint-strong transition-colors cursor-pointer disabled:opacity-40"
                 >
                   {t("common.actions.cancel")}
                 </button>

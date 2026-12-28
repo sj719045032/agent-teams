@@ -266,15 +266,15 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
     })();
 
     return (
-      <div className="px-4 pt-2 pb-0 bg-[#0a0d14] shrink-0">
+      <div className="px-4 pt-2 pb-0 bg-field shrink-0">
         <div className="max-w-[880px] mx-auto w-full">
           <div
             className={`rounded-xl border shadow-[0_10px_30px_rgba(0,0,0,0.45)] overflow-hidden ${
               isElevation
-                ? "border-emerald-400/40 bg-[#10181f]"
+                ? "border-emerald-400/40 bg-elevated"
                 : isQuestion
-                ? "border-indigo-400/40 bg-[#121424]"
-                : "border-amber-400/35 bg-[#15131c]"
+                ? "border-indigo-400/40 bg-elevated"
+                : "border-amber-400/35 bg-elevated"
             }`}
           >
             {/* Header row */}
@@ -325,7 +325,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                       type="button"
                       onClick={() => stepQueue(-1)}
                       title={t("approval.prevItem")}
-                      className="px-1 py-0.5 hover:bg-white/[0.12] transition-colors cursor-pointer"
+                      className="px-1 py-0.5 hover:bg-tint-strong transition-colors cursor-pointer"
                     >
                       <ChevronLeft className="w-3 h-3" />
                     </button>
@@ -336,7 +336,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                       type="button"
                       onClick={() => stepQueue(1)}
                       title={t("approval.nextItem")}
-                      className="px-1 py-0.5 hover:bg-white/[0.12] transition-colors cursor-pointer"
+                      className="px-1 py-0.5 hover:bg-tint-strong transition-colors cursor-pointer"
                     >
                       <ChevronRight className="w-3 h-3" />
                     </button>
@@ -377,12 +377,12 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
               </div>
 
               <div className="flex items-center gap-1.5 shrink-0">
-                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.08] text-[10.5px] text-slate-300">
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-tint border border-line text-[10.5px] text-slate-300">
                   {kindMeta.icon}
                   <span>{kindMeta.label}</span>
                 </span>
                 {current.toolName && !isQuestion && !isElevation && (
-                  <span className="px-1.5 py-0.5 rounded bg-white/[0.04] font-mono text-[10.5px] text-slate-400">
+                  <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-400">
                     {current.toolName}
                   </span>
                 )}
@@ -391,7 +391,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
 
             {/* Multi-item quick jump tab strip */}
             {total > 1 && (
-              <div className="px-2.5 py-1.5 border-b border-white/[0.06] bg-black/20 flex items-center gap-1.5 overflow-x-auto">
+              <div className="px-2.5 py-1.5 border-b border-line-subtle bg-black/20 flex items-center gap-1.5 overflow-x-auto">
                 {approvals.map((item, idx) => {
                   const selected = item.approvalId === currentId;
                   const itemIsQ =
@@ -413,7 +413,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                             : itemIsQ
                             ? "bg-indigo-500/25 border-indigo-400/50 text-indigo-100 font-medium"
                             : "bg-amber-500/22 border-amber-400/50 text-amber-100 font-medium"
-                          : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.07] text-slate-400 hover:text-slate-200"
+                          : "bg-tint-subtle hover:bg-tint border-line-subtle text-slate-400 hover:text-slate-200"
                       }`}
                     >
                       {itemIsElev ? (
@@ -437,7 +437,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
             {isElevation ? (
               <div className="px-3 py-2.5 flex flex-col gap-2.5">
                 {detailText && (
-                  <div className="rounded-lg bg-[#090c13] border border-white/[0.08] px-3 py-2 space-y-1">
+                  <div className="rounded-lg bg-canvas border border-line px-3 py-2 space-y-1">
                     <div className="text-[10.5px] font-medium text-emerald-300/85">
                       {t("approval.elevationInstructionLabel")}
                     </div>
@@ -521,8 +521,8 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                                   onClick={() => toggleOption(q, opt.id)}
                                   className={`text-left px-2.5 py-2 rounded-lg border transition-all cursor-pointer disabled:opacity-50 ${
                                     isSelected
-                                      ? "bg-indigo-500/22 border-indigo-400/55 text-white shadow-[0_0_0_1px_rgba(129,140,248,0.25)]"
-                                      : "bg-white/[0.03] hover:bg-white/[0.07] border-white/[0.08] text-slate-200"
+                                      ? "bg-indigo-500/22 border-indigo-400/55 text-slate-100 shadow-[0_0_0_1px_rgba(129,140,248,0.25)]"
+                                      : "bg-tint-subtle hover:bg-tint border-line text-slate-200"
                                   }`}
                                 >
                                   <div className="flex items-center gap-2">
@@ -591,7 +591,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                               }
                             }}
                             placeholder={t("approval.otherPlaceholder")}
-                            className="w-full rounded-lg bg-[#090c13] border border-white/[0.09] focus:border-indigo-400/55 px-2.5 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
+                            className="w-full rounded-lg bg-canvas border border-line focus:border-indigo-400/55 px-2.5 py-1.5 text-[12px] text-slate-100 placeholder:text-slate-500 focus:outline-none"
                           />
                         )}
                       </div>
@@ -604,7 +604,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                     type="button"
                     disabled={isBusy}
                     onClick={() => void handleAction("deny")}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-slate-300 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors cursor-pointer disabled:opacity-45"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-slate-300 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer disabled:opacity-45"
                   >
                     <X className="w-3.5 h-3.5" />
                     <span>{t("approval.cancelQuestion")}</span>
@@ -628,7 +628,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
             ) : (
               <div className="px-3 py-2.5 flex flex-col gap-2">
                 {detailText && (
-                  <pre className="rounded-lg bg-[#090c13] border border-white/[0.07] px-2.5 py-2 text-[11.5px] leading-[1.5] font-mono text-slate-200 max-h-24 overflow-y-auto whitespace-pre-wrap break-all select-text">
+                  <pre className="rounded-lg bg-canvas border border-line-subtle px-2.5 py-2 text-[11.5px] leading-[1.5] font-mono text-slate-200 max-h-24 overflow-y-auto whitespace-pre-wrap break-all select-text">
                     {detailText}
                   </pre>
                 )}

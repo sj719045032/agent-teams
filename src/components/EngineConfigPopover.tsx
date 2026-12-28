@@ -222,9 +222,9 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
             className={`inline-flex items-center gap-1.5 h-7 pl-1.5 pr-2 rounded-lg text-[11.5px] border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed max-w-[220px] ${
               open
                 ? isMaster
-                  ? "bg-indigo-500/15 border-indigo-400/50 text-white"
-                  : "bg-emerald-500/15 border-emerald-400/50 text-white"
-                : "bg-white/[0.045] hover:bg-white/[0.085] border-white/[0.08] text-slate-200"
+                  ? "bg-indigo-500/15 border-indigo-400/50 text-slate-100"
+                  : "bg-emerald-500/15 border-emerald-400/50 text-slate-100"
+                : "bg-tint hover:bg-white/[0.085] border-line text-slate-200"
             }`}
           >
             <span
@@ -246,7 +246,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
             </span>
             <ChevronDown
               className={`w-3 h-3 text-slate-400 shrink-0 transition-transform ${
-                open ? "rotate-180 text-white" : ""
+                open ? "rotate-180 text-slate-100" : ""
               }`}
             />
           </button>
@@ -262,17 +262,17 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                   left: pos.left,
                   width: 296,
                 }}
-                className="z-[9990] rounded-2xl bg-[#141927] border border-white/[0.12] shadow-[0_18px_48px_rgba(0,0,0,0.75)] p-3.5 space-y-3 text-slate-200"
+                className="z-[9990] rounded-2xl bg-elevated border border-line-strong shadow-[0_18px_48px_rgba(0,0,0,0.75)] p-3.5 space-y-3 text-slate-200"
               >
                 {/* Header */}
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-white/[0.07]">
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-line-subtle">
                   <div className="flex items-center gap-1.5 min-w-0">
                     {isMaster ? (
                       <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
                     ) : (
                       <Terminal className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     )}
-                    <span className="text-[12.5px] font-semibold text-white truncate">
+                    <span className="text-[12.5px] font-semibold text-slate-100 truncate">
                       {isMaster
                         ? t("composer.masterPanelTitle")
                         : t("composer.workerPanelTitle")}
@@ -303,7 +303,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                         className={`w-2 h-2 rounded-full ${descriptor.dotClassName}`}
                       />
                     }
-                    className="w-full h-8 px-2.5 rounded-xl bg-[#0b0f18] text-[12px]"
+                    className="w-full h-8 px-2.5 rounded-xl bg-chrome text-[12px]"
                   />
                 </div>
 
@@ -335,7 +335,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                     }
                     dropdownWidth={268}
                     placement="top"
-                    className="w-full h-8 px-2.5 rounded-xl bg-[#0b0f18] text-[12px]"
+                    className="w-full h-8 px-2.5 rounded-xl bg-chrome text-[12px]"
                   />
                 </div>
 
@@ -361,7 +361,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                       }
                       dropdownWidth={268}
                       placement="top"
-                      className="w-full h-8 px-2.5 rounded-xl bg-[#0b0f18] text-[12px]"
+                      className="w-full h-8 px-2.5 rounded-xl bg-chrome text-[12px]"
                     />
                   </div>
                 )}
@@ -379,7 +379,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                       onChange={onChangeMode}
                       dropdownWidth={268}
                       placement="top"
-                      className="w-full h-8 px-2.5 rounded-xl bg-[#0b0f18] text-[12px]"
+                      className="w-full h-8 px-2.5 rounded-xl bg-chrome text-[12px]"
                     />
                   </div>
                 )}

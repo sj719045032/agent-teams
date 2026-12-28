@@ -44,6 +44,8 @@ export type TaskStatus =
   | "stopped"
   | "archived";
 
+export type TaskStepKind = "step" | "thinking";
+
 export interface Task {
   id: string;
   projectId: string;
@@ -61,6 +63,7 @@ export interface Task {
   prUrl?: string | null;
   agyConversationId: string | null;
   latestStepText: string;
+  latestStepKind?: TaskStepKind;
   finalSummary: string | null;
   errorMessage: string | null;
   waitingReason: string | null;

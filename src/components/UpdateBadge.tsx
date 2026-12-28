@@ -104,10 +104,10 @@ export const UpdateBadge: React.FC = React.memo(() => {
       </button>
 
       {open && (
-        <div className="absolute right-0 top-full mt-2 w-[340px] max-w-[90vw] rounded-2xl bg-[#131826] border border-white/[0.12] shadow-[0_18px_56px_rgba(0,0,0,0.72)] p-4 z-40 space-y-3">
+        <div className="absolute right-0 top-full mt-2 w-[340px] max-w-[90vw] rounded-2xl bg-card-header border border-line-strong shadow-[0_18px_56px_rgba(0,0,0,0.72)] p-4 z-40 space-y-3">
           <div className="flex items-start justify-between gap-2">
             <div>
-              <div className="text-[13px] font-semibold text-white flex items-center gap-1.5">
+              <div className="text-[13px] font-semibold text-slate-100 flex items-center gap-1.5">
                 <ArrowUpCircle className="w-4 h-4 text-indigo-400" />
                 <span>
                   {t("updater.popoverTitle", {
@@ -122,21 +122,21 @@ export const UpdateBadge: React.FC = React.memo(() => {
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
 
           {updater.releaseNotes && (
-            <div className="rounded-xl bg-[#0b0e16] border border-white/[0.06] px-3 py-2 max-h-36 overflow-y-auto text-[11.5px] leading-relaxed text-slate-300 whitespace-pre-wrap break-words">
+            <div className="rounded-xl bg-chrome border border-line-subtle px-3 py-2 max-h-36 overflow-y-auto text-[11.5px] leading-relaxed text-slate-300 whitespace-pre-wrap break-words">
               {updater.releaseNotes}
             </div>
           )}
 
           {isDownloading && (
             <div className="space-y-1.5">
-              <div className="h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+              <div className="h-1.5 rounded-full bg-tint-strong overflow-hidden">
                 <div
                   className="h-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all duration-200"
                   style={{ width: `${pct ?? 35}%` }}
@@ -168,7 +168,7 @@ export const UpdateBadge: React.FC = React.memo(() => {
             <button
               type="button"
               onClick={() => setOpen(false)}
-              className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-200 hover:bg-white/[0.06] transition-colors cursor-pointer"
+              className="px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-200 hover:bg-tint transition-colors cursor-pointer"
             >
               {t("updater.laterBtn")}
             </button>

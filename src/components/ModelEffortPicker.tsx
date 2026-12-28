@@ -101,7 +101,7 @@ export const ModelEffortPicker: React.FC<ModelEffortPickerProps> = React.memo(
           className={
             compact
               ? "min-w-[126px] max-w-[176px]"
-              : "flex-1 min-w-0 h-9 px-3 rounded-xl bg-[#101420] text-[12.5px]"
+              : "flex-1 min-w-0 h-9 px-3 rounded-xl bg-card text-[12.5px]"
           }
         />
 
@@ -118,7 +118,7 @@ export const ModelEffortPicker: React.FC<ModelEffortPickerProps> = React.memo(
               className={
                 compact
                   ? "min-w-[82px] max-w-[104px]"
-                  : "w-[106px] h-9 px-2.5 rounded-xl bg-[#101420] text-[12px]"
+                  : "w-[106px] h-9 px-2.5 rounded-xl bg-card text-[12px]"
               }
             />
           </div>

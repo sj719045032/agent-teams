@@ -5,13 +5,18 @@ import {
   Code2,
   Globe,
   Layers,
+  Monitor,
+  Moon,
+  Palette,
   RotateCw,
+  Sun,
   Terminal,
 } from "lucide-react";
 import type { AppSettings } from "../../types";
 import { api } from "../../lib/api";
 import { appStoreActions } from "../../store/appStore";
 import { useI18n } from "../../i18n";
+import { useTheme, type ThemePreference } from "../../theme";
 
 interface PreferencesTabProps {
   form: AppSettings;
@@ -23,7 +28,30 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   onPatchForm,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
+  const { theme, setTheme } = useTheme();
   const [testingNotif, setTestingNotif] = useState(false);
+
+  const themeOptions: Array<{
+    value: ThemePreference;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      value: "dark",
+      label: t("settings.theme.dark"),
+      icon: <Moon className="w-3.5 h-3.5" />,
+    },
+    {
+      value: "light",
+      label: t("settings.theme.light"),
+      icon: <Sun className="w-3.5 h-3.5" />,
+    },
+    {
+      value: "system",
+      label: t("settings.theme.system"),
+      icon: <Monitor className="w-3.5 h-3.5" />,
+    },
+  ];
 
   const handleTestNotification = async () => {
     if (testingNotif) return;
@@ -49,7 +77,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   return (
     <>
       {/* Interface & Master Language */}
-      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] flex items-center justify-between gap-4 flex-wrap">
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-2.5 min-w-0">
           <Globe className="w-4 h-4 text-sky-400 shrink-0" />
           <div>
@@ -61,7 +89,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
             </p>
           </div>
         </div>
-        <div className="inline-flex items-center p-0.5 rounded-lg bg-[#090c14] border border-white/[0.08] shrink-0">
+        <div className="inline-flex items-center p-0.5 rounded-lg bg-canvas border border-line shrink-0">
           {locales.map((opt) => {
             const active = locale === opt.value;
             return (
@@ -85,8 +113,44 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
         </div>
       </div>
 
+      {/* Appearance Theme */}
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle flex items-center justify-between gap-4 flex-wrap">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Palette className="w-4 h-4 text-violet-400 shrink-0" />
+          <div>
+            <p className="text-[13px] font-medium text-slate-100">
+              {t("settings.theme.label")}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              {t("settings.theme.desc")}
+            </p>
+          </div>
+        </div>
+        <div className="inline-flex items-center p-0.5 rounded-lg bg-canvas border border-line shrink-0">
+          {themeOptions.map((opt) => {
+            const active = theme === opt.value;
+            return (
+              <button
+                key={opt.value}
+                type="button"
+                onClick={() => setTheme(opt.value)}
+                aria-pressed={active}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-indigo-500/25 text-indigo-100 border border-indigo-400/35"
+                    : "text-slate-400 hover:text-slate-200 border border-transparent"
+                }`}
+              >
+                {opt.icon}
+                <span>{opt.label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Concurrency & Timeout */}
-      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
             <Layers className="w-3.5 h-3.5 text-emerald-400" />
@@ -105,7 +169,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
                 maxConcurrentWorkers: clamped,
               }));
             }}
-            className="w-full h-9 bg-[#0a0d14] text-slate-100 text-[13px] px-3 rounded-xl border border-white/[0.09] focus:outline-none focus:border-emerald-500/60"
+            className="w-full h-9 bg-field text-slate-100 text-[13px] px-3 rounded-xl border border-line focus:outline-none focus:border-emerald-500/60"
           />
           <p className="text-[11px] text-slate-500 mt-1.5">
             {t("settings.concurrency.hint")}
@@ -128,13 +192,13 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
                 stallTimeoutMinutes: Math.max(1, Number(e.target.value) || 8),
               }))
             }
-            className="w-full h-9 bg-[#0a0d14] text-slate-100 text-[13px] px-3 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
+            className="w-full h-9 bg-field text-slate-100 text-[13px] px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
           />
         </div>
       </div>
 
       {/* External IDE & CLI Path */}
-      <div className="p-4 rounded-xl bg-white/[0.025] border border-white/[0.07] grid grid-cols-1 sm:grid-cols-2 gap-4">
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
             <Code2 className="w-3.5 h-3.5 text-sky-400" />
@@ -147,7 +211,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
               onPatchForm((prev) => ({ ...prev, ideCommand: e.target.value }))
             }
             placeholder={t("settings.ide.placeholder")}
-            className="w-full h-9 bg-[#0a0d14] text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
+            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
           />
         </div>
 
@@ -163,7 +227,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
               onPatchForm((prev) => ({ ...prev, agyPath: e.target.value }))
             }
             placeholder={t("settings.provider.agy.pathPlaceholder")}
-            className="w-full h-9 bg-[#0a0d14] text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-white/[0.09] focus:outline-none focus:border-indigo-500/60"
+            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
           />
         </div>
       </div>
@@ -179,7 +243,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
             autoResumeInterrupted: !prev.autoResumeInterrupted,
           }))
         }
-        className="w-full text-left flex items-center justify-between gap-4 p-4 rounded-xl bg-white/[0.025] hover:bg-white/[0.04] border border-white/[0.07] transition-colors cursor-pointer"
+        className="w-full text-left flex items-center justify-between gap-4 p-4 rounded-xl bg-tint-subtle hover:bg-tint border border-line-subtle transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <RotateCw className="w-4 h-4 text-emerald-400 shrink-0" />
@@ -194,7 +258,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
         </div>
         <span
           className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-            form.autoResumeInterrupted ? "bg-emerald-500" : "bg-white/[0.12]"
+            form.autoResumeInterrupted ? "bg-emerald-500" : "bg-tint-strong"
           }`}
         >
           <span
@@ -208,7 +272,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
       </button>
 
       {/* Native Notifications Row + Test Button */}
-      <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-white/[0.025] border border-white/[0.07]">
+      <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-tint-subtle border border-line-subtle">
         <div className="flex items-center gap-2.5 min-w-0 flex-1">
           <Bell className="w-4 h-4 text-indigo-400 shrink-0" />
           <div className="min-w-0">
@@ -225,7 +289,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
             type="button"
             disabled={testingNotif}
             onClick={() => void handleTestNotification()}
-            className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.09] disabled:opacity-45 transition-colors cursor-pointer"
+            className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line disabled:opacity-45 transition-colors cursor-pointer"
           >
             {t("settings.notifications.testBtn")}
           </button>
@@ -241,7 +305,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
               }))
             }
             className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
-              form.notificationsEnabled ? "bg-indigo-500" : "bg-white/[0.12]"
+              form.notificationsEnabled ? "bg-indigo-500" : "bg-tint-strong"
             }`}
           >
             <span

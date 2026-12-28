@@ -143,9 +143,9 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
           onClick={toggleOpen}
           className={`inline-flex items-center justify-between gap-1.5 h-7 px-2 rounded-lg text-[12px] text-slate-200 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
             variant === "filled"
-              ? "bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08]"
-              : "bg-transparent hover:bg-white/[0.06] border border-transparent"
-          } ${open ? "border-indigo-400/50 text-white" : ""} ${className}`}
+              ? "bg-tint hover:bg-tint-strong border border-line"
+              : "bg-transparent hover:bg-tint border border-transparent"
+          } ${open ? "border-indigo-400/50 text-slate-100" : ""} ${className}`}
         >
           <span className="flex items-center gap-1.5 min-w-0 truncate">
             {prefix && <span className="shrink-0 flex items-center">{prefix}</span>}
@@ -172,10 +172,10 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
                 minWidth: pos.minWidth,
                 maxWidth: Math.min(320, window.innerWidth - 16),
               }}
-              className="z-[9999] rounded-xl bg-[#151a28] border border-white/[0.12] shadow-[0_14px_38px_rgba(0,0,0,0.72)] overflow-hidden text-slate-200"
+              className="z-[9999] rounded-xl bg-elevated border border-line-strong shadow-[0_14px_38px_rgba(0,0,0,0.72)] overflow-hidden text-slate-200"
             >
               {searchable && (
-                <div className="p-1.5 border-b border-white/[0.07]">
+                <div className="p-1.5 border-b border-line-subtle">
                   <div className="relative flex items-center">
                     <Search className="w-3 h-3 text-slate-500 absolute left-2 pointer-events-none" />
                     <input
@@ -194,7 +194,7 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
                         }
                       }}
                       placeholder={searchPlaceholder}
-                      className="w-full bg-[#0d111b] text-[12px] text-slate-100 placeholder:text-slate-500 pl-6 pr-2 py-1 rounded-lg border border-white/[0.08] focus:outline-none focus:border-indigo-400/55"
+                      className="w-full bg-panel text-[12px] text-slate-100 placeholder:text-slate-500 pl-6 pr-2 py-1 rounded-lg border border-line focus:outline-none focus:border-indigo-400/55"
                     />
                   </div>
                 </div>
@@ -220,7 +220,7 @@ export const DarkSelect: React.FC<DarkSelectProps> = React.memo(
                           className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left text-[12px] transition-colors cursor-pointer ${
                             isSelected
                               ? "bg-indigo-500/22 text-indigo-100 font-medium"
-                              : "text-slate-200 hover:bg-white/[0.07] hover:text-white"
+                              : "text-slate-200 hover:bg-tint hover:text-slate-100"
                           }`}
                         >
                           <span className="truncate">{opt.label}</span>

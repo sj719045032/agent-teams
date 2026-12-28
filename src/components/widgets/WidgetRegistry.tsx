@@ -69,7 +69,7 @@ const SupersededWidgetStub: React.FC<{
 }> = React.memo(({ title, targetMessageId, onJumpToMessage }) => {
   const { t } = useI18n();
   return (
-    <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white/[0.025] border border-white/[0.06] text-[11.5px] text-slate-400">
+    <div className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-tint-subtle border border-line-subtle text-[11.5px] text-slate-400">
       <div className="flex items-center gap-2 min-w-0">
         <span className="w-1.5 h-1.5 rounded-full bg-slate-600 shrink-0" />
         <span className="font-medium text-slate-300 shrink-0">{title}</span>

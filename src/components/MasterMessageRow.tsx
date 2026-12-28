@@ -65,31 +65,31 @@ const SYSTEM_REPORT_TONE_STYLES: Record<
   error: {
     avatar: "bg-rose-500/18 border-rose-400/35 text-rose-300",
     label: "text-rose-300",
-    border: "border-white/[0.07] border-l-2 border-l-rose-400/75 bg-[#15121c]",
+    border: "border-line-subtle border-l-2 border-l-rose-400/75 bg-elevated",
     icon: "error",
   },
   attention: {
     avatar: "bg-amber-500/18 border-amber-400/35 text-amber-300",
     label: "text-amber-300",
-    border: "border-white/[0.07] border-l-2 border-l-amber-400/75 bg-[#16151c]",
+    border: "border-line-subtle border-l-2 border-l-amber-400/75 bg-elevated",
     icon: "attention",
   },
   team: {
     avatar: "bg-violet-500/18 border-violet-400/35 text-violet-300",
     label: "text-violet-300",
-    border: "border-white/[0.07] border-l-2 border-l-violet-400/70 bg-[#131424]",
+    border: "border-line-subtle border-l-2 border-l-violet-400/70 bg-card-header",
     icon: "team",
   },
   done: {
     avatar: "bg-emerald-500/18 border-emerald-400/35 text-emerald-300",
     label: "text-emerald-300",
-    border: "border-white/[0.07] border-l-2 border-l-emerald-400/70 bg-[#111722]",
+    border: "border-line-subtle border-l-2 border-l-emerald-400/70 bg-card",
     icon: "done",
   },
   info: {
     avatar: "bg-emerald-500/18 border-emerald-400/30 text-emerald-300",
     label: "text-emerald-300",
-    border: "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]",
+    border: "border-line-subtle border-l-2 border-l-emerald-400/65 bg-card",
     icon: "info",
   },
 };
@@ -353,7 +353,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           className="cv-auto py-1"
         >
           <div className="flex items-center gap-3">
-            <div className="h-px flex-1 bg-white/[0.07]" />
+            <div className="h-px flex-1 bg-tint" />
             <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-500/[0.08] border border-indigo-400/20 text-[11.5px] text-indigo-200/90 max-w-full">
               <Minimize2 className="w-3 h-3 text-indigo-300 shrink-0" />
               <span className="truncate font-medium">
@@ -382,10 +382,10 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                 </button>
               )}
             </div>
-            <div className="h-px flex-1 bg-white/[0.07]" />
+            <div className="h-px flex-1 bg-tint" />
           </div>
           {compactionExpanded && summary && (
-            <div className="mt-2 mx-auto max-w-2xl rounded-xl border border-indigo-400/18 bg-[#111524] px-4 py-3">
+            <div className="mt-2 mx-auto max-w-2xl rounded-xl border border-indigo-400/18 bg-card px-4 py-3">
               <MarkdownBlock content={summary} />
             </div>
           )}
@@ -403,7 +403,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           data-msg-template="assistant_cancelled"
           className="cv-auto flex items-center gap-2 pl-9 py-0.5 text-[11.5px] text-slate-400"
         >
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/[0.03] border border-white/[0.07]">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-tint-subtle border border-line-subtle">
             <Ban className="w-3 h-3 text-slate-400 shrink-0" />
             <span>
               {template.cleanText || t("masterChat.templates.assistantCancelled")}
@@ -455,7 +455,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       ? `rounded-2xl px-4 py-3 border ${systemToneStyle.border}`
       : isError
       ? "rounded-2xl rounded-tl-sm px-4 py-3 border border-rose-500/30 bg-rose-950/20"
-      : "rounded-2xl rounded-tl-sm px-4 py-3 border border-white/[0.07] bg-[#131724]";
+      : "rounded-2xl rounded-tl-sm px-4 py-3 border border-line-subtle bg-card-header";
 
     return (
       <div
@@ -550,7 +550,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
             {!template.hasTasksCard &&
               (relatedTeams.length > 0 || relatedTasks.length > 0) &&
               (isSystem ? (
-                <div className="mt-2.5 pt-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5">
+                <div className="mt-2.5 pt-2 border-t border-line-subtle flex flex-wrap items-center gap-1.5">
                   {relatedTeams.map((detail) => {
                     const running = isTeamRunning(detail);
                     const totalAdd = detail.members.reduce(
@@ -637,7 +637,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                     return (
                       <div
                         key={task.id}
-                        className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-white/[0.035] border border-white/[0.07] text-[11.5px] max-w-full"
+                        className="inline-flex items-center gap-1.5 pl-2 pr-1 py-0.5 rounded-lg bg-tint-subtle border border-line-subtle text-[11.5px] max-w-full"
                       >
                         <span
                           className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`}
@@ -710,7 +710,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                     />
                   ))}
                   {relatedTasks.length > 0 && (
-                    <div className="rounded-xl border border-white/[0.07] bg-white/[0.015] divide-y divide-white/[0.05] overflow-hidden">
+                    <div className="rounded-xl border border-line-subtle bg-tint-subtle divide-y divide-white/[0.05] overflow-hidden">
                       {relatedTasks.map((task) => (
                         <InlineTaskCard
                           key={task.id}
@@ -862,8 +862,8 @@ export const MasterLiveSection = React.memo<{
             <div
               className={`rounded-2xl px-4 py-3 border ${
                 isSystemStream
-                  ? "border-white/[0.07] border-l-2 border-l-emerald-400/65 bg-[#121623]"
-                  : "rounded-tl-sm border-indigo-400/25 bg-[#131724]"
+                  ? "border-line-subtle border-l-2 border-l-emerald-400/65 bg-card"
+                  : "rounded-tl-sm border-indigo-400/25 bg-card-header"
               }`}
             >
               <MarkdownBlock content={stream.text} isStreaming />
@@ -880,7 +880,7 @@ export const MasterLiveSection = React.memo<{
             <div className="flex items-center gap-2 mb-1 text-[11.5px] text-indigo-300">
               <span>{busy.statusText || t("masterChat.thinkingDefault")}</span>
             </div>
-            <div className="inline-flex items-center gap-1.5 rounded-2xl rounded-tl-sm px-4 py-3 border border-white/[0.07] bg-[#131724]">
+            <div className="inline-flex items-center gap-1.5 rounded-2xl rounded-tl-sm px-4 py-3 border border-line-subtle bg-card-header">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
               <span className="text-[12.5px] text-slate-400">
                 {t("masterChat.processing")}

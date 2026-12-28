@@ -169,6 +169,12 @@ export const zhCN = {
       expandTitle: "展开完整视图 (⌘M)",
       collapseTitle: "切换迷你置顶浮窗 (⌘M)",
     },
+    theme: {
+      toggleTitle: "切换外观主题（当前：{mode}）",
+      dark: "深色",
+      light: "浅色",
+      system: "跟随系统",
+    },
     settings: {
       title: "全局配置总览（也可直接跟总控对话修改）",
     },
@@ -524,6 +530,13 @@ export const zhCN = {
       desc: "切换界面文案并让总控大管家使用对应语言回复",
       zhCN: "简体中文",
       enUS: "English",
+    },
+    theme: {
+      label: "界面外观主题",
+      desc: "切换深色、浅色或自动跟随系统外观",
+      dark: "深色",
+      light: "浅色",
+      system: "跟随系统",
     },
     provider: {
       sectionTitle: "本机 CLI 引擎检测",

@@ -91,14 +91,14 @@ export const SessionsWidget: WidgetRenderer = ({ card }) => {
             return (
               <div
                 key={s.id}
-                className="rounded-lg px-3 py-2 bg-white/[0.025] hover:bg-white/[0.045] border border-white/[0.06] transition-colors flex items-start justify-between gap-3"
+                className="rounded-lg px-3 py-2 bg-tint-subtle hover:bg-tint border border-line-subtle transition-colors flex items-start justify-between gap-3"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="text-[12.5px] font-medium text-slate-100 truncate max-w-[320px]">
                       {s.title}
                     </span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
+                    <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-tint text-slate-400 shrink-0">
                       {t("widgets.sessions.messageCount", {
                         count: s.messageCount,
                       })}

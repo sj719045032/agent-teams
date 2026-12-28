@@ -22,6 +22,7 @@ import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AttachmentGallery } from "./AttachmentStrip";
+import { StepActivityText } from "./StepActivityText";
 
 interface AgentTimelineProps {
   task: Task;
@@ -30,6 +31,7 @@ interface AgentTimelineProps {
 }
 
 export type ToolSeverity = "normal" | "warn" | "error";
+export type ToolStatus = "running" | "completed" | "warn" | "error";
 
 type ToolEntry = {
   id: number;
@@ -37,6 +39,9 @@ type ToolEntry = {
   toolName: string;
   detail: string;
   severity: ToolSeverity;
+  status: ToolStatus;
+  /** True for single-shot ACTIVE states (e.g., Claude `tool_use` without a matching completion event). */
+  isImplicitActive?: boolean;
   agentName?: string;
   createdAt: number;
 };
@@ -103,6 +108,8 @@ export function parseToolEvent(
   label: string;
   detail: string;
   severity: ToolSeverity;
+  status: ToolStatus;
+  isImplicitActive?: boolean;
   agentName?: string;
 } {
   let agentName: string | undefined;
@@ -115,9 +122,11 @@ export function parseToolEvent(
 
   const m = normalizedRaw.match(/^\[tool:([^\s\]]+)\s+([^\]]+)\]\s*(.*)$/s);
   const toolName = m?.[1] ?? "tool";
-  const state = m?.[2] ?? "";
+  const state = (m?.[2] ?? "").trim();
+  const stateUpper = state.toUpperCase();
   const detail = (m?.[3] ?? normalizedRaw).trim();
-  const rawError = state.toUpperCase() === "ERROR";
+  const rawError =
+    stateUpper === "ERROR" || stateUpper === "FAILED" || stateUpper === "FAIL";
 
   if (rawError && isBenignShellNonZeroExit(toolName, detail)) {
     return {
@@ -125,11 +134,24 @@ export function parseToolEvent(
       label: nonZeroExitLabel,
       detail,
       severity: "warn",
+      status: "warn",
       ...(agentName ? { agentName } : {}),
     };
   }
 
   const severity: ToolSeverity = rawError ? "error" : "normal";
+  const isImplicitActive = stateUpper === "ACTIVE";
+  const isRunningState =
+    isImplicitActive ||
+    stateUpper === "RUNNING" ||
+    stateUpper === "PENDING" ||
+    stateUpper === "IN_PROGRESS" ||
+    stateUpper === "INPROGRESS";
+  const status: ToolStatus = rawError
+    ? "error"
+    : isRunningState
+    ? "running"
+    : "completed";
 
   const labelMap: Record<string, string> = {
     read_file: "读取文件",
@@ -172,6 +194,8 @@ export function parseToolEvent(
     label: normalizedLabel || toolName,
     detail,
     severity,
+    status,
+    ...(isImplicitActive ? { isImplicitActive: true } : {}),
     ...(agentName ? { agentName } : {}),
   };
 }
@@ -219,124 +243,179 @@ const ACTIVE_VISIBLE_TAIL_COUNT = 4;
 const ToolGroupCard: React.FC<{
   tools: ToolEntry[];
   isActiveGroup: boolean;
-}> = React.memo(({ tools, isActiveGroup }) => {
-  const collapsible = tools.length > ACTIVE_VISIBLE_TAIL_COUNT;
-  // Historical groups (>4 tools) stay collapsed to 1 line by default;
-  // active running groups expose the latest 4 steps live while folding earlier steps behind a 1-click toggle.
-  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
-  const hasError = tools.some((t) => t.severity === "error");
+  liveStepText?: string;
+  liveStepKind?: string;
+  showLiveFooter?: boolean;
+}> = React.memo(
+  ({
+    tools,
+    isActiveGroup,
+    liveStepText,
+    liveStepKind,
+    showLiveFooter = false,
+  }) => {
+    const collapsible = tools.length > ACTIVE_VISIBLE_TAIL_COUNT;
+    // Historical groups (>4 tools) stay collapsed to 1 line by default;
+    // active running groups expose the latest 4 steps live while folding earlier steps behind a 1-click toggle.
+    const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+    const hasError = tools.some((t) => t.severity === "error");
 
-  const showAll = !collapsible || userExpanded === true;
-  const showActiveTail =
-    collapsible && isActiveGroup && userExpanded !== true;
-  const visibleTools = showAll
-    ? tools
-    : showActiveTail
-    ? tools.slice(-ACTIVE_VISIBLE_TAIL_COUNT)
-    : [];
-  const hiddenEarlierCount = tools.length - visibleTools.length;
+    const showAll = !collapsible || userExpanded === true;
+    const showActiveTail =
+      collapsible && isActiveGroup && userExpanded !== true;
+    const visibleTools = showAll
+      ? tools
+      : showActiveTail
+      ? tools.slice(-ACTIVE_VISIBLE_TAIL_COUNT)
+      : [];
+    const hiddenEarlierCount = tools.length - visibleTools.length;
 
-  const handleToggle = () => {
-    setUserExpanded((prev) => {
-      if (prev === null) {
-        return true;
+    const isToolRowSpinning = (t: ToolEntry, idxInVisible: number): boolean => {
+      if (!isActiveGroup || t.status !== "running") return false;
+      if (t.isImplicitActive) {
+        return (
+          idxInVisible === visibleTools.length - 1 &&
+          liveStepKind !== "thinking"
+        );
       }
-      return !prev;
-    });
-  };
+      return true;
+    };
 
-  return (
-    <div className="cv-auto pl-9">
-      <div className="rounded-2xl bg-[#101420] border border-white/[0.06] px-3.5 py-2.5">
-        {collapsible && (
-          <button
-            type="button"
-            onClick={handleToggle}
-            data-testid="tool-group-toggle"
-            className="w-full flex items-center justify-between gap-2 text-left text-[12px] text-slate-300 hover:text-white cursor-pointer"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              {showAll ? (
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              )}
-              {hasError ? (
-                <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
-              ) : isActiveGroup ? (
-                <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
-              ) : (
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              )}
-              <span className="font-medium">
-                {showActiveTail
-                  ? `执行中 · 已折叠前 ${hiddenEarlierCount} 步（共 ${tools.length} 步）`
-                  : `执行了 ${tools.length} 步工具调用`}
-              </span>
-              {!showActiveTail && (
-                <span className="text-[11px] text-slate-500 truncate">
-                  {tools[0]?.label} … {tools[tools.length - 1]?.label}
+    const hasSpinningTool = visibleTools.some((t, idx) =>
+      isToolRowSpinning(t, idx)
+    );
+    const shouldRenderFooter =
+      isActiveGroup &&
+      showLiveFooter &&
+      (liveStepKind === "thinking" || !hasSpinningTool);
+
+    const handleToggle = () => {
+      setUserExpanded((prev) => {
+        if (prev === null) {
+          return true;
+        }
+        return !prev;
+      });
+    };
+
+    return (
+      <div className="cv-auto pl-9">
+        <div className="rounded-2xl bg-card border border-line-subtle px-3.5 py-2.5">
+          {collapsible && (
+            <button
+              type="button"
+              onClick={handleToggle}
+              data-testid="tool-group-toggle"
+              className="w-full flex items-center justify-between gap-2 text-left text-[12px] text-slate-300 hover:text-slate-100 cursor-pointer"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                {showAll ? (
+                  <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                )}
+                {hasError ? (
+                  <XCircle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                ) : isActiveGroup ? (
+                  hasSpinningTool || shouldRenderFooter ? (
+                    <span className="w-2 h-2 rounded-full bg-sky-400 status-pulse shrink-0 mx-0.5" />
+                  ) : (
+                    <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+                  )
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                )}
+                <span className="font-medium">
+                  {showActiveTail
+                    ? `执行中 · 已折叠前 ${hiddenEarlierCount} 步（共 ${tools.length} 步）`
+                    : `执行了 ${tools.length} 步工具调用`}
                 </span>
-              )}
-            </div>
-            <span className="text-[10.5px] text-slate-500 shrink-0">
-              {showAll ? "收起" : "展开全部"}
-            </span>
-          </button>
-        )}
+                {!showActiveTail && (
+                  <span className="text-[11px] text-slate-500 truncate">
+                    {tools[0]?.label} … {tools[tools.length - 1]?.label}
+                  </span>
+                )}
+              </div>
+              <span className="text-[10.5px] text-slate-500 shrink-0">
+                {showAll ? "收起" : "展开全部"}
+              </span>
+            </button>
+          )}
 
-        {visibleTools.length > 0 && (
-          <div className={`space-y-1.5 ${collapsible ? "mt-2.5 pt-2 border-t border-white/[0.05]" : ""}`}>
-            {visibleTools.map((t, idx) => {
-              const isActive =
-                isActiveGroup &&
-                idx === visibleTools.length - 1 &&
-                t.severity === "normal";
-              return (
-                <div
-                  key={t.id}
-                  className="flex items-start gap-2 text-[12px] leading-relaxed"
-                >
-                  <div className="mt-0.5">
-                    {isActive ? (
-                      <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
-                    ) : (
-                      toolIcon(t.toolName, t.severity)
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    {t.agentName && (
-                      <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded bg-violet-500/18 border border-violet-400/30 font-mono text-[10.5px] font-medium text-violet-200 align-middle">
-                        @{t.agentName}
+          {visibleTools.length > 0 && (
+            <div
+              className={`space-y-1.5 ${
+                collapsible ? "mt-2.5 pt-2 border-t border-line-subtle" : ""
+              }`}
+            >
+              {visibleTools.map((t, idx) => {
+                const spinning = isToolRowSpinning(t, idx);
+                return (
+                  <div
+                    key={t.id}
+                    data-testid="tool-row"
+                    data-tool-status={spinning ? "running" : t.status}
+                    className="flex items-start gap-2 text-[12px] leading-relaxed"
+                  >
+                    <div className="mt-0.5">
+                      {spinning ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0"
+                          data-testid="tool-row-spinner"
+                        />
+                      ) : (
+                        toolIcon(t.toolName, t.severity)
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      {t.agentName && (
+                        <span className="inline-flex items-center px-1.5 py-0.2 mr-1.5 rounded bg-violet-500/18 border border-violet-400/30 font-mono text-[10.5px] font-medium text-violet-200 align-middle">
+                          @{t.agentName}
+                        </span>
+                      )}
+                      <span
+                        className={`font-medium mr-2 ${
+                          t.severity === "warn"
+                            ? "text-amber-200/80"
+                            : t.severity === "error"
+                            ? "text-rose-200"
+                            : "text-slate-200"
+                        }`}
+                      >
+                        {t.label}
                       </span>
-                    )}
-                    <span
-                      className={`font-medium mr-2 ${
-                        t.severity === "warn"
-                          ? "text-amber-200/80"
-                          : t.severity === "error"
-                          ? "text-rose-200"
-                          : "text-slate-200"
-                      }`}
-                    >
-                      {t.label}
-                    </span>
-                    <span
-                      className="font-mono text-[11px] text-slate-400 break-all"
-                      title={t.detail || t.toolName}
-                    >
-                      {(t.detail || t.toolName).slice(0, 180)}
-                    </span>
+                      <span
+                        className="font-mono text-[11px] text-slate-400 break-all"
+                        title={t.detail || t.toolName}
+                      >
+                        {(t.detail || t.toolName).slice(0, 180)}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                );
+              })}
+            </div>
+          )}
+
+          {shouldRenderFooter && (
+            <div
+              data-testid="tool-group-live-footer"
+              className="mt-2.5 pt-2 border-t border-line-subtle flex items-center gap-2 text-[12px] text-slate-300 min-w-0"
+            >
+              <Loader2 className="w-3.5 h-3.5 text-sky-400 animate-spin shrink-0" />
+              <StepActivityText
+                text={liveStepText}
+                kind={liveStepKind}
+                fallback="子 Agent 执行中"
+                className="text-slate-300/90"
+              />
+            </div>
+          )}
+        </div>
       </div>
-    </div>
-  );
-});
+    );
+  }
+);
 
 export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
   ({ task, events, liveStreamText = "" }) => {
@@ -407,16 +486,45 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
 
         if (ev.stepType === "tool") {
           const parsed = parseToolEvent(ev.content, nonZeroExitLabel);
+          // Defensively ignore internal checklist bookkeeping (`update_steps`) even for
+          // historical events persisted before backend filtering was added.
+          if (parsed.toolName.toLowerCase() === "update_steps") {
+            continue;
+          }
           const last = result[result.length - 1];
           if (last && last.kind === "tool_group") {
-            const prev = last.tools[last.tools.length - 1];
-            if (
-              prev &&
-              prev.toolName === parsed.toolName &&
-              prev.detail === parsed.detail &&
-              prev.agentName === parsed.agentName &&
-              parsed.severity === "normal"
-            ) {
+            let mergedIdx = -1;
+            for (let i = last.tools.length - 1; i >= 0; i--) {
+              const existing = last.tools[i];
+              if (
+                existing.toolName === parsed.toolName &&
+                existing.detail === parsed.detail &&
+                existing.agentName === parsed.agentName
+              ) {
+                if (existing.status === "running") {
+                  mergedIdx = i;
+                  break;
+                }
+                if (
+                  i === last.tools.length - 1 &&
+                  existing.status === parsed.status &&
+                  existing.severity === parsed.severity
+                ) {
+                  mergedIdx = i;
+                  break;
+                }
+              }
+            }
+            if (mergedIdx >= 0) {
+              const existing = last.tools[mergedIdx];
+              last.tools[mergedIdx] = {
+                ...existing,
+                label: parsed.label,
+                severity: parsed.severity,
+                status: parsed.status,
+                isImplicitActive: parsed.isImplicitActive,
+                createdAt: ev.createdAt,
+              };
               continue;
             }
             last.tools.push({ id: ev.id, ...parsed, createdAt: ev.createdAt });
@@ -520,6 +628,9 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
       return -1;
     }, [items]);
 
+    const lastItemIsToolGroup =
+      items.length > 0 && items[items.length - 1].kind === "tool_group";
+
     return (
       <div className="max-w-4xl mx-auto space-y-5 pb-6">
         {items.map((item, idx) => {
@@ -576,11 +687,15 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           }
 
           if (item.kind === "tool_group") {
+            const isActiveGroup = isRunning && isLast;
             return (
               <ToolGroupCard
                 key={item.id}
                 tools={item.tools}
-                isActiveGroup={isRunning && isLast}
+                isActiveGroup={isActiveGroup}
+                liveStepText={isActiveGroup ? task.latestStepText : undefined}
+                liveStepKind={isActiveGroup ? task.latestStepKind : undefined}
+                showLiveFooter={isActiveGroup && !liveStreamText.trim()}
               />
             );
           }
@@ -610,7 +725,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                       {formatClock(item.createdAt)}
                     </span>
                   </div>
-                  <div className="rounded-2xl px-4 py-3 bg-[#121623] border border-white/[0.07]">
+                  <div className="rounded-2xl px-4 py-3 bg-card border border-line-subtle">
                     <MarkdownBlock content={item.text.trim()} baseDir={task.workdir} />
                   </div>
                   <div className="mt-1">
@@ -651,15 +766,15 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
               key={item.id}
               className="cv-auto flex items-center gap-3 py-1 text-[11px] text-slate-500"
             >
-              <div className="flex-1 h-px bg-white/[0.05]" />
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-white/[0.03] border border-white/[0.06] font-mono">
+              <div className="flex-1 h-px bg-tint" />
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-tint-subtle border border-line-subtle font-mono">
                 <Info className="w-3 h-3 text-slate-500" />
                 {item.text}
                 <span className="text-slate-600">
                   · {formatClock(item.createdAt)}
                 </span>
               </span>
-              <div className="flex-1 h-px bg-white/[0.05]" />
+              <div className="flex-1 h-px bg-tint" />
             </div>
           );
         })}
@@ -674,7 +789,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
               <div className="mb-1 text-[11.5px] font-medium text-sky-300">
                 子 Agent 实时输出中…
               </div>
-              <div className="rounded-2xl px-4 py-3 bg-[#121726] border border-sky-400/28">
+              <div className="rounded-2xl px-4 py-3 bg-card-header border border-sky-400/28">
                 <MarkdownBlock
                   content={liveStreamText}
                   isStreaming
@@ -685,17 +800,19 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           </div>
         )}
 
-        {/* Live running indicator at bottom */}
-        {isRunning && !liveStreamText.trim() && (
-          <div className="pl-9">
+        {/* Live running indicator at bottom (only when not already embedded in an active ToolGroupCard) */}
+        {isRunning && !liveStreamText.trim() && !lastItemIsToolGroup && (
+          <div className="pl-9" data-testid="standalone-running-indicator">
             <div className="rounded-2xl bg-sky-500/[0.06] border border-sky-400/20 px-4 py-3 flex items-center gap-2.5 text-[12.5px]">
               <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
               <span className="font-medium text-sky-200 shrink-0">
                 子 Agent 执行中
               </span>
-              <span className="text-slate-400 truncate">
-                {task.latestStepText}
-              </span>
+              <StepActivityText
+                text={task.latestStepText}
+                kind={task.latestStepKind}
+                className="text-slate-400"
+              />
             </div>
           </div>
         )}

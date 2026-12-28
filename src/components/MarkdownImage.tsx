@@ -95,7 +95,7 @@ export const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(
       <span
         role="img"
         aria-label={displayName}
-        className="my-2.5 flex items-start gap-2.5 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3.5 py-2.5 text-[12px] text-slate-400"
+        className="my-2.5 flex items-start gap-2.5 rounded-xl border border-line bg-tint-subtle px-3.5 py-2.5 text-[12px] text-slate-400"
       >
         <ImageOff className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
         <span className="min-w-0 flex-1 space-y-0.5">
@@ -141,7 +141,7 @@ export const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(
           <span
             role="status"
             aria-label={t("filePreview.imageLoading")}
-            className="my-2.5 inline-flex items-center gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] px-3.5 py-2.5 text-[12px] text-slate-400"
+            className="my-2.5 inline-flex items-center gap-2 rounded-xl border border-line bg-tint-subtle px-3.5 py-2.5 text-[12px] text-slate-400"
           >
             <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
             <span className="truncate max-w-[360px]">
@@ -173,7 +173,7 @@ export const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(
                 setRemoteFailedSrc(trimmedSrc);
               }
             }}
-            className="block max-w-full max-h-[640px] w-auto rounded-xl border border-white/[0.1] bg-black/25 object-contain cursor-zoom-in transition-colors hover:border-indigo-400/45"
+            className="block max-w-full max-h-[640px] w-auto rounded-xl border border-line bg-black/25 object-contain cursor-zoom-in transition-colors hover:border-indigo-400/45"
           />
         </span>
 
@@ -188,7 +188,7 @@ export const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(
                 src={resolvedSrc}
                 alt={alt || ""}
                 onClick={(e) => e.stopPropagation()}
-                className="max-w-[92vw] max-h-[85vh] rounded-xl border border-white/[0.12] shadow-2xl object-contain cursor-default"
+                className="max-w-[92vw] max-h-[85vh] rounded-xl border border-line-strong shadow-2xl object-contain cursor-default"
               />
               <span className="mt-3 text-[12px] text-slate-400">
                 {t("filePreview.imageLightboxHint", { name: displayName })}

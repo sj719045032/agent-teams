@@ -5,6 +5,7 @@ import { useI18n } from "../i18n";
 import { isTeamRunning } from "../store/appStore";
 import { ProviderBadge } from "./ProviderBadge";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { StepActivityText } from "./StepActivityText";
 
 interface TeamSummaryRowProps {
   detail: TeamDetail;
@@ -50,7 +51,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
         ? {
             dot: "bg-slate-600",
             label: t("team.statusDisbanded"),
-            badge: "bg-slate-500/15 text-slate-400 border-white/[0.08]",
+            badge: "bg-slate-500/15 text-slate-400 border-line",
           }
         : {
             dot: running ? "bg-violet-400 status-pulse" : "bg-emerald-400",
@@ -78,7 +79,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               ? "border-amber-400/30 bg-amber-500/[0.05] hover:border-amber-400/50"
               : running
               ? "border-violet-400/35 bg-violet-500/[0.06] hover:border-violet-400/55"
-              : "border-white/[0.07] bg-white/[0.02] hover:bg-white/[0.05] hover:border-violet-400/35"
+              : "border-line-subtle bg-tint-subtle hover:bg-tint hover:border-violet-400/35"
           }`}
         >
           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -99,7 +100,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 {members.map((m) => (
                   <span
                     key={m.id}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-white/[0.04] border border-white/[0.06] text-[10.5px] text-slate-300"
+                    className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-tint border border-line-subtle text-[10.5px] text-slate-300"
                   >
                     <span className="font-mono text-indigo-200">
                       @{m.memberName || m.id.slice(0, 6)}
@@ -152,15 +153,19 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
           </div>
 
           {statusLineMember?.latestStepText && (
-            <div className="mt-1 pl-4 text-[11px] text-slate-400 truncate">
+            <div className="mt-1 pl-4 text-[11px] text-slate-400 flex items-center gap-1.5 min-w-0">
               <span
-                className={`font-mono mr-1.5 ${
+                className={`font-mono shrink-0 ${
                   pausedMember ? "text-amber-300/90" : "text-indigo-300/90"
                 }`}
               >
                 @{statusLineMember.memberName || statusLineMember.id.slice(0, 6)}
               </span>
-              {statusLineMember.latestStepText}
+              <StepActivityText
+                text={statusLineMember.latestStepText}
+                kind={statusLineMember.latestStepKind}
+                iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
+              />
             </div>
           )}
         </div>
@@ -170,7 +175,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
     return (
       <div
         onClick={() => onOpenTeamBoard(team.id)}
-        className="group rounded-xl border border-white/[0.07] hover:border-violet-400/40 bg-white/[0.025] hover:bg-white/[0.05] px-3 py-2.5 transition-colors cursor-pointer"
+        className="group rounded-xl border border-line-subtle hover:border-violet-400/40 bg-tint-subtle hover:bg-tint px-3 py-2.5 transition-colors cursor-pointer"
       >
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
@@ -196,7 +201,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             {members.map((m) => (
               <span
                 key={m.id}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.06] text-[10.5px] text-slate-300"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-tint border border-line-subtle text-[10.5px] text-slate-300"
               >
                 <span className="font-mono text-indigo-200">
                   @{m.memberName || m.id.slice(0, 6)}

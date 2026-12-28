@@ -50,7 +50,7 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
               type="button"
               disabled={refreshing}
               onClick={onRefresh}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] text-indigo-300 hover:bg-indigo-500/15 border border-white/[0.07] cursor-pointer disabled:opacity-40 transition-colors shrink-0"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] text-indigo-300 hover:bg-indigo-500/15 border border-line-subtle cursor-pointer disabled:opacity-40 transition-colors shrink-0"
             >
               <RefreshCw
                 className={`w-3 h-3 ${refreshing ? "animate-spin" : ""}`}
@@ -83,7 +83,7 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
                 className={`text-left p-3 rounded-xl border transition-all flex flex-col justify-between min-h-[118px] cursor-pointer ${
                   highlighted
                     ? descriptor.selectedCardClassName
-                    : "bg-[#0a0d14] border-white/[0.07] hover:border-white/[0.16] hover:bg-white/[0.03]"
+                    : "bg-field border-line-subtle hover:border-line-strong hover:bg-tint-subtle"
                 }`}
               >
                 <div className="space-y-1.5">
@@ -121,7 +121,7 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
                       className={`text-[10px] px-1.5 py-0.2 rounded font-mono truncate ${
                         p.installed
                           ? "bg-emerald-500/12 text-emerald-300"
-                          : "bg-white/[0.05] text-slate-500"
+                          : "bg-tint text-slate-500"
                       }`}
                     >
                       {p.installed
@@ -138,7 +138,7 @@ export const ProviderCardGrid: React.FC<ProviderCardGridProps> = React.memo(
                   </p>
                 </div>
 
-                <div className="flex items-center gap-1 flex-nowrap overflow-hidden pt-2 mt-2 border-t border-white/[0.06]">
+                <div className="flex items-center gap-1 flex-nowrap overflow-hidden pt-2 mt-2 border-t border-line-subtle">
                   {capabilityBadges.map((cap) => (
                     <span
                       key={cap.key}

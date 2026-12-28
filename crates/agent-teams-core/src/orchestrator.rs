@@ -1466,6 +1466,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                     task_id,
                     run_id,
                     summary_text,
+                    step_kind,
                     total_tokens,
                 } => {
                     if !self.workers.is_current_run(&task_id, run_id) {
@@ -1475,9 +1476,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
-                    let _ = self
-                        .db
-                        .update_task_progress(&task_id, &summary_text, total_tokens);
+                    let _ = self.db.update_task_progress(
+                        &task_id,
+                        &summary_text,
+                        &step_kind,
+                        total_tokens,
+                    );
                     self.emit_task_updated(&task_id);
                 }
                 WorkerEvent::Stream {
@@ -1514,9 +1518,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&task_id);
-                    let _ = self
-                        .db
-                        .update_task_progress(&task_id, &summary_text, total_tokens);
+                    let _ = self.db.update_task_progress(
+                        &task_id,
+                        &summary_text,
+                        crate::models::STEP_KIND_STEP,
+                        total_tokens,
+                    );
                     if let Ok(ev) = self.db.append_task_event(
                         &task_id,
                         "step",
@@ -1681,7 +1688,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                     }
 
                     if let Some(tok) = total_tokens {
-                        let _ = self.db.update_task_progress(&task_id, "处理完成", Some(tok));
+                        let _ = self.db.update_task_progress(
+                            &task_id,
+                            "处理完成",
+                            crate::models::STEP_KIND_STEP,
+                            Some(tok),
+                        );
                     }
                     if let Some(diff) = diff_opt {
                         let _ = self.db.update_task_diff_stats(
@@ -2630,6 +2642,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,
@@ -3032,6 +3045,7 @@ mod tests {
             pr_url: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
             final_summary: None,
             error_message: None,
             waiting_reason: None,

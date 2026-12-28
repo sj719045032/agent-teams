@@ -152,6 +152,13 @@ pub const BUILTIN_WORKSPACE_PROJECT_ID: &str = "__workspace__";
 pub const PROJECT_KIND_USER: &str = "user";
 pub const PROJECT_KIND_WORKSPACE: &str = "workspace";
 
+pub const STEP_KIND_STEP: &str = "step";
+pub const STEP_KIND_THINKING: &str = "thinking";
+
+pub fn default_step_kind() -> String {
+    STEP_KIND_STEP.to_string()
+}
+
 pub fn default_project_kind() -> String {
     PROJECT_KIND_USER.to_string()
 }
@@ -209,6 +216,8 @@ pub struct Task {
     pub pr_url: Option<String>,
     pub agy_conversation_id: Option<String>,
     pub latest_step_text: String,
+    #[serde(default = "default_step_kind")]
+    pub latest_step_kind: String, // step | thinking
     pub final_summary: Option<String>,
     pub error_message: Option<String>,
     pub waiting_reason: Option<String>,

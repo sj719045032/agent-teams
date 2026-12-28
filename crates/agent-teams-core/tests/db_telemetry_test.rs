@@ -23,14 +23,17 @@ use uuid::Uuid;
 fn test_fresh_db_migrates_v0_to_latest() {
     let conn = Connection::open_in_memory().unwrap();
     assert_eq!(current_schema_version(&conn).unwrap(), 0);
-    assert_eq!(all_migrations().len(), 10);
+    assert_eq!(all_migrations().len(), 11);
 
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
     assert_eq!(report.latest_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
-    assert_eq!(report.applied_names.len(), 10);
+    assert_eq!(
+        report.applied_versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
+    assert_eq!(report.applied_names.len(), 11);
     assert_eq!(current_schema_version(&conn).unwrap(), LATEST_SCHEMA_VERSION);
 
     // Core + v3 + v4 + v5 tables exist
@@ -191,7 +194,10 @@ fn test_legacy_db_upgrades_losslessly() {
     let report = run_migrations(&conn).unwrap();
     assert_eq!(report.from_version, 0);
     assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(report.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(
+        report.applied_versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
 
     // Verify existing project & task rows survived and gained default values for new columns
     let (proj_name, default_instructions): (String, String) = conn
@@ -263,7 +269,10 @@ fn test_legacy_db_upgrades_losslessly() {
 fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let conn = Connection::open_in_memory().unwrap();
     let first = run_migrations(&conn).unwrap();
-    assert_eq!(first.applied_versions, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(
+        first.applied_versions,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    );
 
     let second = run_migrations(&conn).unwrap();
     assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
@@ -290,7 +299,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded = run_migrations(&pre_altered).unwrap();
     assert_eq!(upgraded.from_version, 5);
     assert_eq!(upgraded.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded.applied_versions, vec![6, 7, 8, 9, 10]);
+    assert_eq!(upgraded.applied_versions, vec![6, 7, 8, 9, 10, 11]);
     assert!(column_exists(&pre_altered, "tasks", "pr_url").unwrap());
     assert!(column_exists(&pre_altered, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_altered, "master_messages", "client_message_id").unwrap());
@@ -318,7 +327,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v7 = run_migrations(&pre_v7).unwrap();
     assert_eq!(upgraded_v7.from_version, 6);
     assert_eq!(upgraded_v7.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v7.applied_versions, vec![7, 8, 9, 10]);
+    assert_eq!(upgraded_v7.applied_versions, vec![7, 8, 9, 10, 11]);
     assert!(column_exists(&pre_v7, "team_messages", "attachments_json").unwrap());
     assert!(column_exists(&pre_v7, "master_messages", "client_message_id").unwrap());
     assert!(column_exists(&pre_v7, "master_messages", "ui_cards_json").unwrap());
@@ -339,7 +348,7 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v8 = run_migrations(&pre_v8).unwrap();
     assert_eq!(upgraded_v8.from_version, 7);
     assert_eq!(upgraded_v8.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v8.applied_versions, vec![8, 9, 10]);
+    assert_eq!(upgraded_v8.applied_versions, vec![8, 9, 10, 11]);
     assert!(column_exists(&pre_v8, "master_messages", "client_message_id").unwrap());
     assert!(column_exists(&pre_v8, "master_messages", "ui_cards_json").unwrap());
     assert!(column_exists(&pre_v8, "master_messages", "next_actions_json").unwrap());
@@ -380,8 +389,60 @@ fn test_migrations_idempotency_rollback_and_future_version_guard() {
     let upgraded_v9 = run_migrations(&pre_v9).unwrap();
     assert_eq!(upgraded_v9.from_version, 8);
     assert_eq!(upgraded_v9.to_version, LATEST_SCHEMA_VERSION);
-    assert_eq!(upgraded_v9.applied_versions, vec![9, 10]);
+    assert_eq!(upgraded_v9.applied_versions, vec![9, 10, 11]);
     assert!(column_exists(&pre_v9, "projects", "kind").unwrap());
+    assert!(column_exists(&pre_v9, "tasks", "latest_step_kind").unwrap());
+
+    // Verify v10 -> v11 migration losslessly strips legacy "💭 " emoji prefix and sets latest_step_kind = 'thinking'
+    let pre_v11 = Connection::open_in_memory().unwrap();
+    let up_to_v10: Vec<Migration> = all_migrations()
+        .iter()
+        .copied()
+        .filter(|m| m.version <= 10)
+        .collect();
+    run_migration_list(&pre_v11, &up_to_v10).unwrap();
+    assert_eq!(current_schema_version(&pre_v11).unwrap(), 10);
+    pre_v11
+        .execute(
+            "INSERT INTO projects (id, name, path, description, default_mode, default_instructions, created_at, kind)
+             VALUES ('p-v10', 'demo', '/tmp/demo', '', 'turbo', '', 1, 'user')",
+            [],
+        )
+        .unwrap();
+    pre_v11
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, prompt, status, mode, model, provider, isolation_type, workdir, latest_step_text, total_tokens, diff_files_count, diff_additions, diff_deletions, last_activity_at, created_at, updated_at)
+             VALUES ('t-thinking', 'p-v10', 't', 'p', 'running', 'turbo', '', 'agy', 'direct', '/tmp/demo', '💭 CoreDNS rewrite rules', 0, 0, 0, 0, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+    pre_v11
+        .execute(
+            "INSERT INTO tasks (id, project_id, title, prompt, status, mode, model, provider, isolation_type, workdir, latest_step_text, total_tokens, diff_files_count, diff_additions, diff_deletions, last_activity_at, created_at, updated_at)
+             VALUES ('t-step', 'p-v10', 't2', 'p2', 'running', 'turbo', '', 'agy', 'direct', '/tmp/demo', '执行命令: cargo test', 0, 0, 0, 0, 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+    let upgraded_v11 = run_migrations(&pre_v11).unwrap();
+    assert_eq!(upgraded_v11.applied_versions, vec![11]);
+    let (think_text, think_kind): (String, String) = pre_v11
+        .query_row(
+            "SELECT latest_step_text, latest_step_kind FROM tasks WHERE id = 't-thinking'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(think_text, "CoreDNS rewrite rules");
+    assert_eq!(think_kind, "thinking");
+    let (step_text, step_kind): (String, String) = pre_v11
+        .query_row(
+            "SELECT latest_step_text, latest_step_kind FROM tasks WHERE id = 't-step'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(step_text, "执行命令: cargo test");
+    assert_eq!(step_kind, "step");
 
     let (a_content, a_cards_json, a_actions_json): (String, String, String) = pre_v9
         .query_row(
