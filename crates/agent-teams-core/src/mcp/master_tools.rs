@@ -1391,11 +1391,19 @@ fn execute_tool_structured(
                 .map(|n| n as usize)
                 .unwrap_or(5);
             let sessions = orch.db.recall_archived_master_sessions(query, limit)?;
-            Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
+            let mut result = ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "query": query.unwrap_or(""),
                 "count": sessions.len(),
                 "sessions": sessions
-            }))?))
+            }))?);
+            if !sessions.is_empty() {
+                result = result.with_card(json!({
+                    "type": "sessions",
+                    "query": query.unwrap_or(""),
+                    "sessions": sessions
+                }));
+            }
+            Ok(result)
         }
         "restore_past_session" => {
             let sid = args
@@ -2024,14 +2032,15 @@ mod tests {
         // Idempotent: resetting again on an empty session must NOT create an empty archived row
         orch.reset_master_context().await.unwrap();
 
-        // 3. On-demand recall via MCP tool (keyword search) finds the archived discussion with zero UI cards
+        // 3. On-demand recall via MCP tool (keyword search) finds the archived discussion and attaches a sessions card
         let res = execute_tool_structured(
             &orch,
             "recall_past_sessions",
             &json!({ "query": "minisign latest.json", "limit": 5 }),
         )
         .unwrap();
-        assert!(res.ui_cards.is_empty());
+        assert_eq!(res.ui_cards.len(), 1);
+        assert_eq!(res.ui_cards[0]["type"], "sessions");
         let parsed: Value = serde_json::from_str(&res.text).unwrap();
         assert_eq!(parsed["count"], 1);
         let s0 = &parsed["sessions"][0];

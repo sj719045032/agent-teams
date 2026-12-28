@@ -1,4 +1,9 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { I18nProvider } from "../i18n";
+import { CollapsibleWidgetShell } from "../components/widgets/CollapsibleWidgetShell";
+import { SessionsWidget } from "../components/widgets/SessionsWidget";
 import {
   computeLatestSingletonOwners,
   getWidgetLifecycle,
@@ -83,10 +88,12 @@ describe("splitCardLeadAndVerbose", () => {
 describe("computeLatestSingletonOwners", () => {
   it("tracks only the newest message ID per live-singleton widget from structured uiCards", () => {
     expect(isRegisteredWidgetType("tasks")).toBe(true);
+    expect(isRegisteredWidgetType("sessions")).toBe(true);
     expect(isRegisteredWidgetType("settings")).toBe(false);
     expect(getWidgetLifecycle("tasks")).toBe("live-singleton");
     expect(getWidgetLifecycle("projects")).toBe("live-singleton");
     expect(getWidgetLifecycle("repos")).toBe("snapshot");
+    expect(getWidgetLifecycle("sessions")).toBe("snapshot");
     expect(getWidgetLifecycle("unknown_legacy")).toBe("snapshot");
 
     const owners = computeLatestSingletonOwners([
@@ -172,5 +179,74 @@ describe("humanizeActionPrompt", () => {
     expect(
       humanizeActionPrompt(`Archive task ${taskId}`, taskMap, [], "en-US")
     ).toBe('Archive task "盘点 package.json 脚本"');
+  });
+});
+
+describe("CollapsibleWidgetShell and SessionsWidget SSR contracts", () => {
+  it("hides card body cleanly when collapsed and shows it when expanded", () => {
+    const expandedHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(
+          CollapsibleWidgetShell,
+          {
+            icon: React.createElement("span", null, "I"),
+            title: "已接入项目",
+            badge: 6,
+          },
+          React.createElement("div", null, "BODY_MARKER")
+        ),
+      })
+    );
+    expect(expandedHtml).toContain('data-widget-collapsed="false"');
+    expect(expandedHtml).toContain("BODY_MARKER");
+    expect(expandedHtml).toContain("收起");
+
+    const collapsedHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(
+          CollapsibleWidgetShell,
+          {
+            icon: React.createElement("span", null, "I"),
+            title: "已接入项目",
+            badge: 6,
+            defaultCollapsed: true,
+          },
+          React.createElement("div", null, "BODY_MARKER")
+        ),
+      })
+    );
+    expect(collapsedHtml).toContain('data-widget-collapsed="true"');
+    expect(collapsedHtml).not.toContain("BODY_MARKER");
+    expect(collapsedHtml).toContain("展开");
+  });
+
+  it("renders recalled archived sessions with 1-click Restore button", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(SessionsWidget, {
+          card: {
+            type: "sessions",
+            query: "签名",
+            sessions: [
+              {
+                sessionId: "sess-459",
+                title: "我看结论是不是不完整啊",
+                summary: "讨论了签名方案与自动压缩策略",
+                messageCount: 459,
+                archivedAt: Date.now() - 120_000,
+              },
+            ],
+          },
+          ctx: {} as never,
+        }),
+      })
+    );
+    expect(html).toContain("历史归档会话");
+    expect(html).toContain("我看结论是不是不完整啊");
+    expect(html).toContain("459 条记录");
+    expect(html).toContain("恢复会话");
   });
 });

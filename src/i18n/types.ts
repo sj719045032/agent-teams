@@ -492,6 +492,14 @@ export interface TranslationDict {
       filterPlaceholder: string;
       filterEmpty: string;
     };
+    sessions: {
+      title: string;
+      empty: string;
+      untitled: string;
+      messageCount: string;
+      restoreBtn: string;
+      restoredToast: string;
+    };
   };
 
   settings: {

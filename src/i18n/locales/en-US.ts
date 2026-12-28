@@ -506,6 +506,14 @@ export const enUS = {
       filterPlaceholder: "Filter repositories by name, path, or branch...",
       filterEmpty: "No matching repositories",
     },
+    sessions: {
+      title: "Archived Sessions",
+      empty: "No archived sessions found",
+      untitled: "Archived Session",
+      messageCount: "{count} msgs",
+      restoreBtn: "Restore",
+      restoredToast: "Restored session \"{title}\" ({count} messages)",
+    },
   },
 
   settings: {

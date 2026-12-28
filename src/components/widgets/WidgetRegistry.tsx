@@ -4,6 +4,7 @@ import { useI18n } from "../../i18n";
 import { TasksWidget } from "./TasksWidget";
 import { ProjectsWidget } from "./ProjectsWidget";
 import { ReposWidget } from "./ReposWidget";
+import { SessionsWidget } from "./SessionsWidget";
 import {
   getWidgetLifecycle,
   type NextActionChip,
@@ -26,7 +27,8 @@ interface WidgetRegistration {
   titleKey:
     | "widgets.tasks.title"
     | "widgets.projects.title"
-    | "widgets.repos.title";
+    | "widgets.repos.title"
+    | "widgets.sessions.title";
 }
 
 /**
@@ -51,6 +53,11 @@ const WIDGET_REGISTRY: Record<string, WidgetRegistration> = {
     component: ReposWidget,
     lifecycle: getWidgetLifecycle("repos"),
     titleKey: "widgets.repos.title",
+  },
+  sessions: {
+    component: SessionsWidget,
+    lifecycle: getWidgetLifecycle("sessions"),
+    titleKey: "widgets.sessions.title",
   },
 };
 

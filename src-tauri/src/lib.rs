@@ -941,6 +941,31 @@ async fn switch_master_session(
         .map_err(|e| e.to_string())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoredSessionResult {
+    session_id: String,
+    title: String,
+    message_count: i64,
+}
+
+#[tauri::command]
+async fn restore_past_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<RestoredSessionResult, String> {
+    let (restored, message_count) = state
+        .orch
+        .restore_past_session(&session_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(RestoredSessionResult {
+        session_id: restored.id,
+        title: restored.title,
+        message_count,
+    })
+}
+
 #[tauri::command]
 async fn run_worktree_gc(
     state: State<'_, AppState>,
@@ -1110,6 +1135,7 @@ pub fn run() {
             list_master_sessions,
             create_master_session,
             switch_master_session,
+            restore_past_session,
             run_worktree_gc,
         ])
         .build(tauri::generate_context!())

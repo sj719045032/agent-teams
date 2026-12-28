@@ -277,6 +277,11 @@ export const api = {
     invoke<MasterSession>("create_master_session", { title: title ?? null }),
   switchMasterSession: (sessionId: string) =>
     invoke<MasterSession>("switch_master_session", { sessionId }),
+  restorePastSession: (sessionId: string) =>
+    invoke<{ sessionId: string; title: string; messageCount: number }>(
+      "restore_past_session",
+      { sessionId }
+    ),
   runWorktreeGc: (dryRun = false, minAgeSecs = 3600) =>
     invoke<WorktreeGcReport>("run_worktree_gc", { dryRun, minAgeSecs }),
 

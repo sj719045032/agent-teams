@@ -10,6 +10,7 @@ import {
 import type { Project } from "../../types";
 import { useI18n } from "../../i18n";
 import { useAppStore } from "../../store/appStore";
+import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
 
 interface ScannedRepoItem {
@@ -67,27 +68,17 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
     }
   };
 
+  const countBadge = trimmedQuery
+    ? `${filteredRepos.length} / ${repos.length}`
+    : t("widgets.common.itemsCount", { count: repos.length });
+
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
-      <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
-          <FolderPlus className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-          <span className="text-[12px] font-medium text-slate-200 shrink-0">
-            {t("widgets.repos.title")}
-          </span>
-          <span
-            className="text-[10.5px] font-mono text-slate-500 truncate"
-            title={root}
-          >
-            {root}
-          </span>
-        </div>
-        <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400 shrink-0">
-          {trimmedQuery
-            ? `${filteredRepos.length} / ${repos.length}`
-            : t("widgets.common.itemsCount", { count: repos.length })}
-        </span>
-      </div>
+    <CollapsibleWidgetShell
+      icon={<FolderPlus className="w-3.5 h-3.5 text-emerald-400" />}
+      title={t("widgets.repos.title")}
+      badge={countBadge}
+      subtitle={root}
+    >
 
       {repos.length > 6 && (
         <div className="px-2.5 py-1.5 border-b border-white/[0.05] bg-[#0c101b]">
@@ -181,7 +172,7 @@ export const ReposWidget: WidgetRenderer = ({ card, ctx }) => {
           })
         )}
       </div>
-    </div>
+    </CollapsibleWidgetShell>
   );
 };
 

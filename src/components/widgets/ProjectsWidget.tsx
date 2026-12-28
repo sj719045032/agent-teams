@@ -13,6 +13,7 @@ import { useI18n } from "../../i18n";
 import { useAppStore } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
@@ -42,17 +43,11 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   }, [tasks]);
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
-      <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <FolderGit2 className="w-3.5 h-3.5 text-indigo-400" />
-          <span className="text-[12px] font-medium text-slate-200">
-            {t("widgets.projects.title")}
-          </span>
-          <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-            {projects.length}
-          </span>
-        </div>
+    <CollapsibleWidgetShell
+      icon={<FolderGit2 className="w-3.5 h-3.5 text-indigo-400" />}
+      title={t("widgets.projects.title")}
+      badge={projects.length}
+      actions={
         <button
           type="button"
           onClick={() =>
@@ -63,7 +58,8 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
           <FolderPlus className="w-3 h-3" />
           {t("topBar.projects.scanRepos")}
         </button>
-      </div>
+      }
+    >
 
       {projects.length > 4 && (
         <div className="px-3 py-2 border-b border-white/[0.05] bg-[#0c101a]">
@@ -176,7 +172,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
           })
         )}
       </div>
-    </div>
+    </CollapsibleWidgetShell>
   );
 };
 

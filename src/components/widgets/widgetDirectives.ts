@@ -2,7 +2,12 @@ import type { NextActionChip, UiCardSpec } from "../../types";
 
 export type { NextActionChip, UiCardSpec };
 
-export const REGISTERED_WIDGET_TYPES = new Set(["tasks", "projects", "repos"]);
+export const REGISTERED_WIDGET_TYPES = new Set([
+  "tasks",
+  "projects",
+  "repos",
+  "sessions",
+]);
 
 export function isRegisteredWidgetType(type: string): boolean {
   return REGISTERED_WIDGET_TYPES.has(type.trim());
@@ -22,6 +27,7 @@ export const WIDGET_LIFECYCLE_BY_TYPE: Record<string, WidgetLifecycle> = {
   tasks: "live-singleton",
   projects: "live-singleton",
   repos: "snapshot",
+  sessions: "snapshot",
 };
 
 export function getWidgetLifecycle(type: string): WidgetLifecycle {

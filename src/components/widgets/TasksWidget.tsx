@@ -8,6 +8,7 @@ import {
 } from "../../store/appStore";
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
+import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
@@ -104,20 +105,12 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
     filteredTeams.length > 0 && filteredTasks.length > 0;
 
   return (
-    <div className="rounded-xl border border-white/[0.08] bg-[#0e121d] overflow-hidden">
-      <div className="px-3 py-2 border-b border-white/[0.06] bg-[#111625] flex items-center justify-between gap-2 flex-wrap">
-        <div className="flex items-center gap-2 min-w-0">
-          <ListChecks className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-          <span className="text-[12px] font-medium text-slate-200">
-            {t("widgets.tasks.title")}
-            {projectFilter ? ` · ${String(card.project)}` : ""}
-          </span>
-          <span className="text-[10.5px] font-mono px-1.5 py-0.2 rounded bg-white/[0.06] text-slate-400">
-            {countLabel}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
+    <CollapsibleWidgetShell
+      icon={<ListChecks className="w-3.5 h-3.5 text-indigo-400" />}
+      title={`${t("widgets.tasks.title")}${projectFilter ? ` · ${String(card.project)}` : ""}`}
+      badge={countLabel}
+      actions={
+        <>
           {!taskIds?.length && (
             <div className="inline-flex items-center p-0.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
               {filterPills.map((p) => (
@@ -147,8 +140,9 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
               {t("widgets.tasks.archiveAllDone")} ({doneInView.length})
             </button>
           )}
-        </div>
-      </div>
+        </>
+      }
+    >
 
       <div className="p-2 space-y-2">
         {filteredTeams.length === 0 && filteredTasks.length === 0 ? (
@@ -203,7 +197,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
           </>
         )}
       </div>
-    </div>
+    </CollapsibleWidgetShell>
   );
 };
 

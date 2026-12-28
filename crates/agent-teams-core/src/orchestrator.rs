@@ -1283,6 +1283,20 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         Ok((restored, msg_count))
     }
 
+    /// Direct UI command entry point to restore an archived Master session immediately
+    /// (acquires `master_lock` and resets the warm ACP process in place, zero LLM wait).
+    pub async fn restore_past_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<(crate::migrations::MasterSession, i64)> {
+        let _guard = self.master_lock.lock().await;
+        let res = self.restore_past_session_from_mcp(session_id)?;
+        self.master_session_switched_in_turn
+            .store(false, Ordering::SeqCst);
+        master::drop_warm_master(self).await;
+        Ok(res)
+    }
+
     pub async fn compact_master_context(self: &Arc<Self>) -> Result<MasterMessage> {
         let _guard = self.master_lock.lock().await;
         self.compact_master_context_locked(false).await

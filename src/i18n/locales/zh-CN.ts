@@ -499,6 +499,14 @@ export const zhCN = {
       filterPlaceholder: "按名称、路径或分支筛选仓库...",
       filterEmpty: "没有匹配的仓库",
     },
+    sessions: {
+      title: "历史归档会话",
+      empty: "暂无历史归档会话",
+      untitled: "历史归档会话",
+      messageCount: "{count} 条记录",
+      restoreBtn: "恢复会话",
+      restoredToast: "已恢复历史会话《{title}》（{count} 条记录）",
+    },
   },
 
   settings: {
