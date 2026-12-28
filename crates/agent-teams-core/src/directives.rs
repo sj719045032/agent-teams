@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
-pub const REGISTERED_WIDGET_TYPES: &[&str] = &["tasks", "projects", "repos", "sessions"];
-const SINGLETON_CARD_TYPES: &[&str] = &["tasks", "projects", "repos", "sessions"];
+pub const REGISTERED_WIDGET_TYPES: &[&str] =
+    &["tasks", "projects", "repos", "sessions", "workflows"];
+const SINGLETON_CARD_TYPES: &[&str] = &["tasks", "projects", "repos", "sessions", "workflows"];
 const MAX_NEXT_ACTIONS: usize = 4;
 
 fn default_true() -> bool {
@@ -746,6 +747,16 @@ mod tests {
         assert_eq!(res.clean_text, "说明。");
         assert_eq!(res.ui_cards.len(), 1);
         assert_eq!(res.ui_cards[0]["type"], "projects");
+    }
+
+    #[test]
+    fn test_extracts_workflows_widget_as_singleton_card() {
+        let raw = "端到端流水线已启动。\n<ui_cards>[{\"type\":\"workflows\",\"projectId\":\"p1\"},{\"type\":\"workflows\",\"projectId\":\"p2\"}]</ui_cards>";
+        let res = extract_master_directives(raw);
+        assert_eq!(res.clean_text, "端到端流水线已启动。");
+        assert_eq!(res.ui_cards.len(), 1);
+        assert_eq!(res.ui_cards[0]["type"], "workflows");
+        assert_eq!(res.ui_cards[0]["projectId"], "p2");
     }
 
     #[test]

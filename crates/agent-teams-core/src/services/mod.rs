@@ -8,3 +8,4 @@ pub mod settings_service;
 pub mod task_service;
 pub mod team_service;
 pub mod watchdog;
+pub mod workflow_service;
