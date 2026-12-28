@@ -59,17 +59,38 @@ jobs:
           pnpm test
           node src/i18n/verify.ts
 
-      # Detect optional signing/updater secrets so the workflow runs cleanly even
-      # before Apple Developer notarization or Tauri Updater keys are configured.
+      # Detect optional signing/updater secrets and ONLY export non-empty values to
+      # GITHUB_ENV. Passing unset secrets as empty strings (e.g. APPLE_CERTIFICATE="")
+      # makes Tauri v2's macOS bundler invoke `security import -f pkcs12` on empty data.
       - name: Detect optional signing & updater configuration
         id: signing
         env:
           TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_KEY_PW: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERT_PW: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID_VAL: ${{ secrets.APPLE_ID }}
+          APPLE_PW_VAL: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_VAL: ${{ secrets.APPLE_TEAM_ID }}
         run: |
+          export_env() {
+            local name="$1"
+            local val="$2"
+            if [ -n "$val" ]; then
+              {
+                echo "${name}<<__BATON_ENV_EOF__"
+                printf '%s\n' "$val"
+                echo "__BATON_ENV_EOF__"
+              } >> "$GITHUB_ENV"
+            fi
+          }
+
           if [ -n "$TAURI_KEY" ]; then
             echo "updater_enabled=true" >> "$GITHUB_OUTPUT"
             echo "extra_args=" >> "$GITHUB_OUTPUT"
+            export_env "TAURI_SIGNING_PRIVATE_KEY" "$TAURI_KEY"
+            export_env "TAURI_SIGNING_PRIVATE_KEY_PASSWORD" "$TAURI_KEY_PW"
             echo "Updater signing enabled: latest.json will be generated."
           else
             echo "updater_enabled=false" >> "$GITHUB_OUTPUT"
@@ -78,6 +99,12 @@ jobs:
           fi
 
           if [ -n "$APPLE_CERT" ]; then
+            export_env "APPLE_CERTIFICATE" "$APPLE_CERT"
+            export_env "APPLE_CERTIFICATE_PASSWORD" "$APPLE_CERT_PW"
+            export_env "APPLE_SIGNING_IDENTITY" "$APPLE_IDENTITY"
+            export_env "APPLE_ID" "$APPLE_ID_VAL"
+            export_env "APPLE_PASSWORD" "$APPLE_PW_VAL"
+            export_env "APPLE_TEAM_ID" "$APPLE_TEAM_VAL"
             echo "Apple Developer certificate detected: code signing & notarization active."
           else
             echo "APPLE_CERTIFICATE not set: producing unsigned macOS artifacts."
@@ -87,16 +114,6 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Optional Apple Developer signing & notarization secrets
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # Optional Tauri v2 Updater signing keypair (see docs/ARCHITECTURE_ROADMAP.md)
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
           releaseName: "Baton ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
