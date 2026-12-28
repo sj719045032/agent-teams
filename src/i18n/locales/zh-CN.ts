@@ -37,6 +37,8 @@ export const zhCN = {
       unarchive: "取消归档",
       expand: "展开",
       collapse: "收起",
+      expandFullContent: "展开全文（共 {lines} 行）",
+      collapseContent: "收起全文",
       viewAll: "看全部",
       search: "搜索...",
       reset: "重置",

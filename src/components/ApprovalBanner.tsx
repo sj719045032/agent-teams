@@ -23,6 +23,7 @@ import type {
 } from "../types";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { MarkdownBlock } from "./MarkdownBlock";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../store/appStore";
 
@@ -450,9 +451,13 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                     <div className="text-[10.5px] font-medium text-emerald-300/85">
                       {t("approval.elevationInstructionLabel")}
                     </div>
-                    <p className="text-[12px] leading-[1.55] text-slate-200 max-h-24 overflow-y-auto whitespace-pre-wrap break-words select-text">
-                      {detailText}
-                    </p>
+                    <div className="max-h-28 overflow-y-auto select-text">
+                      <MarkdownBlock
+                        content={detailText}
+                        density="compact"
+                        preserveLineBreaks
+                      />
+                    </div>
                   </div>
                 )}
 
@@ -506,9 +511,13 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                               {q.header}
                             </span>
                           )}
-                          <span className="text-[12.5px] font-medium text-slate-100 leading-snug">
-                            {q.question}
-                          </span>
+                          <MarkdownBlock
+                            content={q.question}
+                            density="quote"
+                            tone="inherit"
+                            inline
+                            className="text-[12.5px] font-medium text-slate-100 leading-snug"
+                          />
                           {q.multiSelect && (
                             <span className="text-[10.5px] text-slate-400">
                               ({t("approval.multiSelectHint")})
@@ -550,14 +559,24 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                                         <Check className="w-2.5 h-2.5" />
                                       )}
                                     </span>
-                                    <span className="text-[12px] font-medium leading-tight">
-                                      {opt.label}
-                                    </span>
+                                    <MarkdownBlock
+                                      content={opt.label}
+                                      density="quote"
+                                      tone="inherit"
+                                      inline
+                                      disableLinks
+                                      className="text-[12px] font-medium leading-tight"
+                                    />
                                   </div>
                                   {opt.description && (
-                                    <p className="mt-1 pl-5.5 text-[11px] text-slate-400 leading-snug">
-                                      {opt.description}
-                                    </p>
+                                    <MarkdownBlock
+                                      content={opt.description}
+                                      density="quote"
+                                      tone="inherit"
+                                      inline
+                                      disableLinks
+                                      className="mt-1 pl-5.5 text-[11px] text-slate-400 leading-snug block"
+                                    />
                                   )}
                                 </button>
                               );

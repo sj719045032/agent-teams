@@ -37,6 +37,8 @@ export const enUS = {
       unarchive: "Unarchive",
       expand: "Expand",
       collapse: "Collapse",
+      expandFullContent: "Show full content ({lines} lines)",
+      collapseContent: "Collapse",
       viewAll: "View All",
       search: "Search...",
       reset: "Reset",

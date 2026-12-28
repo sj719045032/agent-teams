@@ -4,6 +4,7 @@ import { api } from "../../lib/api";
 import { formatRelativeTime, useI18n } from "../../i18n";
 import { appStoreActions } from "../../store/appStore";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
+import { MarkdownBlock } from "../MarkdownBlock";
 import type { WidgetRenderer } from "./widgetTypes";
 
 interface RecalledSessionItem {
@@ -110,9 +111,12 @@ export const SessionsWidget: WidgetRenderer = ({ card }) => {
                     )}
                   </div>
                   {preview && (
-                    <p className="mt-1 text-[11.5px] text-slate-400 leading-relaxed line-clamp-2 whitespace-pre-wrap break-words">
-                      {preview}
-                    </p>
+                    <MarkdownBlock
+                      content={preview}
+                      density="quote"
+                      tone="inherit"
+                      className="mt-1 text-[11.5px] text-slate-400 leading-relaxed line-clamp-2"
+                    />
                   )}
                 </div>
 

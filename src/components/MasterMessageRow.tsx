@@ -35,7 +35,8 @@ import {
   isTeamRunning,
   resolveMessageEntities,
 } from "../store/appStore";
-import { MarkdownBlock } from "./MarkdownBlock";
+import { MarkdownBlock, type MarkdownInlineMentionConfig } from "./MarkdownBlock";
+import { CollapsibleMarkdown } from "./CollapsibleMarkdown";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
 import { TeamSummaryRow } from "./TeamSummaryRow";
@@ -266,10 +267,17 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg.role, msg.content]
     );
 
+    const mentionLookupContext = useMemo(
+      () => ({ projects, teams: allTeams, tasks: allTasks }),
+      [projects, allTeams, allTasks]
+    );
+
     const parsedUser = useMemo(() => {
       if (msg.role !== "user") return null;
-      const context = { projects, teams: allTeams, tasks: allTasks };
-      const parsed = parseUserMessageContent(leadingUserQuote.rest, context);
+      const parsed = parseUserMessageContent(
+        leadingUserQuote.rest,
+        mentionLookupContext
+      );
       if (msg.relatedTaskIds.length === 0 || parsed.mentions.length === 0) {
         return parsed;
       }
@@ -278,16 +286,14 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         mentions: reconcileMentionsWithRelatedIds(
           parsed.mentions,
           msg.relatedTaskIds,
-          context
+          mentionLookupContext
         ),
       };
     }, [
       msg.role,
       msg.relatedTaskIds,
       leadingUserQuote.rest,
-      projects,
-      allTeams,
-      allTasks,
+      mentionLookupContext,
     ]);
 
     const matchedUserSkill = useMemo(() => {
@@ -296,44 +302,57 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       return skills.find((s) => s.cmd.toLowerCase() === target) ?? null;
     }, [parsedUser?.skillCmd, skills]);
 
-    const userBodySegments = useMemo(() => {
-      if (!parsedUser?.body) return [];
-      const context = { projects, teams: allTeams, tasks: allTasks };
-      const segments = tokenizeUserMessageBody(parsedUser.body, context);
-      if (msg.relatedTaskIds.length === 0) return segments;
-      const inlineMentions = segments
-        .filter((s) => s.kind === "mention")
-        .map((s) => s.mention);
-      if (inlineMentions.length === 0) return segments;
-      const headerResolvedIds = new Set(
-        (parsedUser.mentions ?? []).map((m) =>
-          m.kind === "team" ? `team:${m.id}` : m.id
-        )
+    const hasInlineMentions = useMemo(() => {
+      if (msg.role !== "user" || !parsedUser?.body) return false;
+      return tokenizeUserMessageBody(parsedUser.body, mentionLookupContext).some(
+        (seg) => seg.kind === "mention"
       );
-      const remainingIds = msg.relatedTaskIds.filter(
-        (id) => !headerResolvedIds.has(id)
-      );
-      if (remainingIds.length === 0) return segments;
-      const reconciled = reconcileMentionsWithRelatedIds(
-        inlineMentions,
-        remainingIds,
-        context
-      );
-      if (reconciled === inlineMentions) return segments;
-      let cursor = 0;
-      return segments.map((seg) =>
-        seg.kind === "mention"
-          ? { ...seg, mention: reconciled[cursor++] ?? seg.mention }
-          : seg
-      );
-    }, [
-      parsedUser?.body,
-      parsedUser?.mentions,
-      msg.relatedTaskIds,
-      projects,
-      allTeams,
-      allTasks,
-    ]);
+    }, [msg.role, parsedUser?.body, mentionLookupContext]);
+
+    const renderMentionChip = React.useCallback(
+      (mention: ComposerMention, key: string) => {
+        const canInspect =
+          (mention.kind === "team" && teamMap.has(mention.id)) ||
+          (mention.kind === "task" && taskMap.has(mention.id));
+        const handleClick = canInspect
+          ? (m: ComposerMention) => {
+              if (m.kind === "team" && teamMap.has(m.id)) {
+                handleOpenTeam(m.id);
+              } else if (m.kind === "task" && taskMap.has(m.id)) {
+                onInspectTask(m.id, "summary");
+              }
+            }
+          : undefined;
+        return (
+          <MentionChip
+            key={key}
+            mention={mention}
+            surface="bubble"
+            onClick={handleClick}
+          />
+        );
+      },
+      [teamMap, taskMap, handleOpenTeam, onInspectTask]
+    );
+
+    const inlineMentionsConfig = useMemo<MarkdownInlineMentionConfig | undefined>(
+      () =>
+        hasInlineMentions
+          ? {
+              context: mentionLookupContext,
+              relatedTaskIds: msg.relatedTaskIds,
+              headerMentions: parsedUser?.mentions,
+              renderMention: renderMentionChip,
+            }
+          : undefined,
+      [
+        hasInlineMentions,
+        mentionLookupContext,
+        msg.relatedTaskIds,
+        parsedUser?.mentions,
+        renderMentionChip,
+      ]
+    );
 
     // ------------------------------------------------------------------------
     // Template A: User Message Bubble (Skill Pill + Header Chips + Inline Chips)
@@ -342,31 +361,6 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       const hasHeaderMentions = Boolean(
         parsedUser && parsedUser.mentions.length > 0
       );
-      const hasInlineMentions = userBodySegments.some(
-        (seg) => seg.kind === "mention"
-      );
-
-      const handleBubbleMentionClick = (mention: ComposerMention) => {
-        if (mention.kind === "team" && teamMap.has(mention.id)) {
-          handleOpenTeam(mention.id);
-        } else if (mention.kind === "task" && taskMap.has(mention.id)) {
-          onInspectTask(mention.id, "summary");
-        }
-      };
-
-      const renderMentionChip = (mention: ComposerMention, key: string) => {
-        const canInspect =
-          (mention.kind === "team" && teamMap.has(mention.id)) ||
-          (mention.kind === "task" && taskMap.has(mention.id));
-        return (
-          <MentionChip
-            key={key}
-            mention={mention}
-            surface="bubble"
-            onClick={canInspect ? handleBubbleMentionClick : undefined}
-          />
-        );
-      };
 
       const renderSkillBadge = (cmd: string) => (
         <span
@@ -384,31 +378,22 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         </span>
       );
 
+      const renderUserMarkdown = (text: string) => {
+        if (!text) return null;
+        return (
+          <CollapsibleMarkdown
+            content={text}
+            tone="user-bubble"
+            preserveLineBreaks
+            inlineMentions={inlineMentionsConfig}
+            className="leading-[1.65]"
+          />
+        );
+      };
+
       const renderUserBody = () => {
         if (!parsedUser?.body) return null;
-        if (!hasInlineMentions) {
-          return (
-            <div className="whitespace-pre-wrap break-words">
-              {parsedUser.body}
-            </div>
-          );
-        }
-        return (
-          <div className="whitespace-pre-wrap break-words">
-            {userBodySegments.map((seg, idx) =>
-              seg.kind === "text" ? (
-                <React.Fragment key={`t-${idx}`}>{seg.text}</React.Fragment>
-              ) : (
-                <span key={`m-${idx}`} className="inline-flex align-middle mx-0.5">
-                  {renderMentionChip(
-                    seg.mention,
-                    `${mentionKey(seg.mention)}-${idx}`
-                  )}
-                </span>
-              )
-            )}
-          </div>
-        );
+        return renderUserMarkdown(parsedUser.body);
       };
 
       return (
@@ -506,9 +491,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               ) : hasInlineMentions ? (
                 renderUserBody()
               ) : (
-                <div className="whitespace-pre-wrap break-words">
-                  {leadingUserQuote.rest}
-                </div>
+                renderUserMarkdown(leadingUserQuote.rest)
               )}
               <AttachmentGallery attachments={msg.attachments} />
             </div>
