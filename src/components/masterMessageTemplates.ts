@@ -1,5 +1,5 @@
 import type { MasterMessage, Task, TeamDetail } from "../types";
-import { isCompactionDividerMessage } from "./composer/longSessionHintHelpers";
+import { isCompactionDividerMessage } from "./composer/compactSessionHelpers";
 import {
   isRegisteredWidgetType,
   type UiCardSpec,

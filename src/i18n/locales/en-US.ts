@@ -274,9 +274,14 @@ export const enUS = {
     compactSessionTitle:
       "Compact session context: keep key summary in a fresh lightweight session",
     compactSessionMinHint: "Available after at least {min} uncompacted messages",
-    longSessionHint:
-      "Context reached {count} messages — compacting keeps key context while speeding up replies",
-    longSessionDismissTitle: "Dismiss hint",
+    compactRecommendedTitle: "Recommended to compact session for faster replies",
+    compactRecommendedAction:
+      "Click to keep key summary in a fresh lightweight session",
+    compactReasonMessages: "{count} uncompacted messages accumulated",
+    compactReasonContextSize:
+      "Context is around {tokens} tokens ({chars} chars)",
+    compactReasonSlowResponses: "Last {turns} replies averaged {avgSec}s",
+    compactReasonSeparator: "; ",
     shortcutHint: "⌘K focus · Drop folder to add",
     stopTurnTitle: "Cancel current Master turn",
     sendTitle: "Send (Enter)",
