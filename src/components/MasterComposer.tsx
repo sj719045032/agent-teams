@@ -981,7 +981,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           >
             {quote && (
               <div className="px-3 pt-2.5">
-                <div className="flex items-start justify-between gap-2 pl-2.5 pr-2 py-1.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 border-l-2 border-l-indigo-400">
+                <div className="relative flex items-start justify-between gap-2 pl-3.5 pr-2 py-1.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 overflow-hidden">
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-0 bottom-0 w-[3px] bg-indigo-400/85"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-indigo-300 mb-0.5">
                       <CornerUpLeft className="w-3 h-3 shrink-0" />
@@ -991,7 +995,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                         })}
                       </span>
                     </div>
-                    <p className="text-[11.5px] leading-[1.45] text-slate-300 line-clamp-2 whitespace-pre-wrap break-words">
+                    <p className="text-[11.5px] leading-[1.5] text-slate-300 line-clamp-2 whitespace-pre-wrap break-words">
                       {quote.excerpt}
                     </p>
                   </div>

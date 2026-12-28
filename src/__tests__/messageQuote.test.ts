@@ -6,11 +6,11 @@ import {
 } from "../components/composer/messageQuote";
 
 describe("messageQuote helpers", () => {
-  it("extracts clean concise excerpts and strips markdown link targets", () => {
+  it("extracts clean concise excerpts and strips inline markdown syntax without touching underscores", () => {
     const raw =
-      "cbdc-chain 任务「分析 DSI-14~19」已完成，报告已保存至 [dsi_unassigned_triage_plan.md](file:///tmp/dsi_unassigned_triage_plan.md)。\n\n\n- 建议优先处理 DSI-30";
+      "已通知 **cbdc-chain**「部署测试环境」Worker 修改 `cbdc-tool`（跳过 `dockery`），报告已保存至 [dsi_unassigned_triage_plan.md](file:///tmp/dsi_unassigned_triage_plan.md)。\n\n\n- 建议优先处理 ~~旧方案~~ *新方案*";
     expect(extractQuoteExcerpt(raw)).toBe(
-      "cbdc-chain 任务「分析 DSI-14~19」已完成，报告已保存至 dsi_unassigned_triage_plan.md。\n\n• 建议优先处理 DSI-30"
+      "已通知 cbdc-chain「部署测试环境」Worker 修改 cbdc-tool（跳过 dockery），报告已保存至 dsi_unassigned_triage_plan.md。\n\n• 建议优先处理 旧方案 新方案"
     );
 
     const long = "a".repeat(320);

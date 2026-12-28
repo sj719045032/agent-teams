@@ -306,8 +306,11 @@
 
 .user-quote-block {
   background: var(--baton-user-quote-bg);
-  border-left: 2.5px solid var(--baton-user-quote-border);
   color: var(--baton-user-quote-fg);
+}
+
+.user-quote-accent {
+  background: var(--baton-user-quote-border);
 }
 
 .user-quote-label {

@@ -380,7 +380,11 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words"
             >
               {leadingUserQuote.quote && (
-                <div className="mb-2 pl-2.5 pr-2.5 py-1.5 rounded-lg user-quote-block text-[12px] leading-[1.5]">
+                <div className="relative mb-2 pl-3 pr-2.5 py-1.5 rounded-lg user-quote-block text-[12px] leading-[1.5] overflow-hidden">
+                  <span
+                    aria-hidden="true"
+                    className="absolute left-0 top-0 bottom-0 w-[3px] user-quote-accent"
+                  />
                   {leadingUserQuote.quote.sourceLabel && (
                     <div className="text-[10.5px] font-medium user-quote-label mb-0.5 truncate">
                       {leadingUserQuote.quote.sourceLabel}
