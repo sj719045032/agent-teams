@@ -445,6 +445,7 @@ export const enUS = {
       waitingBackgroundTool: "Waiting for background tool",
       waitingContinuation: "Waiting for next update…",
       quietElapsed: "Waiting {duration}",
+      backgroundToolElapsed: "Tool running {toolDuration} · quiet {quietDuration}",
       tools: {
         readFile: "Read file",
         writeFile: "Write file",

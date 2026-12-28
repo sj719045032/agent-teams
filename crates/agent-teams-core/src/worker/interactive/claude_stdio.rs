@@ -435,6 +435,48 @@ impl ClaudeSubagentTracker {
 
 /// Extracts `(tool_name, kind, title, detail)` from Codex `app-server` approval server requests.
 
+fn track_claude_active_tools(
+    val: &Value,
+    workers: &WorkerPool,
+    task_id: &str,
+    run_id: u64,
+) {
+    let Some(blocks) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    else {
+        return;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for block in blocks {
+        match block.get("type").and_then(|v| v.as_str()) {
+            Some("tool_use") => {
+                let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("tool");
+                let title = block
+                    .get("input")
+                    .and_then(|inp| {
+                        inp.get("command")
+                            .or_else(|| inp.get("file_path"))
+                            .or_else(|| inp.get("path"))
+                            .or_else(|| inp.get("pattern"))
+                            .or_else(|| inp.get("description"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("");
+                workers.record_tool_started(task_id, run_id, id, name, title, now_ms);
+            }
+            Some("tool_result") => {
+                if let Some(id) = block.get("tool_use_id").and_then(|v| v.as_str()) {
+                    workers.record_tool_finished(task_id, run_id, id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) async fn run_claude_interactive_worker(
     req: InteractiveWorkerRequest,
     event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -747,6 +789,10 @@ pub(super) async fn run_claude_interactive_worker(
                             continue;
                         }
                     }
+                }
+
+                if let Some(ref val) = parsed_val {
+                    track_claude_active_tools(val, &workers, &req.task_id, req.run_id);
                 }
 
                 let (parent_subagent_key, subagent_reports) = parsed_val

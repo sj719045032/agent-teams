@@ -438,6 +438,7 @@ export const zhCN = {
       waitingBackgroundTool: "等待后台命令完成",
       waitingContinuation: "等待子 Agent 继续输出…",
       quietElapsed: "已等待 {duration}",
+      backgroundToolElapsed: "命令已运行 {toolDuration} · 静默 {quietDuration}",
       tools: {
         readFile: "读取文件",
         writeFile: "写入文件",

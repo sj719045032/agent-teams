@@ -128,7 +128,16 @@ export function parseToolEvent(
   const stateUpper = state.toUpperCase();
   const detail = (m?.[3] ?? normalizedRaw).trim();
   const rawError =
-    stateUpper === "ERROR" || stateUpper === "FAILED" || stateUpper === "FAIL";
+    stateUpper === "ERROR" ||
+    stateUpper === "FAILED" ||
+    stateUpper === "FAIL" ||
+    stateUpper === "TIMED_OUT" ||
+    stateUpper === "TIMEOUT" ||
+    stateUpper === "KILLED";
+  const rawCancelled =
+    stateUpper === "CANCELLED" ||
+    stateUpper === "CANCELED" ||
+    stateUpper === "ABORTED";
 
   if (rawError && isBenignShellNonZeroExit(toolName, detail)) {
     return {
@@ -141,7 +150,11 @@ export function parseToolEvent(
     };
   }
 
-  const severity: ToolSeverity = rawError ? "error" : "normal";
+  const severity: ToolSeverity = rawError
+    ? "error"
+    : rawCancelled
+    ? "warn"
+    : "normal";
   const isImplicitActive = stateUpper === "ACTIVE";
   const isRunningState =
     isImplicitActive ||
@@ -151,6 +164,8 @@ export function parseToolEvent(
     stateUpper === "INPROGRESS";
   const status: ToolStatus = rawError
     ? "error"
+    : rawCancelled
+    ? "warn"
     : isRunningState
     ? "running"
     : "completed";
@@ -242,12 +257,14 @@ function toolIcon(toolName: string, severity: ToolSeverity) {
 
 const ACTIVE_VISIBLE_TAIL_COUNT = 4;
 const QUIET_WAIT_THRESHOLD_MS = 15_000;
+const BACKGROUND_TOOL_AGE_DELTA_MS = 30_000;
 
 export interface StandaloneRunningStatus {
   mode: "background_tool" | "thinking" | "step" | "continuation";
   label?: string;
   detail?: string;
   toolName?: string;
+  startedAt?: number;
 }
 
 function compactSingleLine(raw: string, maxLen = 140): string {
@@ -318,6 +335,7 @@ export function resolveStandaloneRunningStatus(
       label: activeTool.label,
       detail: compactSingleLine(activeTool.detail || activeTool.toolName),
       toolName: activeTool.toolName,
+      startedAt: activeTool.createdAt,
     };
   }
 
@@ -666,11 +684,19 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           continue;
         }
 
-        if (ev.eventType === "waiting_input") {
+        if (
+          ev.eventType === "waiting_input" ||
+          ev.eventType === "stall_warning" ||
+          ev.stepType === "stall_warning"
+        ) {
           if (ev.content.trim()) {
+            const prefix =
+              ev.eventType === "stall_warning" || ev.stepType === "stall_warning"
+                ? "stall"
+                : "wait";
             result.push({
               kind: "alert",
-              id: `wait-${ev.id}`,
+              id: `${prefix}-${ev.id}`,
               level: "warn",
               text: ev.content,
               createdAt: ev.createdAt,
@@ -757,20 +783,62 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
       [items, task.latestStepText, task.latestStepKind]
     );
 
+    const hasCurrentTurnStallWarning = useMemo(() => {
+      for (let i = items.length - 1; i >= 0; i--) {
+        const item = items[i];
+        if (
+          item.kind === "user" ||
+          item.kind === "team_handoff" ||
+          (item.kind === "assistant" && item.isFinal)
+        ) {
+          break;
+        }
+        if (item.kind === "alert" && item.id.startsWith("stall-")) {
+          return true;
+        }
+      }
+      return false;
+    }, [items]);
+
     const lastActivityTs = useMemo(() => {
-      const lastEvTs =
-        events.length > 0 ? events[events.length - 1].createdAt : 0;
-      return Math.max(task.lastActivityAt || 0, lastEvTs);
+      const lastNonStallEvTs = (() => {
+        for (let i = events.length - 1; i >= 0; i--) {
+          const ev = events[i];
+          if (
+            ev.eventType !== "stall_warning" &&
+            ev.stepType !== "stall_warning"
+          ) {
+            return ev.createdAt;
+          }
+        }
+        return 0;
+      })();
+      return Math.max(task.lastActivityAt || 0, lastNonStallEvTs);
     }, [task.lastActivityAt, events]);
 
     const quietElapsedText = useMemo(() => {
       if (!isRunning || nowTs === undefined || lastActivityTs <= 0) return null;
       const diffMs = nowTs - lastActivityTs;
       if (diffMs < QUIET_WAIT_THRESHOLD_MS) return null;
+      if (
+        standaloneRunningStatus.mode === "background_tool" &&
+        standaloneRunningStatus.startedAt &&
+        standaloneRunningStatus.startedAt > 0 &&
+        lastActivityTs - standaloneRunningStatus.startedAt >=
+          BACKGROUND_TOOL_AGE_DELTA_MS
+      ) {
+        return t("artifactDrawer.timeline.backgroundToolElapsed", {
+          toolDuration: formatDuration(
+            standaloneRunningStatus.startedAt,
+            nowTs
+          ),
+          quietDuration: formatDuration(lastActivityTs, nowTs),
+        });
+      }
       return t("artifactDrawer.timeline.quietElapsed", {
         duration: formatDuration(lastActivityTs, nowTs),
       });
-    }, [isRunning, nowTs, lastActivityTs, t]);
+    }, [isRunning, nowTs, lastActivityTs, standaloneRunningStatus, t]);
 
     return (
       <div className="w-full max-w-[1360px] mx-auto space-y-5 pb-6">
@@ -945,11 +1013,27 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         {/* Live running indicator at bottom (only when not already embedded in an active ToolGroupCard) */}
         {isRunning && !liveStreamText.trim() && !lastItemIsToolGroup && (
           <div className="pl-9" data-testid="standalone-running-indicator">
-            <div className="rounded-2xl bg-sky-500/[0.06] border border-sky-400/20 px-4 py-3 flex items-center gap-2.5 text-[12.5px] min-w-0">
-              <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
+            <div
+              className={`rounded-2xl px-4 py-3 flex items-center gap-2.5 text-[12.5px] min-w-0 border ${
+                hasCurrentTurnStallWarning
+                  ? "bg-amber-500/[0.08] border-amber-400/35"
+                  : "bg-sky-500/[0.06] border-sky-400/20"
+              }`}
+            >
+              <Loader2
+                className={`w-4 h-4 animate-spin shrink-0 ${
+                  hasCurrentTurnStallWarning ? "text-amber-400" : "text-sky-400"
+                }`}
+              />
               {standaloneRunningStatus.mode === "background_tool" ? (
                 <>
-                  <span className="font-medium text-sky-200 shrink-0">
+                  <span
+                    className={`font-medium shrink-0 ${
+                      hasCurrentTurnStallWarning
+                        ? "text-amber-200"
+                        : "text-sky-200"
+                    }`}
+                  >
                     {t("artifactDrawer.timeline.waitingBackgroundTool")}
                   </span>
                   <span className="text-slate-300/90 font-medium shrink-0">
