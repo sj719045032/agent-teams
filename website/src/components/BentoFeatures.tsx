@@ -5,13 +5,13 @@ import {
   Check,
   Compass,
   Cpu,
-  GitBranch,
-  GitPullRequest,
+  Gauge,
   Layers,
   ShieldAlert,
   Sparkles,
   Terminal,
   Users,
+  Workflow,
   X,
 } from "lucide-react";
 import type { SiteCopy } from "../i18n";
@@ -209,34 +209,39 @@ export const BentoFeatures: React.FC<BentoFeaturesProps> = ({
               </div>
             </div>
 
-            {/* Card 3: Async Worktree & PR-Centric Delivery (5 cols) */}
+            {/* Card 3: Hardware-Adaptive Concurrency, DAG & PR Delivery (5 cols) */}
             <div className="md:col-span-5 glass-card rounded-2xl p-6 sm:p-7 flex flex-col justify-between gap-6">
               <div>
                 <div
                   className="w-10 h-10 rounded-xl bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center text-emerald-300 mb-4"
                   aria-hidden="true"
                 >
-                  <GitPullRequest className="w-5 h-5" />
+                  <Workflow className="w-5 h-5" />
                 </div>
                 <h3 className="text-[18px] font-semibold text-white mb-2">
-                  {bento.cards.worktreeTitle}
+                  {bento.cards.schedulerTitle}
                 </h3>
                 <p className="text-[14px] leading-relaxed text-slate-300">
-                  {bento.cards.worktreeDesc}
+                  {bento.cards.schedulerDesc}
                 </p>
               </div>
 
-              <div className="rounded-xl border border-white/[0.06] bg-[#070910]/80 p-3.5 flex items-center justify-between gap-2 text-[12px] font-mono">
-                <span className="inline-flex items-center gap-1.5 text-slate-200 truncate">
-                  <GitBranch
-                    className="w-3.5 h-3.5 text-indigo-400 shrink-0"
-                    aria-hidden="true"
-                  />
-                  feat/auth-token → main
-                </span>
-                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[11px] shrink-0">
-                  +284 -41
-                </span>
+              <div className="rounded-xl border border-white/[0.06] bg-[#070910]/80 p-3.5 space-y-2 text-[12px] font-mono">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-slate-200">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Gauge
+                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>{bento.cards.schedulerPoolLabel}</span>
+                  </span>
+                  <span className="text-[10.5px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 shrink-0">
+                    {bento.cards.schedulerDagBadge}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  {bento.cards.schedulerPipelineNote}
+                </div>
               </div>
             </div>
 
@@ -266,7 +271,7 @@ export const BentoFeatures: React.FC<BentoFeaturesProps> = ({
                     {bento.cards.workspaceActionPlace}
                   </span>
                   <span className="px-2.5 py-1 rounded-md bg-indigo-500/15 border border-indigo-400/25 text-indigo-200 text-[11.5px]">
-                    {bento.cards.workspaceActionWorktree}
+                    {bento.cards.workspaceActionBranch}
                   </span>
                 </div>
               </div>
