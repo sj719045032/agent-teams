@@ -7,7 +7,9 @@ use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::migrations::TelemetryRun;
-use crate::models::{normalize_mode, normalize_provider_id, DispatchTaskInput, Task, TaskEvent};
+use crate::models::{
+    normalize_mode, normalize_provider_id, AutonomyLevel, DispatchTaskInput, Task, TaskEvent,
+};
 use crate::orchestrator::{Orchestrator, QueuedLaunchSpec};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::worker::approval::{ElevationRequest, PendingApproval};
@@ -164,6 +166,155 @@ enum WorkerWorkspacePrep {
 
 pub const MAX_TASK_TITLE_CHARS: usize = 120;
 
+/// Optional cross-stage orchestration metadata passed alongside `DispatchTaskInput`.
+///
+/// Kept as a companion struct so existing `dispatch_task` callers remain 100% source-compatible
+/// while workflow pipelines can inherit upstream worktrees and link tasks to `WorkflowRun` steps.
+#[derive(Debug, Clone, Default)]
+pub struct TaskDispatchOptions {
+    /// Upstream task ID whose worktree / branch this task should inherit seamlessly.
+    pub inherit_workdir_from: Option<String>,
+    /// Parent `WorkflowRun` ID if this task belongs to a persisted goal pipeline.
+    pub workflow_run_id: Option<String>,
+    /// Parent `WorkflowStep` ID inside `workflow_run_id`.
+    pub workflow_step_id: Option<String>,
+    /// Transient handoff prompt prefix injected only at CLI invocation time (Events != Prompts).
+    pub transient_handoff_prefix: Option<String>,
+}
+
+/// Determines whether a read-only investigation task may seamlessly dispatch a NEW
+/// **isolated Git Worktree** fix task without showing an interactive `request_task_elevation` card.
+///
+/// Security invariant (`AGENTS.md §1.4` & Plan §4):
+/// - Returns `true` ONLY when `autonomy == AutonomyLevel::HandsFree`, user global
+///   `permission_mode` is `Auto` or `Turbo`, `target_is_isolated_worktree == true`,
+///   AND `user_requested_end_to_end == true`.
+/// - In-place edits on the main working tree (`!target_is_isolated_worktree`) ALWAYS return `false`.
+pub fn can_dispatch_isolated_worktree_fix_without_elevation(
+    autonomy: AutonomyLevel,
+    permission_mode: PermissionMode,
+    target_is_isolated_worktree: bool,
+    user_requested_end_to_end: bool,
+) -> bool {
+    autonomy == AutonomyLevel::HandsFree
+        && matches!(permission_mode, PermissionMode::Auto | PermissionMode::Turbo)
+        && target_is_isolated_worktree
+        && user_requested_end_to_end
+}
+
+/// Collects real changed file paths and diff counts from an upstream task's workspace.
+/// Read-only (`plan`) tasks never claim workspace edits (honoring `Task::tracks_code_diff()`).
+fn collect_task_changed_files(task: &Task) -> (Vec<String>, i64, i64, i64) {
+    if !task.tracks_code_diff() {
+        return (
+            Vec::new(),
+            task.diff_files_count,
+            task.diff_additions,
+            task.diff_deletions,
+        );
+    }
+    let workdir = task.workdir.trim();
+    if workdir.is_empty() || !Path::new(workdir).exists() {
+        return (
+            Vec::new(),
+            task.diff_files_count,
+            task.diff_additions,
+            task.diff_deletions,
+        );
+    }
+    match git::get_diff(workdir, task.base_branch.as_deref(), &task.isolation_type) {
+        Ok(diff) if diff.is_git_repo => {
+            let changed_files: Vec<String> = diff.files.into_iter().map(|f| f.path).collect();
+            let files_count = if !changed_files.is_empty() {
+                changed_files.len() as i64
+            } else {
+                task.diff_files_count
+            };
+            let additions = if diff.total_additions > 0 || !changed_files.is_empty() {
+                diff.total_additions
+            } else {
+                task.diff_additions
+            };
+            let deletions = if diff.total_deletions > 0 || !changed_files.is_empty() {
+                diff.total_deletions
+            } else {
+                task.diff_deletions
+            };
+            (changed_files, files_count, additions, deletions)
+        }
+        _ => (
+            Vec::new(),
+            task.diff_files_count,
+            task.diff_additions,
+            task.diff_deletions,
+        ),
+    }
+}
+
+/// Checks whether a local branch `branch_name` exists in `repo_dir`.
+fn local_git_branch_exists(repo_dir: &str, branch_name: &str) -> bool {
+    let ref_name = format!("refs/heads/{}", branch_name.trim());
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(repo_dir)
+        .args(["rev-parse", "--verify", &ref_name])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    git::run_cmd_with_timeout(cmd, Duration::from_secs(10), "git rev-parse branch")
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Materializes a new isolated worktree branched cleanly from `upstream_branch` when the
+/// upstream task's original worktree directory is gone but its git branch still exists.
+fn create_worktree_from_upstream_branch(
+    project_path: &str,
+    project_name: &str,
+    task_id: &str,
+    task_title: &str,
+    task_prompt: &str,
+    upstream_branch: &str,
+) -> Result<(String, String)> {
+    let plan = git::plan_workdir_with_prompt(
+        project_path,
+        project_name,
+        task_id,
+        task_title,
+        Some(task_prompt),
+        "worktree",
+        1,
+    )?;
+    let new_branch = plan
+        .branch_name
+        .clone()
+        .unwrap_or_else(|| git::build_feature_branch_name(task_title, Some(task_prompt), task_id));
+    let wt_path = Path::new(&plan.workdir);
+    if let Some(parent) = wt_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(project_path)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            &new_branch,
+            &plan.workdir,
+            upstream_branch,
+        ])
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = git::run_cmd_with_timeout(cmd, Duration::from_secs(30), "git worktree add from upstream")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!(
+            "基于上游分支 {} 创建继承 Worktree 失败: {}",
+            upstream_branch,
+            stderr.trim()
+        ));
+    }
+    Ok((plan.workdir, new_branch))
+}
+
 /// Normalizes a user-edited task title: collapses whitespace/newlines, rejects empty input,
 /// and caps length at `MAX_TASK_TITLE_CHARS`.
 pub fn normalize_task_title(raw: &str) -> Result<String> {
@@ -259,16 +410,18 @@ impl Orchestrator {
         let mut results = Vec::new();
         for dep_id in upstream_ids {
             if let Ok(Some(t)) = self.db.get_task(dep_id) {
+                let (changed_files, diff_files_count, diff_additions, diff_deletions) =
+                    collect_task_changed_files(&t);
                 results.push(UpstreamTaskResult {
                     task_id: t.id,
                     title: t.title,
                     status: t.status,
                     branch_name: t.branch_name,
-                    diff_files_count: t.diff_files_count,
-                    diff_additions: t.diff_additions,
-                    diff_deletions: t.diff_deletions,
+                    diff_files_count,
+                    diff_additions,
+                    diff_deletions,
                     final_summary: t.final_summary,
-                    changed_files: vec![],
+                    changed_files,
                 });
             }
         }
@@ -276,14 +429,107 @@ impl Orchestrator {
     }
 
     pub fn dispatch_task(&self, input: DispatchTaskInput) -> Result<Task> {
-        self.dispatch_task_inner(input, None)
+        self.dispatch_task_with_options(input, TaskDispatchOptions::default())
+    }
+
+    /// Dispatches a task with optional cross-stage worktree inheritance and workflow step linking.
+    pub fn dispatch_task_with_options(
+        &self,
+        input: DispatchTaskInput,
+        options: TaskDispatchOptions,
+    ) -> Result<Task> {
+        self.dispatch_task_inner(input, options)
+    }
+
+    /// Links (or unlinks) an existing task to a persisted `WorkflowRun` & `WorkflowStep`.
+    pub fn link_task_to_workflow(
+        &self,
+        task_id: &str,
+        workflow_run_id: Option<&str>,
+        workflow_step_id: Option<&str>,
+    ) -> Result<Task> {
+        let _ = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let wf_run = workflow_run_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let wf_step = workflow_step_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.db.update_task_workflow_link(task_id, wf_run, wf_step)?;
+
+        // Keep WorkflowStep.linked_task_id bidirectionally synchronized when step exists.
+        if let (Some(run_id), Some(step_id)) = (wf_run, wf_step) {
+            if let Ok(Some(run)) = self.db.get_workflow_run(run_id) {
+                if let Some(mut step) = run.steps.into_iter().find(|s| s.id == step_id) {
+                    if step.linked_task_id.as_deref() != Some(task_id) {
+                        step.linked_task_id = Some(task_id.to_string());
+                        step.updated_at = Utc::now().timestamp_millis();
+                        let _ = self.db.update_workflow_step(&step);
+                    }
+                }
+            }
+        }
+
+        let updated = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.emit_task_updated(task_id);
+        Ok(updated)
+    }
+
+    /// Checks whether promoting a read-only investigation task in `project_id` to a new
+    /// isolated worktree can skip the interactive elevation card under the current control-plane policy.
+    pub fn can_promote_task_to_worktree_without_elevation(
+        &self,
+        project_id: &str,
+        target_is_isolated_worktree: bool,
+        user_requested_end_to_end: bool,
+    ) -> bool {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let autonomy = self
+            .db
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .and_then(|p| p.autonomy_override)
+            .unwrap_or(settings.default_autonomy_level);
+        let perm_mode = PermissionMode::parse(&settings.default_worker_mode);
+        can_dispatch_isolated_worktree_fix_without_elevation(
+            autonomy,
+            perm_mode,
+            target_is_isolated_worktree,
+            user_requested_end_to_end,
+        )
     }
 
     fn dispatch_task_inner(
         &self,
         input: DispatchTaskInput,
-        transient_handoff_prefix: Option<String>,
+        options: TaskDispatchOptions,
     ) -> Result<Task> {
+        let transient_handoff_prefix = options.transient_handoff_prefix;
+        let inherit_workdir_from = options
+            .inherit_workdir_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let workflow_run_id = options
+            .workflow_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let workflow_step_id = options
+            .workflow_step_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let project = self
             .db
             .resolve_project_or_workspace(&input.project_id)?
@@ -459,6 +705,97 @@ impl Orchestrator {
                     None,
                     Some((*share_tid).to_string()),
                 )
+            } else if let Some(ref inherit_tid) = inherit_workdir_from {
+                let upstream = self
+                    .db
+                    .get_task(inherit_tid)?
+                    .ok_or_else(|| anyhow!("继承工作区的上游任务不存在: {}", inherit_tid))?;
+                let upstream_has_worktree =
+                    matches!(upstream.isolation_type.as_str(), "worktree" | "shared");
+                let upstream_dir_exists =
+                    !upstream.workdir.trim().is_empty() && Path::new(&upstream.workdir).exists();
+                let upstream_pending_wt = matches!(
+                    upstream.status.as_str(),
+                    "queued" | "running" | "standby" | "waiting_input"
+                );
+                if upstream_has_worktree && (upstream_dir_exists || upstream_pending_wt) {
+                    // Seamlessly reuse upstream's live/pending worktree so committed & uncommitted
+                    // changes flow directly into the next pipeline stage with zero code loss.
+                    let owner_id = self
+                        .find_shared_workdir_owner_id(&upstream)
+                        .unwrap_or_else(|| upstream.id.clone());
+                    (
+                        "shared".to_string(),
+                        upstream.workdir,
+                        upstream.branch_name,
+                        upstream.base_branch,
+                        None,
+                        Some(owner_id),
+                    )
+                } else if let Some(ref up_branch) = upstream
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .filter(|b| !project.is_builtin_workspace() && local_git_branch_exists(&project.path, b))
+                {
+                    // Upstream worktree directory was cleaned up, but its branch still exists:
+                    // create a fresh isolated worktree branched cleanly from upstream's branch.
+                    let (wt_dir, new_branch) = create_worktree_from_upstream_branch(
+                        &project.path,
+                        &project.name,
+                        &task_id,
+                        &input.title,
+                        &input.prompt,
+                        up_branch,
+                    )?;
+                    let base = upstream
+                        .base_branch
+                        .clone()
+                        .or_else(|| Some(up_branch.clone()));
+                    (
+                        "worktree".to_string(),
+                        wt_dir,
+                        Some(new_branch),
+                        base,
+                        None,
+                        None,
+                    )
+                } else {
+                    // Upstream ran in `direct` mode (e.g. read-only research): plan a normal
+                    // workspace for the downstream task while preserving `inherit_workdir_from` lineage.
+                    let running_count = self.db.count_running_tasks_for_project(&project.id)?;
+                    let plan = git::plan_workdir_with_prompt(
+                        &project.path,
+                        &project.name,
+                        &task_id,
+                        &input.title,
+                        Some(&input.prompt),
+                        req_iso,
+                        running_count,
+                    )?;
+                    let pending = if plan.needs_materialization {
+                        Some(PendingWorktreeSpec {
+                            project_path: project.path.clone(),
+                            plan: plan.clone(),
+                            init_script: effective_init_script
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                        })
+                    } else {
+                        None
+                    };
+                    (
+                        plan.isolation_type,
+                        plan.workdir,
+                        plan.branch_name,
+                        plan.base_branch,
+                        pending,
+                        None,
+                    )
+                }
             } else if project.is_builtin_workspace() {
                 let subdir_name = git::build_workspace_subdir_name(&task_id, &input.title);
                 let subdir = Path::new(&project.path).join(subdir_name);
@@ -539,9 +876,9 @@ impl Orchestrator {
                 team_id,
                 member_name,
                 verify_retries_used: 0,
-                inherit_workdir_from: None,
-                workflow_run_id: None,
-                workflow_step_id: None,
+                inherit_workdir_from: inherit_workdir_from.clone(),
+                workflow_run_id: workflow_run_id.clone(),
+                workflow_step_id: workflow_step_id.clone(),
                 last_activity_at: now,
                 created_at: now,
                 updated_at: now,
@@ -561,6 +898,16 @@ impl Orchestrator {
             if !depends_on.is_empty() {
                 if let Err(e) = self.db.add_task_dependencies(&task.id, &depends_on) {
                     logging::warn("dag", &format!("持久化任务依赖关系失败: {}", e));
+                }
+            }
+            if let (Some(ref wf_run_id), Some(ref wf_step_id)) = (&workflow_run_id, &workflow_step_id)
+            {
+                if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
+                    if let Some(mut step) = run.steps.into_iter().find(|s| s.id == *wf_step_id) {
+                        step.linked_task_id = Some(task.id.clone());
+                        step.updated_at = Utc::now().timestamp_millis();
+                        let _ = self.db.update_workflow_step(&step);
+                    }
                 }
             }
             (task, has_pending_wt)
@@ -925,6 +1272,8 @@ impl Orchestrator {
             if downstream_task.status != "queued" {
                 continue;
             }
+
+            let _ = self.sync_shared_workdir_from_owner(&downstream_id);
 
             let upstream_ids = dag.dependencies_of(&downstream_id);
             let upstreams = self.build_upstream_results(&upstream_ids);
@@ -1317,7 +1666,7 @@ impl Orchestrator {
 
         self.cancel_task_approvals(source_task_id);
 
-        let created = self.dispatch_task_inner(
+        let created = self.dispatch_task_with_options(
             DispatchTaskInput {
                 project_id: source_task.project_id.clone(),
                 title: new_title,
@@ -1336,7 +1685,12 @@ impl Orchestrator {
                 extra_dirs: vec![],
                 start_immediately: true,
             },
-            Some(handoff_context),
+            TaskDispatchOptions {
+                inherit_workdir_from: Some(source_task.id.clone()),
+                workflow_run_id: source_task.workflow_run_id.clone(),
+                workflow_step_id: source_task.workflow_step_id.clone(),
+                transient_handoff_prefix: Some(handoff_context),
+            },
         )?;
 
         if let Ok(ev) = self.db.append_task_event(
@@ -4739,5 +5093,322 @@ done
         assert_eq!(capped.title.chars().count(), MAX_TASK_TITLE_CHARS);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_build_upstream_results_populates_real_changed_files_and_inherit_workdir_from() {
+        use super::{
+            can_dispatch_isolated_worktree_fix_without_elevation, TaskDispatchOptions,
+        };
+        use crate::db::Database;
+        use crate::models::{AutonomyLevel, DeliveryPolicy, DispatchTaskInput, Project, Task};
+        use crate::orchestrator::Orchestrator;
+        use crate::worker::permission::PermissionMode;
+        use chrono::Utc;
+        use std::process::Command;
+        use std::sync::Arc;
+
+        // 1. Verify elevation skip helper security matrix
+        assert!(can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::HandsFree,
+            PermissionMode::Auto,
+            true,
+            true
+        ));
+        assert!(can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::HandsFree,
+            PermissionMode::Turbo,
+            true,
+            true
+        ));
+        // NEVER skip for in-place main branch edits!
+        assert!(!can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::HandsFree,
+            PermissionMode::Turbo,
+            false,
+            true
+        ));
+        // NEVER skip for Milestone/Supervised or Plan/AcceptEdits or non-end-to-end
+        assert!(!can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::Milestone,
+            PermissionMode::Turbo,
+            true,
+            true
+        ));
+        assert!(!can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::HandsFree,
+            PermissionMode::AcceptEdits,
+            true,
+            true
+        ));
+        assert!(!can_dispatch_isolated_worktree_fix_without_elevation(
+            AutonomyLevel::HandsFree,
+            PermissionMode::Turbo,
+            true,
+            false
+        ));
+
+        // 2. Real temp git repo with an upstream worktree containing both committed & uncommitted changes
+        let root = std::env::temp_dir().join(format!(
+            "baton-inherit-wt-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = root.join("repo");
+        let wt_dir = root.join("wt-stage1");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        std::fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        // Create upstream worktree on branch feat/stage1
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/stage1",
+                wt_dir.to_str().unwrap(),
+                "main",
+            ],
+        );
+        std::fs::write(wt_dir.join("stage1.rs"), "pub fn stage1() {}\n").unwrap();
+        run_git(&wt_dir, &["add", "stage1.rs"]);
+        run_git(&wt_dir, &["commit", "-m", "add stage1"]);
+        // Also add an uncommitted file in upstream worktree
+        std::fs::write(wt_dir.join("uncommitted.txt"), "wip notes\n").unwrap();
+
+        let db = Arc::new(Database::open(root.join("data.db")).unwrap());
+        let host = Arc::new(crate::host::NoopHostBridge);
+        let orch = Orchestrator::new(Arc::clone(&db), host, tokio::runtime::Handle::current());
+
+        let now = Utc::now().timestamp_millis();
+        let proj = Project {
+            id: "proj-inherit".into(),
+            name: "inherit-demo".into(),
+            path: repo_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: crate::models::PROJECT_KIND_USER.into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let upstream_task = Task {
+            id: "task-stage1".into(),
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            title: "Stage 1 scaffold".into(),
+            prompt: "create stage1".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt_dir.to_string_lossy().to_string(),
+            branch_name: Some("feat/stage1".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("Scaffolded stage1".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&upstream_task).unwrap();
+
+        // 3. build_upstream_results MUST populate real changed_files (both committed + untracked!)
+        let upstreams = orch.build_upstream_results(&["task-stage1".to_string()]);
+        assert_eq!(upstreams.len(), 1);
+        assert!(
+            upstreams[0].changed_files.contains(&"stage1.rs".to_string()),
+            "expected committed stage1.rs in changed_files: {:?}",
+            upstreams[0].changed_files
+        );
+        assert!(
+            upstreams[0]
+                .changed_files
+                .contains(&"uncommitted.txt".to_string()),
+            "expected untracked uncommitted.txt in changed_files: {:?}",
+            upstreams[0].changed_files
+        );
+        assert!(upstreams[0].diff_files_count >= 2);
+
+        // 4. Create downstream task with `inherit_workdir_from` (start_immediately=false so no CLI spawns)
+        let wf = orch
+            .start_workflow_run(
+                &proj.id,
+                None,
+                "Multi-stage pipeline",
+                vec![crate::services::workflow_service::WorkflowStepSpec {
+                    name: "Stage 2 implement".into(),
+                    kind: crate::models::WorkflowStepKind::Implement,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    on_failure: crate::models::WorkflowFailurePolicy::Pause,
+                    max_retries: Some(0),
+                    command: None,
+                    irreversible: false,
+                    summary: None,
+                }],
+                None,
+            )
+            .unwrap();
+        let step_id = wf.steps[0].id.clone();
+
+        let downstream = orch
+            .dispatch_task_with_options(
+                DispatchTaskInput {
+                    project_id: proj.id.clone(),
+                    title: "Stage 2 implement".into(),
+                    prompt: "build on stage1".into(),
+                    isolation: Some("worktree".into()),
+                    mode: Some("auto".into()),
+                    model: None,
+                    provider: Some("agy".into()),
+                    attachment_ids: vec![],
+                    depends_on: vec!["task-stage1".into()],
+                    allow_mode_escalation: false,
+                    native_team: false,
+                    team_id: None,
+                    member_name: None,
+                    share_workdir_from_task_id: None,
+                    extra_dirs: vec![],
+                    start_immediately: false,
+                },
+                TaskDispatchOptions {
+                    inherit_workdir_from: Some("task-stage1".into()),
+                    workflow_run_id: Some(wf.id.clone()),
+                    workflow_step_id: Some(step_id.clone()),
+                    transient_handoff_prefix: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(downstream.isolation_type, "shared");
+        assert_eq!(downstream.workdir, wt_dir.to_string_lossy().to_string());
+        assert_eq!(downstream.branch_name.as_deref(), Some("feat/stage1"));
+        assert_eq!(
+            downstream.inherit_workdir_from.as_deref(),
+            Some("task-stage1")
+        );
+        assert_eq!(downstream.workflow_run_id.as_deref(), Some(wf.id.as_str()));
+        assert_eq!(
+            downstream.workflow_step_id.as_deref(),
+            Some(step_id.as_str())
+        );
+        // Verify both upstream files exist right inside downstream's workdir!
+        assert!(std::path::Path::new(&downstream.workdir)
+            .join("stage1.rs")
+            .is_file());
+        assert!(std::path::Path::new(&downstream.workdir)
+            .join("uncommitted.txt")
+            .is_file());
+        // Verify workflow step was bidirectionally linked to downstream task
+        let reloaded_wf = orch.get_workflow_run(&wf.id).unwrap().unwrap();
+        assert_eq!(
+            reloaded_wf.steps[0].linked_task_id.as_deref(),
+            Some(downstream.id.as_str())
+        );
+
+        // 5. If upstream worktree dir was cleaned up while branch `feat/stage1` still exists,
+        //    downstream cleanly branches a new worktree from `feat/stage1` keeping committed code!
+        run_git(
+            &repo_dir,
+            &["worktree", "remove", "--force", wt_dir.to_str().unwrap()],
+        );
+        assert!(!wt_dir.exists());
+
+        let stage3 = orch
+            .dispatch_task_with_options(
+                DispatchTaskInput {
+                    project_id: proj.id.clone(),
+                    title: "Stage 3 integration verify".into(),
+                    prompt: "verify stage1 branch".into(),
+                    isolation: Some("worktree".into()),
+                    mode: Some("auto".into()),
+                    model: None,
+                    provider: Some("agy".into()),
+                    attachment_ids: vec![],
+                    depends_on: vec![],
+                    allow_mode_escalation: false,
+                    native_team: false,
+                    team_id: None,
+                    member_name: None,
+                    share_workdir_from_task_id: None,
+                    extra_dirs: vec![],
+                    start_immediately: false,
+                },
+                TaskDispatchOptions {
+                    inherit_workdir_from: Some("task-stage1".into()),
+                    workflow_run_id: None,
+                    workflow_step_id: None,
+                    transient_handoff_prefix: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(stage3.isolation_type, "worktree");
+        assert!(
+            std::path::Path::new(&stage3.workdir)
+                .join("stage1.rs")
+                .is_file(),
+            "new worktree branched from feat/stage1 must contain committed stage1.rs"
+        );
+
+        // Clean up the newly materialized temp worktree before removing root
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["worktree", "remove", "--force", &stage3.workdir])
+            .output();
+
+        // 6. link_task_to_workflow updates task and step cleanly
+        let linked = orch
+            .link_task_to_workflow(&stage3.id, Some(&wf.id), Some(&step_id))
+            .unwrap();
+        assert_eq!(linked.workflow_run_id.as_deref(), Some(wf.id.as_str()));
+        assert_eq!(linked.workflow_step_id.as_deref(), Some(step_id.as_str()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1,6 +1,112 @@
+use crate::models::WorkflowStepKind;
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+/// Conditional predicate governing whether a downstream DAG edge activates once its
+/// upstream task reaches `done`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DagEdgeCondition {
+    /// Always activate once the upstream task completes (`done`).
+    #[default]
+    Always,
+    /// Activate only when the upstream task produced code changes
+    /// (`diff_files_count > 0` or non-empty `changed_files`).
+    OnlyIfHasChanges,
+    /// Activate only when the upstream audit/review summary reports blocking findings
+    /// (e.g., P0/P1/blocker/critical/fail) rather than a clean pass.
+    OnlyIfBlockersFound,
+    /// Activate only when the upstream summary contains `needle` (case-insensitive).
+    SummaryContains { needle: String },
+}
+
+impl DagEdgeCondition {
+    /// Evaluates whether the conditional edge is satisfied by `upstream`.
+    pub fn evaluate(&self, upstream: &UpstreamTaskResult) -> bool {
+        match self {
+            Self::Always => true,
+            Self::OnlyIfHasChanges => {
+                upstream.diff_files_count > 0 || !upstream.changed_files.is_empty()
+            }
+            Self::OnlyIfBlockersFound => summary_reports_blockers(
+                upstream.final_summary.as_deref().unwrap_or_default(),
+            ),
+            Self::SummaryContains { needle } => {
+                let target = needle.trim().to_ascii_lowercase();
+                if target.is_empty() {
+                    return true;
+                }
+                upstream
+                    .final_summary
+                    .as_deref()
+                    .map(|s| s.to_ascii_lowercase().contains(&target))
+                    .unwrap_or(false)
+            }
+        }
+    }
+}
+
+/// Evaluates whether an upstream audit/review summary indicates actionable blockers.
+fn summary_reports_blockers(summary: &str) -> bool {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Explicitly recognize clean-pass phrases so "零阻塞 / 0 blockers / no P0/P1" never false-triggers.
+    let clean_markers = [
+        "零阻塞",
+        "无阻塞",
+        "没有阻塞",
+        "no blockers",
+        "zero blockers",
+        "0 blockers",
+        "0 p0",
+        "no p0/p1",
+        "no blocking",
+        "lgtm",
+        "审查通过",
+    ];
+    if clean_markers.iter().any(|m| lower.contains(m)) {
+        // Still allow explicit failure markers like "p0:" or "[blocker]" to override mixed text.
+        let hard_override = lower.contains("[blocker]")
+            || lower.contains("p0:")
+            || lower.contains("p1:")
+            || lower.contains("p0：")
+            || lower.contains("p1：");
+        if !hard_override {
+            return false;
+        }
+    }
+    let blocker_markers = [
+        "[blocker]",
+        "blocker",
+        "blocking issue",
+        "阻塞",
+        "p0",
+        "p1",
+        "critical",
+        "严重缺陷",
+        "必须修复",
+        "打回返工",
+        "failed",
+    ];
+    blocker_markers.iter().any(|m| lower.contains(m))
+}
+
+/// Readiness evaluation outcome for a downstream DAG node when conditional edges are present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DagReadinessDecision {
+    /// One or more upstream dependencies have not yet reached a terminal state.
+    Waiting,
+    /// One or more upstream dependencies failed or were stopped/cancelled.
+    Blocked { failed_upstreams: Vec<String> },
+    /// All upstreams succeeded, but at least one conditional edge evaluated to `false`.
+    Skipped { reason: String },
+    /// All upstreams succeeded and every edge condition evaluated to `true`.
+    Ready,
+}
 
 /// Upstream task outcome injected into a downstream worker's prompt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +135,10 @@ pub struct TaskDag {
     dependencies: BTreeMap<String, BTreeSet<String>>,
     /// upstream_id -> downstream tasks that depend on it
     dependents: BTreeMap<String, BTreeSet<String>>,
+    /// Optional semantic workflow step kind attached to a DAG node.
+    step_kinds: BTreeMap<String, WorkflowStepKind>,
+    /// Optional conditional predicate attached to `(task_id, depends_on_id)` edges.
+    edge_conditions: BTreeMap<(String, String), DagEdgeCondition>,
 }
 
 impl TaskDag {
@@ -139,8 +249,98 @@ impl TaskDag {
             if let Some(downs) = self.dependents.get_mut(depends_on_id) {
                 downs.remove(task_id);
             }
+            self.edge_conditions
+                .remove(&(task_id.to_string(), depends_on_id.to_string()));
         }
         removed
+    }
+
+    /// Attaches a semantic `WorkflowStepKind` to a DAG task node.
+    pub fn set_step_kind(&mut self, task_id: impl Into<String>, kind: WorkflowStepKind) {
+        let id = task_id.into().trim().to_string();
+        if !id.is_empty() {
+            self.nodes.insert(id.clone());
+            self.step_kinds.insert(id, kind);
+        }
+    }
+
+    /// Returns the semantic `WorkflowStepKind` associated with `task_id`, if any.
+    pub fn step_kind(&self, task_id: &str) -> Option<WorkflowStepKind> {
+        self.step_kinds.get(task_id).copied()
+    }
+
+    /// Adds a directed dependency with an explicit conditional activation predicate.
+    pub fn add_conditional_dependency(
+        &mut self,
+        task_id: impl Into<String>,
+        depends_on_id: impl Into<String>,
+        condition: DagEdgeCondition,
+    ) -> Result<()> {
+        let tid = task_id.into().trim().to_string();
+        let dep = depends_on_id.into().trim().to_string();
+        self.add_dependency(tid.clone(), dep.clone())?;
+        if condition == DagEdgeCondition::Always {
+            self.edge_conditions.remove(&(tid, dep));
+        } else {
+            self.edge_conditions.insert((tid, dep), condition);
+        }
+        Ok(())
+    }
+
+    /// Returns the edge predicate for `(task_id, depends_on_id)` (defaults to `Always`).
+    pub fn edge_condition(&self, task_id: &str, depends_on_id: &str) -> DagEdgeCondition {
+        self.edge_conditions
+            .get(&(task_id.to_string(), depends_on_id.to_string()))
+            .cloned()
+            .unwrap_or(DagEdgeCondition::Always)
+    }
+
+    /// Evaluates whether `task_id` is `Ready`, `Waiting`, `Blocked`, or `Skipped` given
+    /// the current statuses and rich outcomes of its upstream dependencies.
+    pub fn evaluate_downstream_readiness(
+        &self,
+        task_id: &str,
+        task_statuses: &HashMap<String, String>,
+        upstream_results: &HashMap<String, UpstreamTaskResult>,
+    ) -> DagReadinessDecision {
+        let blockers = self.failed_blockers(task_id, task_statuses);
+        if !blockers.is_empty() {
+            return DagReadinessDecision::Blocked {
+                failed_upstreams: blockers,
+            };
+        }
+
+        let Some(deps) = self.dependencies.get(task_id) else {
+            return DagReadinessDecision::Ready;
+        };
+
+        for dep_id in deps {
+            let is_done = task_statuses
+                .get(dep_id)
+                .is_some_and(|st| is_done_status(st));
+            if !is_done {
+                return DagReadinessDecision::Waiting;
+            }
+        }
+
+        for dep_id in deps {
+            let cond = self.edge_condition(task_id, dep_id);
+            if cond == DagEdgeCondition::Always {
+                continue;
+            }
+            let Some(result) = upstream_results.get(dep_id) else {
+                return DagReadinessDecision::Skipped {
+                    reason: format!("缺少前置任务 {} 的结果，条件未满足", dep_id),
+                };
+            };
+            if !cond.evaluate(result) {
+                return DagReadinessDecision::Skipped {
+                    reason: format!("前置任务 {} 未触发条件边 ({:?})", dep_id, cond),
+                };
+            }
+        }
+
+        DagReadinessDecision::Ready
     }
 
     /// Direct upstream dependencies of `task_id` in deterministic order.
@@ -370,4 +570,145 @@ pub fn build_handoff_context(upstream_tasks: &[UpstreamTaskResult]) -> String {
 
     out.push_str("</UPSTREAM_HANDOFF>");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_upstream(
+        id: &str,
+        diff_files_count: i64,
+        changed_files: Vec<&str>,
+        summary: Option<&str>,
+    ) -> UpstreamTaskResult {
+        UpstreamTaskResult {
+            task_id: id.to_string(),
+            title: format!("Task {}", id),
+            status: "done".to_string(),
+            branch_name: Some(format!("feat/{}", id)),
+            diff_files_count,
+            diff_additions: 10,
+            diff_deletions: 2,
+            final_summary: summary.map(str::to_string),
+            changed_files: changed_files.into_iter().map(str::to_string).collect(),
+        }
+    }
+
+    #[test]
+    fn test_dag_step_kinds_and_conditional_blocker_edge() {
+        let mut dag = TaskDag::new();
+        dag.set_step_kind("audit", WorkflowStepKind::Research);
+        dag.set_step_kind("fix", WorkflowStepKind::Implement);
+        dag.set_step_kind("verify", WorkflowStepKind::VerifyGate);
+
+        dag.add_conditional_dependency("fix", "audit", DagEdgeCondition::OnlyIfBlockersFound)
+            .unwrap();
+        dag.add_conditional_dependency("verify", "fix", DagEdgeCondition::OnlyIfHasChanges)
+            .unwrap();
+
+        assert_eq!(dag.step_kind("audit"), Some(WorkflowStepKind::Research));
+        assert_eq!(dag.step_kind("fix"), Some(WorkflowStepKind::Implement));
+        assert_eq!(
+            dag.edge_condition("fix", "audit"),
+            DagEdgeCondition::OnlyIfBlockersFound
+        );
+
+        let mut statuses = HashMap::new();
+        statuses.insert("audit".to_string(), "running".to_string());
+        statuses.insert("fix".to_string(), "queued".to_string());
+        let mut results = HashMap::new();
+
+        // While audit is running -> Waiting
+        assert_eq!(
+            dag.evaluate_downstream_readiness("fix", &statuses, &results),
+            DagReadinessDecision::Waiting
+        );
+
+        // Audit finishes cleanly with zero blockers -> fix is Skipped
+        statuses.insert("audit".to_string(), "done".to_string());
+        results.insert(
+            "audit".to_string(),
+            make_upstream("audit", 0, vec![], Some("全面审计完成，零阻塞问题，审查通过。")),
+        );
+        assert!(matches!(
+            dag.evaluate_downstream_readiness("fix", &statuses, &results),
+            DagReadinessDecision::Skipped { .. }
+        ));
+
+        // Audit finishes with P0 blocker -> fix becomes Ready
+        results.insert(
+            "audit".to_string(),
+            make_upstream(
+                "audit",
+                0,
+                vec![],
+                Some("发现 1 个 P0 严重缺陷：auth token 校验缺失，必须修复。"),
+            ),
+        );
+        assert_eq!(
+            dag.evaluate_downstream_readiness("fix", &statuses, &results),
+            DagReadinessDecision::Ready
+        );
+
+        // Fix produces real changed_files -> verify becomes Ready
+        statuses.insert("fix".to_string(), "done".to_string());
+        results.insert(
+            "fix".to_string(),
+            make_upstream(
+                "fix",
+                1,
+                vec!["src/auth.rs"],
+                Some("Fixed auth check"),
+            ),
+        );
+        assert_eq!(
+            dag.evaluate_downstream_readiness("verify", &statuses, &results),
+            DagReadinessDecision::Ready
+        );
+
+        // If fix had zero changes -> verify is Skipped
+        results.insert(
+            "fix".to_string(),
+            make_upstream("fix", 0, vec![], Some("No code edits needed")),
+        );
+        assert!(matches!(
+            dag.evaluate_downstream_readiness("verify", &statuses, &results),
+            DagReadinessDecision::Skipped { .. }
+        ));
+    }
+
+    #[test]
+    fn test_dag_summary_contains_and_blocked_failure_precedence() {
+        let mut dag = TaskDag::new();
+        dag.add_conditional_dependency(
+            "deploy",
+            "build",
+            DagEdgeCondition::SummaryContains {
+                needle: "artifact_ready".to_string(),
+            },
+        )
+        .unwrap();
+
+        let mut statuses = HashMap::new();
+        statuses.insert("build".to_string(), "error".to_string());
+        let results = HashMap::new();
+        assert_eq!(
+            dag.evaluate_downstream_readiness("deploy", &statuses, &results),
+            DagReadinessDecision::Blocked {
+                failed_upstreams: vec!["build".to_string()]
+            }
+        );
+
+        statuses.insert("build".to_string(), "done".to_string());
+        let mut ok_results = HashMap::new();
+        ok_results.insert(
+            "build".to_string(),
+            make_upstream("build", 1, vec!["dist/app.js"], Some("Status: ARTIFACT_READY")),
+        );
+        assert_eq!(
+            dag.evaluate_downstream_readiness("deploy", &statuses, &ok_results),
+            DagReadinessDecision::Ready
+        );
+    }
 }
