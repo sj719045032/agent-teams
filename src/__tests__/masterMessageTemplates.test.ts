@@ -10,7 +10,8 @@ import {
   parseCompactionDividerContent,
   resolveMasterMessageTemplate,
 } from "../components/masterMessageTemplates";
-import type { Project, Task, TeamDetail } from "../types";
+import { resolveComposerNextActions } from "../components/masterChatUtils";
+import type { MasterMessage, Project, Task, TeamDetail } from "../types";
 
 const PROJECTS: Project[] = [
   {
@@ -227,5 +228,83 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
     expect(legacyCardTpl.kind).toBe("assistant_standard");
     expect(legacyCardTpl.renderableCards).toEqual([]);
     expect(legacyCardTpl.collapsedCardProse).toBeNull();
+  });
+
+  it("preserves prior turn nextActions after cancelling a Master turn and respects compaction boundaries", () => {
+    const runningTask = makeTask({
+      id: "t-run",
+      title: "核查镜像并生成测试部署包",
+      status: "running",
+    });
+    const taskMap = new Map<string, Task>([[runningTask.id, runningTask]]);
+
+    const priorAssistant: MasterMessage = {
+      id: "m1",
+      role: "assistant",
+      content: "已通知 Worker 修复并验证。",
+      relatedTaskIds: [runningTask.id],
+      nextActions: [
+        { label: "再次刷新任务详情", prompt: "查看进展", send: true },
+        { label: "停止该任务", prompt: "停止任务", send: true },
+      ],
+      createdAt: 1000,
+    };
+    const userTurn: MasterMessage = {
+      id: "m2",
+      role: "user",
+      content: "查看任务详情",
+      relatedTaskIds: [],
+      createdAt: 2000,
+    };
+    const cancelledTurn: MasterMessage = {
+      id: "m3",
+      role: "assistant",
+      content: "已手动取消本轮请求（取消前可能已触发部分工具调用，请留意任务看板）。",
+      relatedTaskIds: [runningTask.id],
+      nextActions: [],
+      createdAt: 3000,
+    };
+
+    // Preserves prior explicit suggestions after cancellation instead of vanishing
+    const resolvedAfterCancel = resolveComposerNextActions(
+      [priorAssistant, userTurn, cancelledTurn],
+      taskMap,
+      TEAMS,
+      "zh-CN"
+    );
+    expect(resolvedAfterCancel.map((c) => c.label)).toEqual([
+      "再次刷新任务详情",
+      "停止该任务",
+    ]);
+
+    // Falls back to running-task actions when cancelled on the very first turn
+    const firstTurnCancelled = resolveComposerNextActions(
+      [userTurn, cancelledTurn],
+      taskMap,
+      TEAMS,
+      "zh-CN"
+    );
+    expect(firstTurnCancelled.map((c) => c.label)).toEqual([
+      "刷新任务进展",
+      "停止该任务",
+    ]);
+
+    // Never leaks pre-compaction suggestions across a compaction divider
+    const compactionDivider: MasterMessage = {
+      id: "m4",
+      role: "system_event",
+      content:
+        "📦 已压缩会话上下文（底层会话已重建，后续对话更轻快）\n\n### 摘要\n- ok",
+      relatedTaskIds: [],
+      createdAt: 4000,
+    };
+    expect(
+      resolveComposerNextActions(
+        [priorAssistant, compactionDivider],
+        taskMap,
+        TEAMS,
+        "zh-CN"
+      )
+    ).toEqual([]);
   });
 });

@@ -1,6 +1,7 @@
 import type { Locale } from "../i18n";
 import type { MasterMessage, Task, TeamDetail } from "../types";
 import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
+import { parseCompactionDividerContent } from "./masterMessageTemplates";
 import type { NextActionChip } from "./widgets/widgetDirectives";
 
 const UUID_RE =
@@ -160,7 +161,26 @@ export function inferFallbackActions(
   }
 
   if (chips.length === 0) {
-    if (/扫描|git 仓库|可接入|repositories|git repo/i.test(text)) {
+    const running = related.find(
+      (t) => t.status === "running" || t.status === "queued"
+    );
+    if (running) {
+      const label = formatTaskProjectLabel(running, generalLabel);
+      chips.push({
+        label: isEn ? "Refresh Progress" : "刷新任务进展",
+        prompt: isEn
+          ? `Check the latest progress of [${label}] task "${running.title}".`
+          : `查看 ${label} 的任务「${running.title}」最新进展`,
+        send: true,
+      });
+      chips.push({
+        label: isEn ? "Stop Task" : "停止该任务",
+        prompt: isEn
+          ? `Stop [${label}] task "${running.title}".`
+          : `停止 ${label} 的任务「${running.title}」`,
+        send: true,
+      });
+    } else if (/扫描|git 仓库|可接入|repositories|git repo/i.test(text)) {
       chips.push({
         label: isEn ? "Connect Discovered Repos" : "接入上述新仓库",
         prompt: isEn
@@ -186,5 +206,79 @@ export function inferFallbackActions(
   }
 
   return chips.slice(0, 3);
+}
+
+/**
+ * Resolves the contextual `Next Steps` chips shown above the Master composer.
+ *
+ * When the latest non-user turn has no explicit `nextActions` (for example, after
+ * manually cancelling an in-flight Master request), preserves the most recent prior
+ * turn's actionable suggestions within the same session (stopping at any compaction
+ * divider) before falling back to heuristic task-state chips.
+ */
+export function resolveComposerNextActions(
+  messages: MasterMessage[],
+  taskMap: Map<string, Task>,
+  teams: TeamDetail[],
+  locale: Locale
+): NextActionChip[] {
+  if (messages.length === 0) return [];
+  const last = messages[messages.length - 1];
+  if (last.role === "user") return [];
+
+  const humanize = (actions: NextActionChip[]) =>
+    actions.map((a) => ({
+      ...a,
+      prompt: humanizeActionPrompt(a.prompt, taskMap, teams, locale),
+    }));
+
+  if ((last.nextActions?.length ?? 0) > 0) {
+    return humanize(last.nextActions!);
+  }
+
+  // If the latest message itself is a compaction divider, do not inherit pre-compaction chips.
+  if (
+    last.role === "system_event" &&
+    parseCompactionDividerContent(last.content)
+  ) {
+    return [];
+  }
+
+  // Check if the latest message carries urgent/terminal task actions (approval/error/done)
+  const lastFallback = inferFallbackActions(last, taskMap, locale);
+  const lastHasUrgentOrTerminal = last.relatedTaskIds.some((id) => {
+    const t = taskMap.get(id);
+    return (
+      t?.status === "waiting_input" ||
+      t?.status === "error" ||
+      t?.status === "done"
+    );
+  });
+  if (lastHasUrgentOrTerminal && lastFallback.length > 0) {
+    return lastFallback;
+  }
+
+  // Walk back within the current session to preserve prior valid suggestions
+  // (e.g., when a user sends a turn and cancels it mid-flight).
+  const minIdx = Math.max(0, messages.length - 7);
+  for (let i = messages.length - 2; i >= minIdx; i--) {
+    const prev = messages[i];
+    if (prev.role === "user") continue;
+    if (
+      prev.role === "system_event" &&
+      parseCompactionDividerContent(prev.content)
+    ) {
+      break;
+    }
+    if ((prev.nextActions?.length ?? 0) > 0) {
+      return humanize(prev.nextActions!);
+    }
+    const prevFallback = inferFallbackActions(prev, taskMap, locale);
+    if (prevFallback.length > 0) {
+      return prevFallback;
+    }
+  }
+
+  return lastFallback;
 }
 
