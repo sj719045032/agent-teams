@@ -15,11 +15,49 @@ permissions:
   contents: write
 
 jobs:
+  # Create (or reuse) a single Release before building macOS architectures so
+  # `aarch64` and `x86_64` never race to create duplicate Draft releases.
+  create-release:
+    name: Prepare GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.prepare.outputs.release_id }}
+      tag_name: ${{ steps.prepare.outputs.tag_name }}
+    steps:
+      - name: Create or reuse single draft release
+        id: prepare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
+            --jq "[.[] | select(.tag_name == \"${TARGET_TAG}\")][0].id // empty")
+          if [ -n "$EXISTING_ID" ]; then
+            RELEASE_ID="$EXISTING_ID"
+            echo "Reusing existing release ${RELEASE_ID} for ${TARGET_TAG}"
+          else
+            RELEASE_ID=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="${TARGET_TAG}" \
+              -f name="Baton ${TARGET_TAG}" \
+              -f body="Desktop build for macOS (Apple Silicon & Intel). See release assets below." \
+              -F draft=true \
+              -F prerelease=false \
+              --jq '.id')
+            echo "Created draft release ${RELEASE_ID} for ${TARGET_TAG}"
+          fi
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+
   release-macos:
     name: Build & Publish macOS (${{ matrix.target }})
+    needs: create-release
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
+      # Run architectures sequentially against the single releaseId so tauri-action
+      # merges both darwin-aarch64 and darwin-x86_64 cleanly into one latest.json.
+      max-parallel: 1
       matrix:
         include:
           - runner: macos-latest
@@ -115,8 +153,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
-          releaseName: "Baton ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}"
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          tagName: ${{ needs.create-release.outputs.tag_name }}
+          releaseName: "Baton ${{ needs.create-release.outputs.tag_name }}"
           releaseBody: "Desktop build for macOS (Apple Silicon & Intel). See release assets below."
           releaseDraft: true
           prerelease: false
