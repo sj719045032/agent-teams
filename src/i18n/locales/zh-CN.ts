@@ -646,6 +646,19 @@ export const zhCN = {
     ide: {
       label: "外部 IDE 打开命令",
       placeholder: "code 或 cursor",
+      hint: "支持 CLI 命令或 open -a Cursor 等启动命令",
+    },
+    terminal: {
+      label: "默认外置终端",
+      placeholder: "Terminal、iTerm2、Warp 或自定义命令",
+      hint: "选择常用终端，或输入 macOS App 名 / 自定义启动命令",
+    },
+    cliPaths: {
+      sectionTitle: "CLI 引擎可执行路径（可选覆写）",
+      sectionDesc:
+        "总控与工作 Agent 均支持 agy、Codex 与 Claude Code；留空自动从 PATH 检测，仅安装在非标准位置时需手动填写。",
+      autoDetectedPlaceholder: "自动检测：{path}",
+      notDetectedHint: "未检测到，可手动指定绝对路径",
     },
     skills: {
       dirTitle: "技能目录（~/.baton/skills/）",

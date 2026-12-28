@@ -622,6 +622,18 @@ export interface TranslationDict {
     ide: {
       label: string;
       placeholder: string;
+      hint: string;
+    };
+    terminal: {
+      label: string;
+      placeholder: string;
+      hint: string;
+    };
+    cliPaths: {
+      sectionTitle: string;
+      sectionDesc: string;
+      autoDetectedPlaceholder: string;
+      notDetectedHint: string;
     };
     skills: {
       dirTitle: string;

@@ -710,6 +710,7 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
                 "stall_timeout_minutes": settings.stall_timeout_minutes,
                 "notifications_enabled": settings.notifications_enabled,
                 "ide_command": settings.ide_command,
+                "terminal_command": settings.terminal_command,
             },
             "projects": proj_json,
             "active_tasks": task_json,
@@ -1563,8 +1564,9 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     }
     let mut guard = orch.master_acp.lock().await;
     if guard.is_none() {
+        let agy_bin = orch.resolve_agy_binary_path(&settings);
         let client = PersistentMasterAcp::spawn(
-            &settings.agy_path,
+            &agy_bin,
             ws.clone(),
             mcp_url.clone(),
             &settings.master_model,
@@ -2501,8 +2503,9 @@ async fn try_llm_compaction_summary(
         let mut guard = orch.master_acp.lock().await;
         if guard.is_none() {
             let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
+            let agy_bin = orch.resolve_agy_binary_path(&settings);
             let client = PersistentMasterAcp::spawn(
-                &settings.agy_path,
+                &agy_bin,
                 ws.clone(),
                 mcp_url.clone(),
                 &settings.master_model,
@@ -2743,8 +2746,9 @@ pub async fn run_master_turn(
             orch.emit_master_busy(true, "正在连接常驻总控引擎...");
             let fresh_settings = orch.db.load_settings().unwrap_or_default();
             let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
+            let agy_bin = orch.resolve_agy_binary_path(&fresh_settings);
             let client = PersistentMasterAcp::spawn(
-                &fresh_settings.agy_path,
+                &agy_bin,
                 ws.clone(),
                 mcp_url.clone(),
                 &fresh_settings.master_model,

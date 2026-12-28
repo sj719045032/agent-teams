@@ -2225,6 +2225,12 @@ impl Database {
                 s.ide_command = v.clone();
             }
         }
+        if let Some(v) = kv.get("terminal_command") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                s.terminal_command = trimmed.to_string();
+            }
+        }
         if let Some(v) = kv.get("agy_path") {
             if !v.is_empty() {
                 s.agy_path = v.clone();
@@ -2282,6 +2288,14 @@ impl Database {
         let lang = crate::i18n::normalize_locale(&s.language)
             .as_code()
             .to_string();
+        let terminal_command = {
+            let trimmed = s.terminal_command.trim();
+            if trimmed.is_empty() {
+                crate::models::default_terminal_command_val()
+            } else {
+                trimmed.to_string()
+            }
+        };
         let default_worker_provider =
             crate::models::normalize_provider_id(&s.default_worker_provider);
         let master_provider = crate::models::normalize_provider_id(&s.master_provider);
@@ -2304,7 +2318,7 @@ impl Database {
                     )?;
                 }
             }
-            let pairs: [(&str, String); 13] = [
+            let pairs: [(&str, String); 14] = [
                 ("stall_timeout_minutes", s.stall_timeout_minutes.to_string()),
                 (
                     "notifications_enabled",
@@ -2325,6 +2339,7 @@ impl Database {
                     .to_string(),
                 ),
                 ("ide_command", s.ide_command.clone()),
+                ("terminal_command", terminal_command),
                 ("agy_path", s.agy_path.clone()),
                 ("default_worker_mode", default_mode),
                 ("master_model", s.master_model.clone()),
@@ -2408,10 +2423,12 @@ mod tests {
         assert_eq!(s.language, "zh-CN");
         assert_eq!(s.default_worker_provider, "agy");
         assert_eq!(s.master_provider, "agy");
+        assert_eq!(s.terminal_command, "Terminal");
 
         s.language = "en-US".to_string();
         s.default_worker_provider = "codex".to_string();
         s.master_provider = "claude-code".to_string();
+        s.terminal_command = "Ghostty".to_string();
         s.master_model.clear();
         s.provider_paths
             .insert("codex".to_string(), "/opt/homebrew/bin/codex".to_string());
@@ -2421,6 +2438,7 @@ mod tests {
         assert_eq!(loaded.language, "en-US");
         assert_eq!(loaded.default_worker_provider, "codex");
         assert_eq!(loaded.master_provider, "claude");
+        assert_eq!(loaded.terminal_command, "Ghostty");
         assert_eq!(loaded.master_model, "");
         assert_eq!(
             loaded.provider_paths.get("codex").map(String::as_str),

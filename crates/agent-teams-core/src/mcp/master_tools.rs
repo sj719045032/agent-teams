@@ -174,7 +174,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "update_settings",
-            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、最大并发数）。注意：权限模式与外部 IDE 命令仅由用户在设置界面控制。",
+            "description": "修改全局偏好设置（界面与总控语言、默认子 Agent CLI 引擎、总控模型、子 Agent 默认模型、静默超时分钟数、桌面通知开关、最大并发数）。注意：权限模式、外部 IDE 与外置终端命令仅由用户在设置界面控制。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -428,7 +428,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "open_in_terminal",
-            "description": "在系统 Terminal 中打开指定任务工作区或项目目录。",
+            "description": "使用用户配置的外置终端（默认系统 Terminal）打开指定任务工作区或项目目录。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -683,6 +683,11 @@ pub(super) fn execute_tool_structured(
             if args.get("ide_command").is_some() {
                 return Err(anyhow::anyhow!(
                     "安全策略限制：外部 IDE 命令（ide_command）仅允许用户在设置界面（Settings UI）中配置，不可通过 MCP 修改。"
+                ));
+            }
+            if args.get("terminal_command").is_some() {
+                return Err(anyhow::anyhow!(
+                    "安全策略限制：默认外置终端命令（terminal_command）仅允许用户在设置界面（Settings UI）中配置，不可通过 MCP 修改。"
                 ));
             }
             let mut settings = orch.db.load_settings()?;
@@ -1385,7 +1390,7 @@ pub(super) fn execute_tool_structured(
                 format!("已在外部 IDE 中打开：{}", resolved_path)
             } else {
                 orch.open_path_in_terminal(&resolved_path)?;
-                format!("已在系统终端中打开：{}", resolved_path)
+                format!("已在外置终端中打开：{}", resolved_path)
             };
             let mut res = ToolExecResult::mutation(msg);
             if let Some(tid) = touched_tid {
@@ -1493,9 +1498,10 @@ mod tests {
             .unwrap();
         let props = update_tool["inputSchema"]["properties"].as_object().unwrap();
         assert!(!props.contains_key("ide_command"));
+        assert!(!props.contains_key("terminal_command"));
         assert!(!props.contains_key("default_worker_mode"));
 
-        // Handler must reject `ide_command` and preserve DB value
+        // Handler must reject `ide_command` and `terminal_command`, preserving DB values
         let tmp = std::env::temp_dir().join(format!("agent-teams-ide-sec-{}.db", Uuid::new_v4()));
         let db = Arc::new(Database::open(tmp.clone()).unwrap());
         let orch = Orchestrator::new(
@@ -1504,6 +1510,7 @@ mod tests {
             tokio::runtime::Handle::current(),
         );
         let original_ide = db.load_settings().unwrap().ide_command;
+        let original_terminal = db.load_settings().unwrap().terminal_command;
 
         let err = execute_tool(
             &orch,
@@ -1514,6 +1521,19 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("Settings UI") || msg.contains("设置界面"));
         assert_eq!(db.load_settings().unwrap().ide_command, original_ide);
+
+        let term_err = execute_tool(
+            &orch,
+            "update_settings",
+            &json!({ "terminal_command": "open -a Calculator" }),
+        )
+        .unwrap_err();
+        let term_msg = term_err.to_string();
+        assert!(term_msg.contains("Settings UI") || term_msg.contains("设置界面"));
+        assert_eq!(
+            db.load_settings().unwrap().terminal_command,
+            original_terminal
+        );
 
         let _ = std::fs::remove_file(tmp);
     }

@@ -56,6 +56,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [activeTab, setActiveTab] = useState<SettingsTab>("engines");
   const [form, setForm] = useState<AppSettings>({
     ...settings,
+    terminalCommand: settings.terminalCommand || "Terminal",
     maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
   });
   const [saving, setSaving] = useState(false);
@@ -68,6 +69,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     setForm({
       ...settings,
+      terminalCommand: settings.terminalCommand || "Terminal",
       maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
     });
   }, [settings]);
@@ -281,7 +283,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           )}
 
           {activeTab === "preferences" && (
-            <PreferencesTab form={form} onPatchForm={setForm} />
+            <PreferencesTab
+              form={form}
+              providers={providers}
+              onPatchForm={setForm}
+            />
           )}
 
           {activeTab === "skills" && <SkillsTab />}

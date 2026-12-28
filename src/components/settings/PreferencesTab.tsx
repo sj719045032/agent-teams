@@ -1,8 +1,9 @@
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import {
   Bell,
   Clock,
   Code2,
+  Cpu,
   Globe,
   Layers,
   Monitor,
@@ -12,24 +13,54 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
-import type { AppSettings } from "../../types";
+import type { AppSettings, ProviderBinaryStatus } from "../../types";
 import { api } from "../../lib/api";
 import { appStoreActions } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { useTheme, type ThemePreference } from "../../theme";
+import {
+  BUILTIN_PROVIDERS,
+  normalizeProviderId,
+  resolveProviderStatuses,
+} from "../../providers";
+import {
+  TERMINAL_PRESETS,
+  getProviderPathInputValue,
+  isTerminalPresetActive,
+  patchProviderPath,
+} from "./preferencesHelpers";
 
 interface PreferencesTabProps {
   form: AppSettings;
+  providers?: ProviderBinaryStatus[];
   onPatchForm: (updater: (prev: AppSettings) => AppSettings) => void;
 }
 
+const PROVIDER_PLACEHOLDER_KEY = {
+  agy: "settings.provider.agy.pathPlaceholder",
+  codex: "settings.provider.codex.pathPlaceholder",
+  claude: "settings.provider.claude.pathPlaceholder",
+} as const;
+
 export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   form,
+  providers = [],
   onPatchForm,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
   const { theme, setTheme } = useTheme();
   const [testingNotif, setTestingNotif] = useState(false);
+
+  const activeMasterProvider = normalizeProviderId(form.masterProvider);
+  const activeWorkerProvider = normalizeProviderId(form.defaultWorkerProvider);
+
+  const providerStatusById = useMemo(() => {
+    const map = new Map<string, ProviderBinaryStatus>();
+    for (const status of resolveProviderStatuses(providers)) {
+      map.set(normalizeProviderId(status.providerId), status);
+    }
+    return map;
+  }, [providers]);
 
   const themeOptions: Array<{
     value: ThemePreference;
@@ -73,6 +104,8 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
       setTestingNotif(false);
     }
   };
+
+  const terminalValue = form.terminalCommand ?? "Terminal";
 
   return (
     <>
@@ -197,7 +230,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
         </div>
       </div>
 
-      {/* External IDE & CLI Path */}
+      {/* External IDE & Default External Terminal */}
       <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
           <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
@@ -213,22 +246,133 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
             placeholder={t("settings.ide.placeholder")}
             className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
           />
+          <p className="text-[11px] text-slate-500 mt-1.5">
+            {t("settings.ide.hint")}
+          </p>
         </div>
 
         <div>
           <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
-            <Terminal className="w-3.5 h-3.5 text-violet-400" />
-            {t("settings.provider.agy.pathLabel")}
+            <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+            {t("settings.terminal.label")}
           </label>
           <input
             type="text"
-            value={form.agyPath}
+            value={terminalValue}
             onChange={(e) =>
-              onPatchForm((prev) => ({ ...prev, agyPath: e.target.value }))
+              onPatchForm((prev) => ({
+                ...prev,
+                terminalCommand: e.target.value,
+              }))
             }
-            placeholder={t("settings.provider.agy.pathPlaceholder")}
-            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
+            placeholder={t("settings.terminal.placeholder")}
+            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-emerald-500/60"
           />
+          <div className="flex items-center flex-wrap gap-1.5 mt-2">
+            {TERMINAL_PRESETS.map((preset) => {
+              const active = isTerminalPresetActive(terminalValue, preset);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() =>
+                    onPatchForm((prev) => ({
+                      ...prev,
+                      terminalCommand: preset.value,
+                    }))
+                  }
+                  className={`px-2 py-0.5 rounded-md text-[10.5px] font-mono transition-colors cursor-pointer border ${
+                    active
+                      ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                      : "bg-canvas text-slate-400 border-line-subtle hover:text-slate-200 hover:border-line"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-slate-500 mt-1.5">
+            {t("settings.terminal.hint")}
+          </p>
+        </div>
+      </div>
+
+      {/* Multi-Engine CLI Binary Paths (Optional Overrides) */}
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3">
+        <div>
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200">
+            <Cpu className="w-3.5 h-3.5 text-violet-400" />
+            <span>{t("settings.cliPaths.sectionTitle")}</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+            {t("settings.cliPaths.sectionDesc")}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5">
+          {BUILTIN_PROVIDERS.map((provider) => {
+            const status = providerStatusById.get(provider.id);
+            const isMaster = activeMasterProvider === provider.id;
+            const isWorker = activeWorkerProvider === provider.id;
+            const inputValue = getProviderPathInputValue(form, provider.id);
+            const fallbackPlaceholderKey =
+              PROVIDER_PLACEHOLDER_KEY[
+                provider.id as keyof typeof PROVIDER_PLACEHOLDER_KEY
+              ];
+            const placeholder = status?.resolvedPath
+              ? t("settings.cliPaths.autoDetectedPlaceholder", {
+                  path: status.resolvedPath,
+                })
+              : fallbackPlaceholderKey
+                ? t(fallbackPlaceholderKey)
+                : t("settings.cliPaths.notDetectedHint");
+
+            return (
+              <div
+                key={provider.id}
+                className="grid grid-cols-1 sm:grid-cols-[175px_1fr] items-center gap-2"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      status?.installed ? "bg-emerald-400" : "bg-slate-600"
+                    }`}
+                  />
+                  <span className="text-[12px] font-medium text-slate-200 truncate">
+                    {provider.shortName}
+                  </span>
+                  <span className="text-[10.5px] font-mono text-slate-500">
+                    {provider.id}
+                  </span>
+                  {isMaster && (
+                    <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 text-[9.5px] font-medium">
+                      {t("settings.provider.masterBadge")}
+                    </span>
+                  )}
+                  {isWorker && (
+                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/18 text-emerald-200 text-[9.5px] font-medium">
+                      {t("settings.provider.workerBadge")}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  aria-label={`${provider.shortName} (${provider.id})`}
+                  value={inputValue}
+                  onChange={(e) =>
+                    onPatchForm((prev) =>
+                      patchProviderPath(prev, provider.id, e.target.value)
+                    )
+                  }
+                  placeholder={placeholder}
+                  className="w-full h-8.5 bg-field text-slate-100 text-[12px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
+                />
+              </div>
+            );
+          })}
         </div>
       </div>
 

@@ -368,6 +368,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub auto_resume_interrupted: bool,
     pub ide_command: String,
+    #[serde(default = "default_terminal_command_val")]
+    pub terminal_command: String,
     pub agy_path: String,
     #[serde(default = "default_worker_mode_val")]
     pub default_worker_mode: String, // turbo | auto | accept-edits | plan
@@ -399,6 +401,10 @@ pub fn default_language_val() -> String {
     "zh-CN".to_string()
 }
 
+pub fn default_terminal_command_val() -> String {
+    "Terminal".to_string()
+}
+
 pub fn default_provider_val() -> String {
     "agy".to_string()
 }
@@ -425,6 +431,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             auto_resume_interrupted: false,
             ide_command: "code".to_string(),
+            terminal_command: default_terminal_command_val(),
             agy_path: resolve_default_agy_path(),
             default_worker_mode: default_worker_mode_val(),
             master_model: default_master_model_val(),
