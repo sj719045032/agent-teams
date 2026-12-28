@@ -173,6 +173,48 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         ),
     },
     BuiltinSkillSpec {
+        id: "ship",
+        cmd: "/ship",
+        category: SkillCategory::Ship,
+        icon: "rocket",
+        execution_mode: SkillExecutionMode::Playbook,
+        target: SkillTarget::Master,
+        requires_target: true,
+        auto_send: false,
+        direct_action: None,
+        aliases: &[
+            "ship", "交付", "端到端", "流水线", "发布", "闭环", "全自动", "deliver", "pipeline",
+            "workflow",
+        ],
+        label_zh: "端到端交付流水线",
+        label_en: "End-to-End Ship Pipeline",
+        desc_zh: "一站式推进「调研/实现 → 异构写审 → 确定性验证门禁 → 按策略合入清理或提 PR」",
+        desc_en: "End-to-end delivery: research/build -> cross-CLI review -> verification gate -> merge/cleanup or PR",
+        placeholder_zh: "选择 @项目 后描述要端到端交付的需求或缺陷...",
+        placeholder_en: "Pick @project and describe the feature or bug to ship end-to-end...",
+        prompt_seed_zh: Some("按端到端交付流水线完成需求实现、异构审查、验证门禁与安全收尾"),
+        prompt_seed_en: Some("Ship this end-to-end through build, cross-CLI review, verification gate, and safe delivery"),
+        playbook: Some(
+            "用户启用了「端到端交付流水线（/ship）」技能。请以 Chief-of-Staff 身份编排完整的端到端交付闭环：\n\
+             \n\
+             【标准 4 阶段交付骨架】\n\
+             1. **落盘结构化目标管道**：接到目标后先规划清晰阶段（调研/实现 → 异构写审小队 → 确定性验证门禁 → 按项目交付策略安全收尾），避免长对话遗忘进度。\n\
+             2. **实现与异构审查闭环**：\n\
+                - 若需求需先定位根因或做方案摸底，先派发只读排查阶段，并在进入实现阶段时完整继承上游结论与隔离 Worktree；\n\
+                - 编码阶段组建 2 人跨引擎写-审小队（实现成员在独立 Worktree 开发并补全自动化测试；异构只读审查成员共享同一 Worktree 把关 P0/P1 阻塞项，零阻塞方可放行）。\n\
+             3. **确定性验证门禁与有界自愈**：\n\
+                - 代码与审查收敛后，必须通过项目配置的确定性验证门禁（编译、类型检查、单测等）；\n\
+                - 门禁未通过时，将精确失败尾行反馈给实现成员在重试预算内修复并复测，严禁跳过验证直接交付。\n\
+             4. **策略驱动的安全收尾**：\n\
+                - 仅当验证门禁全绿且最新工作区快照哈希一致时，按项目交付策略执行原子收尾（本地安全合入并清理 Worktree/解散小队/归档，或推送分支创建 PR）；\n\
+                - 若项目未配置验证门禁，或遇到合并冲突、重试耗尽、不可逆发版/部署闸门，必须保留 Worktree 现场并停下来请求用户确认。\n\
+             \n\
+             【安全与回复红线】\n\
+             - 严格尊重用户当前 UI 权限模式、自治级别与交付策略，绝不尝试越权修改配置或绕过验证与不可逆闸门。\n\
+             - 向用户回复时仅用简洁自然语言说明当前所处阶段、关键验证结果与下一步，绝不暴露内部工具名或 JSON 字段名；展示流水线进度时可附带 `<ui_cards>[{\"type\":\"workflows\"}]</ui_cards>`。",
+        ),
+    },
+    BuiltinSkillSpec {
         id: "clean",
         cmd: "/clean",
         category: SkillCategory::Ship,

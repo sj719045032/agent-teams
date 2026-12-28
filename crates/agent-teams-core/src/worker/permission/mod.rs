@@ -4,6 +4,11 @@
 //! across all CLI providers (`agy`, `claude`, `codex`) and guarantees that Master LLM
 //! dispatches can NEVER silently escalate above the user's configured default ceiling.
 //!
+//! **Dual-Axis Orthogonality Invariant**:
+//! `PermissionMode` governs *worker-internal tool privileges* and is strictly orthogonal to
+//! `crate::models::AutonomyLevel`, which governs *cross-stage orchestration & delivery*.
+//! `PermissionPolicy::evaluate` never depends on `AutonomyLevel`.
+//!
 //! Submodule layout:
 //! - [`tool_descriptor`]: CLI tool normalization (`ToolDescriptor`, `ToolTrustTier`, localized labels)
 //! - [`shell_lexer`]: Quote-aware shell command tokenizer & harmless redirection parser
@@ -18,6 +23,8 @@ mod tool_descriptor;
 pub use shell_readonly::is_strictly_read_only_shell_command;
 pub use tool_descriptor::{canonical_tool_label, ToolDescriptor, ToolTrustTier};
 
+use crate::i18n::{normalize_locale, Locale};
+use crate::models::AutonomyLevel;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -249,6 +256,44 @@ impl PermissionPolicy {
     }
 }
 
+/// Builds transient autonomy-aware execution guidance injected dynamically into the worker
+/// runtime preamble at CLI dispatch time (NEVER persisted to `tasks.prompt` or `task_events`
+/// per `AGENTS.md §1.3`).
+///
+/// - `Supervised`: returns `None` (preserves standard interactive behavior).
+/// - `Milestone` / `HandsFree`: instructs workers to resolve low-impact, reversible details
+///   using repository conventions and record assumptions in their final summary instead of
+///   blocking background execution with `ask_question`, while still escalating genuinely
+///   irreversible or high-impact architectural decisions.
+pub fn build_autonomy_worker_guidance(autonomy: AutonomyLevel, lang: &str) -> Option<String> {
+    let locale = normalize_locale(lang);
+    match (autonomy, locale) {
+        (AutonomyLevel::Supervised, _) => None,
+        (AutonomyLevel::Milestone, Locale::ZhCn) => Some(String::from(
+            "[后台自治执行约定 · 里程碑模式]\n\
+             - 对于可逆、低影响的局部实现细节（命名、代码风格、常规错误处理、测试组织），请直接遵循当前仓库既有约定与最佳实践自行推进，并在最终总结中显式列出关键假设，不要为此调用交互提问打断后台队列。\n\
+             - 仅当遇到真正不可逆操作、破坏性变更或存在重大返工风险的架构/产品歧义时，才向用户发起交互确认。",
+        )),
+        (AutonomyLevel::Milestone, Locale::EnUs) => Some(String::from(
+            "[Autonomous Execution Guidance · Milestone Mode]\n\
+             - For reversible, low-impact implementation details (naming, style, standard error handling, test structure), follow existing repository conventions and document your assumptions clearly in the final summary instead of interrupting background execution with interactive questions.\n\
+             - Reserve interactive questions strictly for genuinely irreversible actions, destructive operations, or high-impact architectural ambiguities.",
+        )),
+        (AutonomyLevel::HandsFree, Locale::ZhCn) => Some(String::from(
+            "[后台自治执行约定 · 全自动收尾模式]\n\
+             - 对于可逆、低影响的局部实现细节（命名、代码风格、常规错误处理、测试组织），请直接遵循当前仓库既有约定自行推进，并在最终总结中显式列出关键假设，不要为此调用交互提问打断后台流水线。\n\
+             - 完成后请尽量在当前工作区内跑通相关编译/单测并简要汇报验证结果，以便下游验证门禁与自动交付顺利衔接。\n\
+             - 仅当遇到真正不可逆操作、破坏性变更或存在重大返工风险的架构/产品歧义时，才向用户发起交互确认。",
+        )),
+        (AutonomyLevel::HandsFree, Locale::EnUs) => Some(String::from(
+            "[Autonomous Execution Guidance · Hands-Free Mode]\n\
+             - For reversible, low-impact implementation details (naming, style, standard error handling, test structure), follow existing repository conventions and document your assumptions clearly in the final summary instead of interrupting the background pipeline with interactive questions.\n\
+             - Before finishing, run relevant local build/test checks and summarize verifiable evidence concisely so downstream verification and automated delivery gates can proceed cleanly.\n\
+             - Reserve interactive questions strictly for genuinely irreversible actions, destructive operations, or high-impact architectural ambiguities.",
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +429,103 @@ mod tests {
             PermissionPolicy::resolve_writable_upgrade_mode(Some("plan"), "turbo"),
             PermissionMode::Turbo
         );
+    }
+
+    #[test]
+    fn test_dual_axis_permission_policy_is_strictly_orthogonal_to_autonomy() {
+        let modes = [
+            PermissionMode::Plan,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
+            PermissionMode::Turbo,
+        ];
+        let autonomies = [
+            AutonomyLevel::Supervised,
+            AutonomyLevel::Milestone,
+            AutonomyLevel::HandsFree,
+        ];
+
+        let read_tool = ToolDescriptor::normalize("read_file", None, None);
+        let write_tool = ToolDescriptor::normalize("edit_file", None, None);
+        let shell_tool = ToolDescriptor::normalize("run_command", None, None);
+        let ext_tool = ToolDescriptor::normalize("mcp__github__create_issue", None, None);
+        let ask_tool = ToolDescriptor::normalize("ask_question", None, None);
+        let board_tool = ToolDescriptor::normalize("mcp__agent-teams-board__team_post", None, None);
+
+        for _autonomy in autonomies {
+            for mode in modes {
+                // InternalSafe & ReadOnly are always AutoAllow across every mode
+                assert_eq!(
+                    PermissionPolicy::evaluate(mode, &board_tool, None),
+                    PolicyAction::AutoAllow
+                );
+                assert_eq!(
+                    PermissionPolicy::evaluate(mode, &read_tool, None),
+                    PolicyAction::AutoAllow
+                );
+                // InteractiveQuestion ALWAYS prompts user even in Turbo + HandsFree
+                assert_eq!(
+                    PermissionPolicy::evaluate(mode, &ask_tool, None),
+                    PolicyAction::PromptUser
+                );
+
+                // WorkspaceWrite: AutoDeny in Plan, AutoAllow in AcceptEdits/Auto/Turbo
+                match mode {
+                    PermissionMode::Plan => {
+                        assert!(matches!(
+                            PermissionPolicy::evaluate(mode, &write_tool, None),
+                            PolicyAction::AutoDeny(_)
+                        ));
+                    }
+                    _ => {
+                        assert_eq!(
+                            PermissionPolicy::evaluate(mode, &write_tool, None),
+                            PolicyAction::AutoAllow
+                        );
+                    }
+                }
+
+                // ShellExec (mutating) & ExternalTool: PromptUser in Plan/AcceptEdits, AutoAllow in Auto/Turbo
+                let expected_risky = match mode {
+                    PermissionMode::Plan | PermissionMode::AcceptEdits => PolicyAction::PromptUser,
+                    PermissionMode::Auto | PermissionMode::Turbo => PolicyAction::AutoAllow,
+                };
+                assert_eq!(
+                    PermissionPolicy::evaluate(mode, &shell_tool, Some("cargo test")),
+                    expected_risky
+                );
+                assert_eq!(
+                    PermissionPolicy::evaluate(mode, &ext_tool, None),
+                    expected_risky
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_build_autonomy_worker_guidance_by_level_and_locale() {
+        assert!(build_autonomy_worker_guidance(AutonomyLevel::Supervised, "zh-CN").is_none());
+        assert!(build_autonomy_worker_guidance(AutonomyLevel::Supervised, "en-US").is_none());
+
+        let m_zh = build_autonomy_worker_guidance(AutonomyLevel::Milestone, "zh-CN")
+            .expect("milestone zh guidance");
+        assert!(m_zh.contains("里程碑模式"));
+        assert!(m_zh.contains("不可逆"));
+
+        let m_en = build_autonomy_worker_guidance(AutonomyLevel::Milestone, "en-US")
+            .expect("milestone en guidance");
+        assert!(m_en.contains("Milestone Mode"));
+        assert!(m_en.contains("repository conventions"));
+        assert!(m_en.contains("irreversible"));
+
+        let h_zh = build_autonomy_worker_guidance(AutonomyLevel::HandsFree, "zh-CN")
+            .expect("hands-free zh guidance");
+        assert!(h_zh.contains("全自动收尾模式"));
+        assert!(h_zh.contains("验证"));
+
+        let h_en = build_autonomy_worker_guidance(AutonomyLevel::HandsFree, "en-US")
+            .expect("hands-free en guidance");
+        assert!(h_en.contains("Hands-Free Mode"));
+        assert!(h_en.contains("verifiable evidence"));
     }
 }

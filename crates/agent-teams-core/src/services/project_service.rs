@@ -1,7 +1,8 @@
 use crate::attachments;
 use crate::git;
 use crate::models::{
-    data_dir, is_builtin_workspace_id, normalize_mode, Attachment, Project, PROJECT_KIND_USER,
+    data_dir, is_builtin_workspace_id, normalize_mode, Attachment, AutonomyLevel, DeliveryPolicy,
+    Project, PROJECT_KIND_USER,
 };
 use crate::orchestrator::Orchestrator;
 use anyhow::{anyhow, Result};
@@ -353,6 +354,10 @@ impl Orchestrator {
         } else {
             name.trim().to_string()
         };
+        let existing_project = id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|pid| self.db.get_project(pid).ok().flatten());
         let proj = Project {
             id: id
                 .filter(|s| !s.is_empty())
@@ -371,11 +376,66 @@ impl Orchestrator {
             }),
             default_instructions: default_instructions.trim().to_string(),
             kind: PROJECT_KIND_USER.to_string(),
-            created_at: Utc::now().timestamp_millis(),
+            // Preserve user-configured autonomy / verification settings across non-autonomy updates
+            // (e.g. Master MCP `update_project`) to maintain strict control-plane isolation.
+            verify_command: existing_project
+                .as_ref()
+                .and_then(|p| p.verify_command.clone()),
+            delivery_policy: existing_project
+                .as_ref()
+                .map(|p| p.delivery_policy)
+                .unwrap_or_default(),
+            autonomy_override: existing_project
+                .as_ref()
+                .and_then(|p| p.autonomy_override),
+            created_at: existing_project
+                .as_ref()
+                .map(|p| p.created_at)
+                .unwrap_or_else(|| Utc::now().timestamp_millis()),
         };
         self.db.upsert_project(&proj)?;
         self.emit_projects_changed();
         Ok(proj)
+    }
+
+    /// Control-plane (User UI only) updater for project verification gate, delivery policy,
+    /// and per-project autonomy level override. Never exposed to Master or Worker MCP.
+    pub fn update_project_autonomy_settings(
+        &self,
+        project_id: &str,
+        verify_command: Option<String>,
+        delivery_policy: DeliveryPolicy,
+        autonomy_override: Option<AutonomyLevel>,
+    ) -> Result<Project> {
+        if is_builtin_workspace_id(project_id) {
+            return Err(anyhow!("内置通用工作区不可配置交付与自治门禁"));
+        }
+        let cleaned_verify = verify_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let updated = self.db.update_project_autonomy_config(
+            project_id,
+            cleaned_verify,
+            delivery_policy,
+            autonomy_override,
+        )?;
+        if !updated {
+            return Err(anyhow!("找不到项目: {}", project_id));
+        }
+        let proj = self
+            .db
+            .get_project(project_id)?
+            .ok_or_else(|| anyhow!("找不到项目: {}", project_id))?;
+        self.emit_projects_changed();
+        Ok(proj)
+    }
+
+    /// Proposes a sensible deterministic `verify_command` by inspecting repository files
+    /// (`AGENTS.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, `Makefile`).
+    pub fn detect_project_verify_command(&self, repo_path: &str) -> Option<String> {
+        let expanded = expand_tilde(repo_path.trim());
+        detect_verify_command(Path::new(&expanded))
     }
 
     pub fn delete_project(&self, id: &str) -> Result<()> {
@@ -488,6 +548,208 @@ pub fn expand_tilde(raw: &str) -> String {
         }
     }
     raw.to_string()
+}
+
+fn extract_agents_md_verify_command(repo_path: &Path) -> Option<String> {
+    let agents_path = repo_path.join("AGENTS.md");
+    let content = std::fs::read_to_string(&agents_path).ok()?;
+
+    let mut in_verify_section = false;
+    let mut in_code_fence = false;
+    let mut commands: Vec<String> = Vec::new();
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('#') && !in_code_fence {
+            if !commands.is_empty() {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            in_verify_section = lower.contains("verification gate")
+                || lower.contains("verification")
+                || lower.contains("verify")
+                || line.contains("验证门禁")
+                || line.contains("提交前");
+            continue;
+        }
+        if !in_verify_section {
+            continue;
+        }
+        if line.starts_with("```") {
+            if in_code_fence {
+                if !commands.is_empty() {
+                    break;
+                }
+                in_code_fence = false;
+            } else {
+                let lang = line.trim_start_matches('`').trim().to_ascii_lowercase();
+                if lang.is_empty() || matches!(lang.as_str(), "bash" | "sh" | "zsh" | "shell") {
+                    in_code_fence = true;
+                }
+            }
+            continue;
+        }
+        if in_code_fence {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let cleaned = line.strip_prefix("$ ").unwrap_or(line).trim();
+            if !cleaned.is_empty() {
+                commands.push(cleaned.to_string());
+            }
+        }
+    }
+
+    if commands.is_empty() {
+        None
+    } else {
+        Some(commands.join(" && "))
+    }
+}
+
+fn detect_node_verify_command(repo_path: &Path) -> Option<String> {
+    let pkg_path = repo_path.join("package.json");
+    let raw = std::fs::read_to_string(&pkg_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let scripts = parsed.get("scripts").and_then(|v| v.as_object());
+
+    let pm = if repo_path.join("pnpm-lock.yaml").exists() {
+        "pnpm"
+    } else if repo_path.join("yarn.lock").exists() {
+        "yarn"
+    } else if repo_path.join("bun.lockb").exists() || repo_path.join("bun.lock").exists() {
+        "bun"
+    } else {
+        "npm"
+    };
+
+    let mut parts: Vec<String> = Vec::new();
+    let has_script = |name: &str| -> Option<&str> {
+        scripts
+            .and_then(|m| m.get(name))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+
+    if has_script("typecheck").is_some() {
+        parts.push(format!("{} run typecheck", pm));
+    } else if repo_path.join("tsconfig.json").exists() {
+        match pm {
+            "pnpm" => parts.push("pnpm exec tsc --noEmit".to_string()),
+            "yarn" => parts.push("yarn tsc --noEmit".to_string()),
+            "bun" => parts.push("bunx tsc --noEmit".to_string()),
+            _ => parts.push("npx tsc --noEmit".to_string()),
+        }
+    }
+
+    if let Some(test_script) = has_script("test") {
+        let lower = test_script.to_ascii_lowercase();
+        if !lower.contains("no test specified") {
+            match pm {
+                "npm" => parts.push("npm test".to_string()),
+                "pnpm" => parts.push("pnpm test".to_string()),
+                "yarn" => parts.push("yarn test".to_string()),
+                "bun" => parts.push("bun test".to_string()),
+                _ => parts.push(format!("{} test", pm)),
+            }
+        }
+    }
+
+    if parts.is_empty() && has_script("lint").is_some() {
+        parts.push(format!("{} run lint", pm));
+    }
+    if parts.is_empty() && has_script("build").is_some() {
+        parts.push(format!("{} run build", pm));
+    }
+
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" && "))
+    }
+}
+
+fn detect_rust_verify_command(repo_path: &Path) -> Option<String> {
+    let cargo_toml = repo_path.join("Cargo.toml");
+    let raw = std::fs::read_to_string(&cargo_toml).ok()?;
+    if raw.contains("[workspace]") {
+        Some("cargo test --workspace".to_string())
+    } else {
+        Some("cargo test".to_string())
+    }
+}
+
+fn detect_python_verify_command(repo_path: &Path) -> Option<String> {
+    let pyproject = repo_path.join("pyproject.toml");
+    if !pyproject.is_file() {
+        return None;
+    }
+    if repo_path.join("uv.lock").exists() {
+        Some("uv run pytest".to_string())
+    } else if repo_path.join("poetry.lock").exists() {
+        Some("poetry run pytest".to_string())
+    } else {
+        Some("pytest".to_string())
+    }
+}
+
+fn detect_makefile_verify_command(repo_path: &Path) -> Option<String> {
+    let makefile = repo_path.join("Makefile");
+    let raw = std::fs::read_to_string(&makefile).ok()?;
+    let mut targets: HashSet<String> = HashSet::new();
+    for line in raw.lines() {
+        if line.starts_with('\t') || line.starts_with(' ') || line.starts_with('#') {
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once(':') {
+            let target = lhs.trim();
+            if !target.is_empty()
+                && !target.starts_with('.')
+                && target
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                targets.insert(target.to_string());
+            }
+        }
+    }
+    for preferred in ["verify", "check", "test"] {
+        if targets.contains(preferred) {
+            return Some(format!("make {}", preferred));
+        }
+    }
+    None
+}
+
+/// Inspects `AGENTS.md`, `package.json`, `Cargo.toml`, `pyproject.toml`, and `Makefile`
+/// inside `repo_path` to propose a sensible default deterministic verification command.
+pub fn detect_verify_command(repo_path: &Path) -> Option<String> {
+    if !repo_path.is_dir() {
+        return None;
+    }
+    if let Some(from_agents) = extract_agents_md_verify_command(repo_path) {
+        return Some(from_agents);
+    }
+
+    let mut combined: Vec<String> = Vec::new();
+    if let Some(node_cmd) = detect_node_verify_command(repo_path) {
+        combined.push(node_cmd);
+    }
+    if let Some(rust_cmd) = detect_rust_verify_command(repo_path) {
+        combined.push(rust_cmd);
+    }
+    if !combined.is_empty() {
+        return Some(combined.join(" && "));
+    }
+
+    if let Some(py_cmd) = detect_python_verify_command(repo_path) {
+        return Some(py_cmd);
+    }
+    if let Some(make_cmd) = detect_makefile_verify_command(repo_path) {
+        return Some(make_cmd);
+    }
+    None
 }
 
 pub fn parse_ide_command(raw: &str) -> std::result::Result<(String, Vec<String>), String> {
@@ -867,5 +1129,165 @@ mod tests {
                 bad
             );
         }
+    }
+
+    #[test]
+    fn test_detect_verify_command_across_repo_ecosystems() {
+        let root = std::env::temp_dir().join(format!(
+            "agent-teams-detect-verify-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Empty directory -> None
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(detect_verify_command(&empty), None);
+
+        // 2. AGENTS.md verification gate takes highest priority
+        let agents_repo = root.join("agents-repo");
+        std::fs::create_dir_all(&agents_repo).unwrap();
+        std::fs::write(
+            agents_repo.join("AGENTS.md"),
+            "# Rules\n\n## Verification Gate\n```bash\npnpm exec tsc --noEmit\npnpm test\ncargo test --workspace\n```\n",
+        )
+        .unwrap();
+        std::fs::write(agents_repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+        assert_eq!(
+            detect_verify_command(&agents_repo).as_deref(),
+            Some("pnpm exec tsc --noEmit && pnpm test && cargo test --workspace")
+        );
+
+        // 3. pnpm + package.json (typecheck + test)
+        let pnpm_repo = root.join("pnpm-repo");
+        std::fs::create_dir_all(&pnpm_repo).unwrap();
+        std::fs::write(pnpm_repo.join("pnpm-lock.yaml"), "").unwrap();
+        std::fs::write(
+            pnpm_repo.join("package.json"),
+            r#"{"scripts":{"typecheck":"tsc --noEmit","test":"vitest run"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            detect_verify_command(&pnpm_repo).as_deref(),
+            Some("pnpm run typecheck && pnpm test")
+        );
+
+        // 4. npm + tsconfig + Cargo workspace hybrid
+        let hybrid = root.join("hybrid");
+        std::fs::create_dir_all(&hybrid).unwrap();
+        std::fs::write(hybrid.join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(
+            hybrid.join("package.json"),
+            r#"{"scripts":{"test":"jest"}}"#,
+        )
+        .unwrap();
+        std::fs::write(hybrid.join("Cargo.toml"), "[workspace]\nmembers = []\n").unwrap();
+        assert_eq!(
+            detect_verify_command(&hybrid).as_deref(),
+            Some("npx tsc --noEmit && npm test && cargo test --workspace")
+        );
+
+        // 5. Pure single-crate Rust repo
+        let rust_repo = root.join("rust-crate");
+        std::fs::create_dir_all(&rust_repo).unwrap();
+        std::fs::write(rust_repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        assert_eq!(detect_verify_command(&rust_repo).as_deref(), Some("cargo test"));
+
+        // 6. Python repos (plain, uv, poetry)
+        let py_uv = root.join("py-uv");
+        std::fs::create_dir_all(&py_uv).unwrap();
+        std::fs::write(py_uv.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(py_uv.join("uv.lock"), "").unwrap();
+        assert_eq!(detect_verify_command(&py_uv).as_deref(), Some("uv run pytest"));
+
+        let py_plain = root.join("py-plain");
+        std::fs::create_dir_all(&py_plain).unwrap();
+        std::fs::write(py_plain.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        assert_eq!(detect_verify_command(&py_plain).as_deref(), Some("pytest"));
+
+        // 7. Makefile prioritizes verify > check > test
+        let mk_repo = root.join("makefile-repo");
+        std::fs::create_dir_all(&mk_repo).unwrap();
+        std::fs::write(
+            mk_repo.join("Makefile"),
+            ".PHONY: test check\ntest:\n\techo test\ncheck:\n\techo check\n",
+        )
+        .unwrap();
+        assert_eq!(detect_verify_command(&mk_repo).as_deref(), Some("make check"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_register_project_preserves_autonomy_config_and_control_plane_updater_works() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "agent-teams-proj-autonomy-{}",
+            Uuid::new_v4()
+        ));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let db = Arc::new(Database::open(root.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let created = orch
+            .register_project(
+                None,
+                "demo".to_string(),
+                repo_dir.to_string_lossy().to_string(),
+                "initial".to_string(),
+                "auto".to_string(),
+                None,
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(created.verify_command, None);
+        assert_eq!(created.delivery_policy, DeliveryPolicy::KeepWorktreeForReview);
+        assert_eq!(created.autonomy_override, None);
+
+        // User UI updates autonomy config
+        let updated = orch
+            .update_project_autonomy_settings(
+                &created.id,
+                Some("cargo test".to_string()),
+                DeliveryPolicy::CreateReadyPr,
+                Some(AutonomyLevel::HandsFree),
+            )
+            .unwrap();
+        assert_eq!(updated.verify_command.as_deref(), Some("cargo test"));
+        assert_eq!(updated.delivery_policy, DeliveryPolicy::CreateReadyPr);
+        assert_eq!(updated.autonomy_override, Some(AutonomyLevel::HandsFree));
+
+        // Non-autonomy project update (like Master MCP `update_project`) MUST NOT clobber autonomy fields
+        let renamed = orch
+            .register_project(
+                Some(created.id.clone()),
+                "demo-renamed".to_string(),
+                repo_dir.to_string_lossy().to_string(),
+                "new desc".to_string(),
+                "auto".to_string(),
+                None,
+                String::new(),
+            )
+            .unwrap();
+        assert_eq!(renamed.name, "demo-renamed");
+        assert_eq!(renamed.verify_command.as_deref(), Some("cargo test"));
+        assert_eq!(renamed.delivery_policy, DeliveryPolicy::CreateReadyPr);
+        assert_eq!(renamed.autonomy_override, Some(AutonomyLevel::HandsFree));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -1068,77 +1068,256 @@ impl Orchestrator {
     /// (`done | error | stopped`):
     /// - If any member is still active (`running | queued | waiting_input`), keeps `active`.
     /// - If any member still has unconsumed `@mentions` on the board, keeps `active`.
+    /// - If un-woken `standby` members remain with no `error`/`stopped` members and at least one
+    ///   upstream writable member reached `done` (with code diff or non-empty summary), attempts a
+    ///   bounded deterministic system handoff (`try_increment_team_handoff_rounds`), releasing
+    ///   `team_lock` before waking the standby member(s) so the team stays `active`.
     /// - Otherwise all members have settled:
     ///   - ALL members finished cleanly (`done | archived`, with zero `error`, `stopped`, or un-woken `standby`) -> `completed`
     ///   - Any member in `error`, `stopped`, or still un-woken in `standby` -> `paused`
     ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
     pub fn reconcile_team_lifecycle(&self, team_id: &str) {
-        let t_lock = self.team_lock(team_id);
-        let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let auto_handoff_targets: Option<Vec<Task>> = {
+            let t_lock = self.team_lock(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let Ok(Some(team)) = self.db.get_team(team_id) else {
-            return;
-        };
-        if team.status != "active" {
-            return;
-        }
-        let Ok(members) = self.db.list_tasks_for_team(team_id) else {
-            return;
-        };
-        if members.is_empty() {
-            return;
-        }
-
-        let any_active = members
-            .iter()
-            .any(|m| matches!(m.status.as_str(), "running" | "queued" | "waiting_input"));
-        if any_active {
-            return;
-        }
-
-        // Check if any member still has an unconsumed `@mention` waiting to be processed
-        for m in &members {
-            if m.member_name.is_empty() || m.status == "error" {
-                continue;
+            let Ok(Some(team)) = self.db.get_team(team_id) else {
+                return;
+            };
+            if team.status != "active" {
+                return;
             }
-            let cursor = self.db.get_task_last_read_team_seq(&m.id).unwrap_or(0);
-            if let Ok(unread) = self.db.list_team_messages(team_id, Some(cursor), 50) {
-                let has_mention = unread.iter().any(|msg| {
-                    msg.sender_task_id.as_deref() != Some(m.id.as_str())
-                        && (msg.mentions.iter().any(|x| x.eq_ignore_ascii_case("all"))
-                            || msg
-                                .mentions
-                                .iter()
-                                .any(|x| x.eq_ignore_ascii_case(&m.member_name)))
-                });
-                if has_mention {
-                    return;
+            let Ok(members) = self.db.list_tasks_for_team(team_id) else {
+                return;
+            };
+            if members.is_empty() {
+                return;
+            }
+
+            let any_active = members
+                .iter()
+                .any(|m| matches!(m.status.as_str(), "running" | "queued" | "waiting_input"));
+            if any_active {
+                return;
+            }
+
+            // Check if any member still has an unconsumed `@mention` waiting to be processed
+            for m in &members {
+                if m.member_name.is_empty() || m.status == "error" {
+                    continue;
+                }
+                let cursor = self.db.get_task_last_read_team_seq(&m.id).unwrap_or(0);
+                if let Ok(unread) = self.db.list_team_messages(team_id, Some(cursor), 50) {
+                    let has_mention = unread.iter().any(|msg| {
+                        msg.sender_task_id.as_deref() != Some(m.id.as_str())
+                            && (msg.mentions.iter().any(|x| x.eq_ignore_ascii_case("all"))
+                                || msg
+                                    .mentions
+                                    .iter()
+                                    .any(|x| x.eq_ignore_ascii_case(&m.member_name)))
+                    });
+                    if has_mention {
+                        return;
+                    }
                 }
             }
-        }
 
-        let error_members: Vec<&Task> = members.iter().filter(|m| m.status == "error").collect();
-        let standby_members: Vec<&Task> =
-            members.iter().filter(|m| m.status == "standby").collect();
-        let stopped_members: Vec<&Task> =
-            members.iter().filter(|m| m.status == "stopped").collect();
-        let is_fully_completed =
-            error_members.is_empty() && standby_members.is_empty() && stopped_members.is_empty();
-        let next_status = if is_fully_completed {
-            "completed"
-        } else {
-            "paused"
+            let error_members: Vec<&Task> =
+                members.iter().filter(|m| m.status == "error").collect();
+            let standby_members: Vec<&Task> =
+                members.iter().filter(|m| m.status == "standby").collect();
+            let stopped_members: Vec<&Task> =
+                members.iter().filter(|m| m.status == "stopped").collect();
+
+            // Deterministic self-healing: when no member errored or stopped, un-woken `standby`
+            // members exist (e.g., coder forgot to `@reviewer`), and at least one upstream writable
+            // member completed with diff changes or a non-empty summary, auto-post a clean system
+            // handoff message bounded by `max_handoff_rounds` and wake standby member(s) after
+            // releasing `team_lock`.
+            if error_members.is_empty()
+                && stopped_members.is_empty()
+                && !standby_members.is_empty()
+            {
+                let done_writable: Vec<&Task> = members
+                    .iter()
+                    .filter(|m| {
+                        m.status == "done"
+                            && m.tracks_code_diff()
+                            && (m.diff_files_count > 0
+                                || m.diff_additions > 0
+                                || m.diff_deletions > 0
+                                || m.final_summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|s| !s.is_empty()))
+                    })
+                    .collect();
+
+                if !done_writable.is_empty() {
+                    if let Ok(Some((round_used, max_rounds))) =
+                        self.db.try_increment_team_handoff_rounds(team_id)
+                    {
+                        let mention_names: Vec<String> = standby_members
+                            .iter()
+                            .filter(|m| !m.member_name.trim().is_empty())
+                            .map(|m| m.member_name.clone())
+                            .collect();
+                        let standby_tags: Vec<String> = standby_members
+                            .iter()
+                            .map(|m| {
+                                if m.member_name.trim().is_empty() {
+                                    m.title.clone()
+                                } else {
+                                    format!("@{}", m.member_name)
+                                }
+                            })
+                            .collect();
+                        let upstream_notes: Vec<String> = done_writable
+                            .iter()
+                            .map(|m| {
+                                let name = if m.member_name.trim().is_empty() {
+                                    m.title.as_str()
+                                } else {
+                                    m.member_name.as_str()
+                                };
+                                let summary_line = m
+                                    .final_summary
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|s| s.lines().next())
+                                    .unwrap_or("已完成编码改动");
+                                let truncated: String = summary_line.chars().take(160).collect();
+                                format!(
+                                    "- @{}（{} 文件 +{} -{}）：{}",
+                                    name,
+                                    m.diff_files_count,
+                                    m.diff_additions,
+                                    m.diff_deletions,
+                                    truncated
+                                )
+                            })
+                            .collect();
+                        let handoff_text = format!(
+                            "系统自动补发交接（第 {}/{} 轮）：上游可写成员已完成，请 {} 接手执行审查/后续分工。\n\n上游产出：\n{}",
+                            round_used,
+                            max_rounds,
+                            standby_tags.join("、"),
+                            upstream_notes.join("\n")
+                        );
+                        let _ = self.db.append_team_message(
+                            team_id,
+                            None,
+                            "system",
+                            &mention_names,
+                            &handoff_text,
+                            "",
+                        );
+                        let _ = self.db.record_audit_log(
+                            None,
+                            "team_auto_handoff",
+                            team_id,
+                            "woken",
+                            &format!(
+                                "round={}/{} targets={}",
+                                round_used,
+                                max_rounds,
+                                standby_tags.join(",")
+                            ),
+                        );
+                        let targets: Vec<Task> =
+                            standby_members.into_iter().cloned().collect();
+                        Some(targets)
+                    } else {
+                        // `max_handoff_rounds` exhausted -> fall through cleanly to `paused` below.
+                        let is_fully_completed = false;
+                        let next_status = "paused";
+                        if !self
+                            .db
+                            .update_team_status_if(team_id, "active", next_status)
+                            .unwrap_or(false)
+                        {
+                            return;
+                        }
+                        self.finalize_reconciled_team_locked(
+                            &team,
+                            &members,
+                            &error_members,
+                            &standby_members,
+                            &stopped_members,
+                            is_fully_completed,
+                        );
+                        None
+                    }
+                } else {
+                    let is_fully_completed = false;
+                    let next_status = "paused";
+                    if !self
+                        .db
+                        .update_team_status_if(team_id, "active", next_status)
+                        .unwrap_or(false)
+                    {
+                        return;
+                    }
+                    self.finalize_reconciled_team_locked(
+                        &team,
+                        &members,
+                        &error_members,
+                        &standby_members,
+                        &stopped_members,
+                        is_fully_completed,
+                    );
+                    None
+                }
+            } else {
+                let is_fully_completed = error_members.is_empty()
+                    && standby_members.is_empty()
+                    && stopped_members.is_empty();
+                let next_status = if is_fully_completed {
+                    "completed"
+                } else {
+                    "paused"
+                };
+
+                // Atomic CAS (`WHERE status = 'active'`) guarantees at-most-once phase convergence & callback.
+                if !self
+                    .db
+                    .update_team_status_if(team_id, "active", next_status)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+                self.finalize_reconciled_team_locked(
+                    &team,
+                    &members,
+                    &error_members,
+                    &standby_members,
+                    &stopped_members,
+                    is_fully_completed,
+                );
+                None
+            }
         };
 
-        // Atomic CAS (`WHERE status = 'active'`) guarantees at-most-once phase convergence & callback.
-        if !self
-            .db
-            .update_team_status_if(team_id, "active", next_status)
-            .unwrap_or(false)
-        {
-            return;
+        // Wake standby members AFTER releasing `team_lock` to avoid lock ordering deadlocks.
+        if let Some(targets) = auto_handoff_targets {
+            for target in targets {
+                self.wake_team_member_with_unread(team_id, &target);
+            }
+            self.emit_teams_changed();
         }
+    }
 
+    fn finalize_reconciled_team_locked(
+        &self,
+        team: &Team,
+        members: &[Task],
+        error_members: &[&Task],
+        standby_members: &[&Task],
+        stopped_members: &[&Task],
+        is_fully_completed: bool,
+    ) {
+        let team_id = team.id.as_str();
         let member_digest: Vec<String> = members
             .iter()
             .map(|m| {
@@ -1189,7 +1368,7 @@ impl Orchestrator {
         };
 
         let (board_note, notify_title, notify_body, phase_label) = if !error_members.is_empty() {
-            let names = join_names(&error_members);
+            let names = join_names(error_members);
             let note = format!(
                 "本轮协作已暂停：成员 {} 执行出错。请检查报错详情，或在留言板中 @成员 继续协作。",
                 names
@@ -1201,7 +1380,7 @@ impl Orchestrator {
                 "已暂停（有成员报错）",
             )
         } else if !standby_members.is_empty() {
-            let names = join_names(&standby_members);
+            let names = join_names(standby_members);
             let note = format!(
                 "本轮协作已暂停：待命成员 {} 尚未被唤醒交接（协作未闭环）。可在留言板中 @成员 手动唤醒继续。",
                 names
@@ -1213,7 +1392,7 @@ impl Orchestrator {
                 "已暂停（存在待命成员未被唤醒交接）",
             )
         } else if !stopped_members.is_empty() {
-            let names = join_names(&stopped_members);
+            let names = join_names(stopped_members);
             let note = format!(
                 "本轮协作已暂停：成员 {} 已中止。如需继续，可在留言板中 @成员 恢复。",
                 names
@@ -1262,7 +1441,7 @@ impl Orchestrator {
             .send(CallbackSignal::Event(SystemCallbackEvent {
                 task_id: format!("team:{}", team.id),
                 project_name: "协作小队".to_string(),
-                task_title: team.title,
+                task_title: team.title.clone(),
                 kind: if is_fully_completed {
                     "team_completed".to_string()
                 } else {
@@ -1528,6 +1707,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1570,6 +1752,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-lifecycle-1".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1688,31 +1874,6 @@ mod tests {
         run_git(&["add", "-A"]);
         run_git(&["commit", "-m", "init"]);
 
-        let dirty_wt = git::prepare_workdir(
-            &repo_str,
-            "disband-demo",
-            "aaaa1111-shared",
-            "shared dirty worktree",
-            "worktree",
-            0,
-            None,
-        )
-        .unwrap();
-        let clean_wt = git::prepare_workdir(
-            &repo_str,
-            "disband-demo",
-            "bbbb2222-clean",
-            "clean worktree",
-            "worktree",
-            1,
-            None,
-        )
-        .unwrap();
-
-        // Dirty the shared worktree
-        let dirty_file = Path::new(&dirty_wt.workdir).join("wip.rs");
-        std::fs::write(&dirty_file, "pub fn wip() {}\n").unwrap();
-
         let db_path = repo_dir.join("test.db");
         let db = Arc::new(Database::open(db_path).unwrap());
         let orch = Orchestrator::new(
@@ -1720,6 +1881,33 @@ mod tests {
             Arc::new(NoopHost),
             tokio::runtime::Handle::current(),
         );
+
+        let dirty_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "disband-demo",
+            "aaaa1111-shared",
+            "shared dirty worktree",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let clean_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "disband-demo",
+            "bbbb2222-clean",
+            "clean worktree",
+            "worktree",
+            1,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+
+        // Dirty the shared worktree
+        let dirty_file = Path::new(&dirty_wt.workdir).join("wip.rs");
+        std::fs::write(&dirty_file, "pub fn wip() {}\n").unwrap();
 
         let now = Utc::now().timestamp_millis();
         db.upsert_project(&crate::models::Project {
@@ -1731,6 +1919,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1774,6 +1965,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-disband-1".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1898,6 +2093,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1941,6 +2139,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-att-1".into()),
             member_name: "ui-dev".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -2114,6 +2316,9 @@ done
             init_script: Some("sleep 0.35 && echo ok > init_ready.txt".into()),
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2207,18 +2412,8 @@ done
         assert_eq!(peer_done.base_branch, dev_done.base_branch);
         assert!(Path::new(&dev_done.workdir).join("init_ready.txt").exists());
 
-        // Now wake standby reviewer and verify it also runs in owner's materialized worktree
-        orch.send_to_task(
-            &reviewer_id,
-            "请开始审查".into(),
-            None,
-            None,
-            None,
-            false,
-            vec![],
-        )
-        .unwrap();
-
+        // Phase 1 deterministic auto-handoff automatically wakes `standby-reviewer` once
+        // writable `dev` and `live-peer` settle, launching it inside `dev`'s materialized worktree.
         let reviewer_deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < reviewer_deadline {
             let r = db.get_task(&reviewer_id).unwrap().unwrap();
@@ -2312,6 +2507,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2324,6 +2522,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2366,6 +2567,10 @@ done
             diff_deletions: 0,
             team_id: Some("team-extra".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -2441,6 +2646,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();
@@ -2596,5 +2804,168 @@ done
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_team_lifecycle_auto_handoff_wakes_standby_and_respects_fuse() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("baton-team-autohandoff-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(Database::open(tmp.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&crate::models::Project {
+            id: "p-ah".into(),
+            name: "demo-ah".into(),
+            path: tmp.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // Team with max_handoff_rounds = 1 so 1st missing @reviewer triggers auto-handoff,
+        // and once exhausted, a subsequent reconcile falls through cleanly to `paused`.
+        db.insert_team(&Team {
+            id: "team-ah-1".into(),
+            title: "写审自愈小队".into(),
+            goal: "修复并审查".into(),
+            status: "active".into(),
+            max_handoff_rounds: 1,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let coder = Task {
+            id: "task-ah-coder".into(),
+            project_id: "p-ah".into(),
+            project_name: "demo-ah".into(),
+            title: "实现修复".into(),
+            prompt: "fix bug".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "test-noop".into(),
+            isolation_type: "direct".into(),
+            workdir: tmp.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("已完成核心修复，但忘记 @reviewer".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 2,
+            diff_additions: 30,
+            diff_deletions: 5,
+            team_id: Some("team-ah-1".into()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        let reviewer = Task {
+            id: "task-ah-reviewer".into(),
+            project_id: "p-ah".into(),
+            project_name: "demo-ah".into(),
+            title: "代码审查".into(),
+            prompt: "review code".into(),
+            status: "standby".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "test-noop".into(),
+            isolation_type: "direct".into(),
+            workdir: tmp.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "等待唤醒".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-ah-1".into()),
+            member_name: "reviewer".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&coder).unwrap();
+        db.insert_task(&reviewer).unwrap();
+
+        // 1st reconcile: upstream writable coder finished with diff & summary, standby reviewer un-woken
+        // -> system auto-posts clean handoff mentioning @reviewer, keeps team `active`, increments rounds to 1,
+        //    and invokes wake_team_member_with_unread (persisting clean `team_handoff` event on reviewer).
+        orch.reconcile_team_lifecycle("team-ah-1");
+
+        let team_after_first = db.get_team("team-ah-1").unwrap().unwrap();
+        assert_eq!(team_after_first.status, "active");
+        assert_eq!(team_after_first.handoff_rounds_used, 1);
+
+        let msgs = db.list_team_messages("team-ah-1", None, 20).unwrap();
+        let handoff_msg = msgs
+            .iter()
+            .find(|m| m.sender_name == "system" && m.mentions.iter().any(|x| x == "reviewer"))
+            .expect("system auto-handoff message mentioning @reviewer should be posted");
+        assert!(!handoff_msg.content.contains("<TEAM_BOARD_UPDATE>"));
+        assert!(!handoff_msg.content.contains("<LIVE_WORKSPACE_STATE>"));
+
+        let rev_events = db.list_task_events("task-ah-reviewer", 20).unwrap();
+        assert!(
+            rev_events.iter().any(|e| e.event_type == "team_handoff"),
+            "standby reviewer should have been woken with clean team_handoff event"
+        );
+
+        // Reset reviewer back to `standby` with cursor already caught up, keeping rounds exhausted (1/1).
+        // 2nd reconcile MUST respect the max_handoff_rounds fuse and transition team to `paused`!
+        db.update_task_status("task-ah-reviewer", "standby", None, None, None, None)
+            .unwrap();
+        db.update_task_last_read_team_seq("task-ah-reviewer", handoff_msg.seq)
+            .unwrap();
+        orch.reconcile_team_lifecycle("team-ah-1");
+
+        let team_after_fuse = db.get_team("team-ah-1").unwrap().unwrap();
+        assert_eq!(team_after_fuse.status, "paused");
+        assert_eq!(team_after_fuse.handoff_rounds_used, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

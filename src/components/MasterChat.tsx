@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type {
   ApprovalDecisionAction,
+  AutonomyLevel,
   MasterBusyEvent,
   MasterMessage,
   ModelInfo,
@@ -55,12 +56,14 @@ interface MasterChatProps {
   defaultWorkerProvider?: string;
   workerModel?: string;
   defaultWorkerMode?: string;
+  defaultAutonomyLevel?: AutonomyLevel;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
   canEscCancelMaster?: boolean;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
+  onChangeAutonomyLevel?: (level: AutonomyLevel) => void;
   onSend: (
     text: string,
     attachmentIds: string[],
@@ -80,7 +83,8 @@ interface MasterChatProps {
     approvalId: string,
     decision: ApprovalDecisionAction,
     reason?: string,
-    answers?: Record<string, string[]>
+    answers?: Record<string, string[]>,
+    overrides?: Record<string, unknown>
   ) => Promise<void>;
   onQuickMerge: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
@@ -135,12 +139,14 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     defaultWorkerProvider = "agy",
     workerModel = "",
     defaultWorkerMode = "turbo",
+    defaultAutonomyLevel = "milestone",
     widgetContext,
     nativeDropEnabled = true,
     canEscCancelMaster = true,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
+    onChangeAutonomyLevel,
     onSend,
     onCancelMaster,
     onReset,
@@ -555,6 +561,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           defaultWorkerProvider={defaultWorkerProvider}
           workerModel={workerModel}
           defaultWorkerMode={defaultWorkerMode}
+          defaultAutonomyLevel={defaultAutonomyLevel}
           hasMessages={messages.length > 0}
           isWorking={isWorking}
           nativeDropEnabled={nativeDropEnabled}
@@ -568,6 +575,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onChangeWorkerModel={onChangeWorkerModel}
           onChangeWorkerMode={onChangeWorkerMode}
+          onChangeAutonomyLevel={onChangeAutonomyLevel}
           onSend={onSend}
           onCancelMaster={onCancelMaster}
           onReset={onReset}

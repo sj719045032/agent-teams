@@ -4,8 +4,9 @@ use agent_teams_core::guardrails::{
     InMemoryAuditLog,
 };
 use agent_teams_core::recovery::{
-    reconcile_interrupted_tasks, scan_and_gc_orphan_worktrees, WorktreeSkipReason,
-    INTERRUPTED_STEP_TEXT, RECOVERY_EVENT_TYPE,
+    reconcile_interrupted_tasks, scan_and_gc_orphan_worktrees,
+    scan_and_gc_orphan_worktrees_with_cwd, WorktreeSkipReason, INTERRUPTED_STEP_TEXT,
+    RECOVERY_EVENT_TYPE,
 };
 use agent_teams_core::scheduler::{
     ScheduleDecision, SchedulerConfig, TaskPriority, TaskScheduler, DEFAULT_MAX_GLOBAL_CONCURRENT,
@@ -328,6 +329,118 @@ fn test_worktree_gc_refuses_symlinks_and_outside_boundaries() {
     let empty_report = scan_and_gc_orphan_worktrees(&missing, &HashSet::new(), false, 0).unwrap();
     assert_eq!(empty_report.scanned_count, 0);
     assert!(empty_report.removed_paths.is_empty());
+}
+
+#[test]
+fn test_worktree_gc_boundary_protections_unsafe_roots_cwd_and_nested_mtime() {
+    let guard = TempDirGuard::new("wt-hardening");
+    let wt_root = guard.path().join("worktrees");
+    fs::create_dir_all(&wt_root).unwrap();
+
+    // 1. Refuse unsafe GC roots: `/`, temp_dir, home_dir, single-level dirs, and a `.git` repo.
+    assert!(scan_and_gc_orphan_worktrees(Path::new("/"), &HashSet::new(), true, 0).is_err());
+    assert!(
+        scan_and_gc_orphan_worktrees(&std::env::temp_dir(), &HashSet::new(), true, 0).is_err()
+    );
+    if let Some(home) = dirs::home_dir() {
+        assert!(scan_and_gc_orphan_worktrees(&home, &HashSet::new(), true, 0).is_err());
+    }
+    let git_repo_as_root = guard.path().join("actual-repo");
+    fs::create_dir_all(&git_repo_as_root).unwrap();
+    fs::write(git_repo_as_root.join(".git"), "gitdir: /tmp/fake").unwrap();
+    assert!(scan_and_gc_orphan_worktrees(&git_repo_as_root, &HashSet::new(), true, 0).is_err());
+
+    // 2. Protect current working directory inside a nested worktree even when `active` is empty,
+    //    while still cleaning a sibling orphan in the same project bucket.
+    let proj_dir = wt_root.join("agent-teams");
+    let cwd_wt = proj_dir.join("a0418506");
+    let cwd_sub = cwd_wt.join("crates").join("core");
+    let sibling_orphan = proj_dir.join("deadbeef");
+    fs::create_dir_all(&cwd_sub).unwrap();
+    fs::create_dir_all(&sibling_orphan).unwrap();
+    fs::write(cwd_wt.join(".git"), "gitdir: /tmp/fake-cwd").unwrap();
+    fs::write(sibling_orphan.join(".git"), "gitdir: /tmp/fake-orphan").unwrap();
+
+    // Also include corrupt empty & root paths in `active` — they must not break GC or active matching.
+    let mut active = HashSet::new();
+    active.insert(PathBuf::from(""));
+    active.insert(PathBuf::from("/"));
+
+    // Protect another active worktree referenced via a symlink alias + non-existent child path.
+    #[cfg(unix)]
+    let alias_protected_wt = {
+        use std::os::unix::fs::symlink;
+        let alias_root = guard.path().join("alias-link");
+        symlink(&wt_root, &alias_root).unwrap();
+        let wt = proj_dir.join("alias111");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: /tmp/fake-alias").unwrap();
+        active.insert(
+            alias_root
+                .join("agent-teams")
+                .join("alias111")
+                .join("not-created-yet"),
+        );
+        wt
+    };
+
+    let report =
+        scan_and_gc_orphan_worktrees_with_cwd(&wt_root, &active, false, 0, Some(&cwd_sub))
+            .unwrap();
+    assert!(cwd_wt.exists(), "worktree containing current_dir must NEVER be deleted");
+    assert!(proj_dir.exists(), "project container housing current_dir must remain");
+    assert!(
+        !sibling_orphan.exists(),
+        "sibling orphan in the same bucket should still be removed"
+    );
+    #[cfg(unix)]
+    assert!(
+        alias_protected_wt.exists(),
+        "worktree referenced through a symlinked ancestor + missing leaf must be protected"
+    );
+    assert_eq!(report.removed_paths.len(), 1);
+
+    // 3. Protect a worktree whose top-level dir mtime is old when a nested file was edited recently.
+    #[cfg(unix)]
+    {
+        let edited_wt = proj_dir.join("recent-nested-edit");
+        let nested_src = edited_wt.join("src");
+        fs::create_dir_all(&nested_src).unwrap();
+        fs::write(edited_wt.join(".git"), "gitdir: /tmp/fake-nested").unwrap();
+        let wip_file = nested_src.join("wip.rs");
+        fs::write(&wip_file, "fn wip() {}\n").unwrap();
+
+        // Backdate top-level `edited_wt` and `nested_src` to 2020 while keeping `wip.rs` fresh.
+        let touch_old = |p: &Path| {
+            let status = std::process::Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(p)
+                .status()
+                .expect("touch command");
+            assert!(status.success());
+        };
+        touch_old(&edited_wt.join(".git"));
+        touch_old(&nested_src);
+        touch_old(&edited_wt);
+
+        let age_report = scan_and_gc_orphan_worktrees_with_cwd(
+            &wt_root,
+            &HashSet::new(),
+            false,
+            3600,
+            Some(&cwd_sub),
+        )
+        .unwrap();
+        assert!(
+            edited_wt.exists(),
+            "worktree with recently modified nested file must be skipped as TooRecent"
+        );
+        assert!(age_report
+            .skipped
+            .iter()
+            .any(|s| matches!(s.reason, WorktreeSkipReason::TooRecent { .. })
+                && s.path.ends_with("recent-nested-edit")));
+    }
 }
 
 // ============================================================================
@@ -796,6 +909,9 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         init_script: None,
         default_instructions: String::new(),
         kind: "user".to_string(),
+        verify_command: None,
+        delivery_policy: agent_teams_core::models::DeliveryPolicy::KeepWorktreeForReview,
+        autonomy_override: None,
         created_at: now,
     })
     .unwrap();
@@ -840,6 +956,10 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         pr_url: None,
         team_id: Some(team_id.to_string()),
         member_name: name.to_string(),
+        verify_retries_used: 0,
+        inherit_workdir_from: None,
+        workflow_run_id: None,
+        workflow_step_id: None,
         last_activity_at: now,
         created_at: now,
         updated_at: now,

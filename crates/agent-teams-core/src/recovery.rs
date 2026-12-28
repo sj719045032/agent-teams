@@ -329,7 +329,7 @@ pub struct WorktreeGcReport {
     pub errors: Vec<String>,
 }
 
-/// Scans `worktrees_root` (typically `~/.agent-teams/worktrees/`) and removes
+/// Scans `worktrees_root` (typically `~/.baton/worktrees/`) and removes
 /// orphan worktree directories that are not referenced in `known_active_workdirs`
 /// and are at least `min_age_secs` old.
 ///
@@ -337,8 +337,14 @@ pub struct WorktreeGcReport {
 /// (`<root>/<project-slug>/<worktree>`) directory layouts.
 ///
 /// Security guarantees:
-/// - Refuses to operate on filesystem root `/` or the user's home directory.
+/// - Refuses to operate on filesystem root `/`, single-level system roots,
+///   `temp_dir()`, the user's home directory (or ancestors), data_dir itself,
+///   or any directory directly containing `.git`.
 /// - Never follows symlinks when scanning, sizing, or deleting.
+/// - Protects the current process working directory (and its ancestor worktree)
+///   even if omitted from `known_active_workdirs`.
+/// - Checks nested file/directory modification times when `min_age_secs > 0` so
+///   actively edited worktrees are never misclassified as stale.
 /// - Every candidate is canonicalized and verified to be strictly contained inside
 ///   canonicalized `worktrees_root` before deletion.
 pub fn scan_and_gc_orphan_worktrees(
@@ -346,6 +352,25 @@ pub fn scan_and_gc_orphan_worktrees(
     known_active_workdirs: &HashSet<PathBuf>,
     dry_run: bool,
     min_age_secs: u64,
+) -> Result<WorktreeGcReport> {
+    let cwd = std::env::current_dir().ok();
+    scan_and_gc_orphan_worktrees_with_cwd(
+        worktrees_root,
+        known_active_workdirs,
+        dry_run,
+        min_age_secs,
+        cwd.as_deref(),
+    )
+}
+
+/// Same as [`scan_and_gc_orphan_worktrees`], accepting an explicit `current_dir`
+/// for deterministic testing of current-working-directory protection.
+pub fn scan_and_gc_orphan_worktrees_with_cwd(
+    worktrees_root: &Path,
+    known_active_workdirs: &HashSet<PathBuf>,
+    dry_run: bool,
+    min_age_secs: u64,
+    current_dir: Option<&Path>,
 ) -> Result<WorktreeGcReport> {
     let mut report = WorktreeGcReport {
         worktrees_root: worktrees_root.to_path_buf(),
@@ -387,8 +412,9 @@ pub fn scan_and_gc_orphan_worktrees(
 
     let active_canon: HashSet<PathBuf> = known_active_workdirs
         .iter()
-        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| normalize_lexical(p)))
+        .filter_map(|p| canonicalize_best_effort(p))
         .collect();
+    let cwd_canon = current_dir.and_then(canonicalize_best_effort);
 
     let now = SystemTime::now();
     let mut top_entries = read_sorted_dir_entries(&root_canon)?;
@@ -436,8 +462,13 @@ pub fn scan_and_gc_orphan_worktrees(
             }
         };
 
-        // If this top-level dir is itself active, protect it directly.
-        if active_canon.contains(&entry_canon) {
+        // If this top-level dir is itself active (exact match, covered by an active parent,
+        // or exact CWD), protect it directly.
+        let entry_directly_protected = active_canon
+            .iter()
+            .any(|active| active == &entry_canon || entry_canon.starts_with(active))
+            || cwd_canon.as_deref() == Some(entry_canon.as_path());
+        if entry_directly_protected {
             report.scanned_count += 1;
             report.skipped.push(SkippedWorktree {
                 path: entry_canon,
@@ -448,9 +479,8 @@ pub fn scan_and_gc_orphan_worktrees(
 
         // Decide whether `entry_canon` is a project container (`<root>/<proj-slug>/<wt>`)
         // rather than a direct worktree directory.
-        let is_active_ancestor = active_canon
-            .iter()
-            .any(|active| active.starts_with(&entry_canon) && active != &entry_canon);
+        let is_active_ancestor =
+            is_strict_active_ancestor(&entry_canon, &active_canon, cwd_canon.as_deref());
         let is_project_container = is_active_ancestor || looks_like_project_container(&entry_canon);
 
         if is_project_container {
@@ -471,6 +501,7 @@ pub fn scan_and_gc_orphan_worktrees(
                     &sub.path(),
                     &root_canon,
                     &active_canon,
+                    cwd_canon.as_deref(),
                     dry_run,
                     min_age_secs,
                     now,
@@ -498,6 +529,7 @@ pub fn scan_and_gc_orphan_worktrees(
                 &entry_canon,
                 &root_canon,
                 &active_canon,
+                cwd_canon.as_deref(),
                 dry_run,
                 min_age_secs,
                 now,
@@ -509,10 +541,12 @@ pub fn scan_and_gc_orphan_worktrees(
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_and_gc_candidate(
     candidate_path: &Path,
     root_canon: &Path,
     active_canon: &HashSet<PathBuf>,
+    cwd_canon: Option<&Path>,
     dry_run: bool,
     min_age_secs: u64,
     now: SystemTime,
@@ -557,11 +591,9 @@ fn evaluate_and_gc_candidate(
         }
     };
 
-    // Protect exact match, ancestor, or descendant of any known active workdir.
-    let is_active = active_canon
-        .iter()
-        .any(|active| active == &canon || active.starts_with(&canon) || canon.starts_with(active));
-    if is_active {
+    // Protect exact match, ancestor, or descendant of any known active workdir,
+    // plus any directory equal to or containing the current process working directory.
+    if is_candidate_protected(&canon, active_canon, cwd_canon) {
         report.skipped.push(SkippedWorktree {
             path: canon,
             reason: WorktreeSkipReason::ActiveWorkdir,
@@ -569,23 +601,17 @@ fn evaluate_and_gc_candidate(
         return false;
     }
 
-    // Age check (clock skew into the future is treated as age 0 to prevent premature deletion).
-    let age_secs = meta
-        .modified()
-        .ok()
-        .and_then(|mtime| now.duration_since(mtime).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let size_bytes = match inspect_candidate_age_and_size(&canon, &meta, min_age_secs, now) {
+        CandidateInspection::TooRecent { age_secs } => {
+            report.skipped.push(SkippedWorktree {
+                path: canon,
+                reason: WorktreeSkipReason::TooRecent { age_secs },
+            });
+            return false;
+        }
+        CandidateInspection::Eligible { size_bytes } => size_bytes,
+    };
 
-    if age_secs < min_age_secs {
-        report.skipped.push(SkippedWorktree {
-            path: canon,
-            reason: WorktreeSkipReason::TooRecent { age_secs },
-        });
-        return false;
-    }
-
-    let size_bytes = compute_dir_size_no_symlinks(&canon);
     report.estimated_reclaimable_bytes = report
         .estimated_reclaimable_bytes
         .saturating_add(size_bytes);
@@ -619,6 +645,44 @@ fn evaluate_and_gc_candidate(
     }
 }
 
+fn is_candidate_protected(
+    canon: &Path,
+    active_canon: &HashSet<PathBuf>,
+    cwd_canon: Option<&Path>,
+) -> bool {
+    if active_canon
+        .iter()
+        .any(|active| active == canon || active.starts_with(canon) || canon.starts_with(active))
+    {
+        return true;
+    }
+    if let Some(cwd) = cwd_canon {
+        if cwd == canon || cwd.starts_with(canon) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_strict_active_ancestor(
+    dir_canon: &Path,
+    active_canon: &HashSet<PathBuf>,
+    cwd_canon: Option<&Path>,
+) -> bool {
+    if active_canon
+        .iter()
+        .any(|active| active.starts_with(dir_canon) && active != dir_canon)
+    {
+        return true;
+    }
+    if let Some(cwd) = cwd_canon {
+        if cwd.starts_with(dir_canon) && cwd != dir_canon {
+            return true;
+        }
+    }
+    false
+}
+
 fn validate_safe_gc_root(root_canon: &Path) -> Result<()> {
     if root_canon.parent().is_none() {
         return Err(anyhow!(
@@ -627,17 +691,114 @@ fn validate_safe_gc_root(root_canon: &Path) -> Result<()> {
         ));
     }
 
+    // Refuse top-level system directories like `/tmp`, `/var`, `/Users`, `/home`, `/etc`.
+    if root_canon.parent().and_then(|p| p.parent()).is_none() {
+        return Err(anyhow!(
+            "Refusing to run worktree GC on top-level directory: {}",
+            root_canon.display()
+        ));
+    }
+
+    let tmp_dir = std::env::temp_dir();
+    let tmp_canon = fs::canonicalize(&tmp_dir).unwrap_or(tmp_dir);
+    if root_canon == tmp_canon {
+        return Err(anyhow!(
+            "Refusing to run worktree GC directly on temp directory: {}",
+            root_canon.display()
+        ));
+    }
+
     if let Some(home) = dirs::home_dir() {
         let home_canon = fs::canonicalize(&home).unwrap_or(home);
-        if root_canon == home_canon {
+        if root_canon == home_canon || home_canon.starts_with(root_canon) {
             return Err(anyhow!(
-                "Refusing to run worktree GC directly on home directory: {}",
+                "Refusing to run worktree GC on home directory or its ancestor: {}",
                 root_canon.display()
             ));
         }
     }
 
+    for protected_root in [crate::models::data_dir(), crate::models::legacy_data_dir()] {
+        let protected_canon = fs::canonicalize(&protected_root)
+            .unwrap_or_else(|_| normalize_lexical(&protected_root));
+        if root_canon == protected_canon {
+            return Err(anyhow!(
+                "Refusing to run worktree GC directly on application data directory: {}",
+                root_canon.display()
+            ));
+        }
+    }
+
+    if root_canon.join(".git").exists() {
+        return Err(anyhow!(
+            "Refusing to run worktree GC on a Git repository/worktree directory: {}",
+            root_canon.display()
+        ));
+    }
+
     Ok(())
+}
+
+enum CandidateInspection {
+    TooRecent { age_secs: u64 },
+    Eligible { size_bytes: u64 },
+}
+
+fn mtime_age_secs(meta: &fs::Metadata, now: SystemTime) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|mtime| now.duration_since(mtime).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Evaluates effective recency across the entire non-symlink subtree while computing
+/// reclaimable size in a single pass. If `min_age_secs > 0` and any file or subdirectory
+/// inside `dir` was modified more recently than `min_age_secs`, short-circuits with `TooRecent`.
+fn inspect_candidate_age_and_size(
+    dir: &Path,
+    dir_meta: &fs::Metadata,
+    min_age_secs: u64,
+    now: SystemTime,
+) -> CandidateInspection {
+    if min_age_secs > 0 {
+        let top_age = mtime_age_secs(dir_meta, now);
+        if top_age < min_age_secs {
+            return CandidateInspection::TooRecent { age_secs: top_age };
+        }
+    }
+
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if min_age_secs > 0 {
+                let entry_age = mtime_age_secs(&meta, now);
+                if entry_age < min_age_secs {
+                    return CandidateInspection::TooRecent {
+                        age_secs: entry_age,
+                    };
+                }
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+
+    CandidateInspection::Eligible { size_bytes: total }
 }
 
 fn verify_strictly_inside_root(
@@ -680,29 +841,45 @@ fn read_sorted_dir_entries(dir: &Path) -> Result<Vec<fs::DirEntry>> {
     Ok(out)
 }
 
-fn compute_dir_size_no_symlinks(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(current) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&current) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
+/// Resolves symlinks on the deepest existing ancestor even when leaf components do not
+/// exist yet (e.g. macOS `/var/folders/.../pending-wt`), and filters out empty or root paths.
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    let resolved = if let Ok(canon) = fs::canonicalize(path) {
+        canon
+    } else {
+        let normalized = normalize_lexical(path);
+        let mut cursor = normalized.as_path();
+        let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut base = None;
+        loop {
+            if let Ok(canon) = fs::canonicalize(cursor) {
+                base = Some(canon);
+                break;
             }
-            if meta.is_dir() {
-                stack.push(path);
-            } else if meta.is_file() {
-                total = total.saturating_add(meta.len());
+            match (cursor.file_name(), cursor.parent()) {
+                (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                    suffix.push(name.to_os_string());
+                    cursor = parent;
+                }
+                _ => break,
             }
         }
+        if let Some(mut resolved_base) = base {
+            for part in suffix.into_iter().rev() {
+                resolved_base.push(part);
+            }
+            resolved_base
+        } else {
+            normalized
+        }
+    };
+    if resolved.as_os_str().is_empty() || resolved.parent().is_none() {
+        return None;
     }
-    total
+    Some(resolved)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {

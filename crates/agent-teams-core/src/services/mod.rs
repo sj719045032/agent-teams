@@ -1,3 +1,5 @@
+pub mod continuation_service;
+pub mod delivery_service;
 pub mod diagnostics_service;
 pub mod file_preview;
 pub mod git_service;
@@ -7,4 +9,6 @@ pub mod report_batch;
 pub mod settings_service;
 pub mod task_service;
 pub mod team_service;
+pub mod verification_service;
 pub mod watchdog;
+pub mod workflow_service;

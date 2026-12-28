@@ -2,6 +2,150 @@ export type WorkerMode = "turbo" | "auto" | "accept-edits" | "plan" | string;
 
 export type AgentCliProviderId = "agy" | "codex" | "claude" | string;
 
+export type AutonomyLevel = "supervised" | "milestone" | "hands_free";
+
+export type DeliveryPolicy =
+  | "keep_worktree_for_review"
+  | "create_draft_pr"
+  | "create_ready_pr"
+  | "local_merge_and_cleanup";
+
+export type DeliveryAction =
+  | "merge_and_cleanup"
+  | "create_draft_pr"
+  | "create_ready_pr";
+
+export interface DeliveryOutcome {
+  action: DeliveryAction;
+  merged: boolean;
+  cleanedUp: boolean;
+  teamDisbanded: boolean;
+  archived: boolean;
+  prUrl: string | null;
+  downgradedReason: string | null;
+  receiptId: string | null;
+}
+
+export interface VerificationReceipt {
+  id: string;
+  taskId: string;
+  workdir: string;
+  headCommitSha: string;
+  worktreeTreeHash: string;
+  command: string;
+  passed: boolean;
+  exitCode: number;
+  durationMs: number;
+  outputTail: string;
+  createdAt: number;
+}
+
+export interface TaskVerificationUpdatedEvent {
+  taskId: string;
+  receipt: VerificationReceipt;
+}
+
+export interface WorkflowRunUpdatedEvent {
+  workflowRun: WorkflowRun;
+}
+
+export type WorkflowRunStatus =
+  | "running"
+  | "verifying"
+  | "awaiting_gate"
+  | "delivering"
+  | "paused"
+  | "completed"
+  | "cancelled";
+
+export type WorkflowStepKind =
+  | "research"
+  | "implement"
+  | "team_review"
+  | "verify_gate"
+  | "deliver"
+  | "release_checkpoint";
+
+export type WorkflowStepStatus =
+  | "pending"
+  | "running"
+  | "passed"
+  | "failed"
+  | "awaiting_gate"
+  | "skipped"
+  | "cancelled";
+
+export type WorkflowFailurePolicy = "retry" | "escalate" | "pause";
+
+export interface WorkflowStep {
+  id: string;
+  workflowRunId: string;
+  stepIndex: number;
+  name: string;
+  kind: WorkflowStepKind;
+  status: WorkflowStepStatus;
+  linkedTaskId: string | null;
+  linkedTeamId: string | null;
+  verificationReceiptId: string | null;
+  onFailure: WorkflowFailurePolicy;
+  retriesUsed: number;
+  maxRetries: number;
+  command: string | null;
+  irreversible: boolean;
+  summary: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkflowRun {
+  id: string;
+  projectId: string;
+  sessionId: string | null;
+  goal: string;
+  autonomyLevel: AutonomyLevel;
+  status: WorkflowRunStatus;
+  currentStepIndex: number;
+  maxHops: number;
+  hopsUsed: number;
+  checkpointPolicy: string;
+  runbookId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  steps: WorkflowStep[];
+}
+
+export interface RunbookPrepareStep {
+  name: string;
+  command: string;
+  description: string;
+}
+
+export interface RunbookCommitStep {
+  name: string;
+  command: string;
+  description: string;
+  irreversible: boolean;
+}
+
+export interface ProjectRunbook {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  prepareSteps: RunbookPrepareStep[];
+  commitStep: RunbookCommitStep;
+  authorizedByUser: boolean;
+  authorizedAt: number | null;
+  sourcePath: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkflowGateDecision =
+  | "approve"
+  | { edit_and_continue: { overrides: Record<string, unknown> } }
+  | "cancel";
+
 export interface AgentProviderCapabilities {
   supportsMcp: boolean;
   supportsSessionResume: boolean;
@@ -31,6 +175,9 @@ export interface Project {
   initScript: string | null;
   defaultInstructions: string;
   kind?: "user" | "workspace" | string;
+  verifyCommand?: string | null;
+  deliveryPolicy?: DeliveryPolicy;
+  autonomyOverride?: AutonomyLevel | null;
   createdAt: number;
 }
 
@@ -73,6 +220,10 @@ export interface Task {
   diffDeletions: number;
   teamId?: string | null;
   memberName?: string;
+  verifyRetriesUsed?: number;
+  inheritWorkdirFrom?: string | null;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
   lastActivityAt: number;
   createdAt: number;
   updatedAt: number;
@@ -147,6 +298,10 @@ export interface AppSettings {
   providerPaths?: Record<string, string>;
   maxConcurrentWorkers?: number;
   maxConcurrentWorkersAuto?: boolean;
+  defaultAutonomyLevel?: AutonomyLevel;
+  maxAutoVerifyRetries?: number;
+  maxAutoOrchestratorHops?: number;
+  autoSettleStalledTools?: boolean;
 }
 
 export interface SystemProfile {
@@ -280,6 +435,12 @@ export type ApprovalDecisionAction =
   | "answer"
   | "upgrade_in_place"
   | "upgrade_worktree"
+  | "approve"
+  | "edit"
+  | "cancel"
+  | "approve_gate"
+  | "edit_and_continue"
+  | "cancel_gate"
   | "deny";
 
 export interface QuestionOption {
@@ -314,8 +475,17 @@ export interface PendingApproval {
     | "tool"
     | "question"
     | "elevation"
+    | "workflow_gate"
     | string;
-  interactionType?: "approval" | "question" | "elevation" | string;
+  interactionType?:
+    | "approval"
+    | "question"
+    | "elevation"
+    | "workflow_gate"
+    | string;
+  workflowRunId?: string | null;
+  workflowStepId?: string | null;
+  gateMetadata?: Record<string, unknown> | null;
   title: string;
   detail: string;
   questions?: InteractionQuestion[];

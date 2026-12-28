@@ -171,6 +171,443 @@ pub fn builtin_workspace_root() -> PathBuf {
     data_dir().join("workspace")
 }
 
+/// Orchestration autonomy level (orthogonal to worker-internal `PermissionMode`).
+/// Strictly controlled by the User UI control plane — never mutable by Master or Worker MCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomyLevel {
+    /// L1: report after each phase and wait for explicit user clicks/instructions.
+    Supervised,
+    /// L2 (default): auto-advance research -> implementation -> review -> verification & bounded self-heal;
+    /// pause only for milestone approvals, final delivery confirmation, or exhausted retry budgets.
+    #[default]
+    Milestone,
+    /// L3: auto-deliver (PR or local merge + cleanup + archive) once verification gate passes;
+    /// still halts on merge conflicts, missing verification receipts, or irreversible checkpoints.
+    HandsFree,
+}
+
+impl AutonomyLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Supervised => "supervised",
+            Self::Milestone => "milestone",
+            Self::HandsFree => "hands_free",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "supervised" | "l1" => Self::Supervised,
+            "hands_free" | "hands-free" | "handsfree" | "l3" => Self::HandsFree,
+            _ => Self::Milestone,
+        }
+    }
+}
+
+/// Project-level delivery strategy once a writable task/team completes and passes verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryPolicy {
+    /// Keep worktree intact for manual review (safe default when no verify_command is configured).
+    #[default]
+    KeepWorktreeForReview,
+    /// Push feature branch and open a draft pull request.
+    CreateDraftPr,
+    /// Push feature branch and open a ready-for-review pull request.
+    CreateReadyPr,
+    /// Safely merge into base branch locally, remove worktree/branch, disband completed team, and archive.
+    LocalMergeAndCleanup,
+}
+
+impl DeliveryPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::KeepWorktreeForReview => "keep_worktree_for_review",
+            Self::CreateDraftPr => "create_draft_pr",
+            Self::CreateReadyPr => "create_ready_pr",
+            Self::LocalMergeAndCleanup => "local_merge_and_cleanup",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "create_draft_pr" | "create-draft-pr" | "draft_pr" => Self::CreateDraftPr,
+            "create_ready_pr" | "create-ready-pr" | "ready_pr" => Self::CreateReadyPr,
+            "local_merge_and_cleanup" | "local-merge-and-cleanup" | "merge_and_cleanup" => {
+                Self::LocalMergeAndCleanup
+            }
+            _ => Self::KeepWorktreeForReview,
+        }
+    }
+}
+
+/// Concrete atomic delivery action executed by `DeliveryService`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryAction {
+    MergeAndCleanup,
+    CreateDraftPr,
+    CreateReadyPr,
+}
+
+impl DeliveryAction {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::MergeAndCleanup => "merge_and_cleanup",
+            Self::CreateDraftPr => "create_draft_pr",
+            Self::CreateReadyPr => "create_ready_pr",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "merge_and_cleanup" | "merge-and-cleanup" | "local_merge_and_cleanup" => {
+                Some(Self::MergeAndCleanup)
+            }
+            "create_draft_pr" | "create-draft-pr" | "draft_pr" => Some(Self::CreateDraftPr),
+            "create_ready_pr" | "create-ready-pr" | "ready_pr" => Some(Self::CreateReadyPr),
+            _ => None,
+        }
+    }
+}
+
+/// Structured result of an atomic delivery execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliveryOutcome {
+    pub action: DeliveryAction,
+    pub merged: bool,
+    pub cleaned_up: bool,
+    pub team_disbanded: bool,
+    pub archived: bool,
+    pub pr_url: Option<String>,
+    pub downgraded_reason: Option<String>,
+    pub receipt_id: Option<String>,
+}
+
+/// Deterministic verification gate receipt cryptographically bound to the exact
+/// `HEAD` commit SHA and working-tree snapshot hash tested by `verify_command`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationReceipt {
+    pub id: String,
+    pub task_id: String,
+    pub workdir: String,
+    pub head_commit_sha: String,
+    pub worktree_tree_hash: String,
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: i32,
+    pub duration_ms: i64,
+    pub output_tail: String,
+    pub created_at: i64,
+}
+
+/// First-class lifecycle status for a persisted multi-stage `WorkflowRun`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowRunStatus {
+    #[default]
+    Running,
+    Verifying,
+    AwaitingGate,
+    Delivering,
+    Paused,
+    Completed,
+    Cancelled,
+}
+
+impl WorkflowRunStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Verifying => "verifying",
+            Self::AwaitingGate => "awaiting_gate",
+            Self::Delivering => "delivering",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "verifying" => Self::Verifying,
+            "awaiting_gate" | "awaiting-gate" => Self::AwaitingGate,
+            "delivering" => Self::Delivering,
+            "paused" => Self::Paused,
+            "completed" => Self::Completed,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Running,
+        }
+    }
+}
+
+/// Semantic kind of an individual step inside a `WorkflowRun`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowStepKind {
+    Research,
+    Implement,
+    TeamReview,
+    VerifyGate,
+    Deliver,
+    ReleaseCheckpoint,
+}
+
+impl WorkflowStepKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Research => "research",
+            Self::Implement => "implement",
+            Self::TeamReview => "team_review",
+            Self::VerifyGate => "verify_gate",
+            Self::Deliver => "deliver",
+            Self::ReleaseCheckpoint => "release_checkpoint",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "research" => Self::Research,
+            "team_review" | "team-review" => Self::TeamReview,
+            "verify_gate" | "verify-gate" => Self::VerifyGate,
+            "deliver" => Self::Deliver,
+            "release_checkpoint" | "release-checkpoint" => Self::ReleaseCheckpoint,
+            _ => Self::Implement,
+        }
+    }
+}
+
+/// Lifecycle status of an individual `WorkflowStep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowStepStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    AwaitingGate,
+    Skipped,
+    Cancelled,
+}
+
+impl WorkflowStepStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Passed => "passed",
+            Self::Failed => "failed",
+            Self::AwaitingGate => "awaiting_gate",
+            Self::Skipped => "skipped",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "running" => Self::Running,
+            "passed" => Self::Passed,
+            "failed" => Self::Failed,
+            "awaiting_gate" | "awaiting-gate" => Self::AwaitingGate,
+            "skipped" => Self::Skipped,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Failure handling strategy for a `WorkflowStep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowFailurePolicy {
+    Retry,
+    Escalate,
+    #[default]
+    Pause,
+}
+
+impl WorkflowFailurePolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Escalate => "escalate",
+            Self::Pause => "pause",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "retry" => Self::Retry,
+            "escalate" => Self::Escalate,
+            _ => Self::Pause,
+        }
+    }
+}
+
+/// A single step inside a persisted `WorkflowRun`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowStep {
+    pub id: String,
+    pub workflow_run_id: String,
+    pub step_index: i64,
+    pub name: String,
+    pub kind: WorkflowStepKind,
+    pub status: WorkflowStepStatus,
+    #[serde(default)]
+    pub linked_task_id: Option<String>,
+    #[serde(default)]
+    pub linked_team_id: Option<String>,
+    #[serde(default)]
+    pub verification_receipt_id: Option<String>,
+    #[serde(default)]
+    pub on_failure: WorkflowFailurePolicy,
+    #[serde(default)]
+    pub retries_used: i64,
+    #[serde(default)]
+    pub max_retries: i64,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub irreversible: bool,
+    #[serde(default)]
+    pub summary: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// First-class persisted multi-stage goal pipeline (`WorkflowRun`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowRun {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub goal: String,
+    #[serde(default)]
+    pub autonomy_level: AutonomyLevel,
+    #[serde(default)]
+    pub status: WorkflowRunStatus,
+    #[serde(default)]
+    pub current_step_index: i64,
+    #[serde(default = "default_workflow_max_hops")]
+    pub max_hops: i64,
+    #[serde(default)]
+    pub hops_used: i64,
+    #[serde(default = "default_checkpoint_policy")]
+    pub checkpoint_policy: String,
+    #[serde(default)]
+    pub runbook_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub steps: Vec<WorkflowStep>,
+}
+
+fn default_workflow_max_hops() -> i64 {
+    DEFAULT_MAX_AUTO_ORCHESTRATOR_HOPS as i64
+}
+
+fn default_checkpoint_policy() -> String {
+    "milestone".to_string()
+}
+
+/// Reversible preparation step inside a `ProjectRunbook` (auto-executed before the gate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunbookPrepareStep {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// High-impact/irreversible final step inside a `ProjectRunbook` (always gated by `interrupt_before`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunbookCommitStep {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub irreversible: bool,
+}
+
+/// Project-scoped declarative 90/10 Runbook (must be explicitly authorized by user UI before execution).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectRunbook {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub prepare_steps: Vec<RunbookPrepareStep>,
+    pub commit_step: RunbookCommitStep,
+    #[serde(default)]
+    pub authorized_by_user: bool,
+    #[serde(default)]
+    pub authorized_at: Option<i64>,
+    #[serde(default)]
+    pub source_path: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Structured user decision for a `workflow_gate` checkpoint card.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkflowGateDecision {
+    Approve,
+    EditAndContinue { overrides: serde_json::Value },
+    Cancel,
+}
+
+impl WorkflowGateDecision {
+    pub fn from_action(
+        action: &str,
+        overrides: Option<serde_json::Value>,
+    ) -> anyhow::Result<Self> {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "approve" | "approve_gate" | "allow" | "allow_once" | "continue" => Ok(Self::Approve),
+            "edit_and_continue" | "edit" | "modify" => Ok(Self::EditAndContinue {
+                overrides: overrides.unwrap_or_else(|| serde_json::json!({})),
+            }),
+            "cancel" | "cancel_gate" | "deny" | "reject" | "stop" => Ok(Self::Cancel),
+            other => Err(anyhow::anyhow!("未知的工作流闸门决策: {}", other)),
+        }
+    }
+}
+
+pub const DEFAULT_MAX_AUTO_VERIFY_RETRIES: u8 = 2;
+pub const MAX_AUTO_VERIFY_RETRIES_CAP: u8 = 5;
+pub const DEFAULT_MAX_AUTO_ORCHESTRATOR_HOPS: u8 = 5;
+pub const MIN_AUTO_ORCHESTRATOR_HOPS: u8 = 1;
+pub const MAX_AUTO_ORCHESTRATOR_HOPS_CAP: u8 = 12;
+
+pub fn default_max_auto_verify_retries_val() -> u8 {
+    DEFAULT_MAX_AUTO_VERIFY_RETRIES
+}
+
+pub fn default_max_auto_orchestrator_hops_val() -> u8 {
+    DEFAULT_MAX_AUTO_ORCHESTRATOR_HOPS
+}
+
+pub fn clamp_auto_verify_retries(val: u8) -> u8 {
+    val.min(MAX_AUTO_VERIFY_RETRIES_CAP)
+}
+
+pub fn clamp_auto_orchestrator_hops(val: u8) -> u8 {
+    val.clamp(MIN_AUTO_ORCHESTRATOR_HOPS, MAX_AUTO_ORCHESTRATOR_HOPS_CAP)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Project {
@@ -186,6 +623,15 @@ pub struct Project {
     /// (built-in non-git general workspace for research/planning tasks without a repo).
     #[serde(default = "default_project_kind")]
     pub kind: String,
+    /// Optional deterministic verification gate command (user-controlled).
+    #[serde(default)]
+    pub verify_command: Option<String>,
+    /// Project delivery policy once verification passes (user-controlled).
+    #[serde(default)]
+    pub delivery_policy: DeliveryPolicy,
+    /// Optional project-level override of global `AppSettings.default_autonomy_level` (user-controlled).
+    #[serde(default)]
+    pub autonomy_override: Option<AutonomyLevel>,
     pub created_at: i64,
 }
 
@@ -229,6 +675,14 @@ pub struct Task {
     pub team_id: Option<String>,
     #[serde(default)]
     pub member_name: String,
+    #[serde(default)]
+    pub verify_retries_used: i64,
+    #[serde(default)]
+    pub inherit_workdir_from: Option<String>,
+    #[serde(default)]
+    pub workflow_run_id: Option<String>,
+    #[serde(default)]
+    pub workflow_step_id: Option<String>,
     pub last_activity_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -389,6 +843,14 @@ pub struct AppSettings {
     pub max_concurrent_workers: usize,
     #[serde(default = "default_max_concurrent_workers_auto_val")]
     pub max_concurrent_workers_auto: bool,
+    #[serde(default)]
+    pub default_autonomy_level: AutonomyLevel,
+    #[serde(default = "default_max_auto_verify_retries_val")]
+    pub max_auto_verify_retries: u8,
+    #[serde(default = "default_max_auto_orchestrator_hops_val")]
+    pub max_auto_orchestrator_hops: u8,
+    #[serde(default = "default_true")]
+    pub auto_settle_stalled_tools: bool,
 }
 
 fn default_worker_mode_val() -> String {
@@ -448,6 +910,10 @@ impl Default for AppSettings {
             provider_paths: HashMap::new(),
             max_concurrent_workers: default_max_concurrent_workers_val(),
             max_concurrent_workers_auto: default_max_concurrent_workers_auto_val(),
+            default_autonomy_level: AutonomyLevel::default(),
+            max_auto_verify_retries: default_max_auto_verify_retries_val(),
+            max_auto_orchestrator_hops: default_max_auto_orchestrator_hops_val(),
+            auto_settle_stalled_tools: true,
         }
     }
 }

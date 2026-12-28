@@ -331,21 +331,24 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 0,
         }
     }
 
     #[test]
-    fn builtin_skills_are_five_flagships_unique_and_fully_localized() {
+    fn builtin_skills_are_six_flagships_unique_and_fully_localized() {
         let mut ids = HashSet::new();
         let mut cmds = HashSet::new();
         let zh = list_skills_with_user_dir(Locale::ZhCn, None, &[]);
         let en = list_skills_with_user_dir(Locale::EnUs, None, &[]);
-        assert_eq!(zh.len(), 5);
-        assert_eq!(en.len(), 5);
+        assert_eq!(zh.len(), 6);
+        assert_eq!(en.len(), 6);
 
-        let expected_ids = ["team", "swarm", "audit", "status", "clean"];
-        let expected_cmds = ["/team", "/swarm", "/audit", "/status", "/clean"];
+        let expected_ids = ["team", "swarm", "audit", "status", "ship", "clean"];
+        let expected_cmds = ["/team", "/swarm", "/audit", "/status", "/ship", "/clean"];
         let actual_ids: Vec<&str> = zh.iter().map(|s| s.id.as_str()).collect();
         let actual_cmds: Vec<&str> = zh.iter().map(|s| s.cmd.as_str()).collect();
         assert_eq!(actual_ids, expected_ids);
@@ -423,6 +426,46 @@ mod tests {
         // Recipe C: cross-repo sync
         assert!(pb.contains("配方 C"), "must include Recipe C");
         assert!(pb.contains("跨仓联动"), "must name cross-repo sync recipe");
+    }
+
+    #[test]
+    fn ship_playbook_covers_end_to_end_pipeline_and_natural_language_user_copy() {
+        let zh = list_skills_with_user_dir(Locale::ZhCn, None, &[]);
+        let en = list_skills_with_user_dir(Locale::EnUs, None, &[]);
+        let ship_zh = zh.iter().find(|s| s.id == "ship").expect("/ship zh skill");
+        let ship_en = en.iter().find(|s| s.id == "ship").expect("/ship en skill");
+        assert_eq!(ship_zh.cmd, "/ship");
+        assert_eq!(ship_zh.category, SkillCategory::Ship);
+        assert!(ship_zh.requires_target);
+        assert!(!ship_zh.auto_send);
+        // User-facing copy MUST NOT leak internal MCP tool names or JSON fields
+        for text in [
+            &ship_zh.label,
+            &ship_zh.desc,
+            &ship_zh.placeholder,
+            &ship_en.label,
+            &ship_en.desc,
+            &ship_en.placeholder,
+        ] {
+            let lower = text.to_ascii_lowercase();
+            assert!(!lower.contains("start_workflow"));
+            assert!(!lower.contains("create_team"));
+            assert!(!lower.contains("verify_command"));
+            assert!(!lower.contains("delivery_policy"));
+        }
+
+        let resolved = resolve_playbook_with_user_dir(
+            None,
+            "/ship @baton add caching",
+            Locale::ZhCn,
+            None,
+            &[],
+        )
+        .expect("/ship playbook should resolve via slash command");
+        assert_eq!(resolved.id, "ship");
+        assert!(resolved.playbook.contains("写-审小队"));
+        assert!(resolved.playbook.contains("确定性验证门禁"));
+        assert!(resolved.playbook.contains("\"type\":\"workflows\""));
     }
 
     #[test]

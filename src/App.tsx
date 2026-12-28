@@ -4,6 +4,7 @@ import { appUpdater } from "./lib/appUpdater";
 import type {
   AppSettings,
   ApprovalDecisionAction,
+  AutonomyLevel,
   Project,
   StartupRecoveryState,
   Task,
@@ -25,6 +26,7 @@ import {
   type ComposerPrefill,
 } from "./components/composer/mentionHelpers";
 import { SettingsModal } from "./components/SettingsModal";
+import { getAutonomyLevelLabelKey } from "./components/settings/AutonomySettingsSection";
 import {
   OnboardingQuickstart,
   OnboardingTour,
@@ -531,6 +533,24 @@ function AppWorkspace({
     [showToast]
   );
 
+  const handleChangeAutonomyLevel = useCallback(
+    async (level: AutonomyLevel) => {
+      try {
+        const saved = await api.setDefaultAutonomyLevel(level);
+        appStoreActions.setSettings(saved);
+        showToast(
+          "success",
+          tRef.current("autonomy.levelSwitchedToast", {
+            level: tRef.current(getAutonomyLevelLabelKey(level)),
+          })
+        );
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleChangeTaskProvider = useCallback(
     async (taskId: string, provider: string) => {
       try {
@@ -732,10 +752,17 @@ function AppWorkspace({
       approvalId: string,
       decision: ApprovalDecisionAction,
       reason?: string,
-      answers?: Record<string, string[]>
+      answers?: Record<string, string[]>,
+      overrides?: Record<string, unknown>
     ) => {
       try {
-        await api.resolveTaskApproval(approvalId, decision, reason, answers);
+        await api.resolveTaskApproval(
+          approvalId,
+          decision,
+          reason,
+          answers,
+          overrides
+        );
         appStoreActions.removePendingApproval(approvalId);
         if (decision === "allow_task") {
           showToast("success", tRef.current("approval.toastAllowedTask"));
@@ -747,6 +774,12 @@ function AppWorkspace({
           showToast("success", tRef.current("approval.toastUpgradedInPlace"));
         } else if (decision === "upgrade_worktree") {
           showToast("success", tRef.current("approval.toastUpgradedWorktree"));
+        } else if (decision === "approve" || decision === "approve_gate") {
+          showToast("success", tRef.current("approval.toastGateApproved"));
+        } else if (decision === "edit" || decision === "edit_and_continue") {
+          showToast("success", tRef.current("approval.toastGateEdited"));
+        } else if (decision === "cancel" || decision === "cancel_gate") {
+          showToast("info", tRef.current("approval.toastGateCancelled"));
         } else {
           showToast("info", tRef.current("approval.toastDenied"));
         }
@@ -1041,6 +1074,8 @@ function AppWorkspace({
         tasks={tasks}
         projects={projects}
         teams={teams}
+        defaultAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
+        onChangeAutonomyLevel={handleChangeAutonomyLevel}
         runningCount={runningCount}
         attentionCount={attentionCount}
         compact={compact}
@@ -1156,12 +1191,14 @@ function AppWorkspace({
           defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
           workerModel={settings.workerModel}
           defaultWorkerMode={settings.defaultWorkerMode}
+          defaultAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
           canEscCancelMaster={canEscCancelMaster}
           onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
           onChangeWorkerModel={handleChangeWorkerModel}
           onChangeWorkerMode={handleChangeWorkerMode}
+          onChangeAutonomyLevel={handleChangeAutonomyLevel}
           onSend={handleSendMaster}
           onCancelMaster={handleCancelMaster}
           onReset={handleResetMaster}

@@ -2,8 +2,9 @@ use crate::i18n;
 use crate::logging;
 use crate::master;
 use crate::models::{
-    default_terminal_command_val, normalize_mode, normalize_provider_id,
-    resolve_default_agy_path, AppSettings, HealthStatus, ModelInfo,
+    clamp_auto_orchestrator_hops, clamp_auto_verify_retries, default_terminal_command_val,
+    normalize_mode, normalize_provider_id, resolve_default_agy_path, AppSettings, AutonomyLevel,
+    HealthStatus, ModelInfo,
 };
 use crate::orchestrator::Orchestrator;
 use crate::scheduler::{SchedulerConfig, MAX_CONCURRENCY, MIN_CONCURRENCY};
@@ -74,6 +75,14 @@ impl Orchestrator {
             self.db.update_all_projects_default_mode(&normalized)?;
             self.emit_projects_changed();
         }
+        self.emit_event("settings-updated", settings.clone());
+        Ok(settings)
+    }
+
+    pub fn set_default_autonomy_level(&self, level: AutonomyLevel) -> Result<AppSettings> {
+        let mut settings = self.db.load_settings()?;
+        settings.default_autonomy_level = level;
+        self.db.save_settings(&settings)?;
         self.emit_event("settings-updated", settings.clone());
         Ok(settings)
     }
@@ -247,6 +256,10 @@ impl Orchestrator {
                 .max_concurrent_workers
                 .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
         }
+        settings.max_auto_verify_retries =
+            clamp_auto_verify_retries(settings.max_auto_verify_retries);
+        settings.max_auto_orchestrator_hops =
+            clamp_auto_orchestrator_hops(settings.max_auto_orchestrator_hops);
 
         // Guard against stale cross-CLI worker_model / master_model / master_conversation_id
         let mut should_emit_health = false;
@@ -354,6 +367,57 @@ mod tests {
         assert_eq!(saved2.terminal_command, "iTerm2");
         assert!(!saved2.agy_path.is_empty());
         assert!(!saved2.provider_paths.contains_key("agy"));
+
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_update_settings_clamps_autonomy_budgets_and_sets_level() {
+        let tmp = std::env::temp_dir().join(format!(
+            "agent-teams-settings-autonomy-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let mut s = db.load_settings().unwrap();
+        assert_eq!(s.default_autonomy_level, AutonomyLevel::Milestone);
+        assert_eq!(s.max_auto_verify_retries, 2);
+        assert_eq!(s.max_auto_orchestrator_hops, 5);
+        assert!(s.auto_settle_stalled_tools);
+
+        // Exceed upper bounds -> clamped to 5 and 12
+        s.default_autonomy_level = AutonomyLevel::HandsFree;
+        s.max_auto_verify_retries = 42;
+        s.max_auto_orchestrator_hops = 99;
+        s.auto_settle_stalled_tools = false;
+        let saved = orch.update_settings(s).unwrap();
+        assert_eq!(saved.default_autonomy_level, AutonomyLevel::HandsFree);
+        assert_eq!(saved.max_auto_verify_retries, 5);
+        assert_eq!(saved.max_auto_orchestrator_hops, 12);
+        assert!(!saved.auto_settle_stalled_tools);
+
+        // Zero retry allowed (0..=5), zero hops clamped up to 1 (1..=12)
+        let mut s2 = saved.clone();
+        s2.max_auto_verify_retries = 0;
+        s2.max_auto_orchestrator_hops = 0;
+        let saved2 = orch.update_settings(s2).unwrap();
+        assert_eq!(saved2.max_auto_verify_retries, 0);
+        assert_eq!(saved2.max_auto_orchestrator_hops, 1);
+
+        // Dedicated control-plane autonomy setter persists cleanly
+        let saved3 = orch
+            .set_default_autonomy_level(AutonomyLevel::Supervised)
+            .unwrap();
+        assert_eq!(saved3.default_autonomy_level, AutonomyLevel::Supervised);
+        assert_eq!(
+            db.load_settings().unwrap().default_autonomy_level,
+            AutonomyLevel::Supervised
+        );
 
         let _ = std::fs::remove_file(tmp);
     }

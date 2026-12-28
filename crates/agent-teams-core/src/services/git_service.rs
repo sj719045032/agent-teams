@@ -1,6 +1,6 @@
 use crate::git;
 use crate::models::{
-    data_dir, CreatePrResult, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
+    CreatePrResult, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
 };
 use crate::orchestrator::Orchestrator;
 use crate::recovery::{self, WorktreeGcReport};
@@ -350,9 +350,9 @@ impl Orchestrator {
     }
 
     pub fn run_worktree_gc(&self, dry_run: bool, min_age_secs: u64) -> Result<WorktreeGcReport> {
-        let root = data_dir().join("worktrees");
+        let root = self.worktrees_root();
         let active_workdirs = self.db.list_active_workdirs()?;
-        recovery::scan_and_gc_orphan_worktrees(&root, &active_workdirs, dry_run, min_age_secs)
+        recovery::scan_and_gc_orphan_worktrees(root, &active_workdirs, dry_run, min_age_secs)
     }
 }
 
@@ -408,8 +408,14 @@ mod tests {
         run_git(&repo_str, &["remote", "add", "origin", &bare_str]);
         run_git(&repo_str, &["push", "-u", "origin", "master"]);
 
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
         let unique_task_id = Uuid::new_v4().to_string();
-        let wt = git::prepare_workdir(
+        let wt = git::prepare_workdir_in_root(
             &repo_str,
             "gitsvc-demo",
             &unique_task_id,
@@ -417,17 +423,11 @@ mod tests {
             "worktree",
             0,
             None,
+            orch.worktrees_root(),
         )
         .unwrap();
         let br = wt.branch_name.clone().unwrap();
         assert!(br.starts_with("docs/"));
-
-        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
-        let orch = Orchestrator::new(
-            Arc::clone(&db),
-            Arc::new(NoopHost),
-            tokio::runtime::Handle::current(),
-        );
         let now = chrono::Utc::now().timestamp_millis();
         db.upsert_project(&Project {
             id: "proj-gitsvc".into(),
@@ -438,6 +438,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -468,6 +471,10 @@ mod tests {
             diff_deletions: 0,
             team_id: None,
             member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -500,6 +507,10 @@ mod tests {
             diff_deletions: 0,
             team_id: None,
             member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -556,6 +567,10 @@ mod tests {
             diff_deletions: 75,
             team_id: None,
             member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -573,5 +588,114 @@ mod tests {
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&bare_dir);
+    }
+
+    #[tokio::test]
+    async fn test_orchestrator_temp_db_scopes_worktree_gc_and_protects_all_task_workdirs() {
+        let base_dir = std::env::temp_dir().join(format!("agent-teams-gc-scope-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let db_path = base_dir.join("test.db");
+
+        // Pre-populate an orphan under the isolated db's worktrees_root BEFORE Orchestrator::new()
+        // to prove Orchestrator::new() does NOT silently trigger startup GC for isolated test DBs,
+        // and pre-populate an external directory outside worktrees_root to prove GC never escapes.
+        let expected_wt_root = db_path.with_extension("worktrees");
+        let proj_bucket = expected_wt_root.join("demo-proj");
+        let active_wt = proj_bucket.join("wt-active");
+        let direct_wt = proj_bucket.join("wt-direct");
+        let orphan_wt = proj_bucket.join("wt-orphan");
+        let external_dir = base_dir.join("external-worktrees").join("demo-proj").join("wt-other");
+        for dir in [&active_wt, &direct_wt, &orphan_wt, &external_dir] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(".git"), "gitdir: /tmp/fake").unwrap();
+        }
+
+        let db = Arc::new(Database::open(db_path.clone()).unwrap());
+        assert!(!db.uses_primary_data_dir());
+        assert_eq!(db.worktrees_root(), expected_wt_root.as_path());
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        assert_eq!(orch.worktrees_root(), expected_wt_root.as_path());
+        assert_ne!(
+            orch.worktrees_root(),
+            crate::models::data_dir().join("worktrees").as_path()
+        );
+
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-gc".into(),
+            name: "demo-proj".into(),
+            path: repo_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let make_task = |id: &str, isolation_type: &str, workdir: &Path| Task {
+            id: id.into(),
+            project_id: "proj-gc".into(),
+            project_name: "demo-proj".into(),
+            title: id.into(),
+            prompt: "work".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: isolation_type.into(),
+            workdir: workdir.to_string_lossy().to_string(),
+            branch_name: Some("feat/test".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.insert_task(&make_task("task-wt", "worktree", &active_wt))
+            .unwrap();
+        // Direct-mode task whose workdir happens to reside inside worktrees_root must ALSO be protected.
+        db.insert_task(&make_task("task-direct", "direct", &direct_wt))
+            .unwrap();
+
+        // Explicit GC runs strictly inside `orch.worktrees_root()`
+        let report = orch.run_worktree_gc(false, 0).unwrap();
+        let expected_root_canon = std::fs::canonicalize(&expected_wt_root).unwrap();
+        assert_eq!(report.worktrees_root, expected_root_canon);
+        assert_eq!(report.removed_paths.len(), 1);
+        assert!(!orphan_wt.exists(), "unreferenced orphan inside scoped root should be removed");
+        assert!(active_wt.exists(), "worktree task dir must be protected");
+        assert!(direct_wt.exists(), "direct task dir inside worktrees_root must be protected");
+        assert!(external_dir.exists(), "directories outside scoped worktrees_root must never be touched");
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

@@ -60,14 +60,24 @@ pub struct PendingApproval {
     pub task_mode: String,
     /// Raw CLI tool name (e.g. `run_command`, `Bash`, `AskUserQuestion`, `requestUserInput`).
     pub tool_name: String,
-    /// Action category: `command` | `file_edit` | `permissions` | `tool` | `question`.
+    /// Action category: `command` | `file_edit` | `permissions` | `tool` | `question` | `elevation` | `workflow_gate`.
     pub kind: String,
-    /// Interaction mode: `"approval"`, `"question"`, or `"elevation"`.
+    /// Interaction mode: `"approval"`, `"question"`, `"elevation"`, or `"workflow_gate"`.
     #[serde(default = "default_interaction_type")]
     pub interaction_type: String,
     /// Target writable mode when `interaction_type == "elevation"` (`accept-edits` | `auto` | `turbo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_mode: Option<String>,
+    /// Workflow run ID when `interaction_type == "workflow_gate"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    /// Workflow step ID when `interaction_type == "workflow_gate"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_step_id: Option<String>,
+    /// Structured checkpoint payload (receipts, dry-run outputs, command preview)
+    /// when `interaction_type == "workflow_gate"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_metadata: Option<serde_json::Value>,
     /// Short human-readable headline (e.g. command, file target, or question summary).
     pub title: String,
     /// Detailed preview (command line, file path, or question context).
@@ -146,9 +156,23 @@ pub struct ElevationRequest {
     pub attachment_ids: Vec<String>,
 }
 
+/// Structured payload attached to a `"workflow_gate"` checkpoint card (e.g. 90/10 release or delivery gate).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowGateRequest {
+    pub workflow_run_id: String,
+    pub workflow_step_id: String,
+    pub project_id: String,
+    pub command: Option<String>,
+    pub irreversible: bool,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
+}
+
 enum ApprovalChannel {
     Worker(oneshot::Sender<ApprovalDecision>),
     Elevation(ElevationRequest),
+    WorkflowGate(WorkflowGateRequest),
 }
 
 struct ApprovalEntry {
@@ -249,6 +273,9 @@ impl ApprovalBroker {
             kind: "elevation".to_string(),
             interaction_type: "elevation".to_string(),
             target_mode: Some(request.target_mode.clone()),
+            workflow_run_id: None,
+            workflow_step_id: None,
+            gate_metadata: None,
             title,
             detail: request.instruction.clone(),
             questions: Vec::new(),
@@ -274,6 +301,68 @@ impl ApprovalBroker {
             ApprovalEntry {
                 info: info.clone(),
                 channel: ApprovalChannel::Elevation(request),
+            },
+        );
+        (info, replaced)
+    }
+
+    /// Registers a non-blocking `workflow_gate` checkpoint confirmation card (e.g. 90/10 release gate).
+    /// Replaces any existing pending gate for the same `(workflow_run_id, workflow_step_id)` to prevent duplicates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_workflow_gate(
+        &self,
+        task_id: String,
+        project_name: String,
+        task_title: String,
+        provider: String,
+        title: String,
+        detail: String,
+        request: WorkflowGateRequest,
+    ) -> (PendingApproval, Vec<PendingApproval>) {
+        let approval_id = Uuid::new_v4().to_string();
+        let info = PendingApproval {
+            approval_id: approval_id.clone(),
+            task_id,
+            project_name,
+            task_title,
+            provider,
+            task_mode: String::new(),
+            tool_name: "workflow_gate".to_string(),
+            kind: "workflow_gate".to_string(),
+            interaction_type: "workflow_gate".to_string(),
+            target_mode: None,
+            workflow_run_id: Some(request.workflow_run_id.clone()),
+            workflow_step_id: Some(request.workflow_step_id.clone()),
+            gate_metadata: Some(request.metadata.clone()),
+            title,
+            detail,
+            questions: Vec::new(),
+            created_at: Utc::now().timestamp_millis(),
+        };
+
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let stale_ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| {
+                entry.info.interaction_type == "workflow_gate"
+                    && entry.info.workflow_run_id.as_deref()
+                        == Some(request.workflow_run_id.as_str())
+                    && entry.info.workflow_step_id.as_deref()
+                        == Some(request.workflow_step_id.as_str())
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut replaced = Vec::with_capacity(stale_ids.len());
+        for stale_id in stale_ids {
+            if let Some(old) = guard.remove(&stale_id) {
+                replaced.push(old.info);
+            }
+        }
+        guard.insert(
+            approval_id,
+            ApprovalEntry {
+                info: info.clone(),
+                channel: ApprovalChannel::WorkflowGate(request),
             },
         );
         (info, replaced)
@@ -306,6 +395,9 @@ impl ApprovalBroker {
             kind,
             interaction_type,
             target_mode: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            gate_metadata: None,
             title,
             detail,
             questions,
@@ -355,7 +447,47 @@ impl ApprovalBroker {
                 Ok((info, None))
             }
             ApprovalChannel::Elevation(req) => Ok((info, Some(req))),
+            ApprovalChannel::WorkflowGate(_) => Ok((info, None)),
         }
+    }
+
+    /// Resolves a pending `workflow_gate` checkpoint by ID, returning its `WorkflowGateRequest`.
+    pub fn resolve_workflow_gate(
+        &self,
+        approval_id: &str,
+    ) -> Result<(PendingApproval, WorkflowGateRequest)> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let is_gate = guard
+            .get(approval_id)
+            .map(|e| matches!(e.channel, ApprovalChannel::WorkflowGate(_)))
+            .ok_or_else(|| anyhow!("工作流闸门请求不存在或已处理: {}", approval_id))?;
+        if !is_gate {
+            return Err(anyhow!("交互请求不是工作流闸门类型: {}", approval_id));
+        }
+        let entry = guard
+            .remove(approval_id)
+            .ok_or_else(|| anyhow!("工作流闸门请求不存在或已处理: {}", approval_id))?;
+        match entry.channel {
+            ApprovalChannel::WorkflowGate(req) => Ok((entry.info, req)),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Removes any pending workflow gate entries belonging to `workflow_run_id`.
+    pub fn cancel_for_workflow(&self, workflow_run_id: &str) -> Vec<PendingApproval> {
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| entry.info.workflow_run_id.as_deref() == Some(workflow_run_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(entry) = guard.remove(&id) {
+                removed.push(entry.info);
+            }
+        }
+        removed
     }
 
     /// Removes and rejects any pending interactions belonging to `task_id` (e.g. on stop/crash/finish).
@@ -564,6 +696,87 @@ mod tests {
         let elev = elev_opt.expect("elevation payload should be returned");
         assert_eq!(elev.instruction, "Fix bug v2");
         assert_eq!(elev.attachment_ids, vec!["att-1".to_string()]);
+        assert!(broker.list_pending().is_empty());
+    }
+
+    #[test]
+    fn test_approval_broker_workflow_gate_register_dedup_resolve_and_cancel() {
+        let broker = ApprovalBroker::new();
+        let req1 = WorkflowGateRequest {
+            workflow_run_id: "wf-1".into(),
+            workflow_step_id: "step-release".into(),
+            project_id: "proj-1".into(),
+            command: Some("pnpm run release:local -- --create-tag".into()),
+            irreversible: true,
+            metadata: serde_json::json!({ "version": "0.2.0" }),
+        };
+        let (first, replaced1) = broker.register_workflow_gate(
+            "task-1".into(),
+            "baton".into(),
+            "Release v0.2.0".into(),
+            "agy".into(),
+            "Confirm release v0.2.0".into(),
+            "All 5 verification gates passed".into(),
+            req1,
+        );
+        assert!(replaced1.is_empty());
+        assert_eq!(first.interaction_type, "workflow_gate");
+        assert_eq!(first.kind, "workflow_gate");
+        assert_eq!(first.workflow_run_id.as_deref(), Some("wf-1"));
+        assert_eq!(first.workflow_step_id.as_deref(), Some("step-release"));
+        assert_eq!(
+            first.gate_metadata.as_ref().unwrap()["version"],
+            serde_json::json!("0.2.0")
+        );
+
+        // Re-registering same (wf-1, step-release) replaces stale gate
+        let req2 = WorkflowGateRequest {
+            workflow_run_id: "wf-1".into(),
+            workflow_step_id: "step-release".into(),
+            project_id: "proj-1".into(),
+            command: Some("pnpm run release:local -- --create-tag".into()),
+            irreversible: true,
+            metadata: serde_json::json!({ "version": "0.2.1" }),
+        };
+        let (second, replaced2) = broker.register_workflow_gate(
+            "task-1".into(),
+            "baton".into(),
+            "Release v0.2.1".into(),
+            "agy".into(),
+            "Confirm release v0.2.1".into(),
+            "Dry run passed".into(),
+            req2,
+        );
+        assert_eq!(replaced2.len(), 1);
+        assert_eq!(replaced2[0].approval_id, first.approval_id);
+        assert_eq!(broker.list_pending().len(), 1);
+
+        let (info, resolved_req) = broker.resolve_workflow_gate(&second.approval_id).unwrap();
+        assert_eq!(info.approval_id, second.approval_id);
+        assert!(resolved_req.irreversible);
+        assert_eq!(resolved_req.metadata["version"], serde_json::json!("0.2.1"));
+        assert!(broker.list_pending().is_empty());
+
+        // cancel_for_workflow removes gates matching run id
+        let (third, _) = broker.register_workflow_gate(
+            "task-2".into(),
+            "baton".into(),
+            "Release".into(),
+            "agy".into(),
+            "Confirm".into(),
+            "Detail".into(),
+            WorkflowGateRequest {
+                workflow_run_id: "wf-cancel".into(),
+                workflow_step_id: "step-1".into(),
+                project_id: "proj-1".into(),
+                command: None,
+                irreversible: true,
+                metadata: serde_json::json!({}),
+            },
+        );
+        let cancelled = broker.cancel_for_workflow("wf-cancel");
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].approval_id, third.approval_id);
         assert!(broker.list_pending().is_empty());
     }
 }
