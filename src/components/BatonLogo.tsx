@@ -5,8 +5,9 @@ interface BatonLogoProps {
 }
 
 /**
- * Crisp inline vector brand emblem for Baton (matching the macOS D3 app icon:
- * 3 parallel orchestration tracks with beat nodes + tapered minimalist baton).
+ * Crisp inline vector brand emblem for Baton (matching the macOS B3 app icon:
+ * electric-indigo brand tile + left vertical baton stem + right dual workflow
+ * loops with agent nodes forming letter "B").
  */
 export const BatonLogo: React.FC<BatonLogoProps> = ({
   className = "w-5 h-5",
@@ -23,82 +24,57 @@ export const BatonLogo: React.FC<BatonLogoProps> = ({
       <defs>
         <linearGradient
           id={`${uid}-bg`}
-          x1="12"
+          x1="8"
           y1="0"
-          x2="54"
+          x2="56"
           y2="64"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#1b1f33" />
-          <stop offset="100%" stopColor="#090b14" />
+          <stop offset="0%" stopColor="#5952f2" />
+          <stop offset="55%" stopColor="#302ba3" />
+          <stop offset="100%" stopColor="#1f1c6b" />
         </linearGradient>
         <linearGradient
-          id={`${uid}-t1`}
-          x1="12"
-          y1="20"
-          x2="52"
-          y2="20"
+          id={`${uid}-up`}
+          x1="24"
+          y1="30"
+          x2="48"
+          y2="12"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#6175e6" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#6bdcff" stopOpacity="0.95" />
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.62" />
+          <stop offset="100%" stopColor="#b8f5ff" />
         </linearGradient>
         <linearGradient
-          id={`${uid}-t2`}
-          x1="12"
-          y1="32"
-          x2="52"
-          y2="32"
+          id={`${uid}-low`}
+          x1="24"
+          y1="52"
+          x2="50"
+          y2="34"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#757af5" stopOpacity="0.5" />
-          <stop offset="100%" stopColor="#c4d1ff" stopOpacity="0.95" />
-        </linearGradient>
-        <linearGradient
-          id={`${uid}-t3`}
-          x1="12"
-          y1="44"
-          x2="52"
-          y2="44"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0%" stopColor="#8a61f0" stopOpacity="0.45" />
-          <stop offset="100%" stopColor="#bd94ff" stopOpacity="0.95" />
+          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.54" />
+          <stop offset="100%" stopColor="#ffffff" stopOpacity="0.98" />
         </linearGradient>
         <linearGradient
           id={`${uid}-grip`}
-          x1="14"
+          x1="15"
           y1="40"
-          x2="25"
-          y2="50"
+          x2="22"
+          y2="53"
           gradientUnits="userSpaceOnUse"
         >
-          <stop offset="0%" stopColor="#8f9eff" />
-          <stop offset="100%" stopColor="#4c53d4" />
+          <stop offset="0%" stopColor="#b8f0ff" />
+          <stop offset="100%" stopColor="#ebf5ff" />
         </linearGradient>
-        <linearGradient
-          id={`${uid}-shaft`}
-          x1="24"
-          y1="36"
-          x2="50"
-          y2="14"
-          gradientUnits="userSpaceOnUse"
-        >
-          <stop offset="0%" stopColor="#e5ecff" />
-          <stop offset="100%" stopColor="#ffffff" />
-        </linearGradient>
-        <mask id={`${uid}-cut`}>
+        <mask id={`${uid}-nodes`}>
           <rect width="64" height="64" fill="white" />
-          <path
-            d="M16 48 L49 15"
-            stroke="black"
-            strokeWidth="9.5"
-            strokeLinecap="round"
-          />
+          <circle cx="44.8" cy="21.4" r="4.6" fill="black" />
+          <circle cx="47.8" cy="42.6" r="4.6" fill="black" />
         </mask>
       </defs>
 
-      {/* Squircle tile */}
+      {/* Brand electric-indigo squircle tile */}
       <rect
         x="1"
         y="1"
@@ -106,37 +82,42 @@ export const BatonLogo: React.FC<BatonLogoProps> = ({
         height="62"
         rx="15"
         fill={`url(#${uid}-bg)`}
-        stroke="rgba(255,255,255,0.16)"
+        stroke="rgba(255,255,255,0.20)"
         strokeWidth="1.5"
       />
 
-      {/* 3 Orchestrated Tracks & Beat Nodes with true negative-space cutout */}
-      <g mask={`url(#${uid}-cut)`}>
-        <rect x="12" y="18.2" width="40" height="3.4" rx="1.7" fill={`url(#${uid}-t1)`} />
-        <rect x="12" y="30.3" width="40" height="3.4" rx="1.7" fill={`url(#${uid}-t2)`} />
-        <rect x="12" y="42.4" width="40" height="3.4" rx="1.7" fill={`url(#${uid}-t3)`} />
-
-        {/* 3 staggered agent beat nodes */}
-        <circle cx="21" cy="19.9" r="3.6" fill="#7be5ff" />
-        <circle cx="44" cy="32.0" r="3.6" fill="#eef4ff" />
-        <circle cx="37" cy="44.1" r="3.6" fill="#c09bff" />
-      </g>
-
-      {/* Refined minimalist Baton: anodized grip + cyan collar + tapered white shaft */}
-      <g transform="translate(32 32) rotate(-42)">
-        {/* Sculpted grip */}
+      {/* Right dual parallel workflow loops forming the upper & lower bowls of "B" */}
+      <g mask={`url(#${uid}-nodes)`}>
         <path
-          d="M-21 -3.2 C-17 -3.2 -14.2 -2.1 -11.5 -2.0 A2.0 2.0 0 0 1 -11.5 2.0 C-14.2 2.1 -17 3.2 -21 3.2 A3.2 3.2 0 0 1 -21 -3.2 Z"
-          fill={`url(#${uid}-grip)`}
+          d="M25.5 13.6 H37.0 A7.8 7.8 0 0 1 37.0 29.2 H25.5"
+          stroke={`url(#${uid}-up)`}
+          strokeWidth="4.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
         />
-        {/* Precision cyan-silver collar */}
-        <rect x="-8.4" y="-2.2" width="1.9" height="4.4" rx="0.95" fill="#90e8ff" />
-        {/* Tapered platinum shaft */}
         <path
-          d="M-4.6 -1.9 L23.5 -0.85 A0.85 0.85 0 0 1 23.5 0.85 L-4.6 1.9 A1.9 1.9 0 0 1 -4.6 -1.9 Z"
-          fill={`url(#${uid}-shaft)`}
+          d="M25.5 34.8 H40.0 A7.8 7.8 0 0 1 40.0 50.4 H25.5"
+          stroke={`url(#${uid}-low)`}
+          strokeWidth="4.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
         />
       </g>
+
+      {/* Two glowing agent workflow nodes */}
+      <circle cx="44.8" cy="21.4" r="3.3" fill="#b8f5ff" />
+      <circle cx="47.8" cy="42.6" r="3.3" fill="#ffffff" />
+
+      {/* Left vertical Baton stem: sculpted grip + cyan collar + upward-tapering shaft */}
+      <path
+        d="M15.4 48.8 C15.4 45.4 16.4 43.2 16.5 41.2 A2.1 2.1 0 0 1 20.7 41.2 C20.8 43.2 21.8 45.4 21.8 48.8 A3.2 3.2 0 0 1 15.4 48.8 Z"
+        fill={`url(#${uid}-grip)`}
+      />
+      <rect x="16.3" y="37.2" width="4.6" height="1.8" rx="0.9" fill="#9eeeff" />
+      <path
+        d="M16.6 35.3 L17.6 12.6 A1.0 1.0 0 0 1 19.6 12.6 L20.6 35.3 A2.0 2.0 0 0 1 16.6 35.3 Z"
+        fill="#ffffff"
+      />
     </svg>
   );
 };
