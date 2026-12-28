@@ -72,8 +72,8 @@
   <text x="88" y="338" fill="url(#titleGrad)" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', Inter, sans-serif" font-size="68" font-weight="700" letter-spacing="-1.6">Every Coding Agent.</text>
 
   <!-- Subtitle -->
-  <text x="88" y="408" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="24" font-weight="400">Orchestrate Antigravity (agy), Codex &amp; Claude Code from one calm canvas.</text>
-  <text x="88" y="444" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="22" font-weight="400">Async Git worktrees · Cross-engine write-review teams · 1-click PR delivery</text>
+  <text x="88" y="408" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="24" font-weight="400">One Chief-of-Staff canvas for Antigravity (agy), Codex &amp; Claude Code.</text>
+  <text x="88" y="444" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, Inter, sans-serif" font-size="21.5" font-weight="400">Cross-engine handoff · Write-review teams · Adaptive concurrency · Real-time control</text>
 
   <!-- Feature Pills -->
   <g transform="translate(88, 496)">

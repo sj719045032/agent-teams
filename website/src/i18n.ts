@@ -122,12 +122,15 @@ export interface SiteCopy {
       teamsDesc: string;
       teamsGuardBadge: string;
       teamsVisualNote: string;
-      worktreeTitle: string;
-      worktreeDesc: string;
+      schedulerTitle: string;
+      schedulerDesc: string;
+      schedulerPoolLabel: string;
+      schedulerDagBadge: string;
+      schedulerPipelineNote: string;
       workspaceTitle: string;
       workspaceDesc: string;
       workspaceActionPlace: string;
-      workspaceActionWorktree: string;
+      workspaceActionBranch: string;
       skillsTitle: string;
       skillsDesc: string;
       memoryTitle: string;
@@ -202,7 +205,7 @@ export const COPY: Record<Locale, SiteCopy> = {
     meta: {
       title: "Baton — 一根指挥棒，调度你的全部编码 Agent",
       description:
-        "Baton 是极简本地优先的 macOS 多 Agent 总控台，统一编排 Antigravity (agy)、Codex 与 Claude Code，提供异步 Git Worktree 隔离、异构写审小队与一键推分支提 PR。",
+        "Baton 是极简本地优先的 macOS 多 Agent 总控台（Chief-of-Staff），统一编排 Antigravity (agy)、Codex 与 Claude Code，提供跨引擎交接、写审与跨仓协作小队、硬件自适应并发调度及实时审批提权管控。",
     },
     a11y: {
       skipToContent: "跳至正文内容",
@@ -226,15 +229,15 @@ export const COPY: Record<Locale, SiteCopy> = {
       titleLine1: "一根指挥棒，",
       titleLine2: "调度你的全部编码 Agent。",
       subtitle:
-        "在一个极简单画布里统一指挥 Antigravity (agy)、Codex 与 Claude Code——跨仓库并发执行、异构写审闭环、无仓通用调研、一键推分支提 PR。",
+        "在一个极简单画布里，由「总控大管家」统一指挥 Antigravity (agy)、Codex 与 Claude Code——多引擎同台协同与跨引擎交接、写审与跨仓协作小队、硬件自适应并发调度，以及本地全链路实时审批管控。",
       downloadMac: "下载 macOS 版",
       viewGithub: "GitHub 源码",
       meta: "macOS 13+ (Apple Silicon & Intel) · MIT 开源 · 本地 SQLite 持久化 · 内置自动更新",
       scenarioTabs: [
-        { id: "parallel", label: "多引擎并发派活" },
+        { id: "parallel", label: "总控多引擎编排" },
         { id: "team", label: "异构写-审小队" },
-        { id: "research", label: "无仓调研 & 提权" },
-        { id: "pr", label: "一键推分支提 PR" },
+        { id: "research", label: "无仓调研 & 显式提权" },
+        { id: "pr", label: "轻量巡检 & 提 PR" },
       ],
     },
     showcase: {
@@ -260,7 +263,7 @@ export const COPY: Record<Locale, SiteCopy> = {
       parallel: {
         linkedBadge: "已关联 2 个任务",
         masterReply:
-          "已在不同仓库的独立 Worktree 中并行派发 2 个子 Agent，互不干扰，完成后自动回调汇报：",
+          "已按硬件自适应并发策略跨仓库派发 2 个异构引擎任务（底层自动做好分支隔离，互不干扰），后台盯进度并在关键节点回调汇报：",
         task1Title: "实现令牌桶限流中间件",
         task1LiveStep: "执行命令: cargo test middleware::rate_limit",
         task2Title: "补齐结账流 E2E 回归测试",
@@ -275,7 +278,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         userPrompt:
           "@payments-core 重构 Webhook 幂等校验，让 Claude 只读审查直到零 P0/P1 隐患再交付。",
         masterReply:
-          "已按「写-审闭环」组建跨引擎协作小队，共享同一 Worktree 分支并启用隔离留言板自动交接：",
+          "已按「写-审闭环」组建跨引擎协作小队，启用隔离留言板通过 @mention 自动交接，直至复核通过：",
         teamTitle: "Webhook 幂等重构写审小队",
         roundBadge: "第 2/8 轮 · 协作中",
         coderMsg: "已补齐并发重放锁与 14 条单测，请 @reviewer 核查边界竞态。",
@@ -290,7 +293,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         taskTitle: "Tauri v2 自动更新与签名方案调研",
         elevateHint: "只读调研查清根因后，无需重开上下文即可由你显式提权（点击体验）：",
         executeInPlace: "原地执行",
-        promoteWorktree: "升级 Worktree",
+        promoteWorktree: "升级隔离分支",
         elevatedInPlace: "已授权原地可写执行 · 保留完整调研上下文",
         elevatedWorktree: "已创建隔离分支 feat/tauri-updater · 保留完整调研上下文",
         resetDemo: "重置演示",
@@ -299,7 +302,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         vsMain: "相对 main",
         panelTitle: "一键推送并创建 PR",
         panelDesc:
-          "自动在当前 Worktree 暂存提交、推送到远端特性分支并创建 GitHub PR（严禁直推 main/master）；后续继续微调可一键推送更新。",
+          "自动在独立特性分支完成暂存提交、推送远端并创建 GitHub PR（严禁直推 main/master）；后续继续微调可一键推送更新。",
         ctaIdle: "点击模拟：推送分支并打开 PR #142 ↗",
         ctaPushed: "已推送 feat/rate-limit-8a2c · PR #142 已就绪",
         ctaReset: "再试一次",
@@ -308,50 +311,53 @@ export const COPY: Record<Locale, SiteCopy> = {
     },
     beforeAfter: {
       eyebrow: "WHY BATON",
-      title: "告别 6 个终端标签页来回切",
+      title: "告别在多个 CLI 窗口间当「人工调度员」",
       beforeBadge: "之前",
-      beforeTitle: "过去的碎片化多 Agent 工作流",
+      beforeTitle: "碎片化的多 CLI 人工盯盘",
       beforeItems: [
-        "开一堆终端窗口分别跑 agy / claude / codex，切来切去心智爆炸",
-        "多个 Agent 在同一分支抢文件、互相覆盖未提交改动",
-        "干等半小时不知卡在哪一步，被迫肉眼翻几百行滚动日志",
-        "只读排查完想顺手修代码，还得重开上下文重新交代一遍",
+        "开一堆终端分别跑 agy / claude / codex，手动拆任务、来回复制上下文，心智过载",
+        "各家引擎各自为战：换模型续跑得从头讲一遍，写完代码还得手动切另一个 CLI 做 Review",
+        "盲目多开拖垮本机资源，任务卡死只能干等或肉眼翻几百行滚动日志",
+        "权限非黑即白：全放行担心越权误操作，只读排查完又没法原地平滑提权继续修",
       ],
       afterBadge: "使用 Baton",
-      afterTitle: "Baton 的 Chief-of-Staff 交付闭环",
+      afterTitle: "Baton 的 Chief-of-Staff 统一编排闭环",
       afterItems: [
-        "单一总控画布一句话派活，总控后台盯进度、只在关键节点回调你",
-        "异步创建 Git Worktree 隔离分支，规范命名（feat / fix / docs）零冲突",
-        "异构小队共享 Worktree 自动写-审交接，多轮复核通过再交给你验收",
-        "扫一眼改动文件清单与基准分支，一键推分支建 PR 或跳外部 IDE 精审",
+        "单一总控画布一句话派活，总控跨仓拆解与 DAG 接力、后台盯进度，只在关键节点回调你",
+        "agy / codex / claude 同台协同：写-审小队与跨仓联动自动 @mention 交接，中途随时换引擎无缝续跑",
+        "纯 Rust 硬件自适应并发调度 + 静默看门狗，底层按需自动完成 Worktree 分支隔离与崩溃恢复",
+        "本地全链路实时审批与显式提权管控，验收改动后一键推分支建 PR 或跳外部 IDE 精审",
       ],
     },
     bento: {
       eyebrow: "BUILT FOR REAL ENGINEERING",
-      title: "重内核、极薄界面，每一处都为高频研发打磨",
+      title: "重内核、极薄界面，为多引擎协同编排而生",
       subtitle:
-        "零 Tauri 依赖的纯 Rust 编排内核，配 React 19 极简画布——快、稳、完全跑在你本机。",
+        "零 Tauri 依赖的纯 Rust 编排内核，配 React 19 极简画布——快、稳、全链路可控地跑在你本机。",
       cards: {
-        enginesTitle: "三家 CLI 统一指挥 & 无缝接力",
+        enginesTitle: "三家 CLI 同台指挥 & 跨引擎无缝接力",
         enginesDesc:
-          "原生双向协议直连 agy acp、Codex app-server 与 Claude Code stdio。按任务自由指定引擎与推理强度，中途随时换引擎续跑并自动交接上下文。",
-        enginesVisualNote: "上下文自动交接",
-        teamsTitle: "异构协作小队 & 原生 Swarm",
+          "原生双向协议直连 agy acp、Codex app-server 与 Claude Code stdio。按任务自由指定引擎与推理强度，中途随时切换引擎续跑并自动交接上下文。",
+        enginesVisualNote: "跨引擎上下文交接",
+        teamsTitle: "写-审闭环与跨仓协作小队",
         teamsDesc:
-          "单引擎深度攻坚透传官方原生多 Agent；跨引擎写-审闭环与跨仓库联调由自研隔离留言板承接，支持 @mention 自动休眠唤醒与互唤轮次熔断。",
+          "单引擎深度攻坚透传官方原生多 Agent（/swarm、Agent Teams、multi_agent_v2）；跨引擎写-审闭环与跨仓库联调由自研隔离留言板承接，支持 @mention 自动休眠唤醒与互唤轮次熔断。",
         teamsGuardBadge: "互唤熔断保护",
-        teamsVisualNote: "共享隔离 Worktree · 自动休眠与按需唤醒",
-        worktreeTitle: "异步 Worktree & PR-Centric 交付",
-        worktreeDesc:
-          "Worktree 与 init_script 异步后台准备不阻塞对话；清晰标注相对基准分支（main / master），一键推送分支创建 PR，后续微调一键推送更新。",
-        workspaceTitle: "无仓库通用工作区 & Plan 一键提权",
+        teamsVisualNote: "隔离留言板 · @mention 自动休眠与按需唤醒",
+        schedulerTitle: "硬件自适应并发、DAG 编排与 PR 交付",
+        schedulerDesc:
+          "调度器按本机 CPU 与内存自动计算并发度（默认 4–12 槽排队），支持任务依赖 DAG 自动接力、静默超时看门狗与重启恢复；底层静默处理分支与 Worktree 隔离，验收后一键推分支提 PR。",
+        schedulerPoolLabel: "自适应并发池 · 4–12 槽",
+        schedulerDagBadge: "DAG 依赖接力",
+        schedulerPipelineNote: "spec → impl → e2e → 1-Click PR",
+        workspaceTitle: "无仓通用调研 & Plan 实时显式提权",
         workspaceDesc:
-          "不绑代码仓的技术调研与方案对比直接说就行，自动分配隔离工作子目录；只读调研查清根因后，经你确认一键「原地执行」或「升级 Worktree」。",
+          "不绑代码仓的技术调研与方案对比直接说就行，自动分配独立工作子目录；只读 Plan 模式查清根因后，无需重开上下文，经你确认一键「原地执行」或「升级隔离分支」。",
         workspaceActionPlace: "原地执行",
-        workspaceActionWorktree: "升级 Worktree",
-        skillsTitle: "可扩展 `/` 技能系统",
+        workspaceActionBranch: "升级隔离分支",
+        skillsTitle: "总控可扩展 `/` 技能体系",
         skillsDesc:
-          "内置 /team、/swarm、/audit、/status、/clean 五大旗舰技能，并支持在 ~/.baton/skills/ 沉淀团队工程规范，派活时自动透传给子 Agent。",
+          "内置 /team、/swarm、/audit、/status、/clean 五大旗舰技能，并支持在 ~/.baton/skills/ 沉淀团队工程规范，派活时自动透传给总控与子 Agent。",
         memoryTitle: "自动无感压缩、热尾保真与按需回忆",
         memoryDesc:
           "实时采集底层 CLI 真实上下文占比，达到 65% 或 110k tokens 时在空闲间隙自动无感压缩——沉淀结构化决策摘要并完整保留近期 2–3 轮热尾对话；开启新会话时静默归档历史，随口追问即可按需回忆。",
@@ -362,9 +368,9 @@ export const COPY: Record<Locale, SiteCopy> = {
     },
     security: {
       eyebrow: "SECURITY & CONTROL",
-      title: "控制权永远在你手里，三安全平面物理隔离",
+      title: "本地全链路可控：实时审批、提权管控与三平面隔离",
       subtitle:
-        "内嵌 Loopback MCP 服务严格防范 DNS Rebinding 与 CSRF；权限提升与审批裁决永远只能由你在 UI 触发。",
+        "代码、SQLite 状态与凭证 100% 留在你本机，内嵌 Loopback MCP 严防 DNS Rebinding 与 CSRF；工具审批、只读护栏与显式提权永远只由你在 UI 实时裁决。",
       planes: [
         {
           name: "控制面 · Control Plane",
@@ -445,7 +451,7 @@ export const COPY: Record<Locale, SiteCopy> = {
       eyebrow: "GET STARTED",
       title: "拿上你的指挥棒",
       subtitle:
-        "下载 Baton macOS 客户端，直接连接你本机已登录的 agy / Codex / Claude Code，一分钟内开始多引擎并发交付。",
+        "下载 Baton macOS 客户端，直接接管你本机已登录的 agy / Codex / Claude Code，一分钟内开启多引擎协同与总控编排。",
       appleSilicon: "下载 Apple Silicon 版",
       intelMac: "下载 Intel Mac 版",
       allReleases: "查看全部版本与更新日志",
@@ -469,7 +475,7 @@ export const COPY: Record<Locale, SiteCopy> = {
     meta: {
       title: "Baton — One Baton. Every Coding Agent.",
       description:
-        "Baton is a minimalist macOS Chief-of-Staff desktop workbench that orchestrates Antigravity (agy), Codex, and Claude Code across repositories with worktree isolation, write-review teams, and 1-click PR delivery.",
+        "Baton is a minimalist local-first macOS Chief-of-Staff workbench that orchestrates Antigravity (agy), Codex, and Claude Code — with cross-engine handoff, write-review teams, hardware-adaptive concurrency, and real-time approval controls.",
     },
     a11y: {
       skipToContent: "Skip to main content",
@@ -493,15 +499,15 @@ export const COPY: Record<Locale, SiteCopy> = {
       titleLine1: "One Baton.",
       titleLine2: "Every Coding Agent.",
       subtitle:
-        "Orchestrate Antigravity (agy), Codex, and Claude Code from a single minimalist canvas — parallel Git worktrees, cross-engine write-review teams, projectless research, and 1-click PR delivery.",
+        "Let one Chief-of-Staff canvas orchestrate Antigravity (agy), Codex, and Claude Code — cross-engine collaboration & handoff, write-review & cross-repo teams, hardware-adaptive concurrency, and local real-time approval control.",
       downloadMac: "Download for macOS",
       viewGithub: "View on GitHub",
       meta: "macOS 13+ (Apple Silicon & Intel) · MIT Licensed · Local-First SQLite · Built-in Auto-Update",
       scenarioTabs: [
-        { id: "parallel", label: "Parallel Dispatch" },
+        { id: "parallel", label: "Chief-of-Staff Dispatch" },
         { id: "team", label: "Write-Review Team" },
-        { id: "research", label: "Research & Elevate" },
-        { id: "pr", label: "1-Click PR Ship" },
+        { id: "research", label: "Research & Elevation" },
+        { id: "pr", label: "Review & Ship PR" },
       ],
     },
     showcase: {
@@ -527,7 +533,7 @@ export const COPY: Record<Locale, SiteCopy> = {
       parallel: {
         linkedBadge: "2 tasks linked",
         masterReply:
-          "Dispatched 2 parallel workers in isolated Git worktrees across both repos. I'll report back as each completes:",
+          "Dispatched 2 cross-engine tasks across both repos via the adaptive concurrency scheduler (auto-isolated branches under the hood). I'll ping you on milestones or approvals:",
         task1Title: "Token-bucket rate limiter",
         task1LiveStep: "Running: cargo test middleware::rate_limit",
         task2Title: "Checkout E2E regression suite",
@@ -542,7 +548,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         userPrompt:
           "@payments-core Refactor webhook idempotency verification with Claude doing read-only review until zero P0/P1 issues remain.",
         masterReply:
-          "Formed a cross-engine write-review team sharing one isolated worktree with automatic @mention handoffs:",
+          "Formed a cross-engine write-review team with an isolated board for automatic @mention handoffs until every P0/P1 is cleared:",
         teamTitle: "Webhook Idempotency Write-Review Team",
         roundBadge: "Round 2/8 · Active",
         coderMsg: "Added replay lock + 14 unit tests. @reviewer please audit race edge cases.",
@@ -558,7 +564,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         elevateHint:
           "Once a read-only Plan task finds root cause, explicitly elevate without losing context (try clicking):",
         executeInPlace: "Execute in Place",
-        promoteWorktree: "Promote to Worktree",
+        promoteWorktree: "Promote to Isolated Branch",
         elevatedInPlace: "Elevated to writable in-place execution · Full research context preserved",
         elevatedWorktree: "Created isolated branch feat/tauri-updater · Full research context preserved",
         resetDemo: "Reset demo",
@@ -567,7 +573,7 @@ export const COPY: Record<Locale, SiteCopy> = {
         vsMain: "vs main",
         panelTitle: "Push & Create PR",
         panelDesc:
-          "Commits cleanly inside the worktree, pushes the feature branch (never main/master), and opens a GitHub PR. Push follow-up fixes in one click.",
+          "Commits cleanly on the isolated feature branch (never main/master), pushes to remote, and opens a GitHub PR. Push follow-up fixes in one click.",
         ctaIdle: "Try demo: Push Branch & Open PR #142 ↗",
         ctaPushed: "Pushed feat/rate-limit-8a2c · PR #142 ready",
         ctaReset: "Try again",
@@ -576,47 +582,50 @@ export const COPY: Record<Locale, SiteCopy> = {
     },
     beforeAfter: {
       eyebrow: "WHY BATON",
-      title: "Stop juggling six terminal tabs",
+      title: "Stop acting as a human router across six CLI tabs",
       beforeBadge: "Before",
-      beforeTitle: "Fragmented multi-agent chaos",
+      beforeTitle: "Fragmented, manual multi-CLI juggling",
       beforeItems: [
-        "Switching across terminal panes for agy, claude, and codex drains focus",
-        "Concurrent agents collide on the same branch and overwrite uncommitted edits",
-        "Babysitting endless scrolling logs to notice a stuck tool call or prompt",
-        "Re-explaining everything from scratch when a read-only investigation turns into a fix",
+        "Juggling separate terminal panes for agy, claude, and codex — copy-pasting context back and forth",
+        "Siloed engines: switching models mid-task means starting over, and cross-model review is all manual",
+        "Unthrottled parallel runs choke your Mac while stalled tool calls hide inside endless scrolling logs",
+        "All-or-nothing permissions: full-auto risks reckless commands, while read-only mode forces a restart to apply fixes",
       ],
       afterBadge: "With Baton",
-      afterTitle: "Baton's Chief-of-Staff loop",
+      afterTitle: "Baton's Chief-of-Staff orchestration loop",
       afterItems: [
-        "Dispatch in plain language from one canvas; get notified only on milestones or approvals",
-        "Async Git worktrees with clean conventional branches (feat / fix / docs) prevent conflicts",
-        "Cross-engine teams share one worktree for automated write-review loops before handoff",
-        "Glance at changed files against base branch, push & open a PR in one click, or jump to your IDE",
+        "Dispatch in plain language from one canvas — Master orchestrates repos & DAGs and pings you only on decisions",
+        "agy, codex, and claude side by side: automated write-review & cross-repo teams plus seamless mid-task handoff",
+        "Hardware-adaptive Rust concurrency scheduler, stall watchdog, and automatic branch/worktree isolation under the hood",
+        "Real-time approvals and explicit Plan-to-write elevation — then inspect changes, ship a PR in one click, or jump to your IDE",
       ],
     },
     bento: {
       eyebrow: "BUILT FOR REAL ENGINEERING",
-      title: "Heavy Rust core. Whisper-thin canvas.",
+      title: "Heavy Rust core. Built for multi-engine orchestration.",
       subtitle:
-        "A GUI-independent pure Rust orchestration engine paired with a crisp React 19 interface — running 100% locally.",
+        "A GUI-independent pure Rust orchestration engine paired with a crisp React 19 canvas — fast, resilient, and 100% under your local control.",
       cards: {
-        enginesTitle: "Unified Multi-CLI & Seamless Handoff",
+        enginesTitle: "Multi-CLI Side by Side & Seamless Handoff",
         enginesDesc:
           "Native bidirectional protocols for agy acp, Codex app-server, and Claude Code stdio. Pick any engine and reasoning effort per task, or switch engines mid-task with automatic context handoff.",
-        enginesVisualNote: "Auto context handoff",
-        teamsTitle: "Cross-Engine Teams & Native Swarm",
+        enginesVisualNote: "Cross-engine handoff",
+        teamsTitle: "Write-Review Loops & Cross-Repo Teams",
         teamsDesc:
-          "Pass heavy single-engine jobs to native /swarm, Agent Teams, or multi_agent_v2. Coordinate cross-engine write-review loops via an isolated team board with @mention wakeups and round limits.",
+          "Pass heavy single-engine jobs to native /swarm, Agent Teams, or multi_agent_v2. Coordinate cross-engine write-review loops and multi-repo work via an isolated team board with @mention wakeups and round limits.",
         teamsGuardBadge: "Round guard",
-        teamsVisualNote: "Shared worktree · Standby & @mention wake",
-        worktreeTitle: "Async Worktrees & PR-Centric Delivery",
-        worktreeDesc:
-          "Worktree creation and init scripts run asynchronously off the critical path. Inspect diffs relative to main/master, create PRs in one click, and push follow-up commits from the same session.",
-        workspaceTitle: "General Workspace & Plan Elevation",
+        teamsVisualNote: "Isolated board · Standby & @mention wakeup",
+        schedulerTitle: "Adaptive Concurrency, DAG & PR Delivery",
+        schedulerDesc:
+          "The Rust scheduler auto-tunes concurrency (4–12 slots by CPU & RAM) with DAG dependency handoffs, stall watchdog, and crash recovery. Branch/worktree isolation runs quietly under the hood — ending in 1-click PR delivery.",
+        schedulerPoolLabel: "Adaptive Pool · 4–12 slots",
+        schedulerDagBadge: "DAG Handoff",
+        schedulerPipelineNote: "spec → impl → e2e → 1-Click PR",
+        workspaceTitle: "Repo-Free Research & Explicit Elevation",
         workspaceDesc:
-          "Run repo-free research tasks or teams instantly in auto-isolated folders. When a read-only Plan investigation finds the root cause, elevate in place or promote to a worktree with one click.",
+          "Run repo-free research tasks or audit teams instantly in auto-isolated folders. Once a read-only Plan run finds root cause, explicitly elevate in place or into an isolated branch without losing context.",
         workspaceActionPlace: "Execute in Place",
-        workspaceActionWorktree: "Promote to Worktree",
+        workspaceActionBranch: "Promote to Branch",
         skillsTitle: "Extensible `/` Skill Playbooks",
         skillsDesc:
           "Ships with 5 flagship skills (/team, /swarm, /audit, /status, /clean) plus your custom playbooks in ~/.baton/skills/ injected cleanly into Master and Workers.",
@@ -630,9 +639,9 @@ export const COPY: Record<Locale, SiteCopy> = {
     },
     security: {
       eyebrow: "SECURITY & CONTROL",
-      title: "You hold the controls. Three isolated security planes.",
+      title: "Local-first control: real-time approvals & three isolated planes",
       subtitle:
-        "Embedded loopback MCP with DNS-rebinding & CSRF protection. Permission ceilings and approvals belong strictly to the user UI.",
+        "Code, SQLite state, and credentials stay 100% on your Mac. Embedded loopback MCP guards against DNS rebinding and CSRF — approvals, read-only guardrails, and privilege elevation belong strictly to you.",
       planes: [
         {
           name: "Control Plane",
@@ -713,7 +722,7 @@ export const COPY: Record<Locale, SiteCopy> = {
       eyebrow: "GET STARTED",
       title: "Pick up the Baton",
       subtitle:
-        "Download Baton for macOS, connect your existing agy, Codex, or Claude Code CLI, and ship in parallel within a minute.",
+        "Download Baton for macOS, connect your existing agy, Codex, or Claude Code CLIs, and start orchestrating multi-engine teams in under a minute.",
       appleSilicon: "Download for Apple Silicon",
       intelMac: "Download for Intel Mac",
       allReleases: "Browse all releases & changelog",
