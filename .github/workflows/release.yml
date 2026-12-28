@@ -1,15 +1,24 @@
-name: Release Desktop (macOS)
+# Manual-only fallback release workflow.
+# Default release flow is local build & publish via `pnpm run release:local`
+# (`scripts/release-local.mjs`) to avoid GitHub Actions macOS runner queueing.
+name: Release Desktop (macOS - Manual Fallback)
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag name (e.g. v0.2.0)"
+        description: "Existing git tag to build and upload (e.g. v0.1.2)"
+        required: true
+        type: string
+      targets:
+        description: "macOS architectures to build"
         required: false
-        default: "v0.1.0"
+        default: "both"
+        type: choice
+        options:
+          - both
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
 
 permissions:
   contents: write
@@ -23,14 +32,24 @@ jobs:
     outputs:
       release_id: ${{ steps.prepare.outputs.release_id }}
       tag_name: ${{ steps.prepare.outputs.tag_name }}
+      targets_json: ${{ steps.prepare.outputs.targets_json }}
     steps:
       - name: Create or reuse single draft release
         id: prepare
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name }}
+          TARGET_TAG: ${{ inputs.tag_name }}
+          TARGET_CHOICE: ${{ inputs.targets }}
         run: |
           set -euo pipefail
+          if [ -z "$TARGET_TAG" ]; then
+            echo "tag_name input is required" >&2
+            exit 1
+          fi
+
+          # Verify tag exists before creating/reusing a Release
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TARGET_TAG}" >/dev/null
+
           EXISTING_ID=$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
             --jq "[.[] | select(.tag_name == \"${TARGET_TAG}\")][0].id // empty")
           if [ -n "$EXISTING_ID" ]; then
@@ -46,28 +65,34 @@ jobs:
               --jq '.id')
             echo "Created draft release ${RELEASE_ID} for ${TARGET_TAG}"
           fi
+
+          if [ "$TARGET_CHOICE" = "both" ]; then
+            TARGETS_JSON='["aarch64-apple-darwin","x86_64-apple-darwin"]'
+          else
+            TARGETS_JSON="[\"${TARGET_CHOICE}\"]"
+          fi
+
           echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
           echo "tag_name=${TARGET_TAG}" >> "$GITHUB_OUTPUT"
+          echo "targets_json=${TARGETS_JSON}" >> "$GITHUB_OUTPUT"
 
   release-macos:
     name: Build & Publish macOS (${{ matrix.target }})
     needs: create-release
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-latest
     strategy:
       fail-fast: false
       # Run architectures sequentially against the single releaseId so tauri-action
       # merges both darwin-aarch64 and darwin-x86_64 cleanly into one latest.json.
       max-parallel: 1
       matrix:
-        include:
-          - runner: macos-latest
-            target: aarch64-apple-darwin
-          - runner: macos-latest
-            target: x86_64-apple-darwin
+        target: ${{ fromJSON(needs.create-release.outputs.targets_json) }}
 
     steps:
-      - name: Checkout repository
+      - name: Checkout release tag
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.create-release.outputs.tag_name }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4

@@ -10,7 +10,10 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "tauri": "tauri",
-    "tauri:build:local": "tauri build --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'"
+    "tauri:build:local": "tauri build --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'",
+    "release:local": "node scripts/release-local.mjs",
+    "release:local:all": "node scripts/release-local.mjs --targets all",
+    "release:local:dry-run": "node scripts/release-local.mjs --dry-run"
   },
   "dependencies": {
     "@ant-design/x": "^2.10.0",

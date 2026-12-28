@@ -327,9 +327,13 @@ flowchart TB
 
 ## 7. 发布与自动更新参考（Tauri v2 macOS）
 
-当前 `.github/workflows/release.yml` 已支持在 `v*` tag 下自动构建 macOS 产物；如需开启签名与自动更新，按如下步骤配置 Secrets 即可：
-1. 生成密钥对：`pnpm tauri signer generate -w ~/.tauri/agent-teams.key`
-2. 启用插件：`cargo add tauri-plugin-updater --manifest-path src-tauri/Cargo.toml` 与 `pnpm add @tauri-apps/plugin-updater`
-3. 在 `src-tauri/tauri.conf.json` 配置 `bundle.createUpdaterArtifacts: true` 与 `plugins.updater.{pubkey, endpoints}`
-4. 配置 GitHub Secrets：`TAURI_SIGNING_PRIVATE_KEY`、`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（可选 Apple 签名公证密钥）
-5. 打 tag 发布：`git tag v0.2.0 && git push origin v0.2.0`
+默认发布链路采用**本地构建并发布**（`scripts/release-local.mjs` / `pnpm run release:local`），`.github/workflows/release.yml` 仅保留为 `workflow_dispatch` 手动触发的云端兜底通道（已移除 `push: tags: v*` 自动触发，避免 GitHub Actions macOS runner 资源排队卡死）。
+
+本地发布流程：
+1. 生成或准备签名密钥对：`pnpm tauri signer generate -w ~/.tauri/agent-teams.key`（公钥配置于 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`）
+2. 同步四处版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`crates/agent-teams-core/Cargo.toml`
+3. 一键本地构建、签名、生成 `latest.json` 并上传发布：
+   - 本机架构发布：`pnpm run release:local -- --create-tag`
+   - 双架构交叉发布（Apple Silicon + Intel）：`pnpm run release:local:all -- --install-targets --create-tag`
+   - 仅本地构建与清单预览（不上传 GitHub）：`pnpm run release:local:dry-run`
+4. 脚本会自动匹配仓库 owner 对应的 `gh` 账号凭据（通过子进程 `GH_TOKEN` 注入，绝不切换全局活跃 `gh` 账号），上传 `.dmg`、`.app.tar.gz`、`.app.tar.gz.sig` 与 `latest.json`，校验无误后发布正式 Release。

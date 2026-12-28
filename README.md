@@ -197,11 +197,20 @@ pnpm tauri dev
 # 3. 本地打包 macOS 原生 .app 与 .dmg（无需更新签名私钥）
 pnpm run tauri:build:local
 
-# （带自动更新签名产物，需配置 TAURI_SIGNING_PRIVATE_KEY）
-pnpm tauri build
+# 4. 默认发布链路：一键本地构建、签名、生成 latest.json 并发布到 GitHub Release
+# （默认自动使用 ~/.tauri/agent-teams.key 与仓库 owner 对应的 gh 凭据，不修改全局活跃 gh 账号）
+pnpm run release:local
+
+# 双架构发布（Apple Silicon + Intel，自动补装缺失 Rust target）
+pnpm run release:local:all -- --install-targets
+
+# 本地试跑（仅构建并生成暂存产物与 latest.json，不改动 GitHub Release）
+pnpm run release:local:dry-run
 ```
 
-打包产物位于：`target/release/bundle/macos/Baton.app` 与 `target/release/bundle/dmg/`
+打包产物位于：`target/<target>/release/bundle/macos/Baton.app`、`target/<target>/release/bundle/dmg/`，本地发布暂存清单位于 `target/release-staging/<tag>/`。
+
+> **发布 CI 说明**：`.github/workflows/release.yml` 已调整为仅手动触发（`workflow_dispatch`）的兜底通道，推送 `v*` tag 不再自动拉起 GitHub Actions macOS 构建，避免云端 runner 排队卡死；日常发版统一走本地 `pnpm run release:local`。
 
 ### 提交前验证门禁
 ```bash
