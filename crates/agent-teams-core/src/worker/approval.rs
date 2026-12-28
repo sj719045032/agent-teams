@@ -451,6 +451,20 @@ impl ApprovalBroker {
         }
     }
 
+    /// Non-destructively peeks a pending `workflow_gate` checkpoint by ID so callers can
+    /// validate and apply decisions before removing the card from the broker.
+    pub fn peek_workflow_gate(
+        &self,
+        approval_id: &str,
+    ) -> Option<(PendingApproval, WorkflowGateRequest)> {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.get(approval_id)?;
+        match &entry.channel {
+            ApprovalChannel::WorkflowGate(req) => Some((entry.info.clone(), req.clone())),
+            _ => None,
+        }
+    }
+
     /// Resolves a pending `workflow_gate` checkpoint by ID, returning its `WorkflowGateRequest`.
     pub fn resolve_workflow_gate(
         &self,

@@ -10,6 +10,7 @@ use crate::master::{
 };
 use crate::models::{
     MasterMessage, ModelInfo, Project, QueuedTaskFollowup, Task, Team, UiActionEvent,
+    WorkflowGateDecision,
 };
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
 use crate::services::report_batch::ReportBatchTracker;
@@ -327,6 +328,50 @@ impl Orchestrator {
         }
 
         Ok(info)
+    }
+
+    /// Control-plane approval resolver supporting both worker interactions and structured
+    /// three-state `workflow_gate` checkpoints (with optional JSON parameter `overrides`).
+    pub fn resolve_approval_with_overrides(
+        self: &Arc<Self>,
+        approval_id: &str,
+        action: &str,
+        reason: Option<String>,
+        answers: Option<HashMap<String, Vec<String>>>,
+        overrides: Option<serde_json::Value>,
+    ) -> Result<PendingApproval> {
+        if let Some((info, gate_req)) = self.approvals.peek_workflow_gate(approval_id) {
+            let gate_decision = WorkflowGateDecision::from_action(action, overrides)?;
+            let updated_run = self
+                .apply_workflow_gate_decision(
+                    &gate_req.workflow_run_id,
+                    &gate_req.workflow_step_id,
+                    &gate_decision,
+                )
+                .map_err(|e| anyhow!(e))?;
+
+            if updated_run.runbook_id.is_some()
+                && matches!(
+                    gate_decision,
+                    WorkflowGateDecision::Approve | WorkflowGateDecision::EditAndContinue { .. }
+                )
+            {
+                let orch = Arc::clone(self);
+                let run_id = updated_run.id.clone();
+                self.runtime.spawn(async move {
+                    if let Err(err) = orch.execute_runbook_commit_step(&run_id, None).await {
+                        logging::warn(
+                            "workflow-runbook",
+                            &format!("执行 Runbook 提交步骤失败 (run_id={}): {}", run_id, err),
+                        );
+                    }
+                });
+            }
+
+            return Ok(info);
+        }
+
+        self.resolve_approval(approval_id, action, reason, answers)
     }
 
     pub(crate) fn cancel_task_approvals(&self, task_id: &str) {
