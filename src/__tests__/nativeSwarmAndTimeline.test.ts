@@ -728,4 +728,95 @@ describe("StepActivityText and active ToolGroupCard polish", () => {
     expect(html).toContain("Analyzing deployment topology");
     expect(html).not.toContain("💭");
   });
+
+  it("shows active background tool instead of echoing intermediate prose bubble and renders silent wait duration", () => {
+    const baseTs = 1_700_000_000_000;
+    const prose =
+      "`--render-only` 预演校验已通过，现已启动容器 `cbdc-idev-installer` 执行 Stage 1–12 部署。";
+    const task = makeTask({
+      status: "running",
+      lastActivityAt: baseTs + 19_000,
+      latestStepText: "`--render-only` 预演校验已通过，现已启动容器…",
+      latestStepKind: "step",
+    });
+
+    const events: TaskEvent[] = [
+      {
+        ...makeToolEvent(
+          1,
+          "[tool:run_command in_progress] docker run --name cbdc-idev-installer deploy"
+        ),
+        createdAt: baseTs,
+      },
+      {
+        id: 2,
+        taskId: "task-1",
+        eventType: "step",
+        stepIndex: 2,
+        stepType: "agent_response",
+        content: prose,
+        createdAt: baseTs + 19_000,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task,
+          events,
+          nowTs: baseTs + 19_000 + 425_000, // 7m 05s later
+        }),
+      })
+    );
+
+    expect(html).toContain('data-testid="standalone-running-indicator"');
+    expect(html).toContain("等待后台命令完成");
+    expect(html).toContain("docker run --name cbdc-idev-installer deploy");
+    expect(html).toContain('data-testid="running-quiet-elapsed"');
+    expect(html).toContain("已等待 7m 05s");
+    // Must not echo raw markdown backticks inside the bottom running indicator
+    const indicatorIdx = html.indexOf('data-testid="standalone-running-indicator"');
+    expect(html.slice(indicatorIdx)).not.toContain("`--render-only`");
+  });
+
+  it("suppresses verbatim duplicate prose echo when no background tool is active", () => {
+    const baseTs = 1_700_000_000_000;
+    const prose = "已完成环境清理，马上继续下一步分析。";
+    const task = makeTask({
+      status: "running",
+      lastActivityAt: baseTs + 1_000,
+      latestStepText: prose,
+      latestStepKind: "step",
+    });
+
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: "task-1",
+        eventType: "step",
+        stepIndex: 1,
+        stepType: "agent_response",
+        content: prose,
+        createdAt: baseTs + 1_000,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task,
+          events,
+          nowTs: baseTs + 5_000, // < 15s threshold -> no quiet elapsed badge
+        }),
+      })
+    );
+
+    expect(html).toContain('data-testid="standalone-running-indicator"');
+    expect(html).toContain("等待子 Agent 继续输出…");
+    expect(html).not.toContain('data-testid="running-quiet-elapsed"');
+    const indicatorIdx = html.indexOf('data-testid="standalone-running-indicator"');
+    expect(html.slice(indicatorIdx)).not.toContain(prose);
+  });
 });

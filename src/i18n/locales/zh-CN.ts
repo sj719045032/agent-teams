@@ -435,6 +435,9 @@ export const zhCN = {
       toolSteps: "执行了 {count} 步工具调用",
       commandNonZeroExit: "命令返回非 0",
       subagentReported: "子 Agent @{agent} 已回报结果",
+      waitingBackgroundTool: "等待后台命令完成",
+      waitingContinuation: "等待子 Agent 继续输出…",
+      quietElapsed: "已等待 {duration}",
       tools: {
         readFile: "读取文件",
         writeFile: "写入文件",

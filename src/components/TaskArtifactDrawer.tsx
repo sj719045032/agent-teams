@@ -1444,6 +1444,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   task={task}
                   events={events}
                   liveStreamText={liveStreamText}
+                  nowTs={nowTs}
                 />
               </div>
             </div>
@@ -1467,7 +1468,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             >
               <div ref={contentContainerRef}>
                 {latestOutputText ? (
-                  <div className="max-w-[760px] mx-auto">
+                  <div className="w-full max-w-[1160px] mx-auto">
                     <div className="flex items-center justify-between mb-3 text-[11px] text-slate-500">
                       <span className="inline-flex items-center gap-1.5">
                         <Sparkles className="w-3.5 h-3.5 text-indigo-400" />

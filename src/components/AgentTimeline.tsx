@@ -17,17 +17,19 @@ import {
   Users,
 } from "lucide-react";
 import type { Attachment, Task, TaskEvent } from "../types";
-import { formatClock } from "../lib/format";
+import { formatClock, formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
 import { AttachmentGallery } from "./AttachmentStrip";
-import { StepActivityText } from "./StepActivityText";
+import { StepActivityText, normalizeStepActivity } from "./StepActivityText";
 
 interface AgentTimelineProps {
   task: Task;
   events: TaskEvent[];
   liveStreamText?: string;
+  /** Optional current epoch ms (from parent 5s ticker) used to render silent-wait duration while running. */
+  nowTs?: number;
 }
 
 export type ToolSeverity = "normal" | "warn" | "error";
@@ -239,6 +241,102 @@ function toolIcon(toolName: string, severity: ToolSeverity) {
 }
 
 const ACTIVE_VISIBLE_TAIL_COUNT = 4;
+const QUIET_WAIT_THRESHOLD_MS = 15_000;
+
+export interface StandaloneRunningStatus {
+  mode: "background_tool" | "thinking" | "step" | "continuation";
+  label?: string;
+  detail?: string;
+  toolName?: string;
+}
+
+function compactSingleLine(raw: string, maxLen = 140): string {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (collapsed.length <= maxLen) return collapsed;
+  return `${collapsed.slice(0, maxLen).trimEnd()}…`;
+}
+
+function isDuplicateOfAssistantText(
+  candidate: string,
+  assistantText: string
+): boolean {
+  const normCand = candidate.replace(/…+$/, "").replace(/\s+/g, " ").trim();
+  const normAssist = assistantText.replace(/\s+/g, " ").trim();
+  if (!normCand || !normAssist) return false;
+  if (normAssist === normCand) return true;
+  return normCand.length >= 12 && normAssist.startsWith(normCand);
+}
+
+function findActiveBackgroundTool(items: TimelineItem[]): ToolEntry | null {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (
+      item.kind === "user" ||
+      item.kind === "team_handoff" ||
+      (item.kind === "assistant" && item.isFinal)
+    ) {
+      break;
+    }
+    if (item.kind === "tool_group") {
+      for (let j = item.tools.length - 1; j >= 0; j--) {
+        const tool = item.tools[j];
+        if (tool.status === "running" && !tool.isImplicitActive) {
+          return tool;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Derive a clear, non-redundant live running indicator for the bottom of the
+ * timeline when the last rendered item is not an active tool group.
+ *
+ * Priority:
+ * 1. Explicit thinking preview (monochrome brain icon).
+ * 2. Unfinished explicit background tool call from the current turn (e.g., an
+ *    in-progress shell command that emitted an intermediate prose update before parking).
+ * 3. Suppress echoing `latestStepText` verbatim when it duplicates the assistant
+ *    bubble directly above it; show a clean waiting-for-continuation hint instead.
+ * 4. Any other distinct step preview.
+ */
+export function resolveStandaloneRunningStatus(
+  items: TimelineItem[],
+  latestStepText?: string | null,
+  latestStepKind?: string
+): StandaloneRunningStatus {
+  const normalized = normalizeStepActivity(latestStepText, latestStepKind);
+  if (normalized.isThinking && normalized.text) {
+    return { mode: "thinking", detail: normalized.text };
+  }
+
+  const activeTool = findActiveBackgroundTool(items);
+  if (activeTool) {
+    return {
+      mode: "background_tool",
+      label: activeTool.label,
+      detail: compactSingleLine(activeTool.detail || activeTool.toolName),
+      toolName: activeTool.toolName,
+    };
+  }
+
+  const lastItem = items.length > 0 ? items[items.length - 1] : null;
+  if (
+    lastItem &&
+    lastItem.kind === "assistant" &&
+    normalized.text &&
+    isDuplicateOfAssistantText(normalized.text, lastItem.text)
+  ) {
+    return { mode: "continuation" };
+  }
+
+  if (normalized.text) {
+    return { mode: "step", detail: normalized.text };
+  }
+
+  return { mode: "continuation" };
+}
 
 const ToolGroupCard: React.FC<{
   tools: ToolEntry[];
@@ -246,6 +344,7 @@ const ToolGroupCard: React.FC<{
   liveStepText?: string;
   liveStepKind?: string;
   showLiveFooter?: boolean;
+  quietElapsedText?: string | null;
 }> = React.memo(
   ({
     tools,
@@ -253,6 +352,7 @@ const ToolGroupCard: React.FC<{
     liveStepText,
     liveStepKind,
     showLiveFooter = false,
+    quietElapsedText = null,
   }) => {
     const collapsible = tools.length > ACTIVE_VISIBLE_TAIL_COUNT;
     // Historical groups (>4 tools) stay collapsed to 1 line by default;
@@ -391,6 +491,14 @@ const ToolGroupCard: React.FC<{
                         {(t.detail || t.toolName).slice(0, 180)}
                       </span>
                     </div>
+                    {spinning && quietElapsedText && (
+                      <span
+                        data-testid="running-quiet-elapsed"
+                        className="text-[11px] font-mono tabular-nums text-slate-500 shrink-0 mt-0.5"
+                      >
+                        {quietElapsedText}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -407,8 +515,16 @@ const ToolGroupCard: React.FC<{
                 text={liveStepText}
                 kind={liveStepKind}
                 fallback="子 Agent 执行中"
-                className="text-slate-300/90"
+                className="text-slate-300/90 min-w-0 flex-1"
               />
+              {quietElapsedText && (
+                <span
+                  data-testid="running-quiet-elapsed"
+                  className="ml-auto text-[11px] font-mono tabular-nums text-slate-500 shrink-0"
+                >
+                  {quietElapsedText}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -418,7 +534,7 @@ const ToolGroupCard: React.FC<{
 );
 
 export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
-  ({ task, events, liveStreamText = "" }) => {
+  ({ task, events, liveStreamText = "", nowTs }) => {
     const { t } = useI18n();
     const nonZeroExitLabel = t("artifactDrawer.timeline.commandNonZeroExit");
     const isRunning = task.status === "running" || task.status === "queued";
@@ -631,8 +747,33 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
     const lastItemIsToolGroup =
       items.length > 0 && items[items.length - 1].kind === "tool_group";
 
+    const standaloneRunningStatus = useMemo(
+      () =>
+        resolveStandaloneRunningStatus(
+          items,
+          task.latestStepText,
+          task.latestStepKind
+        ),
+      [items, task.latestStepText, task.latestStepKind]
+    );
+
+    const lastActivityTs = useMemo(() => {
+      const lastEvTs =
+        events.length > 0 ? events[events.length - 1].createdAt : 0;
+      return Math.max(task.lastActivityAt || 0, lastEvTs);
+    }, [task.lastActivityAt, events]);
+
+    const quietElapsedText = useMemo(() => {
+      if (!isRunning || nowTs === undefined || lastActivityTs <= 0) return null;
+      const diffMs = nowTs - lastActivityTs;
+      if (diffMs < QUIET_WAIT_THRESHOLD_MS) return null;
+      return t("artifactDrawer.timeline.quietElapsed", {
+        duration: formatDuration(lastActivityTs, nowTs),
+      });
+    }, [isRunning, nowTs, lastActivityTs, t]);
+
     return (
-      <div className="max-w-4xl mx-auto space-y-5 pb-6">
+      <div className="w-full max-w-[1360px] mx-auto space-y-5 pb-6">
         {items.map((item, idx) => {
           const isLast = idx === items.length - 1;
           const isLatestAssistant = idx === lastAssistantIdx;
@@ -696,6 +837,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                 liveStepText={isActiveGroup ? task.latestStepText : undefined}
                 liveStepKind={isActiveGroup ? task.latestStepKind : undefined}
                 showLiveFooter={isActiveGroup && !liveStreamText.trim()}
+                quietElapsedText={isActiveGroup ? quietElapsedText : null}
               />
             );
           }
@@ -803,16 +945,58 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         {/* Live running indicator at bottom (only when not already embedded in an active ToolGroupCard) */}
         {isRunning && !liveStreamText.trim() && !lastItemIsToolGroup && (
           <div className="pl-9" data-testid="standalone-running-indicator">
-            <div className="rounded-2xl bg-sky-500/[0.06] border border-sky-400/20 px-4 py-3 flex items-center gap-2.5 text-[12.5px]">
+            <div className="rounded-2xl bg-sky-500/[0.06] border border-sky-400/20 px-4 py-3 flex items-center gap-2.5 text-[12.5px] min-w-0">
               <Loader2 className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
-              <span className="font-medium text-sky-200 shrink-0">
-                子 Agent 执行中
-              </span>
-              <StepActivityText
-                text={task.latestStepText}
-                kind={task.latestStepKind}
-                className="text-slate-400"
-              />
+              {standaloneRunningStatus.mode === "background_tool" ? (
+                <>
+                  <span className="font-medium text-sky-200 shrink-0">
+                    {t("artifactDrawer.timeline.waitingBackgroundTool")}
+                  </span>
+                  <span className="text-slate-300/90 font-medium shrink-0">
+                    {standaloneRunningStatus.label}
+                  </span>
+                  {standaloneRunningStatus.detail && (
+                    <span
+                      className="font-mono text-[11.5px] text-slate-400 truncate min-w-0 flex-1"
+                      title={standaloneRunningStatus.detail}
+                    >
+                      {standaloneRunningStatus.detail}
+                    </span>
+                  )}
+                </>
+              ) : standaloneRunningStatus.mode === "continuation" ? (
+                <>
+                  <span className="font-medium text-sky-200 shrink-0">
+                    {t("artifactDrawer.timeline.workerRunning")}
+                  </span>
+                  <span className="text-slate-400 truncate min-w-0 flex-1">
+                    {t("artifactDrawer.timeline.waitingContinuation")}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="font-medium text-sky-200 shrink-0">
+                    {t("artifactDrawer.timeline.workerRunning")}
+                  </span>
+                  <StepActivityText
+                    text={standaloneRunningStatus.detail}
+                    kind={
+                      standaloneRunningStatus.mode === "thinking"
+                        ? "thinking"
+                        : "step"
+                    }
+                    className="text-slate-400 min-w-0 flex-1"
+                  />
+                </>
+              )}
+              {quietElapsedText && (
+                <span
+                  data-testid="running-quiet-elapsed"
+                  className="ml-auto text-[11px] font-mono tabular-nums text-slate-500 shrink-0"
+                >
+                  {quietElapsedText}
+                </span>
+              )}
             </div>
           </div>
         )}

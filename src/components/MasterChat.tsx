@@ -400,7 +400,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
         >
           <div
             ref={contentContainerRef}
-            className="max-w-[880px] xl:max-w-[960px] 2xl:max-w-[1040px] mx-auto w-full space-y-5"
+            className="max-w-[960px] xl:max-w-[1120px] 2xl:max-w-[1280px] mx-auto w-full space-y-5"
           >
             {onboardingSlot}
 

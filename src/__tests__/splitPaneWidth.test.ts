@@ -1,18 +1,23 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  AUTO_SPLIT_MIN_WIDTH_PX,
   DEFAULT_SPLIT_WIDTH_VW,
   MAX_SPLIT_WIDTH_VW,
   MIN_LEFT_PANE_PX,
   MIN_RIGHT_PANE_PX,
   MIN_SPLIT_WIDTH_VW,
+  SPLIT_PINNED_STORAGE_KEY,
   SPLIT_WIDTH_CSS_VAR,
   SPLIT_WIDTH_STORAGE_KEY,
   applySplitWidthCssVar,
   clampSplitWidthVw,
+  hasExplicitSplitPinnedPreference,
   initSplitWidthCssVar,
+  loadSplitPinnedPreference,
   loadSplitWidthVw,
   readSplitWidthCssVar,
   resetSplitWidthVw,
+  saveSplitPinnedPreference,
   saveSplitWidthVw,
 } from "../utils/splitPaneWidth";
 
@@ -225,6 +230,27 @@ describe("splitPaneWidth", () => {
       expect(() => applySplitWidthCssVar(50)).not.toThrow();
       expect(initSplitWidthCssVar()).toBe(DEFAULT_SPLIT_WIDTH_VW);
       expect(resetSplitWidthVw()).toBe(DEFAULT_SPLIT_WIDTH_VW);
+    });
+
+    it("auto-enables split pin on wide viewports (>= 1440px) when unset and persists manual overrides", () => {
+      expect(hasExplicitSplitPinnedPreference()).toBe(false);
+
+      dom.setInnerWidth(AUTO_SPLIT_MIN_WIDTH_PX);
+      expect(loadSplitPinnedPreference()).toBe(true);
+
+      dom.setInnerWidth(AUTO_SPLIT_MIN_WIDTH_PX - 1);
+      expect(loadSplitPinnedPreference()).toBe(false);
+
+      saveSplitPinnedPreference(false);
+      expect(hasExplicitSplitPinnedPreference()).toBe(true);
+      expect(dom.storage.get(SPLIT_PINNED_STORAGE_KEY)).toBe("false");
+      // Explicit false overrides wide viewport auto-split
+      dom.setInnerWidth(1920);
+      expect(loadSplitPinnedPreference()).toBe(false);
+
+      saveSplitPinnedPreference(true);
+      dom.setInnerWidth(1200);
+      expect(loadSplitPinnedPreference()).toBe(true);
     });
   });
 });

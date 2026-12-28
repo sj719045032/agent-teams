@@ -34,9 +34,13 @@ import type { ArtifactTab } from "./components/TaskArtifactDrawer";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
 import { AlertTriangle, Play, RotateCw, X } from "lucide-react";
 import {
+  AUTO_SPLIT_MIN_WIDTH_PX,
   DEFAULT_SPLIT_WIDTH_VW,
   SPLIT_WIDTH_CSS_VAR,
+  hasExplicitSplitPinnedPreference,
   initSplitWidthCssVar,
+  loadSplitPinnedPreference,
+  saveSplitPinnedPreference,
 } from "./utils/splitPaneWidth";
 import { createMasterSendGuard } from "./utils/masterSendGuard";
 
@@ -102,7 +106,9 @@ function AppWorkspace({
   const [chatPrefill, setChatPrefill] = useState<
     string | ComposerPrefill | undefined
   >(undefined);
-  const [drawerPinned, setDrawerPinned] = useState(false);
+  const [drawerPinned, setDrawerPinned] = useState(() =>
+    loadSplitPinnedPreference()
+  );
   const [isWideViewport, setIsWideViewport] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1180 : false
   );
@@ -110,11 +116,24 @@ function AppWorkspace({
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const mq = window.matchMedia("(min-width: 1180px)");
-    const sync = () => setIsWideViewport(mq.matches);
-    sync();
-    mq.addEventListener("change", sync);
-    return () => mq.removeEventListener("change", sync);
+    const mqWide = window.matchMedia("(min-width: 1180px)");
+    const mqAutoSplit = window.matchMedia(
+      `(min-width: ${AUTO_SPLIT_MIN_WIDTH_PX}px)`
+    );
+    const syncWide = () => setIsWideViewport(mqWide.matches);
+    const syncAutoSplit = () => {
+      if (!hasExplicitSplitPinnedPreference()) {
+        setDrawerPinned(mqAutoSplit.matches);
+      }
+    };
+    syncWide();
+    syncAutoSplit();
+    mqWide.addEventListener("change", syncWide);
+    mqAutoSplit.addEventListener("change", syncAutoSplit);
+    return () => {
+      mqWide.removeEventListener("change", syncWide);
+      mqAutoSplit.removeEventListener("change", syncAutoSplit);
+    };
   }, []);
 
   const inspectedTaskIdRef = useRef<string | null>(null);
@@ -925,7 +944,11 @@ function AppWorkspace({
       ? `var(${SPLIT_WIDTH_CSS_VAR}, ${DEFAULT_SPLIT_WIDTH_VW}vw)`
       : undefined;
   const toggleDrawerPin = useCallback(() => {
-    setDrawerPinned((cur) => !cur);
+    setDrawerPinned((cur) => {
+      const next = !cur;
+      saveSplitPinnedPreference(next);
+      return next;
+    });
   }, []);
 
   const nativeDropEnabled =

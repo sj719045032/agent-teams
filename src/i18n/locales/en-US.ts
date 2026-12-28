@@ -442,6 +442,9 @@ export const enUS = {
       toolSteps: "Ran {count} tool calls",
       commandNonZeroExit: "Command exited non-zero",
       subagentReported: "Subagent @{agent} reported results",
+      waitingBackgroundTool: "Waiting for background tool",
+      waitingContinuation: "Waiting for next update…",
+      quietElapsed: "Waiting {duration}",
       tools: {
         readFile: "Read file",
         writeFile: "Write file",

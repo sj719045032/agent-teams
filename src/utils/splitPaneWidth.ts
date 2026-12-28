@@ -3,7 +3,9 @@ export const MIN_SPLIT_WIDTH_VW = 28;
 export const MAX_SPLIT_WIDTH_VW = 72;
 export const MIN_LEFT_PANE_PX = 360;
 export const MIN_RIGHT_PANE_PX = 380;
+export const AUTO_SPLIT_MIN_WIDTH_PX = 1440;
 export const SPLIT_WIDTH_STORAGE_KEY = "agent-teams:split-drawer-width-vw";
+export const SPLIT_PINNED_STORAGE_KEY = "agent-teams:split-drawer-pinned";
 export const SPLIT_WIDTH_CSS_VAR = "--split-drawer-width";
 
 function roundVw(value: number): number {
@@ -154,4 +156,55 @@ export function initSplitWidthCssVar(viewportWidth?: number): number {
   const width = loadSplitWidthVw(vp);
   applySplitWidthCssVar(width, vp);
   return width;
+}
+
+/**
+ * Returns true if the user has explicitly toggled and persisted a split-screen
+ * pin preference (`true` or `false`) in localStorage.
+ */
+export function hasExplicitSplitPinnedPreference(): boolean {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return false;
+    }
+    const raw = window.localStorage.getItem(SPLIT_PINNED_STORAGE_KEY);
+    return raw === "true" || raw === "false";
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Load the persisted split-screen pin preference. When the user has never
+ * explicitly toggled it, defaults to `true` on wide viewports (>= 1440px)
+ * so MasterChat and the active task drawer sit side-by-side automatically.
+ */
+export function loadSplitPinnedPreference(viewportWidth?: number): boolean {
+  const vp = viewportWidth ?? getViewportWidth();
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      const raw = window.localStorage.getItem(SPLIT_PINNED_STORAGE_KEY);
+      if (raw === "true") return true;
+      if (raw === "false") return false;
+    }
+  } catch {
+    // Ignore storage errors and fall back to viewport heuristic
+  }
+  return vp !== undefined && vp >= AUTO_SPLIT_MIN_WIDTH_PX;
+}
+
+/**
+ * Persist the user's explicit split-screen pin preference to localStorage.
+ */
+export function saveSplitPinnedPreference(pinned: boolean): void {
+  try {
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(
+        SPLIT_PINNED_STORAGE_KEY,
+        pinned ? "true" : "false"
+      );
+    }
+  } catch {
+    // Ignore storage quota / security errors
+  }
 }

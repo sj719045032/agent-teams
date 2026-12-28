@@ -361,7 +361,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
                 </div>
               </div>
             ) : preview && preview.isMarkdown && viewMode === "rendered" ? (
-              <div className="px-6 py-5 max-w-[880px] mx-auto">
+              <div className="px-6 py-5 w-full max-w-[1160px] mx-auto">
                 <MarkdownBlock
                   content={preview.content}
                   baseDir={parentDirOf(preview.path)}

@@ -430,6 +430,9 @@ export interface TranslationDict {
       toolSteps: string;
       commandNonZeroExit: string;
       subagentReported: string;
+      waitingBackgroundTool: string;
+      waitingContinuation: string;
+      quietElapsed: string;
       tools: {
         readFile: string;
         writeFile: string;
