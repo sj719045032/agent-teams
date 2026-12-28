@@ -206,6 +206,7 @@ export const zhCN = {
     quoteReplyTitle: "引用此条消息继续指挥（划选文字后点击可仅引用选中片段）",
     quoteReplyStripLabel: "引用自 {source}",
     clearQuoteTitle: "取消引用",
+    jumpToQuotedMessage: "点击跳到原消息",
     streaming: "输出中…",
     thinkingDefault: "总控正在思考并调度...",
     processing: "正在处理中…",

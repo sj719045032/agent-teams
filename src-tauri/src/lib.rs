@@ -702,6 +702,8 @@ async fn send_master_message(
     attachment_ids: Option<Vec<String>>,
     skill_id: Option<String>,
     client_message_id: Option<String>,
+    quoted_message_id: Option<String>,
+    related_task_ids: Option<Vec<String>>,
 ) -> Result<MasterMessage, String> {
     state
         .orch
@@ -710,6 +712,8 @@ async fn send_master_message(
             attachment_ids.unwrap_or_default(),
             skill_id,
             client_message_id,
+            quoted_message_id,
+            related_task_ids.unwrap_or_default(),
         )
         .await
         .map_err(|e| e.to_string())

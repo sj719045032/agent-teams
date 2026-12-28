@@ -234,6 +234,15 @@ pub struct Task {
     pub updated_at: i64,
 }
 
+impl Task {
+    /// Returns whether this task owns/tracks workspace code diffs.
+    /// Read-only `plan` tasks never write code, so scanning a shared working tree's
+    /// `git diff` would falsely attribute sibling tasks' or user edits to them.
+    pub fn tracks_code_diff(&self) -> bool {
+        self.mode != "plan"
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Team {
@@ -345,6 +354,8 @@ pub struct MasterMessage {
     pub ui_cards: Vec<serde_json::Value>,
     #[serde(default)]
     pub next_actions: Vec<crate::directives::NextActionChip>,
+    #[serde(default)]
+    pub quoted_message_id: Option<String>,
     pub created_at: i64,
 }
 

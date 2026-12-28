@@ -1156,7 +1156,8 @@ impl Database {
             attachments,
             ui_cards,
             next_actions,
-            created_at: row.get(7)?,
+            quoted_message_id: row.get(7)?,
+            created_at: row.get(8)?,
         })
     }
 
@@ -1167,9 +1168,14 @@ impl Database {
         let att_json = serde_json::to_string(&msg.attachments)?;
         let cards_json = serde_json::to_string(&msg.ui_cards)?;
         let actions_json = serde_json::to_string(&msg.next_actions)?;
+        let quoted_id = msg
+            .quoted_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
-            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 msg.id,
                 msg.role,
@@ -1178,6 +1184,7 @@ impl Database {
                 att_json,
                 cards_json,
                 actions_json,
+                quoted_id,
                 active_session_id,
                 msg.created_at
             ],
@@ -1220,7 +1227,7 @@ impl Database {
         if let Some(cid) = clean_client_id {
             let existing_opt: Option<(i64, Option<String>, MasterMessage)> = conn
                 .query_row(
-                    "SELECT rowid, session_id, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                    "SELECT rowid, session_id, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                      FROM master_messages
                      WHERE client_message_id = ?1
                      LIMIT 1",
@@ -1249,7 +1256,8 @@ impl Database {
                                 attachments,
                                 ui_cards,
                                 next_actions,
-                                created_at: row.get(9)?,
+                                quoted_message_id: row.get(9)?,
+                                created_at: row.get(10)?,
                             },
                         ))
                     },
@@ -1261,7 +1269,7 @@ impl Database {
                     user_sid.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 {
                     conn.query_row(
-                        "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                        "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                          FROM master_messages
                          WHERE session_id = ?1 AND rowid > ?2
                          ORDER BY rowid ASC
@@ -1272,7 +1280,7 @@ impl Database {
                     .optional()?
                 } else {
                     conn.query_row(
-                        "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                        "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                          FROM master_messages
                          WHERE session_id IS NULL AND rowid > ?1
                          ORDER BY rowid ASC
@@ -1296,7 +1304,7 @@ impl Database {
         let target_att_ids = normalized_attachment_id_list(&msg.attachments);
         let recent_msgs: Vec<MasterMessage> = if let Some(sid) = active_sid_clean {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                  FROM master_messages
                  WHERE session_id = ?1
                  ORDER BY created_at DESC, rowid DESC
@@ -1306,7 +1314,7 @@ impl Database {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                  FROM master_messages
                  ORDER BY created_at DESC, rowid DESC
                  LIMIT 2",
@@ -1355,9 +1363,14 @@ impl Database {
         let att_json = serde_json::to_string(&msg.attachments)?;
         let cards_json = serde_json::to_string(&msg.ui_cards)?;
         let actions_json = serde_json::to_string(&msg.next_actions)?;
+        let quoted_id = msg
+            .quoted_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
-            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, session_id, client_message_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, session_id, client_message_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 msg.id,
                 msg.role,
@@ -1366,6 +1379,7 @@ impl Database {
                 att_json,
                 cards_json,
                 actions_json,
+                quoted_id,
                 active_session_id,
                 clean_client_id,
                 msg.created_at
@@ -1384,7 +1398,7 @@ impl Database {
         if let Some(cid) = client_message_id.map(str::trim).filter(|s| !s.is_empty()) {
             let found = conn
                 .query_row(
-                    "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                    "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                      FROM master_messages
                      WHERE client_message_id = ?1
                      LIMIT 1",
@@ -1412,7 +1426,7 @@ impl Database {
 
         let recent: Vec<MasterMessage> = if let Some(sid) = active_sid_clean {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                  FROM master_messages
                  WHERE session_id = ?1 AND role = 'user'
                  ORDER BY created_at DESC, rowid DESC
@@ -1422,7 +1436,7 @@ impl Database {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                  FROM master_messages
                  WHERE role = 'user'
                  ORDER BY created_at DESC, rowid DESC
@@ -1505,9 +1519,14 @@ impl Database {
         let att_json = serde_json::to_string(&msg.attachments)?;
         let cards_json = serde_json::to_string(&msg.ui_cards)?;
         let actions_json = serde_json::to_string(&msg.next_actions)?;
+        let quoted_id = msg
+            .quoted_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         conn.execute(
-            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 msg.id,
                 msg.role,
@@ -1516,6 +1535,7 @@ impl Database {
                 att_json,
                 cards_json,
                 actions_json,
+                quoted_id,
                 active_session_id,
                 msg.created_at
             ],
@@ -1535,9 +1555,9 @@ impl Database {
 
         if let Some(sid) = active_session_id.filter(|s| !s.trim().is_empty()) {
             let mut stmt = conn.prepare(
-                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                  FROM (
-                   SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+                   SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                    FROM master_messages
                    WHERE session_id = ?1
                    ORDER BY created_at DESC, rowid DESC
@@ -1550,9 +1570,9 @@ impl Database {
         }
 
         let mut stmt = conn.prepare(
-            "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+            "SELECT id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
              FROM (
-               SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at
+               SELECT rowid AS _rid, id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, quoted_message_id, created_at
                FROM master_messages
                ORDER BY created_at DESC, rowid DESC
                LIMIT ?1
@@ -2366,6 +2386,7 @@ mod tests {
             attachments: vec![att.clone()],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: Some("msg-src-0".to_string()),
             created_at: 2000,
         };
         db.append_master_message(&msg).unwrap();
@@ -2373,6 +2394,7 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].attachments.len(), 1);
         assert_eq!(msgs[0].attachments[0].id, "att_test123");
+        assert_eq!(msgs[0].quoted_message_id.as_deref(), Some("msg-src-0"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2575,6 +2597,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: ts,
         };
 
@@ -2877,6 +2900,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 5000,
         };
         let m2 = MasterMessage {
@@ -2887,6 +2911,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 5000,
         };
         let m3 = MasterMessage {
@@ -2897,6 +2922,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 5000,
         };
         assert!(!db.upsert_or_append_system_event(&m1).unwrap());
@@ -2927,6 +2953,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: ts,
         };
 

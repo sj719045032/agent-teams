@@ -404,7 +404,9 @@ function AppWorkspace({
     async (
       text: string,
       attachmentIds: string[],
-      skillId?: string | null
+      skillId?: string | null,
+      quotedMessageId?: string | null,
+      relatedTaskIds?: string[]
     ) => {
       const attempt = masterSendGuardRef.current.begin(
         text,
@@ -418,7 +420,9 @@ function AppWorkspace({
           text,
           attachmentIds,
           skillId,
-          attempt.clientMessageId
+          attempt.clientMessageId,
+          quotedMessageId,
+          relatedTaskIds
         );
         succeeded = true;
       } catch (e) {

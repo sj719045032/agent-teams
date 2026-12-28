@@ -126,6 +126,7 @@ export interface MasterMessage {
   attachments?: Attachment[];
   uiCards?: UiCardSpec[];
   nextActions?: NextActionChip[];
+  quotedMessageId?: string | null;
   createdAt: number;
 }
 

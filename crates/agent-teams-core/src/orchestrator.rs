@@ -871,6 +871,8 @@ impl Orchestrator {
         attachment_ids: Vec<String>,
         skill_id: Option<String>,
         client_message_id: Option<String>,
+        quoted_message_id: Option<String>,
+        related_task_ids: Vec<String>,
     ) -> Result<MasterMessage> {
         let resolved_attachments = self.db.get_attachments_by_ids(
             &attachment_ids
@@ -918,14 +920,31 @@ impl Orchestrator {
             .map(str::to_string);
         let fingerprint = build_master_send_fingerprint(&display_text, &resolved_attachments);
 
+        let clean_quoted_id = quoted_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut clean_related_ids: Vec<String> = Vec::new();
+        for raw_id in related_task_ids {
+            let trimmed = raw_id.trim();
+            if !trimmed.is_empty() && !clean_related_ids.iter().any(|x| x == trimmed) {
+                clean_related_ids.push(trimmed.to_string());
+                if clean_related_ids.len() >= 20 {
+                    break;
+                }
+            }
+        }
+
         let user_msg = MasterMessage {
             id: Uuid::new_v4().to_string(),
             role: "user".to_string(),
             content: display_text.clone(),
-            related_task_ids: vec![],
+            related_task_ids: clean_related_ids,
             attachments: resolved_attachments.clone(),
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: clean_quoted_id,
             created_at: Utc::now().timestamp_millis(),
         };
 
@@ -1024,6 +1043,7 @@ impl Orchestrator {
                 attachments: vec![],
                 ui_cards: fast.ui_cards,
                 next_actions: fast.next_actions,
+                quoted_message_id: None,
                 created_at: Utc::now().timestamp_millis(),
             };
             self.db.append_master_message(&assistant_msg)?;
@@ -1088,6 +1108,7 @@ impl Orchestrator {
             attachments: vec![],
             ui_cards,
             next_actions: extracted.next_actions,
+            quoted_message_id: None,
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&assistant_msg)?;
@@ -1436,6 +1457,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&divider_msg)?;
@@ -1693,16 +1715,21 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
 
                     // Run git diff on blocking pool BEFORE finishing the run so a newly
                     // scheduled run cannot race with this settling run's DB updates.
+                    // Read-only `plan` tasks never own workspace code diffs.
                     let diff_opt = if let Some(ref t) = task_opt {
-                        let workdir = t.workdir.clone();
-                        let base_branch = t.base_branch.clone();
-                        let isolation_type = t.isolation_type.clone();
-                        tokio::task::spawn_blocking(move || {
-                            git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
-                        })
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
+                        if t.tracks_code_diff() {
+                            let workdir = t.workdir.clone();
+                            let base_branch = t.base_branch.clone();
+                            let isolation_type = t.isolation_type.clone();
+                            tokio::task::spawn_blocking(move || {
+                                git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
+                            })
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -1728,6 +1755,16 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                             diff.total_additions,
                             diff.total_deletions,
                         );
+                    } else if task_opt
+                        .as_ref()
+                        .is_some_and(|t| {
+                            !t.tracks_code_diff()
+                                && (t.diff_files_count != 0
+                                    || t.diff_additions != 0
+                                    || t.diff_deletions != 0)
+                        })
+                    {
+                        let _ = self.db.update_task_diff_stats(&task_id, 0, 0, 0);
                     }
 
                     let full_summary = response.trim();
@@ -2115,6 +2152,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                 attachments: vec![],
                 ui_cards: extracted.ui_cards,
                 next_actions: extracted.next_actions,
+                quoted_message_id: None,
                 created_at: Utc::now().timestamp_millis(),
             };
             let _ = self.db.upsert_or_append_system_event(&msg);
@@ -2768,7 +2806,7 @@ mod tests {
         );
         // Deliberately leave mcp_url empty: any LLM call would fail immediately!
         let reply = orch
-            .send_master_user_message(String::new(), vec![], Some("status".to_string()), None)
+            .send_master_user_message(String::new(), vec![], Some("status".to_string()), None, None, vec![])
             .await
             .expect("pure /status should succeed without LLM");
 
@@ -2828,6 +2866,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 1000,
         })
         .unwrap();
@@ -2839,6 +2878,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 2000,
         })
         .unwrap();
@@ -2957,6 +2997,8 @@ mod tests {
                 vec![],
                 Some("status".to_string()),
                 Some("req-status-1".to_string()),
+                None,
+                vec![],
             )
             .await
             .expect("first /status should succeed");
@@ -2970,6 +3012,8 @@ mod tests {
                 vec![],
                 Some("status".to_string()),
                 Some("req-status-1".to_string()),
+                None,
+                vec![],
             )
             .await
             .expect("idempotent replay should succeed");
@@ -2983,6 +3027,8 @@ mod tests {
                 vec![],
                 Some("status".to_string()),
                 Some("req-status-2".to_string()),
+                None,
+                vec![],
             )
             .await
             .expect("short-window dup should be deduplicated");
@@ -3003,6 +3049,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: Utc::now().timestamp_millis() - 30_000,
         })
         .unwrap();
@@ -3013,6 +3060,8 @@ mod tests {
                 vec![],
                 Some("status".to_string()),
                 Some("req-after-restart".to_string()),
+                None,
+                vec![],
             )
             .await
             .expect("should reuse unanswered user message and produce reply");
@@ -3208,6 +3257,7 @@ mod tests {
                 attachments: vec![],
                 ui_cards: vec![],
                 next_actions: vec![],
+                quoted_message_id: None,
                 created_at: 1000 + i,
             })
             .unwrap();

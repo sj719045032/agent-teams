@@ -1,6 +1,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowUpRight,
   Ban,
   Bell,
   CheckCircle2,
@@ -45,6 +46,7 @@ import { SkillIcon } from "./composer/SkillIcon";
 import {
   mentionKey,
   parseUserMessageContent,
+  reconcileMentionsWithRelatedIds,
   tokenizeUserMessageBody,
   type ComposerMention,
 } from "./composer/mentionHelpers";
@@ -133,6 +135,7 @@ interface MessageRowProps {
   widgetContext: WidgetContext;
   latestSingletonOwners?: Record<string, string>;
   latestEntityOwners?: Record<string, string>;
+  highlighted?: boolean;
   onJumpToMessage?: (msgId: string) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onOpenTeamBoard?: (teamId: string) => void;
@@ -157,6 +160,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     widgetContext,
     latestSingletonOwners,
     latestEntityOwners,
+    highlighted = false,
     onJumpToMessage,
     onInspectTask,
     onOpenTeamBoard,
@@ -262,17 +266,29 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg.role, msg.content]
     );
 
-    const parsedUser = useMemo(
-      () =>
-        msg.role === "user"
-          ? parseUserMessageContent(leadingUserQuote.rest, {
-              projects,
-              teams: allTeams,
-              tasks: allTasks,
-            })
-          : null,
-      [msg.role, leadingUserQuote.rest, projects, allTeams, allTasks]
-    );
+    const parsedUser = useMemo(() => {
+      if (msg.role !== "user") return null;
+      const context = { projects, teams: allTeams, tasks: allTasks };
+      const parsed = parseUserMessageContent(leadingUserQuote.rest, context);
+      if (msg.relatedTaskIds.length === 0 || parsed.mentions.length === 0) {
+        return parsed;
+      }
+      return {
+        ...parsed,
+        mentions: reconcileMentionsWithRelatedIds(
+          parsed.mentions,
+          msg.relatedTaskIds,
+          context
+        ),
+      };
+    }, [
+      msg.role,
+      msg.relatedTaskIds,
+      leadingUserQuote.rest,
+      projects,
+      allTeams,
+      allTasks,
+    ]);
 
     const matchedUserSkill = useMemo(() => {
       if (!parsedUser?.skillCmd) return null;
@@ -280,17 +296,44 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       return skills.find((s) => s.cmd.toLowerCase() === target) ?? null;
     }, [parsedUser?.skillCmd, skills]);
 
-    const userBodySegments = useMemo(
-      () =>
-        parsedUser?.body
-          ? tokenizeUserMessageBody(parsedUser.body, {
-              projects,
-              teams: allTeams,
-              tasks: allTasks,
-            })
-          : [],
-      [parsedUser?.body, projects, allTeams, allTasks]
-    );
+    const userBodySegments = useMemo(() => {
+      if (!parsedUser?.body) return [];
+      const context = { projects, teams: allTeams, tasks: allTasks };
+      const segments = tokenizeUserMessageBody(parsedUser.body, context);
+      if (msg.relatedTaskIds.length === 0) return segments;
+      const inlineMentions = segments
+        .filter((s) => s.kind === "mention")
+        .map((s) => s.mention);
+      if (inlineMentions.length === 0) return segments;
+      const headerResolvedIds = new Set(
+        (parsedUser.mentions ?? []).map((m) =>
+          m.kind === "team" ? `team:${m.id}` : m.id
+        )
+      );
+      const remainingIds = msg.relatedTaskIds.filter(
+        (id) => !headerResolvedIds.has(id)
+      );
+      if (remainingIds.length === 0) return segments;
+      const reconciled = reconcileMentionsWithRelatedIds(
+        inlineMentions,
+        remainingIds,
+        context
+      );
+      if (reconciled === inlineMentions) return segments;
+      let cursor = 0;
+      return segments.map((seg) =>
+        seg.kind === "mention"
+          ? { ...seg, mention: reconciled[cursor++] ?? seg.mention }
+          : seg
+      );
+    }, [
+      parsedUser?.body,
+      parsedUser?.mentions,
+      msg.relatedTaskIds,
+      projects,
+      allTeams,
+      allTasks,
+    ]);
 
     // ------------------------------------------------------------------------
     // Template A: User Message Bubble (Skill Pill + Header Chips + Inline Chips)
@@ -377,26 +420,67 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
             <div
               ref={bubbleRef}
-              className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words"
+              className={`rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words transition-shadow duration-300 ${
+                highlighted
+                  ? "ring-2 ring-indigo-400/80 shadow-[0_0_0_4px_rgba(99,102,241,0.22)]"
+                  : ""
+              }`}
             >
-              {leadingUserQuote.quote && (
-                <div className="relative mb-2 pl-3 pr-2.5 py-1.5 rounded-lg user-quote-block text-[12px] leading-[1.5] overflow-hidden">
-                  <span
-                    aria-hidden="true"
-                    className="absolute left-0 top-0 bottom-0 w-[3px] user-quote-accent"
-                  />
-                  {leadingUserQuote.quote.sourceLabel && (
-                    <div className="text-[10.5px] font-medium user-quote-label mb-0.5 truncate">
-                      {leadingUserQuote.quote.sourceLabel}
-                    </div>
-                  )}
-                  <MarkdownBlock
-                    content={leadingUserQuote.quote.excerpt}
-                    density="quote"
-                    className="line-clamp-3"
-                  />
-                </div>
-              )}
+              {leadingUserQuote.quote && (() => {
+                const targetMsgId = msg.quotedMessageId?.trim() || "";
+                const canJump = Boolean(targetMsgId && onJumpToMessage);
+                return (
+                  <div
+                    role={canJump ? "button" : undefined}
+                    tabIndex={canJump ? 0 : undefined}
+                    onClick={
+                      canJump
+                        ? () => onJumpToMessage?.(targetMsgId)
+                        : undefined
+                    }
+                    onKeyDown={
+                      canJump
+                        ? (e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              onJumpToMessage?.(targetMsgId);
+                            }
+                          }
+                        : undefined
+                    }
+                    title={
+                      canJump
+                        ? t("masterChat.jumpToQuotedMessage")
+                        : undefined
+                    }
+                    className={`group/quote relative mb-2 pl-3 pr-2.5 py-1.5 rounded-lg user-quote-block text-[12px] leading-[1.5] overflow-hidden ${
+                      canJump
+                        ? "cursor-pointer hover:brightness-110 transition-all"
+                        : ""
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="absolute left-0 top-0 bottom-0 w-[3px] user-quote-accent"
+                    />
+                    {leadingUserQuote.quote.sourceLabel && (
+                      <div className="flex items-center justify-between gap-1.5 text-[10.5px] font-medium user-quote-label mb-0.5">
+                        <span className="truncate">
+                          {leadingUserQuote.quote.sourceLabel}
+                        </span>
+                        {canJump && (
+                          <ArrowUpRight className="w-3 h-3 shrink-0 opacity-65 group-hover/quote:opacity-100 transition-opacity" />
+                        )}
+                      </div>
+                    )}
+                    <MarkdownBlock
+                      content={leadingUserQuote.quote.excerpt}
+                      density="quote"
+                      className="line-clamp-3"
+                    />
+                  </div>
+                );
+              })()}
               {hasHeaderMentions && parsedUser ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -582,10 +666,22 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
         : null;
 
     const bubbleClass = isSystem
-      ? `rounded-2xl px-4 py-3 border ${systemToneStyle.border}`
+      ? `rounded-2xl px-4 py-3 border transition-shadow duration-300 ${systemToneStyle.border}${
+          highlighted
+            ? " ring-2 ring-indigo-400/75 shadow-[0_0_0_4px_rgba(99,102,241,0.18)]"
+            : ""
+        }`
       : isError
-      ? "rounded-2xl rounded-tl-sm px-4 py-3 border border-rose-500/30 bg-rose-950/20"
-      : "rounded-2xl rounded-tl-sm px-4 py-3 border border-line-subtle bg-card-header";
+      ? `rounded-2xl rounded-tl-sm px-4 py-3 border border-rose-500/30 bg-rose-950/20 transition-shadow duration-300${
+          highlighted
+            ? " ring-2 ring-indigo-400/75 shadow-[0_0_0_4px_rgba(99,102,241,0.18)]"
+            : ""
+        }`
+      : `rounded-2xl rounded-tl-sm px-4 py-3 border border-line-subtle bg-card-header transition-shadow duration-300${
+          highlighted
+            ? " ring-2 ring-indigo-400/75 shadow-[0_0_0_4px_rgba(99,102,241,0.18)]"
+            : ""
+        }`;
 
     return (
       <div
@@ -936,9 +1032,12 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     );
   },
   (prev, next) => {
-    if (prev.msg !== next.msg) return false;
+    if (prev.msg !== next.msg || prev.highlighted !== next.highlighted) {
+      return false;
+    }
     if (prev.msg.role === "user") {
       const mayContainRef =
+        prev.msg.relatedTaskIds.length > 0 ||
         prev.msg.content.includes("@") ||
         prev.msg.content.includes("/") ||
         prev.msg.content.includes("「") ||

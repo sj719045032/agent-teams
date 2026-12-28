@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 11;
+pub const LATEST_SCHEMA_VERSION: u32 = 12;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -164,6 +164,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "task_latest_step_kind",
         up: migrate_v11_task_latest_step_kind,
+    },
+    Migration {
+        version: 12,
+        name: "quoted_message_id_and_plan_diff_cleanup",
+        up: migrate_v12_quoted_message_and_plan_diff_cleanup,
     },
 ];
 
@@ -685,6 +690,22 @@ fn migrate_v11_task_latest_step_kind(conn: &Connection) -> Result<()> {
          SET latest_step_text = LTRIM(SUBSTR(latest_step_text, 2)),
              latest_step_kind = 'thinking'
          WHERE latest_step_text LIKE '💭%'",
+        [],
+    )?;
+    Ok(())
+}
+
+fn migrate_v12_quoted_message_and_plan_diff_cleanup(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "master_messages", "quoted_message_id", "TEXT")?;
+    // Read-only `plan` tasks do not own workspace code diffs; clear any legacy
+    // diff counts that were falsely inherited from a shared dirty working tree.
+    conn.execute(
+        "UPDATE tasks
+         SET diff_files_count = 0,
+             diff_additions = 0,
+             diff_deletions = 0
+         WHERE mode = 'plan'
+           AND (diff_files_count != 0 OR diff_additions != 0 OR diff_deletions != 0)",
         [],
     )?;
     Ok(())

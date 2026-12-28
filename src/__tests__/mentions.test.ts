@@ -2,11 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   addMentionUnique,
   buildMentionPaletteGroups,
+  extractRelatedEntityIds,
   flattenMentionGroups,
   mentionKey,
   parseUserMessageContent,
   popLastMention,
   projectToMention,
+  reconcileMentionsWithRelatedIds,
+  refreshMentionsFromEntities,
   removeMentionByKey,
   resolveComposerPrefill,
   serializeComposerMentions,
@@ -378,5 +381,42 @@ describe("mentionHelpers", () => {
       []
     );
     expect(dup.mentions).toHaveLength(2);
+  });
+
+  it("refreshes in-flight composer chips and reconciles persisted user bubbles after task rename", () => {
+    const renamedTasks = TASKS.map((t) =>
+      t.id === "task-1" ? { ...t, title: "Cbdc 需求反馈" } : t
+    );
+
+    // 1. Composer chip updates live by ID
+    const liveChips = refreshMentionsFromEntities([taskToMention(TASKS[0])], {
+      projects: PROJECTS,
+      teams: TEAMS,
+      tasks: renamedTasks,
+    });
+    expect(liveChips[0].id).toBe("task-1");
+    expect(liveChips[0].label).toBe("Cbdc 需求反馈");
+
+    // 2. Sending extracts authoritative entity IDs from chips and inline tokens
+    const relatedIds = extractRelatedEntityIds(
+      [taskToMention(TASKS[0])],
+      "查看 任务「修复鉴权中间件」(TokenTable-Unlocker) 详情",
+      { projects: PROJECTS, teams: TEAMS, tasks: TASKS }
+    );
+    expect(relatedIds).toEqual(["task-1"]);
+
+    // 3. Persisted user bubble re-binds renamed task via relatedTaskIds so title updates and stays clickable
+    const parsedAfterRename = parseUserMessageContent(
+      "任务「修复鉴权中间件」(TokenTable-Unlocker) 针对 Phase 0 输出计划",
+      { projects: PROJECTS, teams: TEAMS, tasks: renamedTasks }
+    );
+    expect(parsedAfterRename.mentions[0].id.startsWith("task:")).toBe(true);
+    const reconciled = reconcileMentionsWithRelatedIds(
+      parsedAfterRename.mentions,
+      relatedIds,
+      { projects: PROJECTS, teams: TEAMS, tasks: renamedTasks }
+    );
+    expect(reconciled[0].id).toBe("task-1");
+    expect(reconciled[0].label).toBe("Cbdc 需求反馈");
   });
 });

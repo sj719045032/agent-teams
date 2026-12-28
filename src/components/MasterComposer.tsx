@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   ArrowUp,
+  ArrowUpRight,
   CornerUpLeft,
   Paperclip,
   RotateCcw,
@@ -39,8 +40,10 @@ import { MentionPalette } from "./composer/MentionPalette";
 import {
   addMentionUnique,
   buildMentionPaletteGroups,
+  extractRelatedEntityIds,
   flattenMentionGroups,
   popLastMention,
+  refreshMentionsFromEntities,
   removeMentionByKey,
   resolveComposerPrefill,
   serializeComposerMentions,
@@ -86,13 +89,16 @@ interface MasterComposerProps {
   onClearPrefill?: () => void;
   quotedMessage?: ComposerQuote | null;
   onClearQuote?: () => void;
+  onJumpToMessage?: (msgId: string) => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
   onSend: (
     text: string,
     attachmentIds: string[],
-    skillId?: string | null
+    skillId?: string | null,
+    quotedMessageId?: string | null,
+    relatedTaskIds?: string[]
   ) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -122,6 +128,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     onClearPrefill,
     quotedMessage,
     onClearQuote,
+    onJumpToMessage,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
@@ -154,8 +161,19 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const paletteListRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef(input);
     inputRef.current = input;
-    const mentionsRef = useRef(mentions);
-    mentionsRef.current = mentions;
+    const allTasks = useAppStore((s) => s.tasks);
+    const allTeams = useAppStore((s) => s.teams);
+    const liveMentions = useMemo(
+      () =>
+        refreshMentionsFromEntities(mentions, {
+          projects,
+          teams: allTeams,
+          tasks: allTasks,
+        }),
+      [mentions, projects, allTeams, allTasks]
+    );
+    const mentionsRef = useRef(liveMentions);
+    mentionsRef.current = liveMentions;
     const attachmentsRef = useRef(attachments);
     attachmentsRef.current = attachments;
     const quoteRef = useRef<ComposerQuote | null>(quote);
@@ -498,6 +516,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           rawText,
           locale
         );
+        const relatedTaskIds = extractRelatedEntityIds(
+          activeMentions,
+          bodyWithMentions,
+          { projects, teams: allTeams, tasks: allTasks }
+        );
         const payloadText = serializeQuotedUserMessage(
           activeQuote,
           bodyWithMentions,
@@ -522,19 +545,28 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         onBeforeSendScroll();
         onSendingChange(true);
         try {
-          await onSend(payloadText, attIds, activeSkill?.id ?? null);
+          await onSend(
+            payloadText,
+            attIds,
+            activeSkill?.id ?? null,
+            activeQuote?.messageId ?? null,
+            relatedTaskIds
+          );
         } finally {
           submittingRef.current = false;
           onSendingChange(false);
         }
       },
       [
+        allTasks,
+        allTeams,
         attachments,
         isWorking,
         locale,
         onBeforeSendScroll,
         onSend,
         onSendingChange,
+        projects,
         runDirectAction,
         skills,
       ]
@@ -982,7 +1014,35 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           >
             {quote && (
               <div className="px-3 pt-2.5">
-                <div className="relative flex items-start justify-between gap-2 pl-3.5 pr-2 py-1.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 overflow-hidden">
+                <div
+                  role={onJumpToMessage ? "button" : undefined}
+                  tabIndex={onJumpToMessage ? 0 : undefined}
+                  onClick={
+                    onJumpToMessage
+                      ? () => onJumpToMessage(quote.messageId)
+                      : undefined
+                  }
+                  onKeyDown={
+                    onJumpToMessage
+                      ? (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onJumpToMessage(quote.messageId);
+                          }
+                        }
+                      : undefined
+                  }
+                  title={
+                    onJumpToMessage
+                      ? t("masterChat.jumpToQuotedMessage")
+                      : undefined
+                  }
+                  className={`group/quote-bar relative flex items-start justify-between gap-2 pl-3.5 pr-2 py-1.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 overflow-hidden ${
+                    onJumpToMessage
+                      ? "cursor-pointer hover:bg-indigo-500/[0.12] transition-colors"
+                      : ""
+                  }`}
+                >
                   <span
                     aria-hidden="true"
                     className="absolute left-0 top-0 bottom-0 w-[3px] bg-indigo-400/85"
@@ -995,6 +1055,9 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                           source: quote.sourceLabel,
                         })}
                       </span>
+                      {onJumpToMessage && (
+                        <ArrowUpRight className="w-3 h-3 shrink-0 opacity-60 group-hover/quote-bar:opacity-100 transition-opacity" />
+                      )}
                     </div>
                     <MarkdownBlock
                       content={quote.excerpt}
@@ -1004,7 +1067,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                   </div>
                   <button
                     type="button"
-                    onClick={() => {
+                    onClick={(e) => {
+                      e.stopPropagation();
                       setQuote(null);
                       focusComposer();
                     }}
@@ -1066,14 +1130,14 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               </div>
             )}
 
-            {mentions.length > 0 && (
+            {liveMentions.length > 0 && (
               <div
                 className={`px-3 ${
                   selectedSkill ? "pt-1.5" : "pt-2.5"
                 }`}
               >
                 <MentionChipBar
-                  mentions={mentions}
+                  mentions={liveMentions}
                   surface="composer"
                   onRemove={handleRemoveMention}
                 />

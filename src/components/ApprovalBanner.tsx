@@ -24,6 +24,7 @@ import type {
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { useI18n } from "../i18n";
+import { useAppStore } from "../store/appStore";
 
 interface ApprovalBannerProps {
   approvals: PendingApproval[];
@@ -39,6 +40,14 @@ interface ApprovalBannerProps {
 export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
   ({ approvals, onResolve, onInspectTask }) => {
     const { t } = useI18n();
+    const liveTasks = useAppStore((s) => s.tasks);
+    const liveTaskTitleById = useMemo(() => {
+      const m = new Map<string, string>();
+      for (const task of liveTasks) m.set(task.id, task.title);
+      return m;
+    }, [liveTasks]);
+    const resolveApprovalTaskTitle = (item: PendingApproval) =>
+      liveTaskTitleById.get(item.taskId) ?? item.taskTitle;
     const [activeId, setActiveId] = useState<string | null>(null);
     const [submittingId, setSubmittingId] = useState<string | null>(null);
     // Store draft selections per approvalId so switching between queued items never loses progress
@@ -372,7 +381,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   title={t("approval.inspectTask")}
                   className="text-[12px] text-slate-200 hover:text-indigo-200 hover:underline truncate text-left cursor-pointer"
                 >
-                  {current.taskTitle}
+                  {resolveApprovalTaskTitle(current)}
                 </button>
               </div>
 
@@ -405,7 +414,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                       key={item.approvalId}
                       type="button"
                       onClick={() => setActiveId(item.approvalId)}
-                      title={`${item.projectName} · ${item.taskTitle} — ${item.title}`}
+                      title={`${item.projectName} · ${resolveApprovalTaskTitle(item)} — ${item.title}`}
                       className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] border shrink-0 max-w-[200px] transition-colors cursor-pointer ${
                         selected
                           ? itemIsElev
@@ -426,7 +435,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                       <span className="font-mono text-[10px] opacity-70 shrink-0">
                         {idx + 1}
                       </span>
-                      <span className="truncate">{item.taskTitle}</span>
+                      <span className="truncate">{resolveApprovalTaskTitle(item)}</span>
                     </button>
                   );
                 })}

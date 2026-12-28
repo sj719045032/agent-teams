@@ -216,6 +216,7 @@ export interface TranslationDict {
     quoteReplyTitle: string;
     quoteReplyStripLabel: string;
     clearQuoteTitle: string;
+    jumpToQuotedMessage: string;
     streaming: string;
     thinkingDefault: string;
     processing: string;

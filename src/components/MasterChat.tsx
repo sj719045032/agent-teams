@@ -64,7 +64,9 @@ interface MasterChatProps {
   onSend: (
     text: string,
     attachmentIds: string[],
-    skillId?: string | null
+    skillId?: string | null,
+    quotedMessageId?: string | null,
+    relatedTaskIds?: string[]
   ) => Promise<void>;
   onCancelMaster: () => void;
   onReset: () => Promise<void>;
@@ -169,6 +171,12 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const [quotedMessage, setQuotedMessage] = useState<ComposerQuote | null>(
       null
     );
+    const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(
+      null
+    );
+    const highlightTimerRef = useRef<number | null>(null);
+    const messagesRef = useRef(messages);
+    messagesRef.current = messages;
     const clearQuotedMessage = useCallback(() => {
       setQuotedMessage(null);
     }, []);
@@ -226,23 +234,54 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
       [messages, taskMap, teamMap]
     );
 
+    useEffect(() => {
+      return () => {
+        if (highlightTimerRef.current !== null) {
+          window.clearTimeout(highlightTimerRef.current);
+        }
+      };
+    }, []);
+
     const handleJumpToMessage = useCallback(
       (msgId: string) => {
-        const container = scrollElRef.current;
-        if (!container) return;
-        const escaped =
-          typeof CSS !== "undefined" && typeof CSS.escape === "function"
-            ? CSS.escape(msgId)
-            : msgId.replace(/["\\]/g, "\\$&");
-        const target = container.querySelector<HTMLElement>(
-          `[data-msg-id="${escaped}"]`
-        );
-        if (target) {
+        const all = messagesRef.current;
+        const msgIndex = all.findIndex((m) => m.id === msgId);
+        if (msgIndex === -1) return;
+
+        const scrollAndPulse = () => {
+          const container = scrollElRef.current;
+          if (!container) return;
+          const escaped =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(msgId)
+              : msgId.replace(/["\\]/g, "\\$&");
+          const target = container.querySelector<HTMLElement>(
+            `[data-msg-id="${escaped}"]`
+          );
+          if (!target) return;
           disengageSticky();
           target.scrollIntoView({ behavior: "smooth", block: "center" });
+          setHighlightedMsgId(msgId);
+          if (highlightTimerRef.current !== null) {
+            window.clearTimeout(highlightTimerRef.current);
+          }
+          highlightTimerRef.current = window.setTimeout(() => {
+            setHighlightedMsgId((cur) => (cur === msgId ? null : cur));
+            highlightTimerRef.current = null;
+          }, 1500);
+        };
+
+        const requiredVisible = all.length - msgIndex + 4;
+        if (requiredVisible > visibleCount) {
+          setVisibleCount(requiredVisible);
+          requestAnimationFrame(() => {
+            requestAnimationFrame(scrollAndPulse);
+          });
+        } else {
+          scrollAndPulse();
         }
       },
-      [disengageSticky, scrollElRef]
+      [disengageSticky, scrollElRef, visibleCount]
     );
 
     useEffect(() => {
@@ -462,6 +501,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     widgetContext={widgetContext}
                     latestSingletonOwners={latestSingletonOwners}
                     latestEntityOwners={latestEntityOwners}
+                    highlighted={highlightedMsgId === msg.id}
                     onJumpToMessage={handleJumpToMessage}
                     onInspectTask={onInspectTask}
                     onOpenTeamBoard={onOpenTeamBoard}
@@ -524,6 +564,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           onClearPrefill={clearEffectivePrefill}
           quotedMessage={quotedMessage}
           onClearQuote={clearQuotedMessage}
+          onJumpToMessage={handleJumpToMessage}
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onChangeWorkerModel={onChangeWorkerModel}
           onChangeWorkerMode={onChangeWorkerMode}

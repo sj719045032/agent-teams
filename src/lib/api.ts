@@ -269,13 +269,17 @@ export const api = {
     content: string,
     attachmentIds?: string[],
     skillId?: string | null,
-    clientMessageId?: string | null
+    clientMessageId?: string | null,
+    quotedMessageId?: string | null,
+    relatedTaskIds?: string[]
   ) =>
     invoke<MasterMessage>("send_master_message", {
       content,
       attachmentIds: attachmentIds ?? [],
       skillId: skillId ?? null,
       clientMessageId: clientMessageId ?? null,
+      quotedMessageId: quotedMessageId ?? null,
+      relatedTaskIds: relatedTaskIds ?? [],
     }),
   getMasterRuntimeState: () =>
     invoke<MasterRuntimeState>("get_master_runtime_state"),

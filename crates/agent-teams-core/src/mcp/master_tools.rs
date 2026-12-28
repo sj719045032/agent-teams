@@ -2013,6 +2013,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 1000,
         })
         .unwrap();
@@ -2024,6 +2025,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 2000,
         })
         .unwrap();
@@ -2070,6 +2072,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 3000,
         })
         .unwrap();

@@ -3121,6 +3121,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at,
         }
     }
@@ -3267,6 +3268,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 1,
         })
         .unwrap();
@@ -3278,6 +3280,7 @@ mod tests {
             attachments: vec![],
             ui_cards: vec![],
             next_actions: vec![],
+            quoted_message_id: None,
             created_at: 2,
         })
         .unwrap();

@@ -212,6 +212,7 @@ export const enUS = {
     quoteReplyTitle: "Quote this message to continue (select text first to quote only that snippet)",
     quoteReplyStripLabel: "Quoting {source}",
     clearQuoteTitle: "Remove quote",
+    jumpToQuotedMessage: "Jump to original message",
     streaming: "Streaming…",
     thinkingDefault: "Master is thinking and orchestrating...",
     processing: "Processing…",

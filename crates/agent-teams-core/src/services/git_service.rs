@@ -38,6 +38,20 @@ impl Orchestrator {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if !task.tracks_code_diff() {
+            if task.diff_files_count != 0 || task.diff_additions != 0 || task.diff_deletions != 0 {
+                let _ = self.db.update_task_diff_stats(task_id, 0, 0, 0);
+                self.emit_task_updated(task_id);
+            }
+            return Ok(DiffResult {
+                files: vec![],
+                total_additions: 0,
+                total_deletions: 0,
+                raw_diff: String::new(),
+                branch: task.branch_name.unwrap_or_default(),
+                is_git_repo: git::is_git_repo(&task.workdir),
+            });
+        }
         let diff = git::get_diff(
             &task.workdir,
             task.base_branch.as_deref(),
@@ -512,6 +526,49 @@ mod tests {
 
         let events = db.list_task_events("task-gitsvc-wt", 20).unwrap();
         assert!(events.iter().any(|e| e.event_type == "push"));
+
+        // Read-only plan task sharing a dirty main working tree must NOT inherit its diff stats
+        std::fs::write(Path::new(&repo_str).join("README.md"), "dirty in main\n").unwrap();
+        db.insert_task(&Task {
+            id: "task-gitsvc-plan".into(),
+            project_id: "proj-gitsvc".into(),
+            project_name: "gitsvc-demo".into(),
+            title: "Read-only triage".into(),
+            prompt: "analyze".into(),
+            status: "done".into(),
+            mode: "plan".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("master".into()),
+            base_branch: Some("master".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 3,
+            diff_additions: 810,
+            diff_deletions: 75,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let plan_diff = orch.get_task_diff("task-gitsvc-plan").unwrap();
+        assert!(plan_diff.files.is_empty());
+        assert_eq!(plan_diff.total_additions, 0);
+        assert_eq!(plan_diff.total_deletions, 0);
+        let refreshed_plan = db.get_task("task-gitsvc-plan").unwrap().unwrap();
+        assert_eq!(refreshed_plan.diff_files_count, 0);
+        assert_eq!(refreshed_plan.diff_additions, 0);
+        assert_eq!(refreshed_plan.diff_deletions, 0);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = std::fs::remove_dir_all(&repo_dir);
