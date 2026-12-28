@@ -14,7 +14,7 @@ use crate::worker::provider::{
     append_image_attachment_instructions, default_provider_env, split_model_and_effort,
     truncate_hint,
 };
-use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
+use crate::worker::{kill_process_group_async, WorkerEvent, WorkerPool};
 use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::process::Stdio;
@@ -650,7 +650,7 @@ pub(super) async fn run_codex_app_server_worker(
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -662,7 +662,7 @@ pub(super) async fn run_codex_app_server_worker(
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -751,7 +751,7 @@ pub(super) async fn run_codex_app_server_worker(
     macro_rules! abort_handshake_cancelled {
         () => {{
             approvals.cancel_for_task(&req.task_id);
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = event_tx.send(WorkerEvent::Stream {
@@ -782,7 +782,7 @@ pub(super) async fn run_codex_app_server_worker(
         RpcOutcome::Ok(_) => {}
         RpcOutcome::Cancelled => abort_handshake_cancelled!(),
         RpcOutcome::Err(e) => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = event_tx.send(WorkerEvent::Error {
@@ -862,7 +862,7 @@ pub(super) async fn run_codex_app_server_worker(
                 {
                     thread_id = tid.to_string();
                 } else {
-                    kill_process_group(pid);
+                    kill_process_group_async(pid).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     let _ = event_tx.send(WorkerEvent::Error {
@@ -875,7 +875,7 @@ pub(super) async fn run_codex_app_server_worker(
             }
             RpcOutcome::Cancelled => abort_handshake_cancelled!(),
             RpcOutcome::Err(e) => {
-                kill_process_group(pid);
+                kill_process_group_async(pid).await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let _ = event_tx.send(WorkerEvent::Error {
@@ -930,7 +930,7 @@ pub(super) async fn run_codex_app_server_worker(
         RpcOutcome::Ok(_) => {}
         RpcOutcome::Cancelled => abort_handshake_cancelled!(),
         RpcOutcome::Err(e) => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = event_tx.send(WorkerEvent::Error {
@@ -1548,7 +1548,7 @@ pub(super) async fn run_codex_app_server_worker(
     }
 
     approvals.cancel_for_task(&req.task_id);
-    kill_process_group(pid);
+    kill_process_group_async(pid).await;
     let _ = child.kill().await;
     let _ = child.wait().await;
     let stderr_text = stderr_handle.await.unwrap_or_default();

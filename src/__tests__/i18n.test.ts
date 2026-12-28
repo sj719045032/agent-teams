@@ -85,8 +85,15 @@ describe("i18n dictionaries and formatting", () => {
     const tZh = createTranslator("zh-CN");
     const tEn = createTranslator("en-US");
 
-    expect(tZh("settings.concurrency.label")).toContain("1~16");
-    expect(tEn("settings.concurrency.label")).toContain("1–16");
+    expect(tZh("settings.concurrency.label")).toContain("1~24");
+    expect(tEn("settings.concurrency.label")).toContain("1–24");
+    expect(
+      tEn("settings.concurrency.hardwareHint", {
+        cpus: 14,
+        memGb: 36,
+        recommended: 8,
+      })
+    ).toContain("14 cores / 36 GB RAM (recommended: 8)");
     expect(
       tEn("settings.diagnostics.exportSuccess", { path: "/tmp/diag.md" })
     ).toBe("Sanitized diagnostic bundle exported to: /tmp/diag.md");

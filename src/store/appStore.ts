@@ -91,7 +91,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultWorkerProvider: "agy",
   masterProvider: "agy",
   providerPaths: {},
-  maxConcurrentWorkers: 4,
+  maxConcurrentWorkers: 6,
+  maxConcurrentWorkersAuto: true,
 };
 
 export function createInitialAppState(): AppState {

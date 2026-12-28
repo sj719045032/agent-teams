@@ -185,7 +185,8 @@ pub(crate) fn tool_definitions() -> Value {
                     "worker_model": { "type": "string", "description": "子 Agent 默认模型 ID，传空字符串跟随默认模型" },
                     "stall_timeout_minutes": { "type": "integer", "description": "静默超时提醒阈值（1~120 分钟）" },
                     "notifications_enabled": { "type": "boolean", "description": "macOS 桌面通知开关" },
-                    "max_concurrent_workers": { "type": "integer", "description": "最大并发子 Agent 数（1~16，默认 4）" }
+                    "max_concurrent_workers": { "type": "integer", "description": "最大并发子 Agent 数（1~24，传入数字即切为自定义上限）" },
+                    "max_concurrent_workers_auto": { "type": "boolean", "description": "是否按本机 CPU/内存自动推荐并发上限（true 时恢复自动推荐，忽略自定义数字）" }
                 }
             }
         },
@@ -736,17 +737,40 @@ pub(super) fn execute_tool_structured(
                 settings.notifications_enabled = notif;
                 changed_fields.push("notifications_enabled");
             }
-            if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
-                settings.max_concurrent_workers = (max_w as usize).clamp(
-                    crate::scheduler::MIN_CONCURRENCY,
-                    crate::scheduler::MAX_CONCURRENCY,
-                );
-                changed_fields.push("max_concurrent_workers");
+            if let Some(auto) = args
+                .get("max_concurrent_workers_auto")
+                .and_then(|v| v.as_bool())
+            {
+                settings.max_concurrent_workers_auto = auto;
+                if auto {
+                    settings.max_concurrent_workers =
+                        crate::system_profile::SystemProfile::current()
+                            .recommended_max_concurrent_workers;
+                }
+                changed_fields.push("max_concurrent_workers_auto");
+            }
+            if !settings.max_concurrent_workers_auto {
+                if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
+                    settings.max_concurrent_workers = (max_w as usize).clamp(
+                        crate::scheduler::MIN_CONCURRENCY,
+                        crate::scheduler::MAX_CONCURRENCY,
+                    );
+                    changed_fields.push("max_concurrent_workers");
+                }
+            } else if args.get("max_concurrent_workers_auto").is_none() {
+                if let Some(max_w) = args.get("max_concurrent_workers").and_then(|v| v.as_u64()) {
+                    settings.max_concurrent_workers_auto = false;
+                    settings.max_concurrent_workers = (max_w as usize).clamp(
+                        crate::scheduler::MIN_CONCURRENCY,
+                        crate::scheduler::MAX_CONCURRENCY,
+                    );
+                    changed_fields.push("max_concurrent_workers");
+                }
             }
 
             if changed_fields.is_empty() {
                 return Err(anyhow::anyhow!(
-                    "未提供任何可修改的配置字段（支持：language、master_provider、master_model、default_worker_provider、worker_model、stall_timeout_minutes、notifications_enabled、max_concurrent_workers）"
+                    "未提供任何可修改的配置字段（支持：language、master_provider、master_model、default_worker_provider、worker_model、stall_timeout_minutes、notifications_enabled、max_concurrent_workers、max_concurrent_workers_auto）"
                 ));
             }
 

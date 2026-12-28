@@ -4,6 +4,7 @@ import type {
   AppSettings,
   ModelInfo,
   ProviderBinaryStatus,
+  SystemProfile,
   TelemetrySummary,
 } from "../types";
 import { api } from "../lib/api";
@@ -57,12 +58,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [form, setForm] = useState<AppSettings>({
     ...settings,
     terminalCommand: settings.terminalCommand || "Terminal",
-    maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
+    maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 6,
+    maxConcurrentWorkersAuto: settings.maxConcurrentWorkersAuto ?? true,
   });
   const [saving, setSaving] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
+  const [systemProfile, setSystemProfile] = useState<SystemProfile | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
   const [lastExportPath, setLastExportPath] = useState<string | null>(null);
 
@@ -70,7 +73,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setForm({
       ...settings,
       terminalCommand: settings.terminalCommand || "Terminal",
-      maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 4,
+      maxConcurrentWorkers: settings.maxConcurrentWorkers ?? 6,
+      maxConcurrentWorkersAuto: settings.maxConcurrentWorkersAuto ?? true,
     });
   }, [settings]);
 
@@ -87,6 +91,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       .getTelemetrySummary()
       .then((summary) => {
         if (active) setTelemetry(summary);
+      })
+      .catch(() => {
+        // Ignore in browser preview or unavailable runtime
+      });
+    api
+      .getSystemProfile()
+      .then((profile) => {
+        if (active) setSystemProfile(profile);
       })
       .catch(() => {
         // Ignore in browser preview or unavailable runtime
@@ -286,6 +298,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <PreferencesTab
               form={form}
               providers={providers}
+              systemProfile={systemProfile}
               onPatchForm={setForm}
             />
           )}

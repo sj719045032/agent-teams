@@ -22,4 +22,5 @@ pub mod recovery;
 pub mod scheduler;
 pub mod services;
 pub mod skills;
+pub mod system_profile;
 pub mod worker;

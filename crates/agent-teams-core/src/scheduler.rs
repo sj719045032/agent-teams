@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 
 pub const MIN_CONCURRENCY: usize = 1;
-pub const MAX_CONCURRENCY: usize = 16;
-pub const DEFAULT_MAX_GLOBAL_CONCURRENT: usize = 4;
+pub const MAX_CONCURRENCY: usize = 24;
+pub const DEFAULT_MAX_GLOBAL_CONCURRENT: usize = 6;
 pub const DEFAULT_MAX_PER_PROJECT_CONCURRENT: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +34,7 @@ impl SchedulerConfig {
         .clamped()
     }
 
-    /// Clamps concurrency bounds to `1..=16` and ensures the per-project cap
+    /// Clamps concurrency bounds to `1..=24` and ensures the per-project cap
     /// does not exceed the global cap.
     pub fn clamped(&self) -> Self {
         let max_global = self

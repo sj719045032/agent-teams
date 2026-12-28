@@ -76,6 +76,15 @@ pub enum WorkerEvent {
         total_tokens: Option<i64>,
         denied_actions: Vec<String>,
     },
+    /// Internal follow-up emitted after non-blocking `git::get_diff` completes off the event loop.
+    DoneSettled {
+        task_id: String,
+        run_id: u64,
+        response: String,
+        total_tokens: Option<i64>,
+        denied_actions: Vec<String>,
+        diff_opt: Option<crate::models::DiffResult>,
+    },
     Error {
         task_id: String,
         run_id: u64,
@@ -111,6 +120,37 @@ pub fn kill_process_group(pid: u32) {
         std::thread::sleep(std::time::Duration::from_millis(80));
         let _ = libc::kill(pgid, libc::SIGKILL);
         let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Async-friendly process group termination for Tokio tasks: avoids blocking async worker
+/// threads with `std::thread::sleep` and exits early once the process group terminates.
+/// Callers must still await `child.wait()` *after* this returns so the PID cannot be reused
+/// before `SIGKILL` is delivered.
+pub async fn kill_process_group_async(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pgid = -(pid as libc::pid_t);
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGTERM);
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let alive = unsafe {
+                libc::kill(pgid, 0) == 0 || libc::kill(pid as libc::pid_t, 0) == 0
+            };
+            if !alive {
+                return;
+            }
+        }
+        unsafe {
+            let _ = libc::kill(pgid, libc::SIGKILL);
+            let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+        }
     }
 }
 

@@ -32,6 +32,7 @@ import type {
   SchedulerSnapshot,
   SkillDef,
   StartupRecoveryState,
+  SystemProfile,
   Task,
   TaskEvent,
   TaskGitContext,
@@ -301,6 +302,7 @@ export const api = {
     }),
   getSchedulerSnapshot: () =>
     invoke<SchedulerSnapshot>("get_scheduler_snapshot"),
+  getSystemProfile: () => invoke<SystemProfile>("get_system_profile"),
   listMasterSessions: (includeArchived = false) =>
     invoke<MasterSession[]>("list_master_sessions", { includeArchived }),
   createMasterSession: (title?: string | null) =>

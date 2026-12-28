@@ -621,26 +621,46 @@ fn run_init_script_with_timeout(
     };
 
     let pid = child.id();
+    // Concurrently drain stdout (discarded) and bounded stderr (up to 8 KiB) so verbose
+    // init scripts (e.g. `pnpm install`) cannot fill the 64 KiB OS pipe buffer and deadlock.
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        if let Some(mut r) = stdout_pipe {
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+        }
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = stderr_pipe {
+            use std::io::Read;
+            let _ = r.by_ref().take(8192).read_to_end(&mut buf);
+            // Keep draining any remaining stderr bytes so the pipe never fills and deadlocks.
+            let _ = std::io::copy(&mut r, &mut std::io::sink());
+        }
+        buf
+    });
+
     let start = Instant::now();
     loop {
         if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
             crate::worker::kill_process_group(pid);
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             let msg = "init_script 已因任务取消而中止".to_string();
             crate::logging::warn("git", &msg);
             return Some(msg);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
+                let _ = stdout_handle.join();
+                let stderr_bytes = stderr_handle.join().unwrap_or_default();
                 if status.success() {
                     return None;
                 }
-                let output = child.wait_with_output().ok();
-                let stderr = output
-                    .as_ref()
-                    .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string())
-                    .unwrap_or_default();
+                let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
                 let msg = if stderr.is_empty() {
                     format!("init_script 执行失败 (exit: {:?})", status.code())
                 } else {
@@ -658,6 +678,8 @@ fn run_init_script_with_timeout(
                     crate::worker::kill_process_group(pid);
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     let msg = format!(
                         "init_script 执行超过 {}s 已强制中止",
                         timeout.as_secs()
@@ -668,6 +690,11 @@ fn run_init_script_with_timeout(
                 std::thread::sleep(Duration::from_millis(80));
             }
             Err(e) => {
+                crate::worker::kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 let msg = format!("等待 init_script 失败: {}", e);
                 crate::logging::warn("git", &msg);
                 return Some(msg);
@@ -2584,6 +2611,30 @@ mod tests {
             started.elapsed() < Duration::from_secs(3),
             "process group kill must not hang waiting on grandchild pipe handles"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_init_script_does_not_deadlock_on_verbose_output() {
+        let dir = std::env::temp_dir().join(format!("agent-teams-init-pipe-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let dir_str = dir.to_string_lossy().to_string();
+        // Emit >128 KiB on both stdout and stderr (well over macOS/Linux 64 KiB pipe buffers).
+        let script = "yes 'stdout-line-0123456789' | head -n 6000; yes 'stderr-line-0123456789' | head -n 6000 >&2";
+        let started = Instant::now();
+        let warn = run_worktree_init_script(
+            script,
+            &dir_str,
+            &dir_str,
+            Duration::from_secs(5),
+            None,
+        );
+        assert!(warn.is_none(), "expected verbose init_script to succeed, got: {:?}", warn);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "init_script took too long and may have stalled on pipe buffers"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

@@ -640,8 +640,12 @@ export const zhCN = {
       unit: "{minutes} 分钟",
     },
     concurrency: {
-      label: "最大并发子 Agent 数（1~16）",
+      label: "最大并发子 Agent 数（1~24）",
+      autoBadge: "自动推荐",
+      resetAuto: "恢复自动（推荐 {recommended}）",
       hint: "超出并发上限的任务自动排队，空闲后自动拉起",
+      hardwareHint:
+        "本机 {cpus} 核 / {memGb} GB 内存，推荐并发 {recommended}；超出上限自动排队，空闲后自动拉起",
     },
     ide: {
       label: "外部 IDE 打开命令",

@@ -17,7 +17,7 @@ use crate::worker::provider::{
     append_image_attachment_instructions, default_provider_env, localize_tool_label,
     split_model_and_effort, truncate_hint, AgentCliProvider, NormalizedStreamEvent,
 };
-use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
+use crate::worker::{kill_process_group_async, WorkerEvent, WorkerPool};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -568,7 +568,7 @@ pub(super) async fn run_claude_interactive_worker(
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -580,7 +580,7 @@ pub(super) async fn run_claude_interactive_worker(
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -620,7 +620,7 @@ pub(super) async fn run_claude_interactive_worker(
     )
     .await
     {
-        kill_process_group(pid);
+        kill_process_group_async(pid).await;
         let _ = event_tx.send(WorkerEvent::Error {
             task_id: req.task_id,
             run_id: req.run_id,
@@ -912,7 +912,7 @@ pub(super) async fn run_claude_interactive_worker(
     approvals.cancel_for_task(&req.task_id);
     drop(stdin);
     if cancelled {
-        kill_process_group(pid);
+        kill_process_group_async(pid).await;
         let _ = child.kill().await;
     }
     let status = child.wait().await;

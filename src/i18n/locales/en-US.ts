@@ -649,8 +649,12 @@ export const enUS = {
       unit: "{minutes} min",
     },
     concurrency: {
-      label: "Max Concurrent Workers (1–16)",
+      label: "Max Concurrent Workers (1–24)",
+      autoBadge: "Auto",
+      resetAuto: "Use Auto ({recommended})",
       hint: "Excess tasks queue automatically and start when slots free up",
+      hardwareHint:
+        "Detected {cpus} cores / {memGb} GB RAM (recommended: {recommended}); excess tasks queue automatically",
     },
     ide: {
       label: "External IDE Command",

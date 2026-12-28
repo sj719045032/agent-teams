@@ -81,7 +81,7 @@ Baton 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台�
 - **原生 Swarm 子代理视图**：当任务触发引擎原生多 Agent 时，任务抽屉自动出现「原生 Swarm」标签页（`NativeSwarmPanel`），统一归属各引擎子 Agent 状态与步骤并支持点击下钻查看。
 
 ### 5. 并发调度、DAG 依赖、异步 Worktree 与崩溃恢复
-- **优先级并发调度**：支持全局并发上限（默认 `4`，范围 `1~16`）与单项目并发上限（默认 `2`）；内置通用工作区任务各自目录独立，不受单项目上限阻塞。
+- **硬件感知并发调度**：默认按本机 CPU 核数与物理内存自动计算推荐并发度（`4~12`，支持一键切换自定义 `1~24`），超出并发上限自动排队并在空闲后拉起；高并发下通过异步非阻塞 `git diff` 结算与 SQLite WAL `synchronous = NORMAL` 保持流畅响应。
 - **DAG 依赖编排**：派发任务支持 `depends_on` 声明前置依赖并内置 DFS 环路检测；上游全部完成后自动注入 `<UPSTREAM_HANDOFF>` 接力启动下游。
 - **异步 Git Worktree 隔离**：支持 `auto` / `direct` / `worktree` 三种策略；Worktree 创建与 `init_script` 异步非阻塞执行，自动按任务语义生成规范分支名（`feat/`、`fix/`、`docs/`、`refactor/`、`test/`、`chore/`），支持孤儿 Worktree 安全 GC。
 - **看门狗、桌面通知与自动恢复**：后台静默超时看门狗（默认 8 分钟，Swarm 等待态放宽 3 倍）主动告警，配合带系统提示音的原生桌面通知与 Dock 提醒；应用重启后自动巡检中断任务/小队并支持一键或自动恢复。
@@ -131,7 +131,7 @@ agent-teams/
 │       ├── orchestrator.rs              # 薄协调门面
 │       ├── host.rs                      # HostBridge trait（解耦宿主壳）
 │       ├── directives.rs                # 总控 <ui_cards>/<next_actions> 单点解析器
-│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v11）
+│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v13）
 │       ├── master.rs                    # 总控会话管理、压缩与 AGY ACP 预热
 │       ├── dag.rs / scheduler.rs        # DAG 依赖检测与优先级并发调度池
 │       ├── git.rs / recovery.rs         # Worktree 管理、PR 推送与孤儿 GC

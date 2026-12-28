@@ -617,7 +617,10 @@ export interface TranslationDict {
     };
     concurrency: {
       label: string;
+      autoBadge: string;
+      resetAuto: string;
       hint: string;
+      hardwareHint: string;
     };
     ide: {
       label: string;
