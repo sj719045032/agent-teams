@@ -129,6 +129,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       null
     );
     const textareaRef = useRef<HTMLTextAreaElement>(null);
+    const paletteListRef = useRef<HTMLDivElement>(null);
     const inputRef = useRef(input);
     inputRef.current = input;
     const mentionsRef = useRef(mentions);
@@ -288,6 +289,16 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       paletteItems.length > 0
         ? Math.min(paletteIdx, paletteItems.length - 1)
         : 0;
+
+    useEffect(() => {
+      if (!triggerMatch || paletteItems.length === 0) return;
+      const listEl = paletteListRef.current;
+      if (!listEl) return;
+      const activeEl = listEl.querySelector<HTMLElement>(
+        '[data-palette-active="true"]'
+      );
+      activeEl?.scrollIntoView({ block: "nearest" });
+    }, [safePaletteIdx, triggerMatch?.mode, triggerMatch?.query, paletteItems.length]);
 
     const runDirectAction = useCallback(
       (action: SkillDef["directAction"]) => {
@@ -600,6 +611,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         <button
           key={skill.id}
           type="button"
+          data-palette-active={active ? "true" : undefined}
           onMouseEnter={() => setPaletteIdx(idx)}
           onMouseDown={(e) => {
             e.preventDefault();
@@ -662,7 +674,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                   {t("composer.paletteKeyHint")}
                 </span>
               </div>
-              <div className="max-h-80 overflow-y-auto p-1">
+              <div ref={paletteListRef} className="max-h-80 overflow-y-auto p-1">
                 {triggerMatch.mode === "slash" ? (
                   showSkillCategories ? (
                     (() => {

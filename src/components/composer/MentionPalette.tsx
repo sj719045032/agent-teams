@@ -54,6 +54,7 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                   <button
                     key={entry.key}
                     type="button"
+                    data-palette-active={active ? "true" : undefined}
                     onMouseEnter={() => onHoverIdx(idx)}
                     onMouseDown={(e) => {
                       e.preventDefault();
@@ -97,6 +98,7 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                   <button
                     key={entry.key}
                     type="button"
+                    data-palette-active={active ? "true" : undefined}
                     onMouseEnter={() => onHoverIdx(idx)}
                     onMouseDown={(e) => {
                       e.preventDefault();
@@ -145,6 +147,7 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                 <button
                   key={entry.key}
                   type="button"
+                  data-palette-active={active ? "true" : undefined}
                   onMouseEnter={() => onHoverIdx(idx)}
                   onMouseDown={(e) => {
                     e.preventDefault();
