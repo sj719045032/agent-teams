@@ -16,6 +16,8 @@ import type {
   Task,
   TaskStreamEvent,
   TeamDetail,
+  VerificationReceipt,
+  WorkflowRun,
 } from "../types";
 
 export type ToastType = "info" | "success" | "error";
@@ -42,6 +44,8 @@ export interface AppState {
   projects: Project[];
   tasks: Task[];
   teams: TeamDetail[];
+  workflowRuns: WorkflowRun[];
+  verificationsByTask: Record<string, VerificationReceipt[]>;
   pendingApprovals: PendingApproval[];
   masterMessages: MasterMessage[];
   settings: AppSettings;
@@ -93,6 +97,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
   providerPaths: {},
   maxConcurrentWorkers: 6,
   maxConcurrentWorkersAuto: true,
+  defaultAutonomyLevel: "milestone",
+  maxAutoVerifyRetries: 2,
+  maxAutoOrchestratorHops: 5,
+  autoSettleStalledTools: true,
 };
 
 export function createInitialAppState(): AppState {
@@ -100,6 +108,8 @@ export function createInitialAppState(): AppState {
     projects: [],
     tasks: [],
     teams: [],
+    workflowRuns: [],
+    verificationsByTask: {},
     pendingApprovals: [],
     masterMessages: [],
     settings: { ...DEFAULT_SETTINGS, providerPaths: {} },
@@ -204,6 +214,11 @@ export interface AppStoreActions {
   patchTask: (taskId: string, patch: Partial<Task>) => void;
   removeTask: (taskId: string) => void;
   setTeams: (teams: TeamDetail[]) => void;
+  setWorkflowRuns: (runs: WorkflowRun[]) => void;
+  upsertWorkflowRun: (run: WorkflowRun) => void;
+  removeWorkflowRun: (runId: string) => void;
+  setTaskVerifications: (taskId: string, receipts: VerificationReceipt[]) => void;
+  upsertVerificationReceipt: (receipt: VerificationReceipt) => void;
   setPendingApprovals: (approvals: PendingApproval[]) => void;
   upsertPendingApproval: (approval: PendingApproval) => void;
   removePendingApproval: (approvalId: string) => void;
@@ -410,6 +425,77 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setState((prev) => (Object.is(prev.teams, teams) ? prev : { ...prev, teams }));
   };
 
+  const setWorkflowRuns = (workflowRuns: WorkflowRun[]) => {
+    setState((prev) =>
+      Object.is(prev.workflowRuns, workflowRuns)
+        ? prev
+        : { ...prev, workflowRuns }
+    );
+  };
+
+  const upsertWorkflowRun = (run: WorkflowRun) => {
+    setState((prev) => {
+      const idx = prev.workflowRuns.findIndex((r) => r.id === run.id);
+      if (idx === -1) {
+        return {
+          ...prev,
+          workflowRuns: [run, ...prev.workflowRuns].sort(
+            (a, b) => b.updatedAt - a.updatedAt
+          ),
+        };
+      }
+      const next = prev.workflowRuns.slice();
+      next[idx] = run;
+      next.sort((a, b) => b.updatedAt - a.updatedAt);
+      return { ...prev, workflowRuns: next };
+    });
+  };
+
+  const removeWorkflowRun = (runId: string) => {
+    setState((prev) => {
+      if (!prev.workflowRuns.some((r) => r.id === runId)) return prev;
+      return {
+        ...prev,
+        workflowRuns: prev.workflowRuns.filter((r) => r.id !== runId),
+      };
+    });
+  };
+
+  const setTaskVerifications = (
+    taskId: string,
+    receipts: VerificationReceipt[]
+  ) => {
+    setState((prev) => {
+      const sorted = receipts
+        .slice()
+        .sort((a, b) => b.createdAt - a.createdAt);
+      return {
+        ...prev,
+        verificationsByTask: {
+          ...prev.verificationsByTask,
+          [taskId]: sorted,
+        },
+      };
+    });
+  };
+
+  const upsertVerificationReceipt = (receipt: VerificationReceipt) => {
+    setState((prev) => {
+      const existing = prev.verificationsByTask[receipt.taskId] ?? [];
+      const filtered = existing.filter((r) => r.id !== receipt.id);
+      const next = [receipt, ...filtered].sort(
+        (a, b) => b.createdAt - a.createdAt
+      );
+      return {
+        ...prev,
+        verificationsByTask: {
+          ...prev.verificationsByTask,
+          [receipt.taskId]: next,
+        },
+      };
+    });
+  };
+
   const setPendingApprovals = (pendingApprovals: PendingApproval[]) => {
     setState((prev) =>
       Object.is(prev.pendingApprovals, pendingApprovals)
@@ -569,6 +655,11 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     patchTask,
     removeTask,
     setTeams,
+    setWorkflowRuns,
+    upsertWorkflowRun,
+    removeWorkflowRun,
+    setTaskVerifications,
+    upsertVerificationReceipt,
     setPendingApprovals,
     upsertPendingApproval,
     removePendingApproval,
@@ -603,6 +694,11 @@ export const appStoreActions: AppStoreActions = {
   patchTask: appStore.patchTask,
   removeTask: appStore.removeTask,
   setTeams: appStore.setTeams,
+  setWorkflowRuns: appStore.setWorkflowRuns,
+  upsertWorkflowRun: appStore.upsertWorkflowRun,
+  removeWorkflowRun: appStore.removeWorkflowRun,
+  setTaskVerifications: appStore.setTaskVerifications,
+  upsertVerificationReceipt: appStore.upsertVerificationReceipt,
   setPendingApprovals: appStore.setPendingApprovals,
   upsertPendingApproval: appStore.upsertPendingApproval,
   removePendingApproval: appStore.removePendingApproval,
@@ -717,6 +813,45 @@ export function selectStandaloneTaskCounts(tasks: Task[]): {
     else if (t.status === "waiting_input" || t.status === "error") attentionCount++;
   }
   return { runningCount, attentionCount };
+}
+
+export function selectWorkflowRuns(
+  runs: WorkflowRun[],
+  projectId?: string | null
+): WorkflowRun[] {
+  const filtered = projectId
+    ? runs.filter((r) => r.projectId === projectId)
+    : runs.slice();
+  return filtered.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function selectActiveWorkflowRuns(runs: WorkflowRun[]): WorkflowRun[] {
+  return runs
+    .filter((r) => r.status !== "completed" && r.status !== "cancelled")
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function selectWorkflowRunById(
+  runs: WorkflowRun[],
+  id: string
+): WorkflowRun | undefined {
+  return runs.find((r) => r.id === id);
+}
+
+export function selectTaskVerifications(
+  verificationsByTask: Record<string, VerificationReceipt[]>,
+  taskId: string
+): VerificationReceipt[] {
+  return verificationsByTask[taskId] ?? [];
+}
+
+export function selectLatestVerification(
+  verificationsByTask: Record<string, VerificationReceipt[]>,
+  taskId: string
+): VerificationReceipt | null {
+  const list = verificationsByTask[taskId];
+  if (!list || list.length === 0) return null;
+  return list[0];
 }
 
 export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {

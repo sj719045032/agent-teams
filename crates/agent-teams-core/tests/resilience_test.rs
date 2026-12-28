@@ -796,6 +796,9 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         init_script: None,
         default_instructions: String::new(),
         kind: "user".to_string(),
+        verify_command: None,
+        delivery_policy: agent_teams_core::models::DeliveryPolicy::KeepWorktreeForReview,
+        autonomy_override: None,
         created_at: now,
     })
     .unwrap();
@@ -840,6 +843,10 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
         pr_url: None,
         team_id: Some(team_id.to_string()),
         member_name: name.to_string(),
+        verify_retries_used: 0,
+        inherit_workdir_from: None,
+        workflow_run_id: None,
+        workflow_step_id: None,
         last_activity_at: now,
         created_at: now,
         updated_at: now,

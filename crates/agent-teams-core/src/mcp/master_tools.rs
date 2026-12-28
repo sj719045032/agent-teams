@@ -1651,6 +1651,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 1,
         };
         db.upsert_project(&project).unwrap();
@@ -1682,6 +1685,10 @@ mod tests {
             diff_deletions: 0,
             team_id: None,
             member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: 1,
             created_at: 1,
             updated_at: 1,
@@ -1767,6 +1774,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 1,
         };
         db.upsert_project(&project).unwrap();
@@ -1798,6 +1808,10 @@ mod tests {
             diff_deletions: 0,
             team_id: None,
             member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: 1,
             created_at: 1,
             updated_at: 1,

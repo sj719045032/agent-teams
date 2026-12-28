@@ -969,6 +969,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 0,
         }
     }

@@ -1528,6 +1528,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1570,6 +1573,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-lifecycle-1".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1731,6 +1738,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1774,6 +1784,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-disband-1".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1898,6 +1912,9 @@ mod tests {
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -1941,6 +1958,10 @@ mod tests {
             diff_deletions: 0,
             team_id: Some("team-att-1".into()),
             member_name: "ui-dev".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -2114,6 +2135,9 @@ done
             init_script: Some("sleep 0.35 && echo ok > init_ready.txt".into()),
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2312,6 +2336,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2324,6 +2351,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: now,
         })
         .unwrap();
@@ -2366,6 +2396,10 @@ done
             diff_deletions: 0,
             team_id: Some("team-extra".into()),
             member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -2441,6 +2475,9 @@ done
             init_script: None,
             default_instructions: String::new(),
             kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
             created_at: 1000,
         };
         db.upsert_project(&proj).unwrap();

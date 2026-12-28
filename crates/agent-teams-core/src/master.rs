@@ -2847,6 +2847,10 @@ mod tests {
             } else {
                 String::new()
             },
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
             last_activity_at: created_at,
             created_at,
             updated_at: created_at,

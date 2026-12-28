@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 13;
+pub const LATEST_SCHEMA_VERSION: u32 = 14;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -174,6 +174,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "auto_hardware_concurrency",
         up: migrate_v13_auto_hardware_concurrency,
+    },
+    Migration {
+        version: 14,
+        name: "autonomy_verification_workflows_and_runbooks",
+        up: migrate_v14_autonomy_verification_workflows_and_runbooks,
     },
 ];
 
@@ -734,6 +739,137 @@ fn migrate_v13_auto_hardware_concurrency(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v14_autonomy_verification_workflows_and_runbooks(conn: &Connection) -> Result<()> {
+    // 1. Project autonomy & verification gate columns
+    ensure_column(conn, "projects", "verify_command", "TEXT")?;
+    ensure_column(
+        conn,
+        "projects",
+        "delivery_policy",
+        "TEXT NOT NULL DEFAULT 'keep_worktree_for_review'",
+    )?;
+    ensure_column(conn, "projects", "autonomy_override", "TEXT")?;
+
+    // 2. Task verification retry & workflow linkage columns
+    ensure_column(
+        conn,
+        "tasks",
+        "verify_retries_used",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(conn, "tasks", "inherit_workdir_from", "TEXT")?;
+    ensure_column(conn, "tasks", "workflow_run_id", "TEXT")?;
+    ensure_column(conn, "tasks", "workflow_step_id", "TEXT")?;
+
+    // 3. First-class tables: task_verifications, workflow_runs, workflow_steps, project_runbooks
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS task_verifications (
+            id TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            workdir TEXT NOT NULL,
+            head_commit_sha TEXT NOT NULL DEFAULT '',
+            worktree_tree_hash TEXT NOT NULL DEFAULT '',
+            command TEXT NOT NULL,
+            passed INTEGER NOT NULL DEFAULT 0,
+            exit_code INTEGER NOT NULL DEFAULT 0,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            output_tail TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_task_verifications_task_created
+            ON task_verifications(task_id, created_at DESC, id DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_runs (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            session_id TEXT,
+            goal TEXT NOT NULL,
+            autonomy_level TEXT NOT NULL DEFAULT 'milestone',
+            status TEXT NOT NULL DEFAULT 'running',
+            current_step_index INTEGER NOT NULL DEFAULT 0,
+            max_hops INTEGER NOT NULL DEFAULT 5,
+            hops_used INTEGER NOT NULL DEFAULT 0,
+            checkpoint_policy TEXT NOT NULL DEFAULT 'milestone',
+            runbook_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_project_updated
+            ON workflow_runs(project_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_workflow_runs_status_updated
+            ON workflow_runs(status, updated_at DESC);
+
+        CREATE TABLE IF NOT EXISTS workflow_steps (
+            id TEXT PRIMARY KEY,
+            workflow_run_id TEXT NOT NULL,
+            step_index INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            linked_task_id TEXT,
+            linked_team_id TEXT,
+            verification_receipt_id TEXT,
+            on_failure TEXT NOT NULL DEFAULT 'pause',
+            retries_used INTEGER NOT NULL DEFAULT 0,
+            max_retries INTEGER NOT NULL DEFAULT 0,
+            command TEXT,
+            irreversible INTEGER NOT NULL DEFAULT 0,
+            summary TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_run_idx
+            ON workflow_steps(workflow_run_id, step_index ASC);
+        CREATE INDEX IF NOT EXISTS idx_workflow_steps_task
+            ON workflow_steps(linked_task_id);
+
+        CREATE TABLE IF NOT EXISTS project_runbooks (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            prepare_steps_json TEXT NOT NULL DEFAULT '[]',
+            commit_step_json TEXT NOT NULL,
+            authorized_by_user INTEGER NOT NULL DEFAULT 0,
+            authorized_at INTEGER,
+            source_path TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_project_runbooks_project
+            ON project_runbooks(project_id, updated_at DESC);
+
+        CREATE INDEX IF NOT EXISTS idx_tasks_workflow_run
+            ON tasks(workflow_run_id);
+        ",
+    )?;
+
+    // 4. Seed autonomy defaults without overwriting user preferences
+    let autonomy_defaults = [
+        ("default_autonomy_level", "milestone"),
+        ("max_auto_verify_retries", "2"),
+        ("max_auto_orchestrator_hops", "5"),
+        ("auto_settle_stalled_tools", "true"),
+    ];
+    for (key, value) in autonomy_defaults {
+        conn.execute(
+            "INSERT OR IGNORE INTO app_settings (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+    }
+
+    Ok(())
+}
+
 // ---------- Master Sessions CRUD & Compaction ----------
 
 pub fn create_master_session(
@@ -1161,4 +1297,85 @@ pub fn summarize_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<T
         by_provider,
         by_model,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v14_autonomy_migration_upgrade_and_idempotency() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v13: Vec<Migration> = all_migrations()
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 13)
+            .collect();
+        run_migration_list(&conn, &up_to_v13).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 13);
+
+        // Pre-add one column manually to verify ensure_column idempotency during v14 upgrade
+        conn.execute("ALTER TABLE projects ADD COLUMN verify_command TEXT", [])
+            .unwrap();
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 13);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![14]);
+
+        // Verify all v14 columns on projects & tasks
+        for col in ["verify_command", "delivery_policy", "autonomy_override"] {
+            assert!(
+                column_exists(&conn, "projects", col).unwrap(),
+                "expected projects.{col}"
+            );
+        }
+        for col in [
+            "verify_retries_used",
+            "inherit_workdir_from",
+            "workflow_run_id",
+            "workflow_step_id",
+        ] {
+            assert!(
+                column_exists(&conn, "tasks", col).unwrap(),
+                "expected tasks.{col}"
+            );
+        }
+
+        // Verify all 4 new tables exist
+        for tbl in [
+            "task_verifications",
+            "workflow_runs",
+            "workflow_steps",
+            "project_runbooks",
+        ] {
+            assert!(
+                table_exists(&conn, tbl).unwrap(),
+                "expected table {tbl}"
+            );
+        }
+
+        // Verify default autonomy settings seeded
+        for (k, expected) in [
+            ("default_autonomy_level", "milestone"),
+            ("max_auto_verify_retries", "2"),
+            ("max_auto_orchestrator_hops", "5"),
+            ("auto_settle_stalled_tools", "true"),
+        ] {
+            let val: String = conn
+                .query_row(
+                    "SELECT value FROM app_settings WHERE key = ?1",
+                    params![k],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(val, expected);
+        }
+
+        // Re-running migrations is a pure no-op
+        let second = run_migrations(&conn).unwrap();
+        assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(second.to_version, LATEST_SCHEMA_VERSION);
+        assert!(second.applied_versions.is_empty());
+    }
 }

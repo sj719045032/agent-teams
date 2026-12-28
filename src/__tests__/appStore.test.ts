@@ -13,14 +13,27 @@ import {
   isWorkspaceTask,
   resolveMessageEntities,
   selectActiveTeams,
+  selectActiveWorkflowRuns,
   selectDisbandedTeams,
   selectFilteredTeams,
+  selectLatestVerification,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
+  selectTaskVerifications,
+  selectWorkflowRunById,
+  selectWorkflowRuns,
   shallowEqual,
   useAppStore,
 } from "../store/appStore";
-import type { MasterMessage, PendingApproval, Project, Task, TeamDetail } from "../types";
+import type {
+  MasterMessage,
+  PendingApproval,
+  Project,
+  Task,
+  TeamDetail,
+  VerificationReceipt,
+  WorkflowRun,
+} from "../types";
 
 function makeProject(overrides: Partial<Project> = {}): Project {
   return {
@@ -589,6 +602,96 @@ describe("appStore", () => {
       expect(formatTaskProjectLabel(wsTask, "通用")).toBe("通用");
       expect(formatTaskProjectLabel(wsTask, "General")).toBe("General");
       expect(formatTaskProjectLabel(userTaskNamedGeneral, "通用")).toBe("General");
+    });
+
+    it("manages workflowRuns and verificationsByTask state and selectors", () => {
+      const store = createAppStore();
+
+      expect(store.getState().settings.defaultAutonomyLevel).toBe("milestone");
+      expect(store.getState().settings.maxAutoVerifyRetries).toBe(2);
+      expect(store.getState().settings.maxAutoOrchestratorHops).toBe(5);
+      expect(store.getState().settings.autoSettleStalledTools).toBe(true);
+
+      const mkRun = (
+        id: string,
+        projectId: string,
+        status: WorkflowRun["status"],
+        updatedAt: number
+      ): WorkflowRun => ({
+        id,
+        projectId,
+        sessionId: null,
+        goal: `Goal ${id}`,
+        autonomyLevel: "milestone",
+        status,
+        currentStepIndex: 0,
+        maxHops: 5,
+        hopsUsed: 0,
+        checkpointPolicy: "milestone",
+        runbookId: null,
+        createdAt: 100,
+        updatedAt,
+        steps: [],
+      });
+
+      store.upsertWorkflowRun(mkRun("wf-done", "p1", "completed", 300));
+      store.upsertWorkflowRun(mkRun("wf-run", "p1", "running", 200));
+      store.upsertWorkflowRun(mkRun("wf-gate", "p2", "awaiting_gate", 400));
+
+      expect(selectWorkflowRuns(store.getState().workflowRuns).map((r) => r.id)).toEqual([
+        "wf-gate",
+        "wf-done",
+        "wf-run",
+      ]);
+      expect(
+        selectWorkflowRuns(store.getState().workflowRuns, "p1").map((r) => r.id)
+      ).toEqual(["wf-done", "wf-run"]);
+      expect(
+        selectActiveWorkflowRuns(store.getState().workflowRuns).map((r) => r.id)
+      ).toEqual(["wf-gate", "wf-run"]);
+      expect(selectWorkflowRunById(store.getState().workflowRuns, "wf-run")?.goal).toBe(
+        "Goal wf-run"
+      );
+
+      store.removeWorkflowRun("wf-done");
+      expect(store.getState().workflowRuns.map((r) => r.id)).toEqual([
+        "wf-gate",
+        "wf-run",
+      ]);
+
+      const mkReceipt = (
+        id: string,
+        taskId: string,
+        passed: boolean,
+        createdAt: number
+      ): VerificationReceipt => ({
+        id,
+        taskId,
+        workdir: "/tmp/wt",
+        headCommitSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        worktreeTreeHash: "1111111111111111111111111111111111111111",
+        command: "pnpm test",
+        passed,
+        exitCode: passed ? 0 : 1,
+        durationMs: 500,
+        outputTail: passed ? "ok" : "err",
+        createdAt,
+      });
+
+      expect(selectLatestVerification(store.getState().verificationsByTask, "t1")).toBeNull();
+      store.upsertVerificationReceipt(mkReceipt("r1", "t1", false, 1000));
+      store.upsertVerificationReceipt(mkReceipt("r2", "t1", true, 2000));
+      expect(selectLatestVerification(store.getState().verificationsByTask, "t1")?.id).toBe(
+        "r2"
+      );
+      expect(
+        selectTaskVerifications(store.getState().verificationsByTask, "t1").map((r) => r.id)
+      ).toEqual(["r2", "r1"]);
+
+      store.setTaskVerifications("t1", [mkReceipt("r3", "t1", true, 3000)]);
+      expect(selectLatestVerification(store.getState().verificationsByTask, "t1")?.id).toBe(
+        "r3"
+      );
     });
   });
 });

@@ -118,6 +118,102 @@ pub fn is_dirty(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Returns the full 40-character `HEAD` commit SHA for a git working directory.
+pub fn head_commit_sha(workdir: &Path) -> Result<String, String> {
+    if !workdir.exists() {
+        return Err(format!("工作目录不存在: {}", workdir.display()));
+    }
+    let dir = workdir.to_string_lossy();
+    let out = git_cmd(&dir, &["rev-parse", "HEAD"])
+        .map_err(|e| format!("获取 HEAD commit SHA 失败: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "获取 HEAD commit SHA 失败: {}",
+            if stderr.is_empty() {
+                format!("exit {:?}", out.status.code())
+            } else {
+                stderr
+            }
+        ));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err("获取到的 HEAD commit SHA 为空".to_string());
+    }
+    Ok(sha)
+}
+
+/// Computes a deterministic Git tree hash representing the exact on-disk working tree state
+/// (HEAD + staged + unstaged + untracked non-ignored files) WITHOUT mutating the worktree's
+/// real `.git/index`, working files, or stash stack.
+pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
+    if !workdir.exists() {
+        return Err(format!("工作目录不存在: {}", workdir.display()));
+    }
+    let dir_str = workdir.to_string_lossy().to_string();
+    if !is_git_repo(&dir_str) {
+        return Err(format!("目标目录不是 Git 仓库: {}", workdir.display()));
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("baton-tree-hash-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("创建临时索引目录失败: {}", e))?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    // Intentionally leave `index` non-existent before git creates it (0-byte file causes git error).
+    let tmp_index = tmp_dir.join("index");
+
+    let run_with_tmp_index = |args: &[&str]| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&dir_str)
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_INDEX_FILE", &tmp_index);
+        run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
+            .map_err(|e| format!("执行 git {:?} 失败: {}", args, e))
+    };
+
+    // Seed temporary index from HEAD if present so deletions and mode bits are tracked cleanly.
+    let has_head = git_cmd(&dir_str, &["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_head {
+        let read_out = run_with_tmp_index(&["read-tree", "HEAD"])?;
+        if !read_out.status.success() {
+            let stderr = String::from_utf8_lossy(&read_out.stderr).trim().to_string();
+            return Err(format!("初始化临时索引失败 (read-tree HEAD): {}", stderr));
+        }
+    }
+
+    // Stage all current working tree files (modified, deleted, untracked non-ignored) into temp index.
+    let add_out = run_with_tmp_index(&["add", "-A"])?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_string();
+        return Err(format!("快照工作区文件失败 (git add -A): {}", stderr));
+    }
+
+    // Materialize deterministic tree object hash from temp index.
+    let tree_out = run_with_tmp_index(&["write-tree"])?;
+    if !tree_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_out.stderr).trim().to_string();
+        return Err(format!("计算工作区树哈希失败 (git write-tree): {}", stderr));
+    }
+
+    let hash = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if hash.is_empty() {
+        return Err("计算得到的工作区树哈希为空".to_string());
+    }
+    Ok(hash)
+}
+
 /// Detects the repository's real default base branch without hardcoded `"main"` assumptions:
 /// 1. `git symbolic-ref --short refs/remotes/origin/HEAD` (stripping `origin/`)
 /// 2. Currently checked-out branch (`current_branch`)
@@ -2635,6 +2731,97 @@ mod tests {
             "init_script took too long and may have stalled on pipe buffers"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_head_commit_sha_and_compute_worktree_tree_hash_non_mutating() {
+        let repo = init_temp_repo("agent-teams-tree-hash");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Add a .gitignore rule so we can confirm ignored files do not alter tree hash
+        fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", ".gitignore"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "add gitignore"]).unwrap().status.success());
+
+        // 1. head_commit_sha returns exact 40-char hex SHA matching git rev-parse HEAD
+        let sha = head_commit_sha(&repo).unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+        let expected_sha = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["rev-parse", "HEAD"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(sha, expected_sha);
+
+        // Non-existent dir returns clean Err
+        assert!(head_commit_sha(&repo.join("does-not-exist")).is_err());
+        assert!(compute_worktree_tree_hash(&repo.join("does-not-exist")).is_err());
+
+        // 2. Clean repo: deterministic tree hash across repeated calls
+        let hash_clean_1 = compute_worktree_tree_hash(&repo).unwrap();
+        let hash_clean_2 = compute_worktree_tree_hash(&repo).unwrap();
+        assert_eq!(hash_clean_1.len(), 40);
+        assert_eq!(hash_clean_1, hash_clean_2);
+        assert!(!is_dirty(&repo_str));
+
+        // 3. Ignored file does NOT change tree hash
+        fs::write(repo.join("ignored.log"), "ephemeral build noise\n").unwrap();
+        assert_eq!(compute_worktree_tree_hash(&repo).unwrap(), hash_clean_1);
+
+        // 4. Editing a tracked file changes tree hash; restoring reverts to exact original hash
+        let original_hello = fs::read_to_string(repo.join("hello.txt")).unwrap();
+        fs::write(repo.join("hello.txt"), format!("{}edited\n", original_hello)).unwrap();
+        let hash_edited = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_edited, hash_clean_1);
+        fs::write(repo.join("hello.txt"), &original_hello).unwrap();
+        assert_eq!(compute_worktree_tree_hash(&repo).unwrap(), hash_clean_1);
+
+        // 5. Adding an untracked non-ignored file changes tree hash; removing restores it
+        fs::write(repo.join("untracked.rs"), "fn main() {}\n").unwrap();
+        let hash_untracked = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_untracked, hash_clean_1);
+
+        // 6. Real .git/index and `git status --porcelain` MUST NOT be mutated even with
+        //    simultaneous staged, unstaged, and untracked files!
+        fs::write(repo.join("staged.txt"), "staged v1\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "staged.txt"]).unwrap().status.success());
+        fs::write(repo.join("hello.txt"), format!("{}unstaged\n", original_hello)).unwrap();
+
+        let status_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["status", "--porcelain"]).unwrap().stdout,
+        )
+        .to_string();
+        let cached_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["diff", "--cached"]).unwrap().stdout,
+        )
+        .to_string();
+        let stash_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["stash", "list"]).unwrap().stdout,
+        )
+        .to_string();
+
+        let hash_mixed = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_mixed, hash_untracked);
+
+        let status_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["status", "--porcelain"]).unwrap().stdout,
+        )
+        .to_string();
+        let cached_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["diff", "--cached"]).unwrap().stdout,
+        )
+        .to_string();
+        let stash_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["stash", "list"]).unwrap().stdout,
+        )
+        .to_string();
+
+        assert_eq!(status_before, status_after, "git status must be completely untouched");
+        assert_eq!(cached_before, cached_after, "real .git/index must be completely untouched");
+        assert_eq!(stash_before, stash_after, "git stash list must be completely untouched");
+
+        let _ = fs::remove_dir_all(&repo);
     }
 }
 
