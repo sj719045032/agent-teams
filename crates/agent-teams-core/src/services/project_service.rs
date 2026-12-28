@@ -379,7 +379,7 @@ impl Orchestrator {
 
             for t in &tasks {
                 self.cancel_task_approvals(&t.id);
-                self.workers.detach_and_stop(&t.id);
+                self.detach_and_stop_task_worker(&t.id);
                 self.queued_launches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

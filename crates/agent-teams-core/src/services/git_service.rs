@@ -294,7 +294,7 @@ impl Orchestrator {
         }
 
         self.cancel_task_approvals(task_id);
-        self.workers.detach_and_stop(task_id);
+        self.detach_and_stop_task_worker(task_id);
         let msg = git::cleanup_worktree(
             &project.path,
             &task.workdir,

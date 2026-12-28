@@ -464,7 +464,7 @@ impl Orchestrator {
 
                     for created in created_tasks.iter().rev() {
                         self.cancel_task_approvals(&created.id);
-                        self.workers.detach_and_stop(&created.id);
+                        self.detach_and_stop_task_worker(&created.id);
                         self.queued_launches
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -751,7 +751,7 @@ impl Orchestrator {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&m.id);
-                self.workers.detach_and_stop(&m.id);
+                self.detach_and_stop_task_worker(&m.id);
                 let _ = self.db.update_task_status_if(
                     &m.id,
                     &["running", "queued", "waiting_input"],

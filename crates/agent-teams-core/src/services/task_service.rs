@@ -710,7 +710,7 @@ impl Orchestrator {
 
     fn rollback_failed_worker_launch(&self, task: &Task, step_text: &str, err: &anyhow::Error) {
         let err_msg = err.to_string();
-        self.workers.detach_and_stop(&task.id);
+        self.detach_and_stop_task_worker(&task.id);
         let _ = self.db.update_task_status_if(
             &task.id,
             &["running", "queued"],
@@ -1081,7 +1081,7 @@ impl Orchestrator {
         )?;
 
         self.cancel_task_approvals(task_id);
-        self.workers.detach_and_stop(task_id);
+        self.detach_and_stop_task_worker(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1686,7 +1686,7 @@ impl Orchestrator {
         }
 
         self.cancel_task_approvals(task_id);
-        self.workers.detach_and_stop(task_id);
+        self.detach_and_stop_task_worker(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1741,7 +1741,7 @@ impl Orchestrator {
         }
 
         self.cancel_task_approvals(task_id);
-        self.workers.detach_and_stop(task_id);
+        self.detach_and_stop_task_worker(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2561,7 +2561,7 @@ impl Orchestrator {
         // Cancel pending approvals and detach run BEFORE writing archived status
         // so late WorkerEvent::Stopped cannot overwrite it and UI has zero stale cards.
         self.cancel_task_approvals(task_id);
-        self.workers.detach_and_stop(task_id);
+        self.detach_and_stop_task_worker(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2652,7 +2652,7 @@ impl Orchestrator {
                             peer.branch_name.as_deref(),
                         );
                     }
-                    self.workers.detach_and_stop(task_id);
+                    self.detach_and_stop_task_worker(task_id);
                     self.queued_launches
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2670,7 +2670,7 @@ impl Orchestrator {
                             branch_hint
                         ));
                     }
-                    self.workers.detach_and_stop(task_id);
+                    self.detach_and_stop_task_worker(task_id);
                     self.queued_launches
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -2687,7 +2687,7 @@ impl Orchestrator {
                     }
                 }
             } else {
-                self.workers.detach_and_stop(task_id);
+                self.detach_and_stop_task_worker(task_id);
                 self.queued_launches
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -2724,7 +2724,7 @@ impl Orchestrator {
             cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
             self.db.delete_task(task_id)?;
         } else {
-            self.workers.detach_and_stop(task_id);
+            self.detach_and_stop_task_worker(task_id);
             self.queued_launches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4523,6 +4523,42 @@ done
         assert!(orch
             .queue_task_followup("t-qf", "should fail".into(), vec![])
             .is_err());
+
+        // Interrupting / detaching a worker via detach_and_stop_task_worker MUST emit
+        // `task-stream { active: false, text: "" }` so stale live output from a steered
+        // run never stays stuck at the bottom of the next turn.
+        struct CaptureBridge {
+            events: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
+        }
+        impl crate::host::HostBridge for CaptureBridge {
+            fn emit_event(&self, event: &str, payload: serde_json::Value) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+        let capture = Arc::new(CaptureBridge {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let orch2 = Orchestrator::new(
+            Arc::clone(&db),
+            capture.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        orch2.detach_and_stop_task_worker("t-qf");
+        let emitted = capture.events.lock().unwrap().clone();
+        assert!(
+            emitted.iter().any(|(name, payload)| {
+                name == "task-stream"
+                    && payload.get("taskId").and_then(|v| v.as_str()) == Some("t-qf")
+                    && payload.get("active").and_then(|v| v.as_bool()) == Some(false)
+                    && payload.get("text").and_then(|v| v.as_str()) == Some("")
+            }),
+            "expected detach_and_stop_task_worker to clear live task-stream, got: {:?}",
+            emitted
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

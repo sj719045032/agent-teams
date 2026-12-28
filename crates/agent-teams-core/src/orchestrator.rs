@@ -545,6 +545,27 @@ impl Orchestrator {
         }
     }
 
+    /// Clears the frontend live-streaming buffer for `task_id`.
+    pub(crate) fn clear_task_live_stream(&self, task_id: &str) {
+        self.emit_event(
+            "task-stream",
+            TaskStreamEvent {
+                task_id: task_id.to_string(),
+                active: false,
+                text: String::new(),
+            },
+        );
+    }
+
+    /// Atomically detaches and stops any active worker run for `task_id` AND
+    /// clears its in-memory live stream buffer in the UI so stale output from
+    /// an interrupted/superseded run can never linger into the next turn.
+    pub(crate) fn detach_and_stop_task_worker(&self, task_id: &str) -> bool {
+        let had_active = self.workers.detach_and_stop(task_id);
+        self.clear_task_live_stream(task_id);
+        had_active
+    }
+
     pub fn emit_projects_changed(&self) {
         if let Ok(projects) = self.db.list_projects() {
             self.emit_event("projects-updated", projects);
@@ -1442,6 +1463,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                     if !self.workers.is_current_run(&task_id, run_id) {
                         continue;
                     }
+                    self.clear_task_live_stream(&task_id);
                     let _ = self
                         .db
                         .update_task_conversation_id(&task_id, &conversation_id);
