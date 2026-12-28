@@ -6,6 +6,7 @@ use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::data_dir;
 use crate::orchestrator::Orchestrator;
 use crate::scheduler::SchedulerSnapshot;
+use crate::system_profile::SystemProfile;
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::Arc;
@@ -18,6 +19,7 @@ impl Orchestrator {
             "health": health,
             "providers": providers,
             "scheduler": self.scheduler.snapshot(),
+            "systemProfile": SystemProfile::current(),
         });
         let log_path = logging::log_file_path();
         let output_dir = data_dir().join("diagnostics");
@@ -31,6 +33,10 @@ impl Orchestrator {
 
     pub fn get_scheduler_snapshot(&self) -> SchedulerSnapshot {
         self.scheduler.snapshot()
+    }
+
+    pub fn get_system_profile(&self) -> SystemProfile {
+        SystemProfile::current()
     }
 
     pub fn list_master_sessions(&self, include_archived: bool) -> Result<Vec<MasterSession>> {

@@ -387,6 +387,8 @@ pub struct AppSettings {
     pub provider_paths: HashMap<String, String>,
     #[serde(default = "default_max_concurrent_workers_val")]
     pub max_concurrent_workers: usize,
+    #[serde(default = "default_max_concurrent_workers_auto_val")]
+    pub max_concurrent_workers_auto: bool,
 }
 
 fn default_worker_mode_val() -> String {
@@ -410,7 +412,11 @@ pub fn default_provider_val() -> String {
 }
 
 pub fn default_max_concurrent_workers_val() -> usize {
-    crate::scheduler::DEFAULT_MAX_GLOBAL_CONCURRENT
+    crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers
+}
+
+pub fn default_max_concurrent_workers_auto_val() -> bool {
+    true
 }
 
 pub fn normalize_provider_id(raw: &str) -> String {
@@ -441,6 +447,7 @@ impl Default for AppSettings {
             master_provider: default_provider_val(),
             provider_paths: HashMap::new(),
             max_concurrent_workers: default_max_concurrent_workers_val(),
+            max_concurrent_workers_auto: default_max_concurrent_workers_auto_val(),
         }
     }
 }

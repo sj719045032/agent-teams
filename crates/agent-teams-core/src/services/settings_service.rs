@@ -239,9 +239,14 @@ impl Orchestrator {
                 trimmed_agy.to_string()
             };
         }
-        settings.max_concurrent_workers = settings
-            .max_concurrent_workers
-            .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+        if settings.max_concurrent_workers_auto {
+            settings.max_concurrent_workers =
+                crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers;
+        } else {
+            settings.max_concurrent_workers = settings
+                .max_concurrent_workers
+                .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+        }
 
         // Guard against stale cross-CLI worker_model / master_model / master_conversation_id
         let mut should_emit_health = false;

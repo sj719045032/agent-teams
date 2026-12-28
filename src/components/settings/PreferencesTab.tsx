@@ -13,7 +13,11 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
-import type { AppSettings, ProviderBinaryStatus } from "../../types";
+import type {
+  AppSettings,
+  ProviderBinaryStatus,
+  SystemProfile,
+} from "../../types";
 import { api } from "../../lib/api";
 import { appStoreActions } from "../../store/appStore";
 import { useI18n } from "../../i18n";
@@ -33,6 +37,7 @@ import {
 interface PreferencesTabProps {
   form: AppSettings;
   providers?: ProviderBinaryStatus[];
+  systemProfile?: SystemProfile | null;
   onPatchForm: (updater: (prev: AppSettings) => AppSettings) => void;
 }
 
@@ -45,11 +50,18 @@ const PROVIDER_PLACEHOLDER_KEY = {
 export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   form,
   providers = [],
+  systemProfile = null,
   onPatchForm,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
   const { theme, setTheme } = useTheme();
   const [testingNotif, setTestingNotif] = useState(false);
+
+  const minConcurrency = systemProfile?.minConcurrency ?? 1;
+  const maxConcurrency = systemProfile?.maxConcurrency ?? 24;
+  const recommendedConcurrency =
+    systemProfile?.recommendedMaxConcurrentWorkers ?? 6;
+  const isConcurrencyAuto = form.maxConcurrentWorkersAuto ?? true;
 
   const activeMasterProvider = normalizeProviderId(form.masterProvider);
   const activeWorkerProvider = normalizeProviderId(form.defaultWorkerProvider);
@@ -185,27 +197,68 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
       {/* Concurrency & Timeout */}
       <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
-            <Layers className="w-3.5 h-3.5 text-emerald-400" />
-            {t("settings.concurrency.label")}
-          </label>
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200">
+              <Layers className="w-3.5 h-3.5 text-emerald-400" />
+              {t("settings.concurrency.label")}
+            </label>
+            {isConcurrencyAuto ? (
+              <span className="px-1.5 py-0.5 rounded-md text-[10.5px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                {t("settings.concurrency.autoBadge")}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() =>
+                  onPatchForm((prev) => ({
+                    ...prev,
+                    maxConcurrentWorkersAuto: true,
+                    maxConcurrentWorkers: recommendedConcurrency,
+                  }))
+                }
+                className="px-1.5 py-0.5 rounded-md text-[10.5px] font-medium text-emerald-300 hover:text-emerald-200 bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 cursor-pointer transition-colors"
+              >
+                {t("settings.concurrency.resetAuto", {
+                  recommended: recommendedConcurrency,
+                })}
+              </button>
+            )}
+          </div>
           <input
             type="number"
-            min={1}
-            max={16}
-            value={form.maxConcurrentWorkers ?? 4}
+            min={minConcurrency}
+            max={maxConcurrency}
+            value={
+              isConcurrencyAuto
+                ? recommendedConcurrency
+                : (form.maxConcurrentWorkers ?? recommendedConcurrency)
+            }
             onChange={(e) => {
-              const parsed = Math.round(Number(e.target.value) || 4);
-              const clamped = Math.min(16, Math.max(1, parsed));
+              const parsed = Math.round(
+                Number(e.target.value) || recommendedConcurrency
+              );
+              const clamped = Math.min(
+                maxConcurrency,
+                Math.max(minConcurrency, parsed)
+              );
               onPatchForm((prev) => ({
                 ...prev,
+                maxConcurrentWorkersAuto: false,
                 maxConcurrentWorkers: clamped,
               }));
             }}
             className="w-full h-9 bg-field text-slate-100 text-[13px] px-3 rounded-xl border border-line focus:outline-none focus:border-emerald-500/60"
           />
           <p className="text-[11px] text-slate-500 mt-1.5">
-            {t("settings.concurrency.hint")}
+            {systemProfile &&
+            systemProfile.logicalCpus > 0 &&
+            systemProfile.totalMemoryGb > 0
+              ? t("settings.concurrency.hardwareHint", {
+                  cpus: systemProfile.logicalCpus,
+                  memGb: systemProfile.totalMemoryGb,
+                  recommended: recommendedConcurrency,
+                })
+              : t("settings.concurrency.hint")}
           </p>
         </div>
 

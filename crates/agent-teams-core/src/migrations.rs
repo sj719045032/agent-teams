@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 12;
+pub const LATEST_SCHEMA_VERSION: u32 = 13;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +169,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "quoted_message_id_and_plan_diff_cleanup",
         up: migrate_v12_quoted_message_and_plan_diff_cleanup,
+    },
+    Migration {
+        version: 13,
+        name: "auto_hardware_concurrency",
+        up: migrate_v13_auto_hardware_concurrency,
     },
 ];
 
@@ -706,6 +711,24 @@ fn migrate_v12_quoted_message_and_plan_diff_cleanup(conn: &Connection) -> Result
              diff_deletions = 0
          WHERE mode = 'plan'
            AND (diff_files_count != 0 OR diff_additions != 0 OR diff_deletions != 0)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn migrate_v13_auto_hardware_concurrency(conn: &Connection) -> Result<()> {
+    // Upgrade the legacy v2 default "4" (or missing key) to "auto" so concurrency
+    // dynamically scales with local CPU cores and physical RAM. Any explicit custom
+    // value other than "4" is preserved untouched.
+    conn.execute(
+        "UPDATE app_settings
+         SET value = 'auto'
+         WHERE key = 'max_concurrent_workers' AND TRIM(value) = '4'",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO app_settings (key, value)
+         VALUES ('max_concurrent_workers', 'auto')",
         [],
     )?;
     Ok(())

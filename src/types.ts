@@ -146,6 +146,16 @@ export interface AppSettings {
   masterProvider?: AgentCliProviderId;
   providerPaths?: Record<string, string>;
   maxConcurrentWorkers?: number;
+  maxConcurrentWorkersAuto?: boolean;
+}
+
+export interface SystemProfile {
+  logicalCpus: number;
+  totalMemoryBytes: number;
+  totalMemoryGb: number;
+  recommendedMaxConcurrentWorkers: number;
+  minConcurrency: number;
+  maxConcurrency: number;
 }
 
 export interface DiffFile {

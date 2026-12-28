@@ -102,6 +102,7 @@ impl Database {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             ",
@@ -2272,18 +2273,33 @@ impl Database {
             }
         }
         if let Some(v) = kv.get("max_concurrent_workers") {
-            if let Ok(n) = v.trim().parse::<usize>() {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                s.max_concurrent_workers_auto = true;
+                s.max_concurrent_workers =
+                    crate::system_profile::SystemProfile::current()
+                        .recommended_max_concurrent_workers;
+            } else if let Ok(n) = trimmed.parse::<usize>() {
+                s.max_concurrent_workers_auto = false;
                 s.max_concurrent_workers = n.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
             }
+        } else {
+            s.max_concurrent_workers_auto = true;
+            s.max_concurrent_workers =
+                crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers;
         }
         Ok(s)
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> Result<()> {
         let paths_json = serde_json::to_string(&s.provider_paths)?;
-        let clamped_workers = s
-            .max_concurrent_workers
-            .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
+        let max_workers_value = if s.max_concurrent_workers_auto {
+            "auto".to_string()
+        } else {
+            s.max_concurrent_workers
+                .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY)
+                .to_string()
+        };
         let default_mode = crate::models::normalize_mode(&s.default_worker_mode).to_string();
         let lang = crate::i18n::normalize_locale(&s.language)
             .as_code()
@@ -2348,7 +2364,7 @@ impl Database {
                 ("default_worker_provider", default_worker_provider),
                 ("master_provider", master_provider),
                 ("provider_paths", paths_json),
-                ("max_concurrent_workers", clamped_workers.to_string()),
+                ("max_concurrent_workers", max_workers_value),
             ];
             for (k, v) in pairs {
                 upsert.execute(params![k, v])?;
@@ -2501,15 +2517,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agent-teams-db-w2-{}", uuid::Uuid::new_v4()));
         let db = Database::open(dir.join("data.db")).unwrap();
 
-        // 1. max_concurrent_workers default + clamping
+        // 1. max_concurrent_workers hardware auto default + manual clamping (1..=24)
         let mut s = db.load_settings().unwrap();
-        assert_eq!(s.max_concurrent_workers, 4);
+        assert!(s.max_concurrent_workers_auto);
+        assert_eq!(
+            s.max_concurrent_workers,
+            crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers
+        );
+        s.max_concurrent_workers_auto = false;
         s.max_concurrent_workers = 99;
         db.save_settings(&s).unwrap();
-        assert_eq!(db.load_settings().unwrap().max_concurrent_workers, 16);
+        let loaded_high = db.load_settings().unwrap();
+        assert!(!loaded_high.max_concurrent_workers_auto);
+        assert_eq!(loaded_high.max_concurrent_workers, MAX_CONCURRENCY);
         s.max_concurrent_workers = 0;
         db.save_settings(&s).unwrap();
         assert_eq!(db.load_settings().unwrap().max_concurrent_workers, 1);
+        s.max_concurrent_workers_auto = true;
+        db.save_settings(&s).unwrap();
+        let loaded_auto = db.load_settings().unwrap();
+        assert!(loaded_auto.max_concurrent_workers_auto);
+        assert_eq!(
+            loaded_auto.max_concurrent_workers,
+            crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers
+        );
 
         // 2. Project & Tasks for Recovery + DAG + Telemetry
         let proj = Project {
@@ -2900,12 +2931,14 @@ mod tests {
         let mut settings = AppSettings::default();
         settings.master_provider = "claude".to_string();
         settings.default_worker_mode = "accept-edits".to_string();
+        settings.max_concurrent_workers_auto = false;
         settings.max_concurrent_workers = 6;
         settings.language = "en-US".to_string();
         db.save_settings(&settings).unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded.master_provider, "claude");
         assert_eq!(loaded.default_worker_mode, "accept-edits");
+        assert!(!loaded.max_concurrent_workers_auto);
         assert_eq!(loaded.max_concurrent_workers, 6);
         assert_eq!(loaded.language, "en-US");
 

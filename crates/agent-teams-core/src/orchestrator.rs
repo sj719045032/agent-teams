@@ -155,7 +155,9 @@ impl Orchestrator {
         let max_workers = db
             .load_settings()
             .map(|s| s.max_concurrent_workers)
-            .unwrap_or(crate::scheduler::DEFAULT_MAX_GLOBAL_CONCURRENT);
+            .unwrap_or_else(|_| {
+                crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers
+            });
         let scheduler = Arc::new(TaskScheduler::new(SchedulerConfig::new(
             max_workers,
             max_workers,
@@ -1728,195 +1730,66 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         .remove(&task_id);
 
                     let task_opt = self.db.get_task(&task_id).ok().flatten();
-                    let mode = task_opt
-                        .as_ref()
-                        .map(|t| t.mode.as_str())
-                        .unwrap_or("turbo");
 
-                    // Run git diff on blocking pool BEFORE finishing the run so a newly
-                    // scheduled run cannot race with this settling run's DB updates.
-                    // Read-only `plan` tasks never own workspace code diffs.
-                    let diff_opt = if let Some(ref t) = task_opt {
+                    // Offload potentially slow `git::get_diff` off the single worker event loop
+                    // so other concurrent workers' Stream/Step/Approval/Done events never stall.
+                    // Keep `run_id` registered until `DoneSettled` so any superseding run, stop,
+                    // archive, or delete still invalidates this settling completion cleanly.
+                    if let Some(ref t) = task_opt {
                         if t.tracks_code_diff() {
                             let workdir = t.workdir.clone();
                             let base_branch = t.base_branch.clone();
                             let isolation_type = t.isolation_type.clone();
-                            tokio::task::spawn_blocking(move || {
-                                git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
-                            })
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    // Re-verify run ownership after async git diff in case a newer run,
-                    // archive, or delete superseded us while we awaited.
-                    if !self.workers.is_current_run(&task_id, run_id) {
-                        continue;
-                    }
-
-                    if let Some(tok) = total_tokens {
-                        let _ = self.db.update_task_progress(
-                            &task_id,
-                            "处理完成",
-                            crate::models::STEP_KIND_STEP,
-                            Some(tok),
-                        );
-                    }
-                    if let Some(diff) = diff_opt {
-                        let _ = self.db.update_task_diff_stats(
-                            &task_id,
-                            diff.files.len() as i64,
-                            diff.total_additions,
-                            diff.total_deletions,
-                        );
-                    } else if task_opt
-                        .as_ref()
-                        .is_some_and(|t| {
-                            !t.tracks_code_diff()
-                                && (t.diff_files_count != 0
-                                    || t.diff_additions != 0
-                                    || t.diff_deletions != 0)
-                        })
-                    {
-                        let _ = self.db.update_task_diff_stats(&task_id, 0, 0, 0);
-                    }
-
-                    let full_summary = response.trim();
-                    let callback_summary: String = full_summary.chars().take(1800).collect();
-
-                    let (new_status, step_text, waiting_reason, cb_kind) =
-                        if !denied_actions.is_empty() {
-                            let reason = format!(
-                                "部分操作未获授权：{}",
-                                denied_actions.join("、")
-                            );
-                            ("waiting_input", "部分操作待处理", Some(reason), "waiting_input")
-                        } else if mode == "plan" {
-                            ("done", "已完成（只读）", None, "done")
-                        } else {
-                            ("done", "已完成，待验收", None, "done")
-                        };
-
-                    let status_updated = self
-                        .db
-                        .update_task_status_if(
-                            &task_id,
-                            &["running", "waiting_input", "queued"],
-                            new_status,
-                            Some(step_text),
-                            Some(full_summary),
-                            None,
-                            waiting_reason.as_deref(),
-                        )
-                        .unwrap_or(false);
-                    if status_updated {
-                        if let Ok(ev) = self.db.append_task_event(
-                            &task_id,
-                            cb_kind,
-                            None,
-                            Some("agent_response"),
-                            if response.trim().is_empty() {
-                                waiting_reason.as_deref().unwrap_or("执行结束")
-                            } else {
-                                &response
-                            },
-                        ) {
-                            self.emit_event("task-event", ev);
+                            let tx = self.worker_event_tx.clone();
+                            self.runtime.spawn(async move {
+                                let diff_opt = tokio::task::spawn_blocking(move || {
+                                    git::get_diff(
+                                        &workdir,
+                                        base_branch.as_deref(),
+                                        &isolation_type,
+                                    )
+                                })
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok());
+                                let _ = tx.send(WorkerEvent::DoneSettled {
+                                    task_id,
+                                    run_id,
+                                    response,
+                                    total_tokens,
+                                    denied_actions,
+                                    diff_opt,
+                                });
+                            });
+                            continue;
                         }
                     }
 
-                    // Release worker run slot ONLY AFTER all async git diff & DB writes complete.
-                    self.workers.finish_run(&task_id, run_id);
-
-                    // Clear stream AFTER persisting done event to prevent UI collapse flash
-                    self.emit_event(
-                        "task-stream",
-                        TaskStreamEvent {
-                            task_id: task_id.clone(),
-                            active: false,
-                            text: String::new(),
-                        },
-                    );
-                    if !status_updated {
-                        continue;
-                    }
-                    self.emit_tasks_changed();
-
-                    let updated_task = self.db.get_task(&task_id).ok().flatten();
-                    self.on_task_terminal_state(
-                        updated_task.as_ref().or(task_opt.as_ref()),
-                        &task_id,
-                        new_status,
+                    self.settle_worker_done(
+                        task_id,
+                        run_id,
+                        response,
                         total_tokens,
-                        true,
+                        denied_actions,
+                        None,
                     );
-
-                    // Auto-drain any user-queued follow-up instructions seamlessly once the turn
-                    // finishes cleanly (`done`), skipping intermediate completion notifications.
-                    if new_status == "done" && self.drain_queued_followups_if_any(&task_id) {
-                        continue;
-                    }
-                    if let Some(tid) = updated_task
-                        .as_ref()
-                        .and_then(|t| t.team_id.as_deref())
-                    {
-                        self.emit_teams_changed();
-                        if new_status == "done" {
-                            self.check_pending_team_mentions_on_idle(&task_id);
-                        }
-                        self.reconcile_team_lifecycle(tid);
-                    } else if let Some(t) = updated_task {
-                        let loc = i18n::normalize_locale(
-                            &self
-                                .db
-                                .load_settings()
-                                .map(|s| s.language)
-                                .unwrap_or_default(),
-                        );
-                        let diff_detail = match loc {
-                            i18n::Locale::ZhCn => format!(
-                                "改 {} 文件 +{} -{}",
-                                t.diff_files_count, t.diff_additions, t.diff_deletions
-                            ),
-                            i18n::Locale::EnUs => format!(
-                                "{} files +{} -{}",
-                                t.diff_files_count, t.diff_additions, t.diff_deletions
-                            ),
-                        };
-                        let notif = i18n::notification_text_with_detail(
-                            cb_kind,
-                            &t.project_name,
-                            &t.title,
-                            Some(&diff_detail),
-                            loc,
-                        );
-                        self.send_native_notification(&notif.title, &notif.body);
-
-                        let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                            SystemCallbackEvent {
-                                task_id: t.id,
-                                project_name: t.project_name,
-                                task_title: t.title,
-                                kind: cb_kind.to_string(),
-                                detail: format!(
-                                    "状态: {}\n权限模式: {}\n变更: {} 个文件 (+{} -{})\n等待原因: {}\n子 Agent 输出摘要:\n{}",
-                                    cb_kind,
-                                    t.mode,
-                                    t.diff_files_count,
-                                    t.diff_additions,
-                                    t.diff_deletions,
-                                    waiting_reason.unwrap_or_else(|| "无".to_string()),
-                                    callback_summary
-                                ),
-                            },
-                        ));
-                    }
+                }
+                WorkerEvent::DoneSettled {
+                    task_id,
+                    run_id,
+                    response,
+                    total_tokens,
+                    denied_actions,
+                    diff_opt,
+                } => {
+                    self.settle_worker_done(
+                        task_id,
+                        run_id,
+                        response,
+                        total_tokens,
+                        denied_actions,
+                        diff_opt,
+                    );
                 }
                 WorkerEvent::Error {
                     task_id,
@@ -2051,6 +1924,179 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                     }
                 }
             }
+        }
+    }
+
+    fn settle_worker_done(
+        &self,
+        task_id: String,
+        run_id: u64,
+        response: String,
+        total_tokens: Option<i64>,
+        denied_actions: Vec<String>,
+        diff_opt: Option<crate::models::DiffResult>,
+    ) {
+        // Re-verify run ownership after async git diff in case a newer run,
+        // archive, or delete superseded us while diffing off the event loop.
+        if !self.workers.is_current_run(&task_id, run_id) {
+            return;
+        }
+
+        let task_opt = self.db.get_task(&task_id).ok().flatten();
+        let mode = task_opt
+            .as_ref()
+            .map(|t| t.mode.as_str())
+            .unwrap_or("turbo");
+
+        if let Some(tok) = total_tokens {
+            let _ = self.db.update_task_progress(
+                &task_id,
+                "处理完成",
+                crate::models::STEP_KIND_STEP,
+                Some(tok),
+            );
+        }
+        if let Some(diff) = diff_opt {
+            let _ = self.db.update_task_diff_stats(
+                &task_id,
+                diff.files.len() as i64,
+                diff.total_additions,
+                diff.total_deletions,
+            );
+        } else if task_opt.as_ref().is_some_and(|t| {
+            !t.tracks_code_diff()
+                && (t.diff_files_count != 0 || t.diff_additions != 0 || t.diff_deletions != 0)
+        }) {
+            let _ = self.db.update_task_diff_stats(&task_id, 0, 0, 0);
+        }
+
+        let full_summary = response.trim();
+        let callback_summary: String = full_summary.chars().take(1800).collect();
+
+        let (new_status, step_text, waiting_reason, cb_kind) = if !denied_actions.is_empty() {
+            let reason = format!("部分操作未获授权：{}", denied_actions.join("、"));
+            (
+                "waiting_input",
+                "部分操作待处理",
+                Some(reason),
+                "waiting_input",
+            )
+        } else if mode == "plan" {
+            ("done", "已完成（只读）", None, "done")
+        } else {
+            ("done", "已完成，待验收", None, "done")
+        };
+
+        let status_updated = self
+            .db
+            .update_task_status_if(
+                &task_id,
+                &["running", "waiting_input", "queued"],
+                new_status,
+                Some(step_text),
+                Some(full_summary),
+                None,
+                waiting_reason.as_deref(),
+            )
+            .unwrap_or(false);
+        if status_updated {
+            if let Ok(ev) = self.db.append_task_event(
+                &task_id,
+                cb_kind,
+                None,
+                Some("agent_response"),
+                if response.trim().is_empty() {
+                    waiting_reason.as_deref().unwrap_or("执行结束")
+                } else {
+                    &response
+                },
+            ) {
+                self.emit_event("task-event", ev);
+            }
+        }
+
+        // Release worker run slot ONLY AFTER all async git diff & DB writes complete.
+        self.workers.finish_run(&task_id, run_id);
+
+        // Clear stream AFTER persisting done event to prevent UI collapse flash
+        self.emit_event(
+            "task-stream",
+            TaskStreamEvent {
+                task_id: task_id.clone(),
+                active: false,
+                text: String::new(),
+            },
+        );
+        if !status_updated {
+            return;
+        }
+        self.emit_tasks_changed();
+
+        let updated_task = self.db.get_task(&task_id).ok().flatten();
+        self.on_task_terminal_state(
+            updated_task.as_ref().or(task_opt.as_ref()),
+            &task_id,
+            new_status,
+            total_tokens,
+            true,
+        );
+
+        // Auto-drain any user-queued follow-up instructions seamlessly once the turn
+        // finishes cleanly (`done`), skipping intermediate completion notifications.
+        if new_status == "done" && self.drain_queued_followups_if_any(&task_id) {
+            return;
+        }
+        if let Some(tid) = updated_task.as_ref().and_then(|t| t.team_id.as_deref()) {
+            self.emit_teams_changed();
+            if new_status == "done" {
+                self.check_pending_team_mentions_on_idle(&task_id);
+            }
+            self.reconcile_team_lifecycle(tid);
+        } else if let Some(t) = updated_task {
+            let loc = i18n::normalize_locale(
+                &self
+                    .db
+                    .load_settings()
+                    .map(|s| s.language)
+                    .unwrap_or_default(),
+            );
+            let diff_detail = match loc {
+                i18n::Locale::ZhCn => format!(
+                    "改 {} 文件 +{} -{}",
+                    t.diff_files_count, t.diff_additions, t.diff_deletions
+                ),
+                i18n::Locale::EnUs => format!(
+                    "{} files +{} -{}",
+                    t.diff_files_count, t.diff_additions, t.diff_deletions
+                ),
+            };
+            let notif = i18n::notification_text_with_detail(
+                cb_kind,
+                &t.project_name,
+                &t.title,
+                Some(&diff_detail),
+                loc,
+            );
+            self.send_native_notification(&notif.title, &notif.body);
+
+            let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                SystemCallbackEvent {
+                    task_id: t.id,
+                    project_name: t.project_name,
+                    task_title: t.title,
+                    kind: cb_kind.to_string(),
+                    detail: format!(
+                        "状态: {}\n权限模式: {}\n变更: {} 个文件 (+{} -{})\n等待原因: {}\n子 Agent 输出摘要:\n{}",
+                        cb_kind,
+                        t.mode,
+                        t.diff_files_count,
+                        t.diff_additions,
+                        t.diff_deletions,
+                        waiting_reason.unwrap_or_else(|| "无".to_string()),
+                        callback_summary
+                    ),
+                },
+            ));
         }
     }
 

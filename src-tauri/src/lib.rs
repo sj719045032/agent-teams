@@ -15,6 +15,7 @@ use agent_teams_core::recovery::WorktreeGcReport;
 use agent_teams_core::scheduler::SchedulerSnapshot;
 use agent_teams_core::services::file_preview::LocalFilePreview;
 use agent_teams_core::services::native_swarm::NativeMultiAgentSnapshot;
+use agent_teams_core::system_profile::SystemProfile;
 use agent_teams_core::worker::approval;
 use agent_teams_core::worker::provider::ProviderBinaryStatus;
 use serde::Serialize;
@@ -973,6 +974,11 @@ fn get_scheduler_snapshot(state: State<'_, AppState>) -> SchedulerSnapshot {
 }
 
 #[tauri::command]
+fn get_system_profile(state: State<'_, AppState>) -> SystemProfile {
+    state.orch.get_system_profile()
+}
+
+#[tauri::command]
 fn list_master_sessions(
     state: State<'_, AppState>,
     include_archived: Option<bool>,
@@ -1203,6 +1209,7 @@ pub fn run() {
             export_diagnostics,
             get_telemetry_summary,
             get_scheduler_snapshot,
+            get_system_profile,
             list_master_sessions,
             create_master_session,
             switch_master_session,

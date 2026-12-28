@@ -15,7 +15,7 @@ use crate::worker::provider::{
     append_image_attachment_instructions, localize_tool_label, split_model_and_effort,
     truncate_hint,
 };
-use crate::worker::{enriched_path_env, kill_process_group, WorkerEvent, WorkerPool};
+use crate::worker::{enriched_path_env, kill_process_group_async, WorkerEvent, WorkerPool};
 use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -589,7 +589,7 @@ pub(super) async fn run_agy_acp_worker(
     let mut stdin = match child.stdin.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -601,7 +601,7 @@ pub(super) async fn run_agy_acp_worker(
     let stdout = match child.stdout.take() {
         Some(s) => s,
         None => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = event_tx.send(WorkerEvent::Error {
                 task_id: req.task_id,
                 run_id: req.run_id,
@@ -689,7 +689,7 @@ pub(super) async fn run_agy_acp_worker(
     macro_rules! abort_handshake_cancelled {
         () => {{
             approvals.cancel_for_task(&req.task_id);
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = event_tx.send(WorkerEvent::Stream {
@@ -720,7 +720,7 @@ pub(super) async fn run_agy_acp_worker(
         RpcOutcome::Ok(_) => {}
         RpcOutcome::Cancelled => abort_handshake_cancelled!(),
         RpcOutcome::Err(e) => {
-            kill_process_group(pid);
+            kill_process_group_async(pid).await;
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = event_tx.send(WorkerEvent::Error {
@@ -781,7 +781,7 @@ pub(super) async fn run_agy_acp_worker(
                 if let Some(sid) = res.get("sessionId").and_then(|v| v.as_str()) {
                     session_id = sid.to_string();
                 } else {
-                    kill_process_group(pid);
+                    kill_process_group_async(pid).await;
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     let _ = event_tx.send(WorkerEvent::Error {
@@ -794,7 +794,7 @@ pub(super) async fn run_agy_acp_worker(
             }
             RpcOutcome::Cancelled => abort_handshake_cancelled!(),
             RpcOutcome::Err(e) => {
-                kill_process_group(pid);
+                kill_process_group_async(pid).await;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 let _ = event_tx.send(WorkerEvent::Error {
@@ -876,7 +876,7 @@ pub(super) async fn run_agy_acp_worker(
         res = write_json_line(&mut stdin, &prompt_payload) => res,
     };
     if let Err(e) = prompt_write_res {
-        kill_process_group(pid);
+        kill_process_group_async(pid).await;
         let _ = child.kill().await;
         let _ = child.wait().await;
         let _ = event_tx.send(WorkerEvent::Error {
@@ -1344,7 +1344,7 @@ pub(super) async fn run_agy_acp_worker(
     }
 
     approvals.cancel_for_task(&req.task_id);
-    kill_process_group(pid);
+    kill_process_group_async(pid).await;
     let _ = child.kill().await;
     let _ = child.wait().await;
     let stderr_text = stderr_handle.await.unwrap_or_default();
