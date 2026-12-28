@@ -22,6 +22,49 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 pub const CODEX_MCP_TOKEN_ENV_VAR: &str = "AGENT_TEAMS_MCP_TOKEN";
+const MCP_MASTER_SECRET_KEY: &str = "mcp_master_secret";
+const MCP_TEAM_SIGNING_SECRET_KEY: &str = "mcp_team_signing_secret";
+const MCP_PREFERRED_PORT_KEY: &str = "mcp_preferred_port";
+
+/// Computes a non-reversible SHA-256 fingerprint binding a Master CLI session to a specific
+/// `(mcp_url, master_workspace)` pair without persisting raw tokens in settings/logs.
+pub fn compute_mcp_binding_fingerprint(mcp_url: &str, workspace: &std::path::Path) -> String {
+    let canonical_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let payload = format!(
+        "mcp-bind-v1:{}:{}",
+        mcp_url.trim(),
+        canonical_ws.to_string_lossy()
+    );
+    hex_encode(&sha256(payload.as_bytes()))
+}
+
+fn load_or_create_persistent_secret(db: &crate::db::Database, key: &str) -> String {
+    if let Ok(Some(existing)) = db.get_setting(key) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            return trimmed.to_string();
+        }
+    }
+    let fresh = generate_secret();
+    let _ = db.set_setting(key, &fresh);
+    fresh
+}
+
+async fn bind_preferred_loopback_listener(db: &crate::db::Database) -> anyhow::Result<TcpListener> {
+    if let Ok(Some(raw_port)) = db.get_setting(MCP_PREFERRED_PORT_KEY) {
+        if let Ok(port) = raw_port.trim().parse::<u16>() {
+            if port >= 1024 {
+                if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)).await {
+                    return Ok(listener);
+                }
+            }
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let _ = db.set_setting(MCP_PREFERRED_PORT_KEY, &port.to_string());
+    Ok(listener)
+}
 
 /// Splits a tokenized embedded MCP URL into `(tokenless_url, token)`:
 /// - `http://127.0.0.1:<port>/mcp/<token>` -> `("http://127.0.0.1:<port>/mcp", "<token>")`
@@ -432,9 +475,15 @@ fn build_mcp_router(state: McpAppState) -> Router {
 }
 
 pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String> {
-    let master_secret = generate_secret();
-    let team_signing_secret = generate_secret();
+    // Persist the per-installation loopback port and 256-bit secrets so resumed Master
+    // and Team Worker CLI sessions stay connected cleanly across app restarts & updates.
+    let master_secret = load_or_create_persistent_secret(&orch.db, MCP_MASTER_SECRET_KEY);
+    let team_signing_secret =
+        load_or_create_persistent_secret(&orch.db, MCP_TEAM_SIGNING_SECRET_KEY);
     orch.set_team_mcp_secret(team_signing_secret.clone());
+
+    let listener = bind_preferred_loopback_listener(&orch.db).await?;
+    let port = listener.local_addr()?.port();
 
     let state = McpAppState {
         orch,
@@ -443,9 +492,6 @@ pub async fn start_mcp_server(orch: Arc<Orchestrator>) -> anyhow::Result<String>
     };
 
     let app = build_mcp_router(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
     let url = format!("http://127.0.0.1:{}/mcp/{}", port, master_secret);
 
     tokio::spawn(async move {
@@ -1105,6 +1151,42 @@ mod tests {
             401
         );
 
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_persistent_mcp_secret_and_preferred_port_with_busy_fallback() {
+        use crate::db::Database;
+        use uuid::Uuid;
+
+        let tmp = std::env::temp_dir().join(format!("baton-mcp-persist-{}.db", Uuid::new_v4()));
+        let db = Database::open(tmp.clone()).unwrap();
+
+        // Persistent secret stays identical across calls
+        let s1 = load_or_create_persistent_secret(&db, MCP_MASTER_SECRET_KEY);
+        let s2 = load_or_create_persistent_secret(&db, MCP_MASTER_SECRET_KEY);
+        assert_eq!(s1, s2);
+        assert!(s1.len() >= 32);
+
+        // Preferred port is persisted and reused once freed
+        let l1 = bind_preferred_loopback_listener(&db).await.unwrap();
+        let port1 = l1.local_addr().unwrap().port();
+        drop(l1);
+
+        let l2 = bind_preferred_loopback_listener(&db).await.unwrap();
+        assert_eq!(l2.local_addr().unwrap().port(), port1);
+
+        // While port1 is held busy, fallback picks a new free port and updates saved preference
+        let l3 = bind_preferred_loopback_listener(&db).await.unwrap();
+        let port3 = l3.local_addr().unwrap().port();
+        assert_ne!(port3, port1);
+        assert_eq!(
+            db.get_setting(MCP_PREFERRED_PORT_KEY).unwrap().as_deref(),
+            Some(port3.to_string().as_str())
+        );
+
+        drop(l2);
+        drop(l3);
         let _ = std::fs::remove_file(tmp);
     }
 }

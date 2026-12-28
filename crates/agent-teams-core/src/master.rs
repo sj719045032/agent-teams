@@ -27,6 +27,87 @@ const COMPACTED_SUMMARY_MAX_CHARS: usize = 600;
 const DEFAULT_AGY_MASTER_FAST_MODEL: &str = "gemini-4-hydrogen-low";
 const MASTER_RULE_FILES: [&str; 3] = ["GEMINI.md", "CLAUDE.md", "AGENTS.md"];
 pub const MASTER_COMPACTED_SUMMARY_KEY: &str = "master_compacted_summary";
+pub const MASTER_SESSION_BINDING_KEY: &str = "master_session_mcp_binding";
+
+/// Ensures a persisted `master_conversation_id` is still bound to the live `(mcp_url, ws)`.
+///
+/// If the embedded MCP server port/secret or master workspace path changed (e.g. first upgrade
+/// from an ephemeral port, data-dir migration, or rare preferred-port conflict), any resumed
+/// CLI session would fail with `connection refused` against the stale cached MCP endpoint.
+/// In that case we seamlessly rotate `master_conversation_id` and seed a concise deterministic
+/// digest of recent chat history into `MASTER_COMPACTED_SUMMARY_KEY` so continuity is preserved
+/// without deleting any UI messages or surfacing an MCP port error to the user.
+pub fn reconcile_master_session_mcp_binding(
+    orch: &Orchestrator,
+    ws: &Path,
+    mcp_url: &str,
+) -> Option<String> {
+    let current_fp = crate::mcp::compute_mcp_binding_fingerprint(mcp_url, ws);
+    let saved_sid = orch
+        .db
+        .load_settings()
+        .ok()
+        .and_then(|s| s.master_conversation_id)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let saved_fp = orch
+        .db
+        .get_setting(MASTER_SESSION_BINDING_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Some(sid) = saved_sid else {
+        let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &current_fp);
+        return None;
+    };
+
+    if saved_fp.as_deref() == Some(current_fp.as_str()) {
+        return Some(sid);
+    }
+
+    // Stale MCP port/secret/workspace binding detected — seamlessly rotate CLI session
+    let existing_summary = orch
+        .db
+        .get_setting(MASTER_COMPACTED_SUMMARY_KEY)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if existing_summary.is_none() {
+        if let Ok(recent) = orch.db.list_master_messages(40) {
+            let (uncompacted, prior) = slice_uncompacted_messages(&recent, 24);
+            if !uncompacted.is_empty() {
+                let locale = i18n::normalize_locale(
+                    &orch
+                        .db
+                        .load_settings()
+                        .map(|s| s.language)
+                        .unwrap_or_default(),
+                );
+                let digest = build_deterministic_compaction_digest(
+                    uncompacted,
+                    prior.as_deref(),
+                    locale,
+                );
+                if !digest.trim().is_empty() {
+                    let _ = orch.db.set_setting(MASTER_COMPACTED_SUMMARY_KEY, &digest);
+                }
+            }
+        }
+    }
+
+    let _ = orch.db.set_setting("master_conversation_id", "");
+    let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &current_fp);
+    logging::info(
+        "master-acp",
+        "检测到本地 MCP 端口或工作区变更，已自动重建总控底层连接并无缝延续近期对话要点",
+    );
+    None
+}
 pub const COMPACTION_DIVIDER_PREFIX: &str = "📦 ";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1139,6 +1220,7 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     let settings = orch.db.load_settings().unwrap_or_default();
     let master_provider_id = normalize_provider_id(&settings.master_provider);
     let ws = prepare_master_workspace(&mcp_url, &master_provider_id)?;
+    let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
     if master_provider_id != "agy" {
         return Ok(());
     }
@@ -1146,15 +1228,17 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     if guard.is_none() {
         let client = PersistentMasterAcp::spawn(
             &settings.agy_path,
-            ws,
+            ws.clone(),
             &settings.master_model,
-            settings.master_conversation_id.as_deref(),
+            saved_sid.as_deref(),
         )
         .await?;
         orch.master_acp_pid.store(client.pid(), Ordering::SeqCst);
         let _ = orch
             .db
             .set_setting("master_conversation_id", client.session_id());
+        let fp = crate::mcp::compute_mcp_binding_fingerprint(&mcp_url, &ws);
+        let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &fp);
         *guard = Some(client);
     }
     Ok(())
@@ -1176,6 +1260,11 @@ pub async fn reset_warm_master(orch: &Orchestrator) -> Result<()> {
             let _ = orch
                 .db
                 .set_setting("master_conversation_id", client.session_id());
+            let mcp_url = orch.get_mcp_url();
+            if !mcp_url.is_empty() {
+                let fp = crate::mcp::compute_mcp_binding_fingerprint(&mcp_url, &client.ws);
+                let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &fp);
+            }
         } else {
             client.kill();
             orch.master_acp_pid.store(0, Ordering::SeqCst);
@@ -1949,11 +2038,12 @@ async fn try_llm_compaction_summary(
 
         let mut guard = orch.master_acp.lock().await;
         if guard.is_none() {
+            let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
             let client = PersistentMasterAcp::spawn(
                 &settings.agy_path,
                 ws.clone(),
                 &settings.master_model,
-                settings.master_conversation_id.as_deref(),
+                saved_sid.as_deref(),
             )
             .await?;
             orch.master_acp_pid.store(client.pid(), Ordering::SeqCst);
@@ -2043,6 +2133,9 @@ pub async fn run_master_turn(
     let settings = orch.db.load_settings().unwrap_or_default();
     let master_provider_id = normalize_provider_id(&settings.master_provider);
     let ws = prepare_master_workspace(&mcp_url, &master_provider_id)?;
+    // Ensure any stale CLI session bound to an older MCP port/token/workspace is rotated
+    // BEFORE reading `MASTER_COMPACTED_SUMMARY_KEY` so the seeded digest is injected cleanly.
+    let _ = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
 
     let att_manifest = if att_list.is_empty() {
         String::new()
@@ -2116,17 +2209,20 @@ pub async fn run_master_turn(
         if guard.is_none() {
             orch.emit_master_busy(true, "正在连接常驻总控引擎...");
             let fresh_settings = orch.db.load_settings().unwrap_or_default();
+            let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
             let client = PersistentMasterAcp::spawn(
                 &fresh_settings.agy_path,
                 ws.clone(),
                 &fresh_settings.master_model,
-                fresh_settings.master_conversation_id.as_deref(),
+                saved_sid.as_deref(),
             )
             .await?;
             orch.master_acp_pid.store(client.pid(), Ordering::SeqCst);
             let _ = orch
                 .db
                 .set_setting("master_conversation_id", client.session_id());
+            let fp = crate::mcp::compute_mcp_binding_fingerprint(&mcp_url, &ws);
+            let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &fp);
             *guard = Some(client);
         }
 
@@ -2601,5 +2697,86 @@ mod tests {
 
         let prose_only = "禁止在 <next_actions> 中引导新建 worktree。";
         assert_eq!(clean_message_for_digest(prose_only), prose_only);
+    }
+
+    #[tokio::test]
+    async fn test_reconcile_master_session_mcp_binding_rotates_stale_session_and_preserves_digest() {
+        use crate::db::Database;
+        use crate::host::HostBridge;
+        use std::sync::Arc;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "baton-mcp-binding-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = std::env::temp_dir().join(format!("baton-ws-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let db = Arc::new(Database::open(db_path.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let old_url = "http://127.0.0.1:51525/mcp/oldsecret";
+        let new_url = "http://127.0.0.1:55504/mcp/newsecret";
+
+        // 1. Seed a saved session bound to old_url + recent user/assistant messages
+        db.set_setting("master_conversation_id", "conv-old-51525")
+            .unwrap();
+        db.set_setting(
+            MASTER_SESSION_BINDING_KEY,
+            &crate::mcp::compute_mcp_binding_fingerprint(old_url, &ws),
+        )
+        .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: "m-bind-1".to_string(),
+            role: "user".to_string(),
+            content: "合入压缩会话优化到 main".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            created_at: 1,
+        })
+        .unwrap();
+        db.append_master_message(&MasterMessage {
+            id: "m-bind-2".to_string(),
+            role: "assistant".to_string(),
+            content: "准备合入压缩会话优化分支。".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            created_at: 2,
+        })
+        .unwrap();
+
+        // 2. Same URL keeps the conversation intact
+        assert_eq!(
+            reconcile_master_session_mcp_binding(&orch, &ws, old_url).as_deref(),
+            Some("conv-old-51525")
+        );
+
+        // 3. Port/token change rotates conversation ID and seeds deterministic digest without deleting messages
+        assert!(reconcile_master_session_mcp_binding(&orch, &ws, new_url).is_none());
+        let settings_after = db.load_settings().unwrap();
+        assert!(settings_after.master_conversation_id.is_none());
+        let seeded_digest = db
+            .get_setting(MASTER_COMPACTED_SUMMARY_KEY)
+            .unwrap()
+            .unwrap_or_default();
+        assert!(seeded_digest.contains("合入压缩会话优化到 main"));
+        assert_eq!(db.list_master_messages(10).unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&ws);
+        let _ = std::fs::remove_file(&db_path);
     }
 }
