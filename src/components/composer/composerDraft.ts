@@ -1,11 +1,13 @@
 import type { PendingAttachment } from "../AttachmentStrip";
 import type { ComposerMention } from "./mentionHelpers";
+import type { ComposerQuote } from "./messageQuote";
 
 export interface ComposerDraftSnapshot {
   text: string;
   mentions: ComposerMention[];
   skillId: string | null;
   attachments: PendingAttachment[];
+  quote?: ComposerQuote | null;
 }
 
 export interface ComposerDraftState {
@@ -13,17 +15,19 @@ export interface ComposerDraftState {
   mentions: ComposerMention[];
   skillId: string | null;
   attachments: PendingAttachment[];
+  quote?: ComposerQuote | null;
 }
 
 /**
- * Returns true when the composer holds no unsent text, mentions, skill pill, or attachments.
+ * Returns true when the composer holds no unsent text, mentions, skill pill, attachments, or quote.
  */
 export function isComposerDraftEmpty(state: ComposerDraftState): boolean {
   return (
     state.text.trim().length === 0 &&
     state.mentions.length === 0 &&
     !state.skillId &&
-    state.attachments.length === 0
+    state.attachments.length === 0 &&
+    !state.quote
   );
 }
 
@@ -44,6 +48,7 @@ export function resolveRestorableDraftOnCancel(
     mentions: [...lastSubmitted.mentions],
     skillId: lastSubmitted.skillId,
     attachments: [...lastSubmitted.attachments],
+    quote: lastSubmitted.quote ?? null,
   };
 }
 

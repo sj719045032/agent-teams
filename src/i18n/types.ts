@@ -211,6 +211,11 @@ export interface TranslationDict {
     starterOverviewPrompt: string;
     roleMaster: string;
     roleSystem: string;
+    roleUser: string;
+    quoteReply: string;
+    quoteReplyTitle: string;
+    quoteReplyStripLabel: string;
+    clearQuoteTitle: string;
     streaming: string;
     thinkingDefault: string;
     processing: string;

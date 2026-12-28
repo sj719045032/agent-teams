@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Ban,
@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CornerUpLeft,
   ExternalLink,
   GitPullRequest,
   Loader2,
@@ -47,6 +48,11 @@ import {
   tokenizeUserMessageBody,
   type ComposerMention,
 } from "./composer/mentionHelpers";
+import {
+  extractQuoteExcerpt,
+  parseLeadingUserQuote,
+  type ComposerQuote,
+} from "./composer/messageQuote";
 import { AttachmentGallery } from "./AttachmentStrip";
 import {
   resolveMasterMessageTemplate,
@@ -136,6 +142,7 @@ interface MessageRowProps {
   onQuickMerge?: (taskId: string) => void;
   onArchiveTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
+  onQuoteMessage?: (quote: ComposerQuote) => void;
 }
 
 export const MasterMessageRow = React.memo<MessageRowProps>(
@@ -159,10 +166,38 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     onQuickMerge,
     onArchiveTask,
     onQuoteTaskToMaster,
+    onQuoteMessage,
   }) => {
     const { t, formatRelativeTime } = useI18n();
     const [proseExpanded, setProseExpanded] = useState(false);
     const [compactionExpanded, setCompactionExpanded] = useState(false);
+    const bubbleRef = useRef<HTMLDivElement>(null);
+
+    const triggerQuoteMessage = (sourceLabel: string, fallbackRawText: string) => {
+      if (!onQuoteMessage) return;
+      let chosen = "";
+      if (typeof window !== "undefined") {
+        const sel = window.getSelection();
+        if (
+          sel &&
+          !sel.isCollapsed &&
+          sel.anchorNode &&
+          sel.focusNode &&
+          bubbleRef.current?.contains(sel.anchorNode) &&
+          bubbleRef.current?.contains(sel.focusNode)
+        ) {
+          chosen = sel.toString().trim();
+          sel.removeAllRanges();
+        }
+      }
+      const excerpt = extractQuoteExcerpt(chosen || fallbackRawText);
+      if (!excerpt) return;
+      onQuoteMessage({
+        messageId: msg.id,
+        sourceLabel,
+        excerpt,
+      });
+    };
 
     const { teams: relatedTeams, tasks: relatedTasks } = useMemo(
       () =>
@@ -219,16 +254,24 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg, relatedTeams, relatedTasks]
     );
 
+    const leadingUserQuote = useMemo(
+      () =>
+        msg.role === "user"
+          ? parseLeadingUserQuote(msg.content)
+          : { quote: null, rest: msg.content },
+      [msg.role, msg.content]
+    );
+
     const parsedUser = useMemo(
       () =>
         msg.role === "user"
-          ? parseUserMessageContent(msg.content, {
+          ? parseUserMessageContent(leadingUserQuote.rest, {
               projects,
               teams: allTeams,
               tasks: allTasks,
             })
           : null,
-      [msg.role, msg.content, projects, allTeams, allTasks]
+      [msg.role, leadingUserQuote.rest, projects, allTeams, allTasks]
     );
 
     const matchedUserSkill = useMemo(() => {
@@ -332,7 +375,22 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
           className="cv-auto flex items-start justify-end gap-2.5"
         >
           <div className="flex flex-col items-end max-w-[82%] min-w-0">
-            <div className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words">
+            <div
+              ref={bubbleRef}
+              className="rounded-2xl rounded-tr-sm px-4 py-2.5 text-[13.5px] leading-[1.65] border user-bubble-surface break-words"
+            >
+              {leadingUserQuote.quote && (
+                <div className="mb-2 pl-2.5 pr-2.5 py-1.5 rounded-lg user-quote-block text-[12px] leading-[1.5]">
+                  {leadingUserQuote.quote.sourceLabel && (
+                    <div className="text-[10.5px] font-medium user-quote-label mb-0.5 truncate">
+                      {leadingUserQuote.quote.sourceLabel}
+                    </div>
+                  )}
+                  <div className="line-clamp-3 whitespace-pre-wrap break-words">
+                    {leadingUserQuote.quote.excerpt}
+                  </div>
+                </div>
+              )}
               {hasHeaderMentions && parsedUser ? (
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -359,7 +417,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                 renderUserBody()
               ) : (
                 <div className="whitespace-pre-wrap break-words">
-                  {msg.content}
+                  {leadingUserQuote.rest}
                 </div>
               )}
               <AttachmentGallery attachments={msg.attachments} />
@@ -368,7 +426,34 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               <span className="text-[10.5px] text-slate-500">
                 {formatRelativeTime(msg.createdAt)}
               </span>
-              <CopyButton text={msg.content} />
+              {onQuoteMessage && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    triggerQuoteMessage(
+                      t("masterChat.roleUser"),
+                      leadingUserQuote.rest
+                    );
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      triggerQuoteMessage(
+                        t("masterChat.roleUser"),
+                        leadingUserQuote.rest
+                      );
+                    }
+                  }}
+                  title={t("masterChat.quoteReplyTitle")}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+                >
+                  <CornerUpLeft className="w-3 h-3 shrink-0" />
+                  <span>{t("masterChat.quoteReply")}</span>
+                </button>
+              )}
+              <CopyButton text={leadingUserQuote.rest} />
             </div>
           </div>
           <div className="w-7 h-7 rounded-full bg-indigo-500/25 border border-indigo-400/35 flex items-center justify-center shrink-0 mt-0.5">
@@ -543,7 +628,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
             </span>
           </div>
 
-          <div className={bubbleClass}>
+          <div ref={bubbleRef} className={bubbleClass}>
             {template.cleanText &&
               (template.collapsedCardProse ? (
                 <div className="space-y-1.5">
@@ -817,6 +902,27 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
 
           <div className="mt-1 flex items-center gap-2 pl-0.5">
             <CopyButton text={template.cleanText} />
+            {onQuoteMessage && template.cleanText.trim().length > 0 && (
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  triggerQuoteMessage(headerLabel, template.cleanText);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    triggerQuoteMessage(headerLabel, template.cleanText);
+                  }
+                }}
+                title={t("masterChat.quoteReplyTitle")}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+              >
+                <CornerUpLeft className="w-3 h-3 shrink-0" />
+                <span>{t("masterChat.quoteReply")}</span>
+              </button>
+            )}
           </div>
         </div>
       </div>

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   ArrowUp,
+  CornerUpLeft,
   Paperclip,
   RotateCcw,
   Sparkles,
@@ -54,6 +55,10 @@ import {
   shouldGlobalEscCancelMaster,
   type ComposerDraftSnapshot,
 } from "./composer/composerDraft";
+import {
+  serializeQuotedUserMessage,
+  type ComposerQuote,
+} from "./composer/messageQuote";
 
 type PaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
@@ -78,6 +83,8 @@ interface MasterComposerProps {
   nextActions: NextActionChip[];
   prefillInput?: string | ComposerPrefill;
   onClearPrefill?: () => void;
+  quotedMessage?: ComposerQuote | null;
+  onClearQuote?: () => void;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
@@ -112,6 +119,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     nextActions,
     prefillInput,
     onClearPrefill,
+    quotedMessage,
+    onClearQuote,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
@@ -131,6 +140,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
     const [mentions, setMentions] = useState<ComposerMention[]>([]);
     const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+    const [quote, setQuote] = useState<ComposerQuote | null>(null);
     const [uploadingImage, setUploadingImage] = useState(false);
     const [attachError, setAttachError] = useState<string | null>(null);
     const [paletteIdx, setPaletteIdx] = useState(0);
@@ -147,6 +157,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     mentionsRef.current = mentions;
     const attachmentsRef = useRef(attachments);
     attachmentsRef.current = attachments;
+    const quoteRef = useRef<ComposerQuote | null>(quote);
+    quoteRef.current = quote;
     const submittingRef = useRef(false);
     const lastSubmittedDraftRef = useRef<ComposerDraftSnapshot | null>(null);
     const prevMasterBusyRef = useRef(masterBusy);
@@ -194,6 +206,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           mentions: mentionsRef.current,
           skillId: selectedSkillRef.current?.id ?? null,
           attachments: attachmentsRef.current,
+          quote: quoteRef.current,
         }
       );
       lastSubmittedDraftRef.current = null;
@@ -203,6 +216,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         setMentions(restorable.mentions);
         setSelectedSkillId(restorable.skillId);
         setAttachments(restorable.attachments);
+        setQuote(restorable.quote ?? null);
         setPaletteDismissedFor(null);
         focusComposer();
       }
@@ -210,6 +224,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     const handleResetSession = useCallback(async () => {
       lastSubmittedDraftRef.current = null;
+      setQuote(null);
       await onReset();
     }, [onReset]);
 
@@ -256,6 +271,13 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       onClearPrefill,
       focusComposer,
     ]);
+
+    useEffect(() => {
+      if (!quotedMessage) return;
+      setQuote(quotedMessage);
+      focusComposer();
+      onClearQuote?.();
+    }, [quotedMessage, focusComposer, onClearQuote]);
 
     const triggerMatch = useMemo(() => {
       if (paletteDismissedFor === input) return null;
@@ -469,9 +491,15 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           return;
         }
 
-        const payloadText = serializeComposerMentions(
+        const activeQuote = val === undefined ? quoteRef.current : null;
+        const bodyWithMentions = serializeComposerMentions(
           activeMentions,
           rawText,
+          locale
+        );
+        const payloadText = serializeQuotedUserMessage(
+          activeQuote,
+          bodyWithMentions,
           locale
         );
 
@@ -480,12 +508,14 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           mentions: [...activeMentions],
           skillId: activeSkill?.id ?? null,
           attachments: [...attachments],
+          quote: activeQuote,
         };
         submittingRef.current = true;
         setInput("");
         setSelectedSkillId(null);
         setMentions([]);
         setAttachments([]);
+        setQuote(null);
         setAttachError(null);
         setPaletteDismissedFor(null);
         onBeforeSendScroll();
@@ -657,6 +687,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         if (selectedSkill) {
           e.preventDefault();
           setSelectedSkillId(null);
+          return;
+        }
+        if (quote) {
+          e.preventDefault();
+          setQuote(null);
           return;
         }
       }
@@ -944,6 +979,37 @@ export const MasterComposer = React.memo<MasterComposerProps>(
             data-onboarding-target={ONBOARDING_TARGETS.COMPOSER_INPUT}
             className="rounded-2xl bg-card border border-line focus-within:border-indigo-500/55 focus-within:shadow-[0_0_0_3px_rgba(99,102,241,0.14)] transition-all overflow-hidden"
           >
+            {quote && (
+              <div className="px-3 pt-2.5">
+                <div className="flex items-start justify-between gap-2 pl-2.5 pr-2 py-1.5 rounded-xl bg-indigo-500/[0.08] border border-indigo-400/20 border-l-2 border-l-indigo-400">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 text-[10.5px] font-medium text-indigo-300 mb-0.5">
+                      <CornerUpLeft className="w-3 h-3 shrink-0" />
+                      <span className="truncate">
+                        {t("masterChat.quoteReplyStripLabel", {
+                          source: quote.sourceLabel,
+                        })}
+                      </span>
+                    </div>
+                    <p className="text-[11.5px] leading-[1.45] text-slate-300 line-clamp-2 whitespace-pre-wrap break-words">
+                      {quote.excerpt}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuote(null);
+                      focusComposer();
+                    }}
+                    title={t("masterChat.clearQuoteTitle")}
+                    className="p-0.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-tint transition-colors cursor-pointer shrink-0 mt-0.5"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {attachments.length > 0 && (
               <div className="px-3 pt-2.5">
                 <PendingAttachmentBar
@@ -1024,7 +1090,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                 selectedSkill?.placeholder || t("composer.placeholder")
               }
               className={`w-full resize-none bg-transparent px-3.5 ${
-                selectedSkill || mentions.length > 0 ? "pt-2" : "pt-3"
+                quote || selectedSkill || mentions.length > 0 ? "pt-2" : "pt-3"
               } pb-1.5 text-[13.5px] leading-[1.6] text-slate-100 placeholder:text-slate-500 focus:outline-none`}
             />
 

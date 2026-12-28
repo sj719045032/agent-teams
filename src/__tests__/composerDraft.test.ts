@@ -14,12 +14,17 @@ const EMPTY_STATE = {
 };
 
 describe("composerDraft cancel-and-restore helpers", () => {
-  it("restores last submitted text, mentions, skill, and attachments when composer is empty", () => {
+  it("restores last submitted text, mentions, skill, quote, and attachments when composer is empty", () => {
     const submitted: ComposerDraftSnapshot = {
       text: "为啥不能让我直接能够方案了",
       mentions: [{ kind: "project", id: "p1", label: "cbdc-chain" }],
       skillId: "inspect",
       attachments: [],
+      quote: {
+        messageId: "m-1",
+        sourceLabel: "后台任务完成",
+        excerpt: "先拍板 DSI-26 与 DSI-29 冲突",
+      },
     };
     const restored = resolveRestorableDraftOnCancel(submitted, EMPTY_STATE);
     expect(restored).toEqual(submitted);

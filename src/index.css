@@ -58,6 +58,10 @@
   --baton-user-chip-icon-project: #7dd3fc;
   --baton-user-chip-icon-team: #ddd6fe;
   --baton-user-chip-icon-task: #5eead4;
+  --baton-user-quote-bg: rgba(15, 23, 42, 0.24);
+  --baton-user-quote-border: rgba(255, 255, 255, 0.45);
+  --baton-user-quote-fg: rgba(241, 245, 249, 0.88);
+  --baton-user-quote-label: rgba(224, 231, 255, 0.78);
 }
 
 [data-theme="light"] {
@@ -100,6 +104,10 @@
   --baton-user-chip-icon-project: #0284c7;
   --baton-user-chip-icon-team: #7c3aed;
   --baton-user-chip-icon-task: #0d9488;
+  --baton-user-quote-bg: rgba(79, 70, 229, 0.085);
+  --baton-user-quote-border: rgba(79, 70, 229, 0.48);
+  --baton-user-quote-fg: rgba(30, 27, 75, 0.84);
+  --baton-user-quote-label: #4338ca;
 
   /* Light-mode semantic foreground polarity for neutral & status badge scales
      (keeps 500/600 saturated for solid buttons & subtle /12../20 tinted fills) */
@@ -294,6 +302,16 @@
 
 .user-mention-chip:hover {
   background: var(--baton-user-chip-bg-hover);
+}
+
+.user-quote-block {
+  background: var(--baton-user-quote-bg);
+  border-left: 2.5px solid var(--baton-user-quote-border);
+  color: var(--baton-user-quote-fg);
+}
+
+.user-quote-label {
+  color: var(--baton-user-quote-label);
 }
 
 .user-mention-chip-sub {

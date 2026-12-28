@@ -42,6 +42,7 @@ import {
 import { MasterLiveSection, MasterMessageRow } from "./MasterMessageRow";
 import { BatonLogo } from "./BatonLogo";
 import type { ComposerPrefill } from "./composer/mentionHelpers";
+import type { ComposerQuote } from "./composer/messageQuote";
 import { MasterComposer } from "./MasterComposer";
 import { useStickyAutoScroll } from "../hooks/useStickyAutoScroll";
 
@@ -165,6 +166,12 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     const [localPrefill, setLocalPrefill] = useState<string | undefined>(
       undefined
     );
+    const [quotedMessage, setQuotedMessage] = useState<ComposerQuote | null>(
+      null
+    );
+    const clearQuotedMessage = useCallback(() => {
+      setQuotedMessage(null);
+    }, []);
 
     const quickSendingRef = useRef(false);
     const {
@@ -464,6 +471,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
                     onQuickMerge={onQuickMerge}
                     onArchiveTask={onArchiveTask}
                     onQuoteTaskToMaster={onQuoteTaskToMaster}
+                    onQuoteMessage={setQuotedMessage}
                   />
                 ))}
               </>
@@ -514,6 +522,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           nextActions={nextActions}
           prefillInput={effectivePrefill}
           onClearPrefill={clearEffectivePrefill}
+          quotedMessage={quotedMessage}
+          onClearQuote={clearQuotedMessage}
           onChangeDefaultWorkerProvider={onChangeDefaultWorkerProvider}
           onChangeWorkerModel={onChangeWorkerModel}
           onChangeWorkerMode={onChangeWorkerMode}
