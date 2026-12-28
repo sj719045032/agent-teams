@@ -536,6 +536,40 @@ impl AgentCliProvider for CodexProvider {
             }
         }
 
+        let is_image_path = |p: &str| -> bool {
+            std::path::Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| {
+                    matches!(
+                        e.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif"
+                    )
+                })
+                .unwrap_or(false)
+        };
+        let image_attachments: Vec<String> = req
+            .attachment_paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && is_image_path(p))
+            .collect();
+        let file_attachments: Vec<String> = req
+            .attachment_paths
+            .iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty() && !is_image_path(p))
+            .collect();
+        let effective_prompt = if file_attachments.is_empty() {
+            req.prompt.clone()
+        } else {
+            crate::worker::provider::append_image_attachment_instructions(
+                &req.prompt,
+                &file_attachments,
+                "read_file",
+            )
+        };
+
         if let Some(sid) = session_id {
             args.push("--json".to_string());
             args.push("--skip-git-repo-check".to_string());
@@ -545,18 +579,15 @@ impl AgentCliProvider for CodexProvider {
                 args.push(base_model.to_string());
             }
 
-            for img in &req.attachment_paths {
-                let trimmed = img.trim();
-                if !trimmed.is_empty() {
-                    args.push("-i".to_string());
-                    args.push(trimmed.to_string());
-                }
+            for img in &image_attachments {
+                args.push("-i".to_string());
+                args.push(img.clone());
             }
 
             // Always emit `--` before positional [SESSION_ID] [PROMPT] so variadic `-i`/`--image` or dash-prefixed prompts are parsed safely.
             args.push("--".to_string());
             args.push(sid.to_string());
-            args.push(req.prompt.clone());
+            args.push(effective_prompt);
         } else {
             args.push("--json".to_string());
             args.push("--skip-git-repo-check".to_string());
@@ -569,6 +600,15 @@ impl AgentCliProvider for CodexProvider {
             }
 
             let mut added_dirs: HashSet<String> = HashSet::new();
+            for f in &file_attachments {
+                if let Some(parent) = std::path::Path::new(f).parent() {
+                    let p_str = parent.to_string_lossy().to_string();
+                    if !p_str.is_empty() && added_dirs.insert(p_str.clone()) {
+                        args.push("--add-dir".to_string());
+                        args.push(p_str);
+                    }
+                }
+            }
             for dir in &req.extra_dirs {
                 let trimmed = dir.trim();
                 if !trimmed.is_empty() && added_dirs.insert(trimmed.to_string()) {
@@ -577,17 +617,14 @@ impl AgentCliProvider for CodexProvider {
                 }
             }
 
-            for img in &req.attachment_paths {
-                let trimmed = img.trim();
-                if !trimmed.is_empty() {
-                    args.push("-i".to_string());
-                    args.push(trimmed.to_string());
-                }
+            for img in &image_attachments {
+                args.push("-i".to_string());
+                args.push(img.clone());
             }
 
             // Always emit `--` before positional [PROMPT] so variadic `-i, --image <FILE>...` never swallows the prompt.
             args.push("--".to_string());
-            args.push(req.prompt.clone());
+            args.push(effective_prompt);
         }
 
         Ok(ProviderCommandSpec {
