@@ -254,6 +254,89 @@ describe("AgentTimeline parseToolEvent severity classification", () => {
     ).length - 1;
     expect(occurrences).toBe(1);
   });
+
+  it("exposes latest 4 tool steps live for active running tool groups while keeping completed groups collapsed", () => {
+    const runningTask = makeTask({ status: "running" });
+    const toolEvents: TaskEvent[] = Array.from({ length: 7 }, (_, i) => ({
+      id: 100 + i,
+      taskId: runningTask.id,
+      eventType: "step",
+      stepIndex: i + 1,
+      stepType: "tool",
+      content: `[tool:read_file completed] src/file_${i + 1}.ts`,
+      createdAt: 1_700_000_001_000 + i * 1000,
+    }));
+
+    const runningHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task: runningTask,
+          events: toolEvents,
+        }),
+      })
+    );
+    expect(runningHtml).toContain("已折叠前 3 步（共 7 步）");
+    expect(runningHtml).toContain("src/file_4.ts");
+    expect(runningHtml).toContain("src/file_7.ts");
+    expect(runningHtml).not.toContain("src/file_1.ts");
+
+    const doneTask = makeTask({ status: "done" });
+    const doneHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, {
+          task: doneTask,
+          events: toolEvents,
+        }),
+      })
+    );
+    expect(doneHtml).toContain("执行了 7 步工具调用");
+    expect(doneHtml).not.toContain("src/file_7.ts");
+  });
+
+  it("interleaves intermediate agent_response prose and milestone steps between tool groups", () => {
+    const task = makeTask({ status: "running" });
+    const events: TaskEvent[] = [
+      {
+        id: 1,
+        taskId: task.id,
+        eventType: "step",
+        stepIndex: 1,
+        stepType: "milestone",
+        content: "正在排查状态机与滚动容器",
+        createdAt: 1_700_000_001_000,
+      },
+      {
+        id: 2,
+        taskId: task.id,
+        eventType: "step",
+        stepIndex: 2,
+        stepType: "agent_response",
+        content: "已定位到两个根因，下面开始修改核心文件。",
+        createdAt: 1_700_000_002_000,
+      },
+      {
+        id: 3,
+        taskId: task.id,
+        eventType: "step",
+        stepIndex: 3,
+        stepType: "tool",
+        content: "[tool:edit_file completed] src/hooks/useStickyAutoScroll.ts",
+        createdAt: 1_700_000_003_000,
+      },
+    ];
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AgentTimeline, { task, events }),
+      })
+    );
+    expect(html).toContain("正在排查状态机与滚动容器");
+    expect(html).toContain("已定位到两个根因，下面开始修改核心文件。");
+    expect(html).toContain("src/hooks/useStickyAutoScroll.ts");
+  });
 });
 
 describe("resolveLatestTaskOutput", () => {

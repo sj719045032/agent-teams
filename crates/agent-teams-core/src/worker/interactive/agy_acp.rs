@@ -1,8 +1,9 @@
 //! Antigravity (`agy acp`) JSON-RPC 2.0 interactive bidirectional worker runner.
 
 use super::{
-    await_live_question, decide_tool_permission, prepare_agy_acp_prompt, write_json_line,
-    InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+    await_live_question, decide_tool_permission, flush_intermediate_agent_response,
+    prepare_agy_acp_prompt, write_json_line, InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT,
+    STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -882,11 +883,13 @@ pub(super) async fn run_agy_acp_worker(
     }
 
     let mut accumulated_response = String::new();
+    let mut last_flushed_response: Option<String> = None;
     let mut thought_buffer = String::new();
     let mut last_tokens: Option<i64> = None;
     let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
     let mut last_thought_emit = Instant::now() - THOUGHT_PREVIEW_THROTTLE;
     let mut last_thought_hint = String::new();
+    let mut last_milestone_text = String::new();
     let mut allow_all_for_run = false;
     let mut cancelled = false;
     let mut emitted_terminal = false;
@@ -937,10 +940,12 @@ pub(super) async fn run_agy_acp_worker(
                                 last_tokens = Some(tot);
                             }
                         }
-                        let response = if accumulated_response.trim().is_empty() {
-                            "任务已执行结束。".to_string()
-                        } else {
+                        let response = if !accumulated_response.trim().is_empty() {
                             accumulated_response.clone()
+                        } else if let Some(prev) = last_flushed_response.take() {
+                            prev
+                        } else {
+                            "任务已执行结束。".to_string()
                         };
                         let _ = event_tx.send(WorkerEvent::Done {
                             task_id: req.task_id.clone(),
@@ -1091,6 +1096,15 @@ pub(super) async fn run_agy_acp_worker(
                         "tool_call" | "tool_call_update" => {
                             thought_buffer.clear();
                             last_thought_hint.clear();
+                            if kind == "tool_call" {
+                                flush_intermediate_agent_response(
+                                    &req,
+                                    &event_tx,
+                                    &mut accumulated_response,
+                                    &mut last_flushed_response,
+                                    last_tokens,
+                                );
+                            }
                             let status = update
                                 .get("status")
                                 .and_then(|v| v.as_str())
@@ -1108,6 +1122,39 @@ pub(super) async fn run_agy_acp_worker(
                                 .get("title")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+
+                            // Promote lightweight `update_focus` tool calls into clean deduplicated
+                            // timeline stage milestones instead of raw tool clutter.
+                            if name.eq_ignore_ascii_case("update_focus") {
+                                if kind == "tool_call" {
+                                    let focus = update
+                                        .get("rawInput")
+                                        .or_else(|| update.get("args"))
+                                        .and_then(|i| i.get("focus"))
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            let t = title.trim();
+                                            (!t.is_empty()).then_some(t)
+                                        });
+                                    if let Some(focus_text) = focus {
+                                        if focus_text != last_milestone_text {
+                                            last_milestone_text = focus_text.to_string();
+                                            let _ = event_tx.send(WorkerEvent::Step {
+                                                task_id: req.task_id.clone(),
+                                                run_id: req.run_id,
+                                                step_index: None,
+                                                step_type: "milestone".to_string(),
+                                                summary_text: truncate_hint(focus_text, 80),
+                                                raw_content: focus_text.to_string(),
+                                                total_tokens: last_tokens,
+                                            });
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
 
                             // Native `agy acp` interactive `ask_question` flow:
                             // `agy` pauses the active `session/prompt` when `ask_question` transitions
@@ -1554,6 +1601,96 @@ done
             ],
             "expected throttled thought previews with latest bold titles"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_flushes_intermediate_prose_before_tool_call_and_promotes_update_focus() {
+        let dir = std::env::temp_dir().join(format!("acp-interleaved-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("interleaved-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"interleaved-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"f1","name":"update_focus","status":"running","rawInput":{"focus":"Inspecting scroll hook"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"f2","name":"update_focus","status":"running","rawInput":{"focus":"Inspecting scroll hook"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"First I will inspect MasterChat."}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","status":"running","title":"src/components/MasterChat.tsx"}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"interleaved-sess-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Final summary: fixed auto-scroll."}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-interleaved".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-interleaved".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let mut steps: Vec<(String, String)> = Vec::new();
+        let mut final_response = String::new();
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::Step {
+                    step_type,
+                    raw_content,
+                    ..
+                } => steps.push((step_type, raw_content)),
+                WorkerEvent::Done { response, .. } => final_response = response,
+                _ => {}
+            }
+        }
+
+        assert_eq!(steps.len(), 3, "expected deduplicated milestone + flushed agent_response + read_file tool");
+        assert_eq!(steps[0], ("milestone".to_string(), "Inspecting scroll hook".to_string()));
+        assert_eq!(steps[1], ("agent_response".to_string(), "First I will inspect MasterChat.".to_string()));
+        assert_eq!(steps[2].0, "tool");
+        assert!(steps[2].1.contains("MasterChat.tsx"));
+        assert_eq!(final_response, "Final summary: fixed auto-scroll.");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

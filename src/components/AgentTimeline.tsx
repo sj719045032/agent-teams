@@ -214,13 +214,36 @@ function toolIcon(toolName: string, severity: ToolSeverity) {
   }
 }
 
+const ACTIVE_VISIBLE_TAIL_COUNT = 4;
+
 const ToolGroupCard: React.FC<{
   tools: ToolEntry[];
   isActiveGroup: boolean;
 }> = React.memo(({ tools, isActiveGroup }) => {
-  const collapsible = tools.length > 4;
-  const [expanded, setExpanded] = useState(!collapsible);
+  const collapsible = tools.length > ACTIVE_VISIBLE_TAIL_COUNT;
+  // Historical groups (>4 tools) stay collapsed to 1 line by default;
+  // active running groups expose the latest 4 steps live while folding earlier steps behind a 1-click toggle.
+  const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const hasError = tools.some((t) => t.severity === "error");
+
+  const showAll = !collapsible || userExpanded === true;
+  const showActiveTail =
+    collapsible && isActiveGroup && userExpanded !== true;
+  const visibleTools = showAll
+    ? tools
+    : showActiveTail
+    ? tools.slice(-ACTIVE_VISIBLE_TAIL_COUNT)
+    : [];
+  const hiddenEarlierCount = tools.length - visibleTools.length;
+
+  const handleToggle = () => {
+    setUserExpanded((prev) => {
+      if (prev === null) {
+        return true;
+      }
+      return !prev;
+    });
+  };
 
   return (
     <div className="cv-auto pl-9">
@@ -228,11 +251,12 @@ const ToolGroupCard: React.FC<{
         {collapsible && (
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
+            onClick={handleToggle}
+            data-testid="tool-group-toggle"
             className="w-full flex items-center justify-between gap-2 text-left text-[12px] text-slate-300 hover:text-white cursor-pointer"
           >
             <div className="flex items-center gap-2 min-w-0">
-              {expanded ? (
+              {showAll ? (
                 <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               ) : (
                 <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -245,20 +269,29 @@ const ToolGroupCard: React.FC<{
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               )}
               <span className="font-medium">
-                执行了 {tools.length} 步工具调用
+                {showActiveTail
+                  ? `执行中 · 已折叠前 ${hiddenEarlierCount} 步（共 ${tools.length} 步）`
+                  : `执行了 ${tools.length} 步工具调用`}
               </span>
-              <span className="text-[11px] text-slate-500 truncate">
-                {tools[0]?.label} … {tools[tools.length - 1]?.label}
-              </span>
+              {!showActiveTail && (
+                <span className="text-[11px] text-slate-500 truncate">
+                  {tools[0]?.label} … {tools[tools.length - 1]?.label}
+                </span>
+              )}
             </div>
+            <span className="text-[10.5px] text-slate-500 shrink-0">
+              {showAll ? "收起" : "展开全部"}
+            </span>
           </button>
         )}
 
-        {expanded && (
+        {visibleTools.length > 0 && (
           <div className={`space-y-1.5 ${collapsible ? "mt-2.5 pt-2 border-t border-white/[0.05]" : ""}`}>
-            {tools.map((t, idx) => {
+            {visibleTools.map((t, idx) => {
               const isActive =
-                isActiveGroup && idx === tools.length - 1 && t.severity === "normal";
+                isActiveGroup &&
+                idx === visibleTools.length - 1 &&
+                t.severity === "normal";
               return (
                 <div
                   key={t.id}
@@ -423,6 +456,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
         }
 
         if (
+          ev.stepType === "milestone" ||
           ev.eventType === "init" ||
           ev.eventType === "stopped" ||
           ev.eventType === "merge" ||
@@ -430,12 +464,14 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
           ev.eventType === "mode_upgrade" ||
           ev.eventType === "provider_switch"
         ) {
-          result.push({
-            kind: "milestone",
-            id: `ms-${ev.id}`,
-            text: ev.content,
-            createdAt: ev.createdAt,
-          });
+          if (ev.content.trim()) {
+            result.push({
+              kind: "milestone",
+              id: `ms-${ev.id}`,
+              text: ev.content.trim(),
+              createdAt: ev.createdAt,
+            });
+          }
           continue;
         }
 

@@ -2,8 +2,9 @@
 //! interactive bidirectional worker runner.
 
 use super::{
-    await_live_question, decide_tool_permission, prompt_starts_with_native_team_slash,
-    write_json_line, InteractiveWorkerRequest, STREAM_THROTTLE,
+    await_live_question, decide_tool_permission, flush_intermediate_agent_response,
+    prompt_starts_with_native_team_slash, write_json_line, InteractiveWorkerRequest,
+    STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -633,6 +634,7 @@ pub(super) async fn run_claude_interactive_worker(
     let mut subagent_tracker = ClaudeSubagentTracker::default();
     let mut lines = BufReader::new(stdout).lines();
     let mut accumulated_response = String::new();
+    let mut last_flushed_response: Option<String> = None;
     let mut last_tokens: Option<i64> = None;
     let mut last_stream_emit = Instant::now() - STREAM_THROTTLE;
     let mut allow_all_for_run = false;
@@ -797,6 +799,15 @@ pub(super) async fn run_claude_interactive_worker(
                             if total_tokens.is_some() {
                                 last_tokens = total_tokens;
                             }
+                            if parent_subagent_key.is_none() {
+                                flush_intermediate_agent_response(
+                                    &req,
+                                    &event_tx,
+                                    &mut accumulated_response,
+                                    &mut last_flushed_response,
+                                    last_tokens,
+                                );
+                            }
                             let (attributed_summary, attributed_raw) =
                                 if let Some(ref agent_key) = parent_subagent_key {
                                     (
@@ -861,14 +872,14 @@ pub(super) async fn run_claude_interactive_worker(
                                 active: false,
                                 text: String::new(),
                             });
-                            let final_resp = if response.trim().is_empty() {
-                                if accumulated_response.trim().is_empty() {
-                                    "任务已执行结束。".to_string()
-                                } else {
-                                    accumulated_response.clone()
-                                }
-                            } else {
+                            let final_resp = if !response.trim().is_empty() {
                                 response
+                            } else if !accumulated_response.trim().is_empty() {
+                                accumulated_response.clone()
+                            } else if let Some(prev) = last_flushed_response.take() {
+                                prev
+                            } else {
+                                "任务已执行结束。".to_string()
                             };
                             let _ = event_tx.send(WorkerEvent::Done {
                                 task_id: req.task_id.clone(),

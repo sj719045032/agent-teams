@@ -123,6 +123,48 @@ pub(super) async fn write_json_line(stdin: &mut ChildStdin, payload: &Value) -> 
     Ok(())
 }
 
+/// Flushes any accumulated intermediate assistant prose into a persisted
+/// `WorkerEvent::Step { step_type: "agent_response", ... }` right before a tool call,
+/// clears the live stream buffer, and remembers the flushed text as a turn-end fallback
+/// in case the turn completes after its last tool call without further prose.
+pub(super) fn flush_intermediate_agent_response(
+    req: &InteractiveWorkerRequest,
+    event_tx: &mpsc::UnboundedSender<WorkerEvent>,
+    accumulated_response: &mut String,
+    last_flushed_response: &mut Option<String>,
+    last_tokens: Option<i64>,
+) {
+    let trimmed = accumulated_response.trim();
+    if trimmed.is_empty() {
+        accumulated_response.clear();
+        return;
+    }
+    let content = trimmed.to_string();
+    let first_line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(&content);
+    let summary_text = crate::worker::provider::truncate_hint(first_line, 80);
+    *last_flushed_response = Some(content.clone());
+    accumulated_response.clear();
+    let _ = event_tx.send(WorkerEvent::Stream {
+        task_id: req.task_id.clone(),
+        run_id: req.run_id,
+        active: false,
+        text: String::new(),
+    });
+    let _ = event_tx.send(WorkerEvent::Step {
+        task_id: req.task_id.clone(),
+        run_id: req.run_id,
+        step_index: None,
+        step_type: "agent_response".to_string(),
+        summary_text,
+        raw_content: content,
+        total_tokens: last_tokens,
+    });
+}
+
 /// Single centralized permission + ShellExec guardrail evaluator shared by all
 /// three interactive runners (`agy_acp`, `claude_stdio`, `codex_app_server`).
 ///

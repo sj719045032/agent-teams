@@ -1,8 +1,8 @@
 //! OpenAI Codex (`codex app-server --stdio`) JSON-RPC 2.0 interactive bidirectional worker runner.
 
 use super::{
-    await_live_question, decide_tool_permission, write_json_line, InteractiveWorkerRequest,
-    RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+    await_live_question, decide_tool_permission, flush_intermediate_agent_response,
+    write_json_line, InteractiveWorkerRequest, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
 };
 use crate::logging;
 use crate::worker::approval::{
@@ -925,6 +925,7 @@ pub(super) async fn run_codex_app_server_worker(
     }
 
     let mut accumulated_response = String::new();
+    let mut last_flushed_response: Option<String> = None;
     let mut current_root_msg_item_id: Option<String> = None;
     let mut last_root_final_answer: Option<String> = None;
     let mut last_tokens: Option<i64> = None;
@@ -1163,6 +1164,15 @@ pub(super) async fn run_codex_app_server_worker(
                                 }
                             }
                             "commandExecution" | "command_execution" => {
+                                if is_root_thread {
+                                    flush_intermediate_agent_response(
+                                        &req,
+                                        &event_tx,
+                                        &mut accumulated_response,
+                                        &mut last_flushed_response,
+                                        last_tokens,
+                                    );
+                                }
                                 let cmd_str = item
                                     .get("command")
                                     .and_then(|v| v.as_str())
@@ -1203,6 +1213,15 @@ pub(super) async fn run_codex_app_server_worker(
                                 });
                             }
                             "fileChange" | "file_change" => {
+                                if is_root_thread {
+                                    flush_intermediate_agent_response(
+                                        &req,
+                                        &event_tx,
+                                        &mut accumulated_response,
+                                        &mut last_flushed_response,
+                                        last_tokens,
+                                    );
+                                }
                                 let status = item
                                     .get("status")
                                     .and_then(|v| v.as_str())
@@ -1232,6 +1251,15 @@ pub(super) async fn run_codex_app_server_worker(
                                 });
                             }
                             "mcpToolCall" | "mcp_tool_call" => {
+                                if is_root_thread {
+                                    flush_intermediate_agent_response(
+                                        &req,
+                                        &event_tx,
+                                        &mut accumulated_response,
+                                        &mut last_flushed_response,
+                                        last_tokens,
+                                    );
+                                }
                                 let server = item
                                     .get("server")
                                     .and_then(|v| v.as_str())
@@ -1469,10 +1497,12 @@ pub(super) async fn run_codex_app_server_worker(
                             }
                             let final_resp = if let Some(ans) = last_root_final_answer.take() {
                                 ans
-                            } else if accumulated_response.trim().is_empty() {
-                                "任务已执行结束。".to_string()
-                            } else {
+                            } else if !accumulated_response.trim().is_empty() {
                                 accumulated_response.clone()
+                            } else if let Some(prev) = last_flushed_response.take() {
+                                prev
+                            } else {
+                                "任务已执行结束。".to_string()
                             };
                             let _ = event_tx.send(WorkerEvent::Done {
                                 task_id: req.task_id.clone(),
