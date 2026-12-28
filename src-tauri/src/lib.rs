@@ -326,6 +326,18 @@ fn resume_task(
 }
 
 #[tauri::command]
+fn rename_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    title: String,
+) -> Result<Task, String> {
+    state
+        .orch
+        .rename_task(&task_id, &title)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn update_task_mode(
     state: State<'_, AppState>,
     task_id: String,
@@ -1135,6 +1147,7 @@ pub fn run() {
             get_startup_recovery,
             resume_interrupted_work,
             dismiss_startup_recovery,
+            rename_task,
             update_task_mode,
             update_task_model,
             update_task_provider,

@@ -329,6 +329,8 @@ export const enUS = {
     switchToTimeline: "Switch to Timeline to inspect live tool calls →",
     noSummary: "No text summary available for this task.",
     copyWorkdir: "Copy working directory",
+    renameTitleHint: "Click or double-click to rename task",
+    renameTitlePlaceholder: "Enter new task title…",
     deleteTaskTitle: "Delete task",
     quoteToMaster: "Quote to Master",
     quoteDiffHint: "Based on the latest code changes: ",

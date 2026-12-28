@@ -162,7 +162,38 @@ enum WorkerWorkspacePrep {
     SharedOwnerFailed(String),
 }
 
+pub const MAX_TASK_TITLE_CHARS: usize = 120;
+
+/// Normalizes a user-edited task title: collapses whitespace/newlines, rejects empty input,
+/// and caps length at `MAX_TASK_TITLE_CHARS`.
+pub fn normalize_task_title(raw: &str) -> Result<String> {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return Err(anyhow!("任务标题不能为空"));
+    }
+    let capped: String = collapsed.chars().take(MAX_TASK_TITLE_CHARS).collect();
+    Ok(capped)
+}
+
 impl Orchestrator {
+    pub fn rename_task(&self, task_id: &str, title: &str) -> Result<Task> {
+        let normalized = normalize_task_title(title)?;
+        let existing = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if existing.title == normalized {
+            return Ok(existing);
+        }
+        self.db.update_task_title(task_id, &normalized)?;
+        let updated = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        self.emit_tasks_changed();
+        Ok(updated)
+    }
+
     pub fn update_task_mode(&self, task_id: &str, mode: &str) -> Result<Task> {
         let normalized = normalize_mode(mode);
         self.db.update_task_mode(task_id, normalized)?;
@@ -4559,6 +4590,87 @@ done
             "expected detach_and_stop_task_worker to clear live task-stream, got: {:?}",
             emitted
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_rename_task_normalizes_and_persists() {
+        use super::MAX_TASK_TITLE_CHARS;
+        use crate::db::Database;
+        use crate::models::{Project, Task};
+        use crate::orchestrator::Orchestrator;
+        use chrono::Utc;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("agent-teams-rename-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("test.db")).unwrap());
+        let host = Arc::new(crate::host::NoopHostBridge);
+        let orch = Orchestrator::new(Arc::clone(&db), host, tokio::runtime::Handle::current());
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "p-rename".into(),
+            name: "demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: crate::models::PROJECT_KIND_USER.into(),
+            created_at: now,
+        })
+        .unwrap();
+
+        db.insert_task(&Task {
+            id: "t-rename".into(),
+            project_id: "p-rename".into(),
+            project_name: "demo".into(),
+            title: "初始标题".into(),
+            prompt: "prompt".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        assert!(orch.rename_task("t-rename", "   \n\t  ").is_err());
+        assert!(orch.rename_task("non-existent", "New Title").is_err());
+
+        let updated = orch
+            .rename_task("t-rename", "  修复 cbdc-tool\n并验证  Stage 11-12  ")
+            .unwrap();
+        assert_eq!(updated.title, "修复 cbdc-tool 并验证 Stage 11-12");
+        assert_eq!(
+            db.get_task("t-rename").unwrap().unwrap().title,
+            "修复 cbdc-tool 并验证 Stage 11-12"
+        );
+
+        let long_title = "a".repeat(MAX_TASK_TITLE_CHARS + 30);
+        let capped = orch.rename_task("t-rename", &long_title).unwrap();
+        assert_eq!(capped.title.chars().count(), MAX_TASK_TITLE_CHARS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

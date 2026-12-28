@@ -25,6 +25,7 @@ import {
   PanelRight,
   Paperclip,
   PauseCircle,
+  Pencil,
   Play,
   RefreshCw,
   ScrollText,
@@ -235,6 +236,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     enabled: tab === "timeline" || tab === "summary",
   });
   const moreMenuRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const titleCommitGuardRef = useRef(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState(task.title);
+  const [savingTitle, setSavingTitle] = useState(false);
   const swarmReqSeqRef = useRef(0);
   const gitCtxReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
@@ -284,10 +290,53 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     }
   }, [task.id]);
 
+  const startTitleRename = useCallback(() => {
+    setTitleDraft(task.title);
+    titleCommitGuardRef.current = false;
+    setEditingTitle(true);
+    requestAnimationFrame(() => {
+      const el = titleInputRef.current;
+      if (!el) return;
+      el.focus();
+      el.select();
+    });
+  }, [task.title]);
+
+  const cancelTitleRename = useCallback(() => {
+    titleCommitGuardRef.current = true;
+    setEditingTitle(false);
+    setTitleDraft(task.title);
+  }, [task.title]);
+
+  const commitTitleRename = useCallback(async () => {
+    if (titleCommitGuardRef.current || savingTitle) return;
+    titleCommitGuardRef.current = true;
+    const normalized = titleDraft.trim().replace(/\s+/g, " ");
+    setEditingTitle(false);
+    if (!normalized || normalized === task.title) {
+      setTitleDraft(task.title);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await api.renameTask(task.id, normalized);
+    } catch (e) {
+      setTitleDraft(task.title);
+      appStoreActions.pushToast({
+        type: "error",
+        text: String(e),
+      });
+    } finally {
+      setSavingTitle(false);
+    }
+  }, [savingTitle, task.id, task.title, titleDraft]);
+
   useEffect(() => {
     if (prevTaskIdRef.current !== task.id) {
       prevTaskIdRef.current = task.id;
       diffReqSeqRef.current += 1;
+      setEditingTitle(false);
+      setTitleDraft(task.title);
       setDiff(null);
       setDiffLoading(false);
       setNativeSwarm(null);
@@ -690,6 +739,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       stacked={stacked}
       onClose={onClose}
       onEscape={(requestClose) => {
+        if (editingTitle) {
+          cancelTitleRename();
+          return;
+        }
         if (onBackToTeam && !stacked) {
           onBackToTeam();
         } else {
@@ -760,12 +813,52 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               {formatTaskProjectLabel(task, t("common.generalWorkspace"))}
             </span>
 
-            <h3
-              className="text-[13.5px] font-semibold text-slate-100 truncate min-w-0"
-              title={task.title}
-            >
-              {task.title}
-            </h3>
+            {editingTitle ? (
+              <input
+                ref={titleInputRef}
+                type="text"
+                value={titleDraft}
+                maxLength={120}
+                disabled={savingTitle}
+                placeholder={t("artifactDrawer.renameTitlePlaceholder")}
+                onChange={(e) => setTitleDraft(e.target.value)}
+                onBlur={() => void commitTitleRename()}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    void commitTitleRename();
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancelTitleRename();
+                  }
+                }}
+                className="flex-1 min-w-0 px-2 py-0.5 rounded-md bg-field border border-indigo-400/55 text-[13.5px] font-semibold text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/25"
+              />
+            ) : (
+              <div
+                className="group/title flex items-center gap-1.5 min-w-0 flex-1"
+                onDoubleClick={startTitleRename}
+              >
+                <h3
+                  className="text-[13.5px] font-semibold text-slate-100 truncate min-w-0 cursor-text"
+                  title={`${task.title} · ${t("artifactDrawer.renameTitleHint")}`}
+                >
+                  {task.title}
+                </h3>
+                <button
+                  type="button"
+                  onClick={startTitleRename}
+                  disabled={savingTitle}
+                  title={t("artifactDrawer.renameTitleHint")}
+                  className="p-1 rounded-md text-slate-500 hover:text-slate-200 hover:bg-tint opacity-0 group-hover/title:opacity-100 focus:opacity-100 transition-all cursor-pointer shrink-0 disabled:opacity-35"
+                >
+                  <Pencil className="w-3 h-3" />
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">

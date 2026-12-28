@@ -323,6 +323,8 @@ export const zhCN = {
     switchToTimeline: "切换到执行轨迹查看实时工具调用 →",
     noSummary: "该任务暂无文字输出摘要。",
     copyWorkdir: "复制工作目录",
+    renameTitleHint: "双击或点击修改任务名称",
+    renameTitlePlaceholder: "输入新的任务名称…",
     deleteTaskTitle: "删除任务",
     quoteToMaster: "引用给总控继续指挥",
     quoteDiffHint: "请基于最新代码改动：",

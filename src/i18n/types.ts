@@ -326,6 +326,8 @@ export interface TranslationDict {
     switchToTimeline: string;
     noSummary: string;
     copyWorkdir: string;
+    renameTitleHint: string;
+    renameTitlePlaceholder: string;
     deleteTaskTitle: string;
     quoteToMaster: string;
     quoteDiffHint: string;

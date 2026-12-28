@@ -733,6 +733,16 @@ impl Database {
         Ok(count)
     }
 
+    pub fn update_task_title(&self, id: &str, title: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET title = ?1, updated_at = ?2 WHERE id = ?3",
+            params![title, now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn update_task_mode(&self, id: &str, mode: &str) -> Result<()> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();

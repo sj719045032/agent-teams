@@ -200,6 +200,8 @@ export const api = {
       provider: options?.provider ?? null,
       model: options?.model ?? null,
     }),
+  renameTask: (taskId: string, title: string) =>
+    invoke<Task>("rename_task", { taskId, title }),
   updateTaskMode: (taskId: string, mode: string) =>
     invoke<Task>("update_task_mode", { taskId, mode }),
   updateTaskModel: (taskId: string, model: string) =>
