@@ -6,9 +6,10 @@ use agent_teams_core::master;
 use agent_teams_core::mcp;
 use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
-    self, data_dir, AppSettings, Attachment, CreatePrResult, DiffResult, DispatchTaskInput,
-    HealthStatus, MasterMessage, MergeResult, ModelInfo, Project, PushBranchResult, Task,
-    TaskEvent, TaskGitContext,
+    self, data_dir, AppSettings, Attachment, AutonomyLevel, CreatePrResult, DeliveryAction,
+    DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
+    MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task, TaskEvent,
+    TaskGitContext, VerificationReceipt, WorkflowRun,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -235,10 +236,11 @@ fn resolve_task_approval(
     decision: String,
     reason: Option<String>,
     answers: Option<std::collections::HashMap<String, Vec<String>>>,
+    overrides: Option<serde_json::Value>,
 ) -> Result<approval::PendingApproval, String> {
     state
         .orch
-        .resolve_approval(&approval_id, &decision, reason, answers)
+        .resolve_approval_with_overrides(&approval_id, &decision, reason, answers, overrides)
         .map_err(|e| e.to_string())
 }
 
@@ -421,6 +423,160 @@ fn set_default_worker_mode(
         .orch
         .set_default_worker_mode(&mode, apply_to_existing_projects)
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_default_autonomy_level(
+    state: State<'_, AppState>,
+    level: AutonomyLevel,
+) -> Result<AppSettings, String> {
+    state
+        .orch
+        .set_default_autonomy_level(level)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_task_verification(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<VerificationReceipt, String> {
+    state.orch.run_task_verification(&task_id).await
+}
+
+#[tauri::command]
+fn list_task_verifications(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<VerificationReceipt>, String> {
+    state.orch.list_task_verifications(&task_id)
+}
+
+#[tauri::command]
+async fn deliver_task(
+    state: State<'_, AppState>,
+    task_id: String,
+    action: DeliveryAction,
+    require_verification: Option<bool>,
+) -> Result<DeliveryOutcome, String> {
+    state
+        .orch
+        .deliver_task(&task_id, action, require_verification.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+async fn detect_project_verify_command(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Option<String>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.detect_verify_command_for_project(&project_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_project_autonomy_settings(
+    state: State<'_, AppState>,
+    project_id: String,
+    verify_command: Option<String>,
+    delivery_policy: DeliveryPolicy,
+    autonomy_override: Option<AutonomyLevel>,
+) -> Result<Project, String> {
+    state
+        .orch
+        .update_project_autonomy_settings(
+            &project_id,
+            verify_command,
+            delivery_policy,
+            autonomy_override,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_workflow_runs(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+) -> Result<Vec<WorkflowRun>, String> {
+    state.orch.list_workflow_runs(project_id.as_deref())
+}
+
+#[tauri::command]
+fn get_workflow_run(
+    state: State<'_, AppState>,
+    workflow_run_id: String,
+) -> Result<Option<WorkflowRun>, String> {
+    state.orch.get_workflow_run(&workflow_run_id)
+}
+
+#[tauri::command]
+fn pause_workflow_run(
+    state: State<'_, AppState>,
+    workflow_run_id: String,
+) -> Result<WorkflowRun, String> {
+    state.orch.pause_workflow_run(&workflow_run_id)
+}
+
+#[tauri::command]
+fn resume_workflow_run(
+    state: State<'_, AppState>,
+    workflow_run_id: String,
+) -> Result<WorkflowRun, String> {
+    state.orch.resume_workflow_run(&workflow_run_id)
+}
+
+#[tauri::command]
+fn cancel_workflow_run(
+    state: State<'_, AppState>,
+    workflow_run_id: String,
+) -> Result<WorkflowRun, String> {
+    state.orch.cancel_workflow_run(&workflow_run_id)
+}
+
+#[tauri::command]
+fn list_project_runbooks(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ProjectRunbook>, String> {
+    state.orch.list_project_runbooks(&project_id)
+}
+
+#[tauri::command]
+async fn discover_project_runbooks(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<Vec<ProjectRunbook>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.discover_project_runbooks(&project_id))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn authorize_project_runbook(
+    state: State<'_, AppState>,
+    runbook_id: String,
+    authorized: bool,
+) -> Result<ProjectRunbook, String> {
+    state
+        .orch
+        .authorize_project_runbook(&runbook_id, authorized)
+}
+
+#[tauri::command]
+async fn start_project_runbook(
+    state: State<'_, AppState>,
+    project_id: String,
+    runbook_id: String,
+    params: Option<serde_json::Value>,
+) -> Result<WorkflowRun, String> {
+    state
+        .orch
+        .execute_runbook_prepare_phase(&project_id, &runbook_id, params)
+        .await
 }
 
 #[tauri::command]
@@ -1171,6 +1327,21 @@ pub fn run() {
             list_available_models,
             detect_providers,
             set_default_worker_mode,
+            set_default_autonomy_level,
+            run_task_verification,
+            list_task_verifications,
+            deliver_task,
+            detect_project_verify_command,
+            update_project_autonomy_settings,
+            list_workflow_runs,
+            get_workflow_run,
+            pause_workflow_run,
+            resume_workflow_run,
+            cancel_workflow_run,
+            list_project_runbooks,
+            discover_project_runbooks,
+            authorize_project_runbook,
+            start_project_runbook,
             stop_task,
             archive_task,
             unarchive_task,

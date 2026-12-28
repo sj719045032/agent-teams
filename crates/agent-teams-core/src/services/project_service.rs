@@ -438,6 +438,18 @@ impl Orchestrator {
         detect_verify_command(Path::new(&expanded))
     }
 
+    /// Proposes a sensible deterministic `verify_command` for a registered project by `project_id`.
+    pub fn detect_verify_command_for_project(&self, project_id: &str) -> Result<Option<String>> {
+        if is_builtin_workspace_id(project_id) {
+            return Ok(None);
+        }
+        let project = self
+            .db
+            .get_project(project_id)?
+            .ok_or_else(|| anyhow!("找不到项目: {}", project_id))?;
+        Ok(self.detect_project_verify_command(&project.path))
+    }
+
     pub fn delete_project(&self, id: &str) -> Result<()> {
         if is_builtin_workspace_id(id) {
             return Err(anyhow!("内置通用工作区不可删除"));
@@ -1287,6 +1299,27 @@ mod tests {
         assert_eq!(renamed.verify_command.as_deref(), Some("cargo test"));
         assert_eq!(renamed.delivery_policy, DeliveryPolicy::CreateReadyPr);
         assert_eq!(renamed.autonomy_override, Some(AutonomyLevel::HandsFree));
+
+        // Verify project-ID-based verify command auto-detection
+        std::fs::write(
+            repo_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            orch.detect_verify_command_for_project(&created.id)
+                .unwrap()
+                .as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            orch.detect_verify_command_for_project(crate::models::BUILTIN_WORKSPACE_PROJECT_ID)
+                .unwrap(),
+            None
+        );
+        assert!(orch
+            .detect_verify_command_for_project("non-existent-project-id")
+            .is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }
