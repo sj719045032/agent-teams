@@ -326,9 +326,11 @@ export const zhCN = {
     directChatPlaceholder:
       "直接追问此子 Agent（原地续跑 · Enter 发送，Shift+Enter 换行）…",
     directChatRunningPlaceholder:
-      "追加指令（Enter 排队，当前轮完成后自动续跑）…",
+      "追加指令（Enter 排队，⌘+Enter 立即插话）…",
     directChatSend: "发送",
     directChatQueue: "排队",
+    directChatSteer: "插话",
+    directChatQueueTitle: "Enter 排队（本轮完成后自动续跑）；按住 ⌘ 切换为立即插话",
     queuedHeader: "待发送追问 ({count})",
     queuedAutoHint: "本轮完成后自动续跑",
     queuedSteerNow: "立即插话",

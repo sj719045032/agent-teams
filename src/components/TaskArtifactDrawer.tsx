@@ -209,6 +209,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [planFollowupTarget, setPlanFollowupTarget] =
     useState<PlanFollowupTarget>("plan");
   const [sendingFollowup, setSendingFollowup] = useState(false);
+  const [steerKeyHeld, setSteerKeyHeld] = useState(false);
   const [steeringFollowupId, setSteeringFollowupId] = useState<string | null>(
     null
   );
@@ -311,6 +312,32 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       active = false;
     };
   }, [task.id, loadNativeSwarm]);
+
+  useEffect(() => {
+    if (!isRunning || isArchived) {
+      setSteerKeyHeld(false);
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey) {
+        setSteerKeyHeld(true);
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (!e.metaKey && !e.ctrlKey) {
+        setSteerKeyHeld(false);
+      }
+    };
+    const onBlur = () => setSteerKeyHeld(false);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [isRunning, isArchived]);
 
   useEffect(() => {
     if (!isPlanMode && planFollowupTarget !== "plan") {
@@ -496,8 +523,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const effectivePlanTarget: PlanFollowupTarget = isPlanMode
     ? planFollowupTarget
     : "plan";
+  const isSteerMode = isRunning && steerKeyHeld;
 
-  const handleSendFollowup = async () => {
+  const handleSendFollowup = async (opts?: { steerNow?: boolean }) => {
     const text = followupInput.trim();
     const attIds = imageAttachments.attachmentIds;
     const allowEmptyForUpgrade = !isRunning && effectivePlanTarget !== "plan";
@@ -513,7 +541,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     setSendingFollowup(true);
     setFeedback(null);
     try {
-      if (isRunning) {
+      if (isRunning && !opts?.steerNow) {
         const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
         const updated = await api.queueTaskFollowup(
           task.id,
@@ -523,6 +551,22 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         appStoreActions.setTaskQueuedFollowups(task.id, updated);
         setFollowupInput("");
         imageAttachments.clearAttachments();
+      } else if (isRunning && opts?.steerNow) {
+        const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
+        await api.sendToTask(
+          task.id,
+          effectiveMessage,
+          undefined,
+          false,
+          undefined,
+          attIds
+        );
+        setFollowupInput("");
+        imageAttachments.clearAttachments();
+        if (tab === "diff") {
+          setTab("timeline");
+        }
+        onRefreshEvents(task.id);
       } else if (effectivePlanTarget === "writable_worktree") {
         const effectiveMessage =
           text || t("artifactDrawer.planUpgrade.defaultWorktreePrompt");
@@ -1552,7 +1596,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             )}
             <div
               className={`rounded-xl bg-canvas border overflow-hidden transition-colors ${
-                effectivePlanTarget === "writable_in_place"
+                isSteerMode
+                  ? "border-amber-400/55 focus-within:border-amber-400/80"
+                  : effectivePlanTarget === "writable_in_place"
                   ? "border-emerald-400/35 focus-within:border-emerald-400/65"
                   : effectivePlanTarget === "writable_worktree"
                   ? "border-violet-400/35 focus-within:border-violet-400/65"
@@ -1597,7 +1643,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     if (e.nativeEvent.isComposing) return;
                     if (e.key === "Enter" && !e.shiftKey) {
                       e.preventDefault();
-                      void handleSendFollowup();
+                      void handleSendFollowup({
+                        steerNow: isRunning && (e.metaKey || e.ctrlKey),
+                      });
                     }
                   }}
                   placeholder={
@@ -1613,7 +1661,19 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 />
                 <button
                   type="button"
-                  onClick={() => void handleSendFollowup()}
+                  onClick={(e) =>
+                    void handleSendFollowup({
+                      steerNow:
+                        isRunning && (steerKeyHeld || e.metaKey || e.ctrlKey),
+                    })
+                  }
+                  title={
+                    isRunning
+                      ? isSteerMode
+                        ? t("artifactDrawer.queuedSteerNowTitle")
+                        : t("artifactDrawer.directChatQueueTitle")
+                      : undefined
+                  }
                   disabled={
                     sendingFollowup ||
                     imageAttachments.uploading ||
@@ -1622,7 +1682,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       imageAttachments.attachments.length === 0)
                   }
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
-                    isRunning
+                    isSteerMode
+                      ? "bg-amber-600 hover:bg-amber-500"
+                      : isRunning
                       ? "bg-sky-600 hover:bg-sky-500"
                       : effectivePlanTarget === "writable_in_place"
                       ? "bg-emerald-600 hover:bg-emerald-500"
@@ -1633,6 +1695,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 >
                   {sendingFollowup ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : isSteerMode ? (
+                    <Zap className="w-3.5 h-3.5" />
                   ) : isRunning ? (
                     <Clock className="w-3.5 h-3.5" />
                   ) : effectivePlanTarget === "writable_worktree" ? (
@@ -1643,7 +1707,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     <Send className="w-3.5 h-3.5" />
                   )}
                   <span>
-                    {isRunning
+                    {isSteerMode
+                      ? t("artifactDrawer.directChatSteer")
+                      : isRunning
                       ? t("artifactDrawer.directChatQueue")
                       : effectivePlanTarget === "writable_in_place"
                       ? t("artifactDrawer.planUpgrade.sendInPlace")

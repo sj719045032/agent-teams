@@ -302,7 +302,7 @@ describe("Drawer image attachment rendering", () => {
       );
 
       // Textarea must NOT have HTML `disabled` attribute while running
-      expect(html).toContain("追加指令（Enter 排队，当前轮完成后自动续跑）…");
+      expect(html).toContain("追加指令（Enter 排队，⌘+Enter 立即插话）…");
       expect(html).not.toMatch(/<textarea[^>]*\sdisabled(?:=|\s|>)/);
       // Button shows "排队" instead of locked "发送"
       expect(html).toContain(">排队<");

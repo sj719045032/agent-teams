@@ -330,6 +330,8 @@ export interface TranslationDict {
     directChatRunningPlaceholder: string;
     directChatSend: string;
     directChatQueue: string;
+    directChatSteer: string;
+    directChatQueueTitle: string;
     queuedHeader: string;
     queuedAutoHint: string;
     queuedSteerNow: string;

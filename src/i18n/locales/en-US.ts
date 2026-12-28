@@ -332,9 +332,11 @@ export const enUS = {
     directChatPlaceholder:
       "Message this worker directly (resumes in place · Enter to send, Shift+Enter for newline)…",
     directChatRunningPlaceholder:
-      "Queue a follow-up (Enter to queue; runs automatically after this turn)…",
+      "Queue a follow-up (Enter to queue, ⌘+Enter to steer now)…",
     directChatSend: "Send",
     directChatQueue: "Queue",
+    directChatSteer: "Steer",
+    directChatQueueTitle: "Enter to queue after this turn; hold ⌘ to steer immediately",
     queuedHeader: "Queued follow-ups ({count})",
     queuedAutoHint: "Runs automatically after this turn",
     queuedSteerNow: "Steer now",
