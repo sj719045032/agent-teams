@@ -9,11 +9,12 @@ import {
   GitBranch,
   Loader2,
 } from "lucide-react";
-import type { DiffResult } from "../types";
+import type { DiffResult, VerificationReceipt } from "../types";
 import { api } from "../lib/api";
 import { appStoreActions } from "../store/appStore";
 import { useI18n } from "../i18n";
 import { CopyButton } from "./CopyButton";
+import { VerificationReceiptBadge } from "./VerificationReceiptBadge";
 
 export type ChangedFileStatus = "added" | "deleted" | "modified" | "renamed";
 
@@ -277,6 +278,8 @@ export function resolveDiffBaseline(
 }
 
 interface TaskChangesPanelProps {
+  taskId?: string;
+  receiptOverride?: VerificationReceipt | null;
   diff: DiffResult | null;
   loading: boolean;
   workdir: string;
@@ -288,6 +291,8 @@ const RAW_DIFF_INITIAL_LINES = 1000;
 const RAW_DIFF_LINES_STEP = 1000;
 
 export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
+  taskId,
+  receiptOverride,
   diff,
   loading,
   workdir,
@@ -374,19 +379,29 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 
   if (files.length === 0) {
     return (
-      <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500 text-[13px] px-6 text-center min-h-0">
-        <FileCode2 className="w-7 h-7 text-slate-600" />
-        <p>{t("artifactDrawer.changes.noChanges")}</p>
-        {workdir && (
-          <button
-            type="button"
-            onClick={() => void api.openInIde(workdir)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
-          >
-            <Code2 className="w-3.5 h-3.5 text-indigo-300" />
-            {t("artifactDrawer.changes.openInIde")}
-          </button>
+      <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-chrome">
+        {taskId && (
+          <div className="px-4 pt-3 shrink-0">
+            <VerificationReceiptBadge
+              taskId={taskId}
+              receiptOverride={receiptOverride}
+            />
+          </div>
         )}
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500 text-[13px] px-6 text-center min-h-0">
+          <FileCode2 className="w-7 h-7 text-slate-600" />
+          <p>{t("artifactDrawer.changes.noChanges")}</p>
+          {workdir && (
+            <button
+              type="button"
+              onClick={() => void api.openInIde(workdir)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
+            >
+              <Code2 className="w-3.5 h-3.5 text-indigo-300" />
+              {t("artifactDrawer.changes.openInIde")}
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -440,6 +455,12 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 
       {/* Scrollable Changed-Files List + Optional Collapsed Raw Patch */}
       <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 min-h-0">
+        {taskId && (
+          <VerificationReceiptBadge
+            taskId={taskId}
+            receiptOverride={receiptOverride}
+          />
+        )}
         <div className="rounded-xl border border-line-subtle bg-card divide-y divide-white/[0.05] overflow-hidden">
           {files.map((file) => {
             const badge = STATUS_BADGE_STYLE[file.status];

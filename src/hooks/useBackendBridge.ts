@@ -6,6 +6,7 @@ import type {
   Task,
   TaskEvent,
   UiActionEvent,
+  WorkflowRun,
 } from "../types";
 
 export interface BackendBridgeOptions {
@@ -46,7 +47,15 @@ export type BackendBridgeApi = Pick<
   | "onSkillsChanged"
   | "onTaskEvent"
   | "onUiAction"
->;
+> &
+  Partial<
+    Pick<
+      typeof api,
+      | "listWorkflowRuns"
+      | "onTaskVerificationUpdated"
+      | "onWorkflowRunUpdated"
+    >
+  >;
 
 export interface BackendBridgeDeps {
   api?: BackendBridgeApi;
@@ -105,6 +114,23 @@ function mergeApprovalsWithDeltas(
   return Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt);
 }
 
+function mergeWorkflowRunsWithDeltas(
+  snapshot: WorkflowRun[],
+  deltas: Map<string, WorkflowRun>
+): WorkflowRun[] {
+  if (deltas.size === 0) {
+    return snapshot.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  const byId = new Map<string, WorkflowRun>();
+  for (const run of snapshot) {
+    byId.set(run.id, run);
+  }
+  for (const [id, run] of deltas) {
+    byId.set(id, run);
+  }
+  return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 /**
  * Pure bridge controller decoupled from React lifecycle for deterministic testing.
  * Guarantees listener-first startup, monotonic epoch & per-slice dirty version
@@ -155,6 +181,7 @@ export function createBackendBridge(
 
   const activeTaskTrackers = new Set<Map<string, Task>>();
   const activeApprovalTrackers = new Set<ApprovalDelta[]>();
+  const activeWorkflowTrackers = new Set<Map<string, WorkflowRun>>();
 
   const reloadAll = async () => {
     if (cancelled) return;
@@ -163,8 +190,10 @@ export function createBackendBridge(
     const captured = { ...sliceVersions };
     const taskDeltas = new Map<string, Task>();
     const approvalDeltas: ApprovalDelta[] = [];
+    const workflowDeltas = new Map<string, WorkflowRun>();
     activeTaskTrackers.add(taskDeltas);
     activeApprovalTrackers.add(approvalDeltas);
+    activeWorkflowTrackers.add(workflowDeltas);
 
     const isCurrentEpoch = () => !cancelled && epoch === syncEpoch;
 
@@ -220,6 +249,25 @@ export function createBackendBridge(
         }
       })
       .catch(() => {});
+
+    if (bridgeApi.listWorkflowRuns) {
+      bridgeApi
+        .listWorkflowRuns(null)
+        .catch(() => [] as WorkflowRun[])
+        .then((runs) => {
+          if (isCurrentEpoch()) {
+            store.setWorkflowRuns(
+              mergeWorkflowRunsWithDeltas(runs, workflowDeltas)
+            );
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          activeWorkflowTrackers.delete(workflowDeltas);
+        });
+    } else {
+      activeWorkflowTrackers.delete(workflowDeltas);
+    }
 
     bridgeApi
       .getMasterRuntimeState()
@@ -437,6 +485,32 @@ export function createBackendBridge(
             store.setSkills(skills);
           })
         ),
+        ...(bridgeApi.onTaskVerificationUpdated
+          ? [
+              attach(
+                bridgeApi.onTaskVerificationUpdated((evt) => {
+                  if (cancelled || !evt?.receipt) return;
+                  store.upsertVerificationReceipt({
+                    ...evt.receipt,
+                    taskId: evt.receipt.taskId || evt.taskId,
+                  });
+                })
+              ),
+            ]
+          : []),
+        ...(bridgeApi.onWorkflowRunUpdated
+          ? [
+              attach(
+                bridgeApi.onWorkflowRunUpdated((evt) => {
+                  if (cancelled || !evt?.workflowRun) return;
+                  for (const tracker of activeWorkflowTrackers) {
+                    tracker.set(evt.workflowRun.id, evt.workflowRun);
+                  }
+                  store.upsertWorkflowRun(evt.workflowRun);
+                })
+              ),
+            ]
+          : []),
         attach(
           bridgeApi.onTaskEvent((ev) => {
             if (cancelled) return;
@@ -467,6 +541,7 @@ export function createBackendBridge(
     skillsReqSeq += 1;
     activeTaskTrackers.clear();
     activeApprovalTrackers.clear();
+    activeWorkflowTrackers.clear();
     const toUnsub = unsubs.splice(0, unsubs.length);
     for (const u of toUnsub) {
       u();

@@ -4,6 +4,7 @@ import {
   Clock,
   Code2,
   Cpu,
+  FolderGit2,
   Globe,
   Layers,
   Monitor,
@@ -15,11 +16,16 @@ import {
 } from "lucide-react";
 import type {
   AppSettings,
+  AutonomyLevel,
   ProviderBinaryStatus,
   SystemProfile,
 } from "../../types";
 import { api } from "../../lib/api";
-import { appStoreActions } from "../../store/appStore";
+import {
+  BUILTIN_WORKSPACE_PROJECT_ID,
+  appStoreActions,
+  useAppStore,
+} from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { useTheme, type ThemePreference } from "../../theme";
 import {
@@ -27,6 +33,8 @@ import {
   normalizeProviderId,
   resolveProviderStatuses,
 } from "../../providers";
+import { AutonomySettingsSection } from "./AutonomySettingsSection";
+import { ProjectAutonomySection } from "./ProjectAutonomySection";
 import {
   TERMINAL_PRESETS,
   getProviderPathInputValue,
@@ -55,6 +63,21 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
   const { theme, setTheme } = useTheme();
+  const allProjects = useAppStore((s) => s.projects);
+  const configurableProjects = useMemo(
+    () => allProjects.filter((p) => p.id !== BUILTIN_WORKSPACE_PROJECT_ID),
+    [allProjects]
+  );
+  const [selectedProjectId, setSelectedProjectId] = useState<string>(
+    () => configurableProjects[0]?.id ?? ""
+  );
+  const activeProject = useMemo(
+    () =>
+      configurableProjects.find((p) => p.id === selectedProjectId) ??
+      configurableProjects[0] ??
+      null,
+    [configurableProjects, selectedProjectId]
+  );
   const [testingNotif, setTestingNotif] = useState(false);
 
   const minConcurrency = systemProfile?.minConcurrency ?? 1;
@@ -118,9 +141,63 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   };
 
   const terminalValue = form.terminalCommand ?? "Terminal";
+  const effectiveAutonomyLevel: AutonomyLevel =
+    form.defaultAutonomyLevel ?? "milestone";
 
   return (
     <>
+      {/* Global Orchestration Autonomy Settings (Single Source of Truth) */}
+      <AutonomySettingsSection
+        density="full"
+        defaultAutonomyLevel={effectiveAutonomyLevel}
+        maxAutoVerifyRetries={form.maxAutoVerifyRetries ?? 2}
+        maxAutoOrchestratorHops={form.maxAutoOrchestratorHops ?? 5}
+        autoSettleStalledTools={form.autoSettleStalledTools ?? true}
+        onChangeAutonomyLevel={(level) =>
+          onPatchForm((prev) => ({ ...prev, defaultAutonomyLevel: level }))
+        }
+        onChangeMaxAutoVerifyRetries={(val) =>
+          onPatchForm((prev) => ({ ...prev, maxAutoVerifyRetries: val }))
+        }
+        onChangeMaxAutoOrchestratorHops={(val) =>
+          onPatchForm((prev) => ({ ...prev, maxAutoOrchestratorHops: val }))
+        }
+        onChangeAutoSettleStalledTools={(val) =>
+          onPatchForm((prev) => ({ ...prev, autoSettleStalledTools: val }))
+        }
+      />
+
+      {/* Project-Level Verification, Delivery & Runbooks */}
+      {activeProject && (
+        <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-1.5 text-[13px] font-medium text-slate-100">
+              <FolderGit2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{t("autonomy.project.sectionTitle")}</span>
+            </div>
+            {configurableProjects.length > 1 && (
+              <select
+                aria-label={t("autonomy.project.selectProjectLabel")}
+                value={activeProject.id}
+                onChange={(e) => setSelectedProjectId(e.target.value)}
+                className="h-7.5 bg-canvas text-slate-100 text-[12px] px-2.5 rounded-lg border border-line focus:outline-none focus:border-indigo-500/60"
+              >
+                {configurableProjects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
+          <ProjectAutonomySection
+            project={activeProject}
+            globalAutonomyLevel={effectiveAutonomyLevel}
+            density="full"
+          />
+        </div>
+      )}
+
       {/* Interface & Master Language */}
       <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-2.5 min-w-0">

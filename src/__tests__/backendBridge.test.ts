@@ -4,7 +4,11 @@ import {
   type BackendBridgeApi,
   type BackendBridgeOptions,
 } from "../hooks/useBackendBridge";
-import { createAppStore, DEFAULT_SETTINGS } from "../store/appStore";
+import {
+  createAppStore,
+  DEFAULT_SETTINGS,
+  selectLatestVerification,
+} from "../store/appStore";
 import type {
   AppSettings,
   ApprovalResolvedEvent,
@@ -21,8 +25,12 @@ import type {
   Task,
   TaskEvent,
   TaskStreamEvent,
+  TaskVerificationUpdatedEvent,
   TeamDetail,
   UiActionEvent,
+  VerificationReceipt,
+  WorkflowRun,
+  WorkflowRunUpdatedEvent,
 } from "../types";
 
 interface Deferred<T> {
@@ -164,6 +172,8 @@ function createMockBridgeHarness(options?: {
     approvalResolved?: (evt: ApprovalResolvedEvent) => void;
     teamsUpdated?: (teams: TeamDetail[]) => void;
     skillsChanged?: (skills: SkillDef[]) => void;
+    taskVerificationUpdated?: (evt: TaskVerificationUpdatedEvent) => void;
+    workflowRunUpdated?: (evt: WorkflowRunUpdatedEvent) => void;
     taskEvent?: (ev: TaskEvent) => void;
     uiAction?: (evt: UiActionEvent) => void;
   } = {};
@@ -239,6 +249,10 @@ function createMockBridgeHarness(options?: {
       callLog.push("fetch:listTeams");
       return [];
     }),
+    listWorkflowRuns: vi.fn(async () => {
+      callLog.push("fetch:listWorkflowRuns");
+      return [];
+    }),
 
     onTasksUpdated: registerListener("tasks-updated", (cb) => {
       handlers.tasksUpdated = cb;
@@ -288,6 +302,15 @@ function createMockBridgeHarness(options?: {
     onSkillsChanged: registerListener("skills-changed", (cb) => {
       handlers.skillsChanged = cb;
     }),
+    onTaskVerificationUpdated: registerListener(
+      "task-verification-updated",
+      (cb) => {
+        handlers.taskVerificationUpdated = cb;
+      }
+    ),
+    onWorkflowRunUpdated: registerListener("workflow-run-updated", (cb) => {
+      handlers.workflowRunUpdated = cb;
+    }),
     onTaskEvent: registerListener("task-event", (cb) => {
       handlers.taskEvent = cb;
     }),
@@ -333,25 +356,26 @@ describe("backendBridge", () => {
     const startPromise = bridge.start();
     await flushMicrotasks();
 
-    // All 18 listeners must have been requested, while ZERO hydration calls started yet
-    expect(harness.listenerDeferreds).toHaveLength(18);
+    // All 20 listeners must have been requested, while ZERO hydration calls started yet
+    expect(harness.listenerDeferreds).toHaveLength(20);
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
     expect(harness.api.listMasterMessages).not.toHaveBeenCalled();
     expect(harness.api.getSettings).not.toHaveBeenCalled();
     expect(harness.api.listTeams).not.toHaveBeenCalled();
     expect(harness.api.listPendingApprovals).not.toHaveBeenCalled();
+    expect(harness.api.listWorkflowRuns).not.toHaveBeenCalled();
 
-    // Resolve first 17 listeners — still must NOT call reloadAll yet
-    for (let i = 0; i < 17; i++) {
+    // Resolve first 19 listeners — still must NOT call reloadAll yet
+    for (let i = 0; i < 19; i++) {
       harness.listenerDeferreds[i].resolve(harness.unsubs[i]);
     }
     await flushMicrotasks();
     expect(harness.api.listProjects).not.toHaveBeenCalled();
     expect(harness.api.listTasks).not.toHaveBeenCalled();
 
-    // Resolve the 18th and final listener — now reloadAll runs
-    harness.listenerDeferreds[17].resolve(harness.unsubs[17]);
+    // Resolve the 20th and final listener — now reloadAll runs
+    harness.listenerDeferreds[19].resolve(harness.unsubs[19]);
     await startPromise;
 
     const firstFetchIdx = harness.callLog.findIndex((x) =>
@@ -777,6 +801,91 @@ describe("backendBridge", () => {
 
     expect(harness.store.getState().masterBusy).toBe(false);
     expect(harness.store.getState().masterStatusText).toBe("");
+
+    bridge.dispose();
+  });
+
+  it("handles task-verification-updated, workflow-run-updated, and graceful listWorkflowRuns hydration", async () => {
+    const harness = createMockBridgeHarness();
+    const wfDef = createDeferred<WorkflowRun[]>();
+    harness.api.listWorkflowRuns = vi.fn(() => wfDef.promise);
+
+    const makeRun = (
+      id: string,
+      status: WorkflowRun["status"],
+      updatedAt: number
+    ): WorkflowRun => ({
+      id,
+      projectId: "proj-1",
+      sessionId: null,
+      goal: `Goal ${id}`,
+      autonomyLevel: "milestone",
+      status,
+      currentStepIndex: 0,
+      maxHops: 5,
+      hopsUsed: 1,
+      checkpointPolicy: "milestone",
+      runbookId: null,
+      createdAt: 1_700_000_000_000,
+      updatedAt,
+      steps: [],
+    });
+
+    const bridge = createBackendBridge(harness.callbacks, {
+      api: harness.api,
+      store: harness.store,
+    });
+
+    const startPromise = bridge.start();
+    await flushMicrotasks();
+
+    // Live workflow-run-updated arrives while initial listWorkflowRuns is in-flight
+    const liveRun = makeRun("wf-1", "awaiting_gate", 2000);
+    harness.handlers.workflowRunUpdated!({ workflowRun: liveRun });
+
+    // Live task-verification-updated arrives
+    const receipt: VerificationReceipt = {
+      id: "rcpt-1",
+      taskId: "task-1",
+      workdir: "/workspace/wt-1",
+      headCommitSha: "abc1234",
+      worktreeTreeHash: "def5678",
+      command: "pnpm test",
+      passed: true,
+      exitCode: 0,
+      durationMs: 2100,
+      outputTail: "",
+      createdAt: 1_700_000_001_000,
+    };
+    harness.handlers.taskVerificationUpdated!({
+      taskId: "task-1",
+      receipt,
+    });
+
+    // Stale snapshot resolves later with older wf-1 and sibling wf-2
+    wfDef.resolve([
+      makeRun("wf-1", "running", 1000),
+      makeRun("wf-2", "completed", 1500),
+    ]);
+    await startPromise;
+    await flushMicrotasks();
+
+    const state = harness.store.getState();
+    expect(state.workflowRuns.map((r) => `${r.id}:${r.status}`)).toEqual([
+      "wf-1:awaiting_gate",
+      "wf-2:completed",
+    ]);
+    expect(selectLatestVerification(state.verificationsByTask, "task-1")).toEqual(
+      receipt
+    );
+
+    // Gracefully ignores listWorkflowRuns rejection without firing onInitError
+    harness.api.listWorkflowRuns = vi.fn(() =>
+      Promise.reject(new Error("command not registered"))
+    );
+    await bridge.reloadAll();
+    await flushMicrotasks();
+    expect(harness.callbacks.onInitError).not.toHaveBeenCalled();
 
     bridge.dispose();
   });

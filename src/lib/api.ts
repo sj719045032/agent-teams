@@ -7,7 +7,11 @@ import type {
   ApprovalDecisionAction,
   ApprovalResolvedEvent,
   Attachment,
+  AutonomyLevel,
   CreatePrResult,
+  DeliveryAction,
+  DeliveryOutcome,
+  DeliveryPolicy,
   DiagnosticExportResult,
   DiffResult,
   HealthStatus,
@@ -24,6 +28,7 @@ import type {
   NativeMultiAgentSnapshot,
   PendingApproval,
   Project,
+  ProjectRunbook,
   ProviderBinaryStatus,
   PushBranchResult,
   QueuedTaskFollowup,
@@ -38,11 +43,15 @@ import type {
   TaskGitContext,
   TaskQueuedFollowupsEvent,
   TaskStreamEvent,
+  TaskVerificationUpdatedEvent,
   Team,
   TeamDetail,
   TeamMessage,
   TelemetrySummary,
   UiActionEvent,
+  VerificationReceipt,
+  WorkflowRun,
+  WorkflowRunUpdatedEvent,
   WorktreeGcReport,
 } from "../types";
 
@@ -155,13 +164,15 @@ export const api = {
     approvalId: string,
     decision: ApprovalDecisionAction,
     reason?: string | null,
-    answers?: Record<string, string[]> | null
+    answers?: Record<string, string[]> | null,
+    overrides?: Record<string, unknown> | null
   ) =>
     invoke<PendingApproval>("resolve_task_approval", {
       approvalId,
       decision,
       reason: reason ?? null,
       answers: answers ?? null,
+      overrides: overrides ?? null,
     }),
   listTeams: () => invoke<TeamDetail[]>("list_teams"),
   getTeamDetail: (teamId: string) =>
@@ -221,6 +232,67 @@ export const api = {
     invoke<AppSettings>("set_default_worker_mode", {
       mode,
       applyToExistingProjects,
+    }),
+  setDefaultAutonomyLevel: (level: AutonomyLevel) =>
+    invoke<AppSettings>("set_default_autonomy_level", { level }),
+  runTaskVerification: (taskId: string) =>
+    invoke<VerificationReceipt>("run_task_verification", { taskId }),
+  listTaskVerifications: (taskId: string) =>
+    invoke<VerificationReceipt[]>("list_task_verifications", { taskId }),
+  deliverTask: (
+    taskId: string,
+    action: DeliveryAction,
+    requireVerification = true
+  ) =>
+    invoke<DeliveryOutcome>("deliver_task", {
+      taskId,
+      action,
+      requireVerification,
+    }),
+  detectProjectVerifyCommand: (projectId: string) =>
+    invoke<string | null>("detect_project_verify_command", { projectId }),
+  updateProjectAutonomySettings: (params: {
+    projectId: string;
+    verifyCommand?: string | null;
+    deliveryPolicy: DeliveryPolicy;
+    autonomyOverride?: AutonomyLevel | null;
+  }) =>
+    invoke<Project>("update_project_autonomy_settings", {
+      projectId: params.projectId,
+      verifyCommand: params.verifyCommand ?? null,
+      deliveryPolicy: params.deliveryPolicy,
+      autonomyOverride: params.autonomyOverride ?? null,
+    }),
+  listWorkflowRuns: (projectId?: string | null) =>
+    invoke<WorkflowRun[]>("list_workflow_runs", {
+      projectId: projectId ?? null,
+    }),
+  getWorkflowRun: (workflowRunId: string) =>
+    invoke<WorkflowRun | null>("get_workflow_run", { workflowRunId }),
+  pauseWorkflowRun: (workflowRunId: string) =>
+    invoke<WorkflowRun>("pause_workflow_run", { workflowRunId }),
+  resumeWorkflowRun: (workflowRunId: string) =>
+    invoke<WorkflowRun>("resume_workflow_run", { workflowRunId }),
+  cancelWorkflowRun: (workflowRunId: string) =>
+    invoke<WorkflowRun>("cancel_workflow_run", { workflowRunId }),
+  listProjectRunbooks: (projectId: string) =>
+    invoke<ProjectRunbook[]>("list_project_runbooks", { projectId }),
+  discoverProjectRunbooks: (projectId: string) =>
+    invoke<ProjectRunbook[]>("discover_project_runbooks", { projectId }),
+  authorizeProjectRunbook: (runbookId: string, authorized: boolean) =>
+    invoke<ProjectRunbook>("authorize_project_runbook", {
+      runbookId,
+      authorized,
+    }),
+  startProjectRunbook: (
+    projectId: string,
+    runbookId: string,
+    params?: Record<string, unknown> | null
+  ) =>
+    invoke<WorkflowRun>("start_project_runbook", {
+      projectId,
+      runbookId,
+      params: params ?? null,
     }),
   stopTask: (taskId: string) => invoke<void>("stop_task", { taskId }),
   archiveTask: (taskId: string) => invoke<void>("archive_task", { taskId }),
@@ -439,6 +511,18 @@ export const api = {
     listen<TeamDetail[]>("teams-updated", (e) => cb(e.payload)),
   onSkillsChanged: (cb: (skills: SkillDef[]) => void): Promise<UnlistenFn> =>
     listen<SkillDef[]>("skills-changed", (e) => cb(e.payload)),
+  onTaskVerificationUpdated: (
+    cb: (evt: TaskVerificationUpdatedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<TaskVerificationUpdatedEvent>("task-verification-updated", (e) =>
+      cb(e.payload)
+    ),
+  onWorkflowRunUpdated: (
+    cb: (evt: WorkflowRunUpdatedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<WorkflowRunUpdatedEvent>("workflow-run-updated", (e) =>
+      cb(e.payload)
+    ),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
     listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

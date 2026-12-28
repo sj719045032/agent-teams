@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, Cpu, Gauge, Terminal, Zap } from "lucide-react";
-import type { ModelInfo, ProviderBinaryStatus } from "../types";
+import { ChevronDown, Cpu, Gauge, Sparkles, Terminal, Zap } from "lucide-react";
+import type { AutonomyLevel, ModelInfo, ProviderBinaryStatus } from "../types";
 import { useI18n } from "../i18n";
 import {
   KNOWN_PROVIDERS,
@@ -24,12 +24,14 @@ interface EngineConfigPopoverProps {
   providerId: string;
   modelValue: string;
   modeValue?: string;
+  autonomyValue?: AutonomyLevel;
   providers: ProviderBinaryStatus[];
   agyModels: ModelInfo[];
   disabled?: boolean;
   onChangeProvider: (providerId: string) => void;
   onChangeModel: (modelValue: string) => void;
   onChangeMode?: (modeValue: string) => void;
+  onChangeAutonomyLevel?: (level: AutonomyLevel) => void;
 }
 
 export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
@@ -39,12 +41,14 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
       providerId,
       modelValue,
       modeValue,
+      autonomyValue,
       providers,
       agyModels,
       disabled = false,
       onChangeProvider,
       onChangeModel,
       onChangeMode,
+      onChangeAutonomyLevel,
     }) => {
       const { t } = useI18n();
       const [open, setOpen] = useState(false);
@@ -118,6 +122,15 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
             label: t("settings.workerMode.acceptEditsShort"),
           },
           { value: "plan", label: t("settings.workerMode.planShort") },
+        ],
+        [t]
+      );
+
+      const autonomyOptions = useMemo(
+        () => [
+          { value: "supervised", label: t("autonomy.levelSupervised") },
+          { value: "milestone", label: t("autonomy.levelMilestone") },
+          { value: "hands_free", label: t("autonomy.levelHandsFree") },
         ],
         [t]
       );
@@ -366,23 +379,57 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
                   </div>
                 )}
 
-                {/* Worker Default Permission Mode */}
-                {!isMaster && onChangeMode && modeValue && (
-                  <div className="space-y-1">
-                    <label className="flex items-center gap-1 text-[11px] font-medium text-slate-400">
-                      <Zap className="w-3 h-3 text-amber-400" />
-                      {t("composer.panelModeLabel")}
-                    </label>
-                    <DarkSelect
-                      value={modeValue}
-                      options={modeOptions}
-                      onChange={onChangeMode}
-                      dropdownWidth={268}
-                      placement="top"
-                      className="w-full h-8 px-2.5 rounded-xl bg-chrome text-[12px]"
-                    />
-                  </div>
-                )}
+                {/* Worker Default Permission Mode + Cross-Stage Autonomy Level (Dual Axis) */}
+                {!isMaster &&
+                  ((onChangeMode && modeValue) ||
+                    (onChangeAutonomyLevel && autonomyValue)) && (
+                    <div className="space-y-2 pt-1 border-t border-line-subtle">
+                      <div className="grid grid-cols-2 gap-2">
+                        {onChangeMode && modeValue && (
+                          <div className="space-y-1">
+                            <label className="flex items-center gap-1 text-[11px] font-medium text-slate-400">
+                              <Zap className="w-3 h-3 text-amber-400 shrink-0" />
+                              <span className="truncate">
+                                {t("composer.panelModeLabel")}
+                              </span>
+                            </label>
+                            <DarkSelect
+                              value={modeValue}
+                              options={modeOptions}
+                              onChange={onChangeMode}
+                              dropdownWidth={160}
+                              placement="top"
+                              className="w-full h-8 px-2 rounded-xl bg-chrome text-[11.5px]"
+                            />
+                          </div>
+                        )}
+
+                        {onChangeAutonomyLevel && autonomyValue && (
+                          <div className="space-y-1">
+                            <label className="flex items-center gap-1 text-[11px] font-medium text-slate-400">
+                              <Sparkles className="w-3 h-3 text-indigo-400 shrink-0" />
+                              <span className="truncate">
+                                {t("autonomy.levelLabel")}
+                              </span>
+                            </label>
+                            <DarkSelect
+                              value={autonomyValue}
+                              options={autonomyOptions}
+                              onChange={(val) =>
+                                onChangeAutonomyLevel(val as AutonomyLevel)
+                              }
+                              dropdownWidth={160}
+                              placement="top"
+                              className="w-full h-8 px-2 rounded-xl bg-chrome text-[11.5px]"
+                            />
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-[10.5px] text-slate-500 leading-snug">
+                        {t("autonomy.dualAxisHint")}
+                      </p>
+                    </div>
+                  )}
               </div>,
               document.body
             )}
