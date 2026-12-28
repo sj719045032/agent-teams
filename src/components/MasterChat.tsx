@@ -56,6 +56,7 @@ interface MasterChatProps {
   defaultWorkerMode?: string;
   widgetContext: WidgetContext;
   nativeDropEnabled?: boolean;
+  canEscCancelMaster?: boolean;
   onChangeDefaultWorkerProvider?: (provider: string) => void;
   onChangeWorkerModel?: (model: string) => void;
   onChangeWorkerMode?: (mode: string) => void;
@@ -133,6 +134,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     defaultWorkerMode = "turbo",
     widgetContext,
     nativeDropEnabled = true,
+    canEscCancelMaster = true,
     onChangeDefaultWorkerProvider,
     onChangeWorkerModel,
     onChangeWorkerMode,
@@ -508,6 +510,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
           hasMessages={messages.length > 0}
           isWorking={isWorking}
           nativeDropEnabled={nativeDropEnabled}
+          canEscCancelMaster={canEscCancelMaster}
           nextActions={nextActions}
           prefillInput={effectivePrefill}
           onClearPrefill={clearEffectivePrefill}

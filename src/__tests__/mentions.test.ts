@@ -177,7 +177,7 @@ describe("mentionHelpers", () => {
     expect(stripMentionTrigger("请帮我看看 @aud", 6)).toBe("请帮我看看 ");
   });
 
-  it("groups @ candidates into Projects -> Teams -> Active Tasks and excludes disbanded/archived/member/selected items", () => {
+  it("groups @ candidates in active-first order (Teams -> Tasks -> Projects by recency), caps unfiltered groups, and lifts cap on query/category filter", () => {
     const groups = buildMentionPaletteGroups({
       projects: PROJECTS,
       teams: TEAMS,
@@ -185,19 +185,21 @@ describe("mentionHelpers", () => {
       query: "",
     });
 
-    expect(groups.map((g) => g.kind)).toEqual(["project", "team", "task"]);
-    expect(groups[0].items.map((x) => x.mention.id)).toEqual([
-      "proj-1",
-      "proj-2",
-      "proj-3",
-    ]);
+    expect(groups.map((g) => g.kind)).toEqual(["team", "task", "project"]);
     // Disbanded team is excluded
-    expect(groups[1].items.map((x) => x.mention.id)).toEqual(["team-1"]);
+    expect(groups[0].items.map((x) => x.mention.id)).toEqual(["team-1"]);
     // Archived task and team-member sub-task are excluded; waiting_input ranks before running
-    expect(groups[2].items.map((x) => x.mention.id)).toEqual([
+    expect(groups[1].items.map((x) => x.mention.id)).toEqual([
       "task-1",
       "task-2",
     ]);
+    // Projects sorted by most recent task activity: proj-2 (archived task-archived=9000 / member=6000) -> proj-1 (5000) -> proj-3 (0)
+    expect(groups[2].items.map((x) => x.mention.id)).toEqual([
+      "proj-2",
+      "proj-1",
+      "proj-3",
+    ]);
+    expect(groups[2].totalCount).toBe(3);
 
     // Already mounted mentions are filtered out from candidates
     const filtered = buildMentionPaletteGroups({
@@ -212,6 +214,37 @@ describe("mentionHelpers", () => {
       "team:team-1",
       "task:task-2",
     ]);
+
+    // Unfiltered view caps large project lists at 5 while preserving totalCount;
+    // picking categoryFilter="project" lifts the cap to show every project.
+    const manyProjects: Project[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `p-${idx}`,
+      name: `repo-${idx}`,
+      path: `/tmp/repo-${idx}`,
+      description: "",
+      defaultMode: "auto",
+      initScript: null,
+      defaultInstructions: "",
+      createdAt: idx + 1,
+    }));
+    const capped = buildMentionPaletteGroups({
+      projects: manyProjects,
+      teams: [],
+      tasks: [],
+      query: "",
+    });
+    expect(capped[0].items).toHaveLength(5);
+    expect(capped[0].totalCount).toBe(8);
+
+    const expanded = buildMentionPaletteGroups({
+      projects: manyProjects,
+      teams: [],
+      tasks: [],
+      query: "",
+      categoryFilter: "project",
+    });
+    expect(expanded[0].items).toHaveLength(8);
+    expect(expanded[0].totalCount).toBe(8);
   });
 
   it("serializes mentions cleanly for Master compatibility and round-trips into structured bubble chips", () => {

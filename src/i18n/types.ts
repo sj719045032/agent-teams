@@ -279,6 +279,9 @@ export interface TranslationDict {
     paletteSlashHeader: string;
     paletteMentionHeader: string;
     paletteKeyHint: string;
+    paletteMentionKeyHint: string;
+    mentionFilterAll: string;
+    mentionMoreItems: string;
     badgeProject: string;
     badgeTeam: string;
     badgeTask: string;

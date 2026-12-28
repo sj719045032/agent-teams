@@ -433,10 +433,13 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
   useEffect(() => {
     if (!lightbox) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setLightbox(null);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setLightbox(null);
+      }
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
   if (!attachments || attachments.length === 0) return null;

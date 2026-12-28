@@ -188,11 +188,11 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
         };
         const onResize = () => setOpen(false);
         window.addEventListener("mousedown", onDown, true);
-        window.addEventListener("keydown", onKey);
+        document.addEventListener("keydown", onKey);
         window.addEventListener("resize", onResize);
         return () => {
           window.removeEventListener("mousedown", onDown, true);
-          window.removeEventListener("keydown", onKey);
+          document.removeEventListener("keydown", onKey);
           window.removeEventListener("resize", onResize);
         };
       }, [open]);

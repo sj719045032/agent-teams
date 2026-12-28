@@ -38,7 +38,6 @@ import {
   addMentionUnique,
   buildMentionPaletteGroups,
   flattenMentionGroups,
-  parseUserMessageContent,
   popLastMention,
   removeMentionByKey,
   resolveComposerPrefill,
@@ -46,8 +45,15 @@ import {
   stripMentionTrigger,
   type ComposerMention,
   type ComposerPrefill,
+  type MentionCategoryFilter,
+  type MentionEntityKind,
   type MentionPaletteEntry,
 } from "./composer/mentionHelpers";
+import {
+  resolveRestorableDraftOnCancel,
+  shouldGlobalEscCancelMaster,
+  type ComposerDraftSnapshot,
+} from "./composer/composerDraft";
 
 type PaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
@@ -68,6 +74,7 @@ interface MasterComposerProps {
   hasMessages: boolean;
   isWorking: boolean;
   nativeDropEnabled: boolean;
+  canEscCancelMaster?: boolean;
   nextActions: NextActionChip[];
   prefillInput?: string | ComposerPrefill;
   onClearPrefill?: () => void;
@@ -101,6 +108,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     hasMessages,
     isWorking,
     nativeDropEnabled,
+    canEscCancelMaster = true,
     nextActions,
     prefillInput,
     onClearPrefill,
@@ -118,6 +126,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
   }) => {
     const { t, locale } = useI18n();
     const skills = useAppStore((s) => s.skills);
+    const masterBusy = useAppStore((s) => s.masterBusy);
     const [input, setInput] = useState("");
     const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
     const [mentions, setMentions] = useState<ComposerMention[]>([]);
@@ -125,6 +134,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     const [uploadingImage, setUploadingImage] = useState(false);
     const [attachError, setAttachError] = useState<string | null>(null);
     const [paletteIdx, setPaletteIdx] = useState(0);
+    const [mentionFilter, setMentionFilter] =
+      useState<MentionCategoryFilter>("all");
     const [paletteDismissedFor, setPaletteDismissedFor] = useState<string | null>(
       null
     );
@@ -134,7 +145,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
     inputRef.current = input;
     const mentionsRef = useRef(mentions);
     mentionsRef.current = mentions;
+    const attachmentsRef = useRef(attachments);
+    attachmentsRef.current = attachments;
     const submittingRef = useRef(false);
+    const lastSubmittedDraftRef = useRef<ComposerDraftSnapshot | null>(null);
+    const prevMasterBusyRef = useRef(masterBusy);
 
     const selectedSkill = useMemo<SkillDef | null>(
       () =>
@@ -162,6 +177,41 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       ta.style.height = "auto";
       ta.style.height = `${Math.min(168, Math.max(46, ta.scrollHeight))}px`;
     }, [input]);
+
+    // Clear the restorable prompt snapshot once an uncancelled Master turn completes.
+    useEffect(() => {
+      if (prevMasterBusyRef.current && !masterBusy) {
+        lastSubmittedDraftRef.current = null;
+      }
+      prevMasterBusyRef.current = masterBusy;
+    }, [masterBusy]);
+
+    const handleCancelMaster = useCallback(() => {
+      const restorable = resolveRestorableDraftOnCancel(
+        lastSubmittedDraftRef.current,
+        {
+          text: inputRef.current,
+          mentions: mentionsRef.current,
+          skillId: selectedSkillRef.current?.id ?? null,
+          attachments: attachmentsRef.current,
+        }
+      );
+      lastSubmittedDraftRef.current = null;
+      onCancelMaster();
+      if (restorable) {
+        setInput(restorable.text);
+        setMentions(restorable.mentions);
+        setSelectedSkillId(restorable.skillId);
+        setAttachments(restorable.attachments);
+        setPaletteDismissedFor(null);
+        focusComposer();
+      }
+    }, [focusComposer, onCancelMaster]);
+
+    const handleResetSession = useCallback(async () => {
+      lastSubmittedDraftRef.current = null;
+      await onReset();
+    }, [onReset]);
 
     useEffect(() => {
       const onKey = (e: KeyboardEvent) => {
@@ -243,7 +293,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       return groupSkills(filteredSlashSkills);
     }, [showSkillCategories, filteredSlashSkills]);
 
-    const mentionGroups = useMemo(() => {
+    const allMentionGroups = useMemo(() => {
       if (!triggerMatch || triggerMatch.mode !== "mention") return [];
       return buildMentionPaletteGroups({
         projects,
@@ -251,8 +301,30 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         tasks: activeTasks,
         query: triggerMatch.query,
         selectedMentions: mentions,
+        categoryFilter: "all",
       });
     }, [triggerMatch, projects, activeTeams, activeTasks, mentions]);
+
+    const mentionGroups = useMemo(() => {
+      if (!triggerMatch || triggerMatch.mode !== "mention") return [];
+      if (mentionFilter === "all") return allMentionGroups;
+      return buildMentionPaletteGroups({
+        projects,
+        teams: activeTeams,
+        tasks: activeTasks,
+        query: triggerMatch.query,
+        selectedMentions: mentions,
+        categoryFilter: mentionFilter,
+      });
+    }, [
+      triggerMatch,
+      mentionFilter,
+      allMentionGroups,
+      projects,
+      activeTeams,
+      activeTasks,
+      mentions,
+    ]);
 
     const paletteItems = useMemo<PaletteItem[]>(() => {
       if (!triggerMatch) return [];
@@ -283,7 +355,46 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     useEffect(() => {
       setPaletteIdx(0);
+    }, [triggerMatch?.mode, triggerMatch?.query, mentionFilter]);
+
+    useEffect(() => {
+      if (triggerMatch?.mode !== "mention" || triggerMatch.query) {
+        setMentionFilter("all");
+      }
     }, [triggerMatch?.mode, triggerMatch?.query]);
+
+    const paletteOpen = Boolean(triggerMatch && paletteItems.length > 0);
+
+    // Allow pressing Esc anywhere in MasterChat (when no modal/drawer/popover/palette/other input
+    // takes precedence) to cancel the active Master turn and restore the just-sent prompt.
+    useEffect(() => {
+      if (!isWorking) return;
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key !== "Escape" || e.isComposing) return;
+        const activeEl = document.activeElement;
+        const isOwnTextarea = activeEl === textareaRef.current;
+        const isOtherInput =
+          !isOwnTextarea &&
+          activeEl instanceof HTMLElement &&
+          (activeEl.tagName === "TEXTAREA" ||
+            activeEl.tagName === "INPUT" ||
+            activeEl.isContentEditable);
+        if (
+          shouldGlobalEscCancelMaster({
+            isWorking,
+            canEscCancelMaster,
+            paletteOpen,
+            defaultPrevented: e.defaultPrevented,
+            activeElementIsOtherInput: isOtherInput,
+          })
+        ) {
+          e.preventDefault();
+          handleCancelMaster();
+        }
+      };
+      window.addEventListener("keydown", onKey);
+      return () => window.removeEventListener("keydown", onKey);
+    }, [isWorking, canEscCancelMaster, paletteOpen, handleCancelMaster]);
 
     const safePaletteIdx =
       paletteItems.length > 0
@@ -364,6 +475,12 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           locale
         );
 
+        lastSubmittedDraftRef.current = {
+          text: rawText,
+          mentions: [...activeMentions],
+          skillId: activeSkill?.id ?? null,
+          attachments: [...attachments],
+        };
         submittingRef.current = true;
         setInput("");
         setSelectedSkillId(null);
@@ -564,9 +681,18 @@ export const MasterComposer = React.memo<MasterComposerProps>(
         }
         if (e.key === "Escape") {
           e.preventDefault();
+          e.stopPropagation();
           setPaletteDismissedFor(input);
           return;
         }
+      }
+
+      if (e.key === "Escape" && isWorking) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopImmediatePropagation();
+        handleCancelMaster();
+        return;
       }
 
       if (e.key === "Enter" && !e.shiftKey) {
@@ -664,14 +790,71 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           {/* Floating @ / Slash Palette */}
           {paletteItems.length > 0 && triggerMatch && (
             <div className="absolute bottom-full left-0 right-0 mb-2 z-20 rounded-xl bg-card-header border border-indigo-400/30 shadow-[0_14px_40px_rgba(0,0,0,0.65)] overflow-hidden">
-              <div className="px-3 py-1.5 border-b border-line-subtle flex items-center justify-between text-[11px] text-slate-400">
-                <span>
-                  {triggerMatch.mode === "slash"
-                    ? t("composer.paletteSlashHeader")
-                    : t("composer.paletteMentionHeader")}
-                </span>
-                <span className="font-mono text-[10px] text-slate-500">
-                  {t("composer.paletteKeyHint")}
+              <div className="px-3 py-1.5 border-b border-line-subtle flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  <span>
+                    {triggerMatch.mode === "slash"
+                      ? t("composer.paletteSlashHeader")
+                      : t("composer.paletteMentionHeader")}
+                  </span>
+                  {triggerMatch.mode === "mention" &&
+                    allMentionGroups.length >= 2 && (
+                      <div className="inline-flex items-center gap-1 ml-1">
+                        {(
+                          [
+                            {
+                              id: "all" as const,
+                              label: t("composer.mentionFilterAll"),
+                              count: allMentionGroups.reduce(
+                                (sum, g) => sum + g.totalCount,
+                                0
+                              ),
+                            },
+                            ...allMentionGroups.map((g) => ({
+                              id: g.kind as MentionCategoryFilter,
+                              label:
+                                g.kind === "team"
+                                  ? t("composer.badgeTeam")
+                                  : g.kind === "task"
+                                  ? t("composer.badgeTask")
+                                  : t("composer.badgeProject"),
+                              count: g.totalCount,
+                            })),
+                          ] as Array<{
+                            id: MentionCategoryFilter;
+                            label: string;
+                            count: number;
+                          }>
+                        ).map((tab) => {
+                          const activeTab = mentionFilter === tab.id;
+                          return (
+                            <button
+                              key={tab.id}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                setMentionFilter(tab.id);
+                              }}
+                              className={`px-1.5 py-0.5 rounded text-[10px] leading-none transition-colors cursor-pointer ${
+                                activeTab
+                                  ? "bg-indigo-500/25 text-indigo-200 border border-indigo-400/40"
+                                  : "text-slate-400 hover:text-slate-200 hover:bg-tint border border-transparent"
+                              }`}
+                            >
+                              {tab.label}
+                              <span className="ml-0.5 opacity-70">
+                                {tab.count}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                </div>
+                <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                  {triggerMatch.mode === "mention"
+                    ? t("composer.paletteMentionKeyHint")
+                    : t("composer.paletteKeyHint")}
                 </span>
               </div>
               <div ref={paletteListRef} className="max-h-80 overflow-y-auto p-1">
@@ -701,6 +884,9 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     activeIdx={safePaletteIdx}
                     onHoverIdx={setPaletteIdx}
                     onSelect={applyPaletteItem}
+                    onExpandGroup={(kind: MentionEntityKind) =>
+                      setMentionFilter(kind)
+                    }
                   />
                 )}
               </div>
@@ -904,7 +1090,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     description={t("common.confirm.resetMasterDesc")}
                     okText={t("common.confirm.resetMasterOk")}
                     cancelText={t("common.actions.cancel")}
-                    onConfirm={onReset}
+                    onConfirm={handleResetSession}
                     disabled={isWorking}
                   >
                     <button
@@ -931,7 +1117,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                 {isWorking ? (
                   <button
                     type="button"
-                    onClick={onCancelMaster}
+                    onClick={handleCancelMaster}
                     title={t("composer.stopTurnTitle")}
                     className="w-8 h-8 rounded-full flex items-center justify-center bg-rose-500/20 text-rose-300 border border-rose-400/35 hover:bg-rose-500/30 transition-colors cursor-pointer"
                   >

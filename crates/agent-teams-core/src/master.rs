@@ -503,14 +503,10 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool> {
 
 fn prepare_master_workspace_at(
     ws: &Path,
-    mcp_url: &str,
+    _mcp_url: &str,
     master_provider: &str,
 ) -> Result<PathBuf> {
-    let plugin_dir = ws
-        .join(".agents")
-        .join("plugins")
-        .join("agent-teams-orchestrator");
-    std::fs::create_dir_all(&plugin_dir)?;
+    std::fs::create_dir_all(ws)?;
 
     let active_rule_file = master_rule_file_for_provider(master_provider);
     write_if_changed(&ws.join(active_rule_file), MASTER_SYSTEM_RULES)?;
@@ -523,30 +519,14 @@ fn prepare_master_workspace_at(
         }
     }
 
-    let plugin_json = json!({
-        "name": "agent-teams-orchestrator",
-        "version": "0.1.0",
-        "description": "Local orchestrator control plane for Baton"
-    });
-    write_if_changed(
-        &plugin_dir.join("plugin.json"),
-        &serde_json::to_string_pretty(&plugin_json)?,
-    )?;
-
-    let mcp_config = json!({
-        "mcpServers": {
-            "orchestrator": {
-                "url": mcp_url
-            }
-        }
-    });
-    let cfg_path = plugin_dir.join("mcp_config.json");
-    let cfg_written = write_if_changed(&cfg_path, &serde_json::to_string_pretty(&mcp_config)?)?;
-
-    #[cfg(unix)]
-    if cfg_written {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600));
+    // Remove legacy workspace plugin MCP config so `agy acp` binds the live orchestrator
+    // exclusively via explicit ACP `mcpServers` on both `session/new` and `session/load`.
+    let legacy_plugin_dir = ws
+        .join(".agents")
+        .join("plugins")
+        .join("agent-teams-orchestrator");
+    if legacy_plugin_dir.exists() {
+        let _ = std::fs::remove_dir_all(&legacy_plugin_dir);
     }
 
     Ok(ws.to_path_buf())
@@ -741,6 +721,28 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
     )
 }
 
+/// Authoritative MCP server name attached to `agy acp` Master sessions via ACP `mcpServers`.
+/// Kept identical to the historical `agent-teams-orchestrator_orchestrator` namespace so both
+/// `MASTER_SYSTEM_RULES` and resumed historical `agy` conversations keep working seamlessly.
+pub const MASTER_ACP_MCP_SERVER_NAME: &str = "agent-teams-orchestrator_orchestrator";
+
+/// Builds the ACP `mcpServers` array passed to both `session/new` and `session/load`.
+/// Explicitly passing the live HTTP MCP endpoint on `session/load` ensures `agy acp`
+/// immediately re-handshakes (`initialize` + `tools/list`) after app restarts or turn cancels.
+pub fn build_master_acp_mcp_servers(mcp_url: &str) -> Value {
+    let trimmed = mcp_url.trim();
+    if trimmed.is_empty() {
+        json!([])
+    } else {
+        json!([{
+            "type": "http",
+            "name": MASTER_ACP_MCP_SERVER_NAME,
+            "url": trimmed,
+            "headers": []
+        }])
+    }
+}
+
 pub struct PersistentMasterAcp {
     child: Child,
     pid: u32,
@@ -748,6 +750,7 @@ pub struct PersistentMasterAcp {
     stdout: Lines<BufReader<ChildStdout>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     ws: PathBuf,
+    mcp_url: String,
     session_id: String,
     current_model: String,
     available_models: Vec<String>,
@@ -916,6 +919,7 @@ impl PersistentMasterAcp {
     pub async fn spawn(
         agy_path: &str,
         ws: PathBuf,
+        mcp_url: String,
         target_model: &str,
         saved_session_id: Option<&str>,
     ) -> Result<Self> {
@@ -975,6 +979,7 @@ impl PersistentMasterAcp {
             stdout,
             stderr_tail,
             ws: ws.clone(),
+            mcp_url,
             session_id: String::new(),
             current_model: String::new(),
             available_models: Vec::new(),
@@ -1075,7 +1080,7 @@ impl PersistentMasterAcp {
                 json!({
                     "sessionId": sid,
                     "cwd": self.ws.to_string_lossy().to_string(),
-                    "mcpServers": []
+                    "mcpServers": build_master_acp_mcp_servers(&self.mcp_url)
                 }),
             )
             .await?;
@@ -1095,7 +1100,7 @@ impl PersistentMasterAcp {
                 "session/new",
                 json!({
                     "cwd": self.ws.to_string_lossy().to_string(),
-                    "mcpServers": []
+                    "mcpServers": build_master_acp_mcp_servers(&self.mcp_url)
                 }),
             )
             .await?;
@@ -1531,6 +1536,7 @@ pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
         let client = PersistentMasterAcp::spawn(
             &settings.agy_path,
             ws.clone(),
+            mcp_url.clone(),
             &settings.master_model,
             saved_sid.as_deref(),
         )
@@ -2468,6 +2474,7 @@ async fn try_llm_compaction_summary(
             let client = PersistentMasterAcp::spawn(
                 &settings.agy_path,
                 ws.clone(),
+                mcp_url.clone(),
                 &settings.master_model,
                 saved_sid.as_deref(),
             )
@@ -2709,6 +2716,7 @@ pub async fn run_master_turn(
             let client = PersistentMasterAcp::spawn(
                 &fresh_settings.agy_path,
                 ws.clone(),
+                mcp_url.clone(),
                 &fresh_settings.master_model,
                 saved_sid.as_deref(),
             )
@@ -2959,12 +2967,28 @@ mod tests {
         ));
         let url = "http://127.0.0.1:41234/mcp/tok";
 
-        // 1. agy -> only GEMINI.md
+        // 1. agy -> only GEMINI.md, and legacy plugin dir is removed so ACP mcpServers is sole source of truth
+        let legacy_plugin = tmp
+            .join(".agents")
+            .join("plugins")
+            .join("agent-teams-orchestrator");
+        std::fs::create_dir_all(&legacy_plugin).unwrap();
+        std::fs::write(legacy_plugin.join("mcp_config.json"), "{}").unwrap();
+
         prepare_master_workspace_at(&tmp, url, "agy").unwrap();
         assert!(tmp.join("GEMINI.md").exists());
         assert!(!tmp.join("CLAUDE.md").exists());
         assert!(!tmp.join("AGENTS.md").exists());
+        assert!(!legacy_plugin.exists());
         assert!(!write_if_changed(&tmp.join("GEMINI.md"), MASTER_SYSTEM_RULES).unwrap());
+
+        let servers = build_master_acp_mcp_servers(url);
+        let arr = servers.as_array().expect("mcpServers array");
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["type"], "http");
+        assert_eq!(arr[0]["name"], MASTER_ACP_MCP_SERVER_NAME);
+        assert_eq!(arr[0]["url"], url);
+        assert_eq!(build_master_acp_mcp_servers("   "), json!([]));
 
         // 2. switch to claude -> only CLAUDE.md, stale GEMINI.md removed
         prepare_master_workspace_at(&tmp, url, "claude").unwrap();

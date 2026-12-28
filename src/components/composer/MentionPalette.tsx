@@ -13,14 +13,15 @@ interface MentionPaletteProps {
   activeIdx: number;
   onHoverIdx: (idx: number) => void;
   onSelect: (entry: MentionPaletteEntry) => void;
+  onExpandGroup?: (kind: MentionEntityKind) => void;
 }
 
 /**
  * Grouped `@` candidate list aligned with structured MentionChip icons and semantic colors.
- * Groups strictly in order: Projects -> Teams -> Active Tasks.
+ * Groups in active-first order: Active Teams -> Active Tasks -> Projects (by recency).
  */
 export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
-  ({ groups, activeIdx, onHoverIdx, onSelect }) => {
+  ({ groups, activeIdx, onHoverIdx, onSelect, onExpandGroup }) => {
     const { t } = useI18n();
 
     const groupTitle = (kind: MentionEntityKind): string => {
@@ -185,6 +186,20 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                 </button>
               );
             })}
+            {group.totalCount > group.items.length && (
+              <button
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onExpandGroup?.(group.kind);
+                }}
+                className="w-full text-left px-2.5 py-1.5 text-[11px] text-indigo-300/85 hover:text-indigo-200 hover:bg-tint rounded-lg transition-colors cursor-pointer"
+              >
+                {t("composer.mentionMoreItems", {
+                  count: group.totalCount - group.items.length,
+                })}
+              </button>
+            )}
           </div>
         ))}
       </>

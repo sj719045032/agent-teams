@@ -156,7 +156,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         }
       };
       const onKey = (e: KeyboardEvent) => {
-        if (e.key === "Escape") setOpenMenu(null);
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setOpenMenu(null);
+        }
       };
       document.addEventListener("mousedown", onMouseDown);
       document.addEventListener("keydown", onKey);

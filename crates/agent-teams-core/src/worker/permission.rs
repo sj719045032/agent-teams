@@ -101,8 +101,11 @@ pub fn canonical_tool_label(canonical_name: &str) -> Option<&'static str> {
         }
         "grep_search" | "find_by_name" | "Grep" | "Glob" => Some("搜索代码"),
         "list_dir" | "LS" => Some("浏览目录"),
-        "WebSearch" | "web_search" => Some("网页搜索"),
-        "WebFetch" | "web_fetch" | "webfetch" => Some("抓取网页"),
+        "WebSearch" | "web_search" | "search_web" => Some("网页搜索"),
+        "WebFetch" | "web_fetch" | "webfetch" | "read_url_content" | "fetch_url" => {
+            Some("抓取网页")
+        }
+        "command_status" | "read_terminal" => Some("查看命令输出"),
         "swarm" => Some("调度 Swarm 成员"),
         "post_message" => Some("Swarm 留言板发言"),
         "read_board" => Some("查看 Swarm 留言板"),
@@ -222,11 +225,8 @@ impl ToolDescriptor {
             };
         }
 
-        // 4. Third-party external MCP tools & outbound web fetch (SSRF / exfiltration surface)
-        if lower.starts_with("mcp__")
-            || lower == "call_mcp_tool"
-            || matches!(lower.as_str(), "webfetch" | "web_fetch")
-        {
+        // 4. Third-party external MCP tools (strictly fail-closed to ExternalTool)
+        if lower.starts_with("mcp__") || lower == "call_mcp_tool" {
             let label = canonical_tool_label(trimmed)
                 .unwrap_or(trimmed)
                 .to_string();
@@ -237,7 +237,7 @@ impl ToolDescriptor {
             };
         }
 
-        // 5. Local read-only inspection & search tools
+        // 5. Local & web read-only inspection / research tools
         if matches!(
             lower.as_str(),
             "read"
@@ -253,6 +253,13 @@ impl ToolDescriptor {
                 | "list_dir"
                 | "websearch"
                 | "web_search"
+                | "search_web"
+                | "webfetch"
+                | "web_fetch"
+                | "read_url_content"
+                | "fetch_url"
+                | "command_status"
+                | "read_terminal"
                 | "read_board"
                 | "listagents"
                 | "monitor"
@@ -697,6 +704,116 @@ fn is_read_only_sqlite3_command(args: &[String]) -> bool {
     })
 }
 
+fn is_read_only_kubectl_command(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if matches!(
+            a,
+            "-n" | "--namespace" | "--context" | "--kubeconfig" | "--cluster" | "--user"
+        ) {
+            if idx + 1 >= args.len() {
+                return false;
+            }
+            idx += 2;
+        } else if a.starts_with("--namespace=")
+            || a.starts_with("--context=")
+            || a.starts_with("--kubeconfig=")
+            || a.starts_with("--cluster=")
+            || a.starts_with("--user=")
+            || matches!(a, "-A" | "--all-namespaces")
+        {
+            idx += 1;
+        } else if a.starts_with('-') {
+            return false;
+        } else {
+            break;
+        }
+    }
+    let Some(sub) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+    match sub {
+        "get" | "describe" | "logs" | "explain" | "api-resources" | "api-versions"
+        | "version" | "cluster-info" | "top" => true,
+        "config" => matches!(
+            rest.first().map(String::as_str),
+            Some("current-context" | "get-contexts" | "get-clusters" | "view")
+        ),
+        _ => false,
+    }
+}
+
+fn is_read_only_docker_command(args: &[String]) -> bool {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[1..];
+    match sub {
+        "ps" | "images" | "inspect" | "logs" | "version" | "info" => true,
+        "stats" => rest.iter().any(|a| a == "--no-stream"),
+        "network" | "volume" | "image" | "container" => {
+            matches!(rest.first().map(String::as_str), Some("ls" | "list" | "inspect"))
+        }
+        "compose" => {
+            matches!(
+                rest.first().map(String::as_str),
+                Some("ps" | "ls" | "logs" | "config" | "images" | "version")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn is_read_only_helm_command(args: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if matches!(a, "-n" | "--namespace" | "--kube-context" | "--kubeconfig") {
+            if idx + 1 >= args.len() {
+                return false;
+            }
+            idx += 2;
+        } else if a.starts_with("--namespace=")
+            || a.starts_with("--kube-context=")
+            || a.starts_with("--kubeconfig=")
+            || matches!(a, "-A" | "--all-namespaces")
+        {
+            idx += 1;
+        } else if a.starts_with('-') {
+            return false;
+        } else {
+            break;
+        }
+    }
+    let Some(sub) = args.get(idx).map(String::as_str) else {
+        return false;
+    };
+    let rest = &args[idx + 1..];
+    match sub {
+        "list" | "ls" | "status" | "get" | "history" | "version" | "show" => true,
+        "repo" => matches!(rest.first().map(String::as_str), Some("list" | "ls")),
+        _ => false,
+    }
+}
+
+fn is_read_only_gh_command(args: &[String]) -> bool {
+    let Some(group) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let sub = args.get(1).map(String::as_str);
+    match (group, sub) {
+        ("--version" | "-V" | "version", _) => true,
+        ("auth", Some("status")) => true,
+        ("status", _) => true,
+        ("pr" | "issue" | "run" | "release" | "repo" | "workflow", Some(action)) => {
+            matches!(action, "view" | "list" | "ls" | "status" | "diff" | "checks")
+        }
+        _ => false,
+    }
+}
+
 fn is_read_only_simple_command(tokens: &[String]) -> bool {
     let mut start = 0usize;
     while start < tokens.len() && is_safe_env_assignment(&tokens[start]) {
@@ -711,11 +828,14 @@ fn is_read_only_simple_command(tokens: &[String]) -> bool {
     let args = &tokens[start + 1..];
 
     match cmd {
+        "cd" => args.len() <= 1,
         "ls" | "pwd" | "stat" | "file" | "wc" | "du" | "df" | "cat" | "head" | "tail" | "cut"
         | "tr" | "nl" | "rev" | "fold" | "column" | "paste" | "comm" | "diff" | "cmp"
-        | "realpath" | "readlink" | "dirname" | "basename" | "which" | "uname" | "date"
-        | "whoami" | "id" | "echo" | "printf" | "true" | "false" | "md5" | "md5sum" | "shasum"
+        | "realpath" | "readlink" | "dirname" | "basename" | "which" | "uname" | "sw_vers"
+        | "hostname" | "uptime" | "date" | "whoami" | "id" | "groups" | "ps" | "lsof"
+        | "printenv" | "echo" | "printf" | "true" | "false" | "md5" | "md5sum" | "shasum"
         | "sha256sum" | "strings" | "hexdump" | "xxd" | "od" | "jq" => true,
+        "env" => args.is_empty(),
         "grep" | "egrep" | "fgrep" | "ag" => true,
         "rg" => !args
             .iter()
@@ -738,21 +858,57 @@ fn is_read_only_simple_command(tokens: &[String]) -> bool {
         "sed" => is_read_only_sed_command(args),
         "git" => is_read_only_git_command(args),
         "sqlite3" => is_read_only_sqlite3_command(args),
-        "cargo" | "rustc" | "node" | "pnpm" | "npm" | "python3" | "go" => {
+        "kubectl" => is_read_only_kubectl_command(args),
+        "docker" => is_read_only_docker_command(args),
+        "helm" => is_read_only_helm_command(args),
+        "gh" => is_read_only_gh_command(args),
+        "cargo" => matches!(
+            args.first().map(String::as_str),
+            Some("--version" | "-V" | "version" | "metadata" | "tree" | "pkgid" | "locate-project")
+        ),
+        "go" => matches!(
+            args.first().map(String::as_str),
+            Some("version" | "env" | "list" | "doc")
+        ),
+        "pnpm" | "npm" => matches!(
+            args.first().map(String::as_str),
+            Some("--version" | "-v" | "version" | "list" | "ls" | "why" | "outdated")
+        ),
+        "rustc" | "node" | "python3" => {
             args.len() == 1 && matches!(args[0].as_str(), "--version" | "-V" | "-v" | "version")
         }
         _ => false,
     }
 }
 
-/// Fail-closed classifier determining whether a shell command string is strictly read-only
-/// (zero filesystem writes, zero redirections/command substitutions, every pipeline/compound
-/// segment independently whitelisted).
+/// Fail-closed classifier determining whether a shell command string (single-line or
+/// safe multi-line read-only script) is strictly read-only: zero filesystem writes,
+/// zero redirections/command substitutions, every pipeline/compound segment on every
+/// line independently whitelisted.
 pub fn is_strictly_read_only_shell_command(cmd: &str) -> bool {
-    let Some(segments) = split_safe_shell_segments(cmd) else {
+    if cmd.trim().is_empty() || cmd.bytes().any(|b| b == 0) {
         return false;
-    };
-    segments.iter().all(|seg| is_read_only_simple_command(seg))
+    }
+    let mut total_segments = 0usize;
+    let mut saw_any = false;
+    for raw_line in cmd.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(segments) = split_safe_shell_segments(line) else {
+            return false;
+        };
+        total_segments += segments.len();
+        if total_segments > 24 {
+            return false;
+        }
+        if !segments.iter().all(|seg| is_read_only_simple_command(seg)) {
+            return false;
+        }
+        saw_any = true;
+    }
+    saw_any
 }
 
 impl PermissionPolicy {
@@ -1000,16 +1156,30 @@ mod tests {
         assert_eq!(read.trust_tier, ToolTrustTier::ReadOnly);
         assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &read));
 
-        // P1-1: WebFetch must be ExternalTool, requiring interactive approval in Plan & AcceptEdits
+        // Built-in research/web tools (`search_web`, `WebFetch`, `read_url_content`, `command_status`)
+        // classify as ReadOnly so read-only Plan research tasks do not nag on doc/web lookups.
+        let search_web = ToolDescriptor::normalize("search_web", None, None);
+        assert_eq!(search_web.trust_tier, ToolTrustTier::ReadOnly);
+        assert_eq!(search_web.display_label, "网页搜索");
+        assert!(!PermissionPolicy::requires_interactive_approval(
+            PermissionMode::Plan,
+            &search_web
+        ));
+
         let webfetch = ToolDescriptor::normalize("WebFetch", None, None);
-        assert_eq!(webfetch.trust_tier, ToolTrustTier::ExternalTool);
+        assert_eq!(webfetch.trust_tier, ToolTrustTier::ReadOnly);
         assert_eq!(webfetch.display_label, "抓取网页");
-        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &webfetch));
-        assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
+        assert!(!PermissionPolicy::requires_interactive_approval(
+            PermissionMode::Plan,
             &webfetch
         ));
-        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &webfetch));
+
+        let cmd_status = ToolDescriptor::normalize("command_status", None, None);
+        assert_eq!(cmd_status.trust_tier, ToolTrustTier::ReadOnly);
+        assert!(!PermissionPolicy::requires_interactive_approval(
+            PermissionMode::Plan,
+            &cmd_status
+        ));
 
         let edit = ToolDescriptor::normalize("Edit", None, None);
         assert_eq!(edit.trust_tier, ToolTrustTier::WorkspaceWrite);
@@ -1148,6 +1318,17 @@ mod tests {
             "cat Cargo.toml | grep -n version | head -n 20",
             "LC_ALL=C sort Cargo.toml | uniq -c",
             "sqlite3 -readonly ~/.agent-teams/data.db \"SELECT COUNT(*) FROM tasks;\"",
+            "cd crates/agent-teams-core && git status --short",
+            "# inspect repo\ncd src\nls -la\ngit log -n 3 --oneline",
+            "kubectl -n kube-system get pods -o wide",
+            "kubectl logs --tail 50 deploy/coredns",
+            "docker ps -a && docker logs --tail 20 my-app",
+            "helm -n prod list",
+            "gh pr view 42 && gh pr diff 42",
+            "cargo metadata --no-deps && cargo tree -p agent-teams-core",
+            "go list ./... && go env GOPATH",
+            "pnpm list --depth 0",
+            "ps aux | grep baton",
             "cargo --version",
             "node -v",
         ];
@@ -1221,10 +1402,19 @@ mod tests {
             "./ls",
             "/tmp/git status",
             "LD_PRELOAD=/tmp/evil.so ls",
-            // Sqlite3 write / shell escape
+            // Sqlite3 write / shell escape & mutating ops commands
             "sqlite3 data.db \"DELETE FROM tasks\"",
             "sqlite3 -readonly data.db \".shell id\"",
             "sqlite3 -readonly data.db \".output /tmp/x\"",
+            "kubectl apply -f deploy.yaml",
+            "kubectl delete pod foo",
+            "kubectl exec -it foo -- sh",
+            "docker run --rm alpine sh",
+            "docker exec -it app sh",
+            "helm upgrade --install rel chart",
+            "gh pr merge 42",
+            "env FOO=bar sh",
+            "cd /tmp && rm -rf foo",
         ];
         for cmd in denied {
             assert!(

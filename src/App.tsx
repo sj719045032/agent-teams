@@ -938,6 +938,13 @@ function AppWorkspace({
     messages.length > 0 &&
     !onboarding.tourOpen;
 
+  const canEscCancelMaster =
+    !settingsOpen &&
+    !previewFile &&
+    !showOnboardingModal &&
+    !onboarding.tourOpen &&
+    (!anyDrawerOpen || effectiveDrawerPinned);
+
   useEffect(() => {
     if (!showOnboardingModal) return;
     const onKey = (e: KeyboardEvent) => {
@@ -1124,6 +1131,7 @@ function AppWorkspace({
           defaultWorkerMode={settings.defaultWorkerMode}
           widgetContext={widgetContext}
           nativeDropEnabled={nativeDropEnabled}
+          canEscCancelMaster={canEscCancelMaster}
           onChangeDefaultWorkerProvider={handleChangeDefaultWorkerProvider}
           onChangeWorkerModel={handleChangeWorkerModel}
           onChangeWorkerMode={handleChangeWorkerMode}
