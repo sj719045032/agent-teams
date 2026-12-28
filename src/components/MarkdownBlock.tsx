@@ -8,21 +8,52 @@ import remarkCjkFriendly from "remark-cjk-friendly";
 import { api } from "../lib/api";
 import { hljs } from "../lib/hljs";
 import { isSafeInlineRasterDataUrl } from "../lib/markdownImage";
+import {
+  STREAMING_BLOCK_SPLIT_MIN_CHARS,
+  createInlineMentionsRemarkPlugin,
+  isTrivialPlainText,
+  remarkSoftBreaks,
+  splitStreamingMarkdownBlocks,
+} from "../lib/markdownBlocks";
 import { appStoreActions } from "../store/appStore";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { CopyButton } from "./CopyButton";
 import { MarkdownImage } from "./MarkdownImage";
+import type {
+  ComposerMention,
+  MentionLookupContext,
+} from "./composer/mentionHelpers";
 
 const LazyMermaid = lazy(() => import("./LazyMermaid"));
+
+export type MarkdownDensity = "default" | "compact" | "quote";
+export type MarkdownTone = "default" | "inherit" | "user-bubble";
+
+export interface MarkdownInlineMentionConfig {
+  context: MentionLookupContext;
+  relatedTaskIds?: string[];
+  headerMentions?: ComposerMention[];
+  renderMention: (mention: ComposerMention, key: string) => React.ReactNode;
+}
 
 interface MarkdownBlockProps {
   content: string;
   className?: string;
   isStreaming?: boolean;
-  /** Visual density: `"quote"` renders compact inline-friendly Markdown for quote previews & bubble headers. */
-  density?: "default" | "quote";
+  /** Visual density: `"default"` for full prose, `"compact"` for popovers/banners/prompts, `"quote"` for inline previews. */
+  density?: MarkdownDensity;
+  /** Color tone: `"default"` for standard cards, `"inherit"` to follow container foreground, `"user-bubble"` for Master user bubbles. */
+  tone?: MarkdownTone;
   /** Optional base directory used to resolve relative local file links inside Markdown. */
   baseDir?: string;
+  /** Preserve single newlines as `<br />` (useful for user-typed chat messages & task prompts). */
+  preserveLineBreaks?: boolean;
+  /** Render links as non-interactive spans (required when nested inside `<button>`). */
+  disableLinks?: boolean;
+  /** Render root and paragraph wrappers as `<span>` (useful inside buttons or inline headers). */
+  inline?: boolean;
+  /** Optional inline `@mention` chip resolver operating on mdast text nodes (skips code & links). */
+  inlineMentions?: MarkdownInlineMentionConfig;
 }
 
 const LOCAL_FILE_EXT_RE =
@@ -90,7 +121,8 @@ const FastCodeBlock: React.FC<{
   lang: string;
   code: string;
   isStreaming: boolean;
-}> = React.memo(({ lang, code, isStreaming }) => {
+  compact?: boolean;
+}> = React.memo(({ lang, code, isStreaming, compact = false }) => {
   const highlightedHtml = useMemo(() => {
     // Skip syntax highlighting during active streaming or on huge blocks for 60fps rendering
     if (isStreaming || code.length > 20000) return null;
@@ -105,14 +137,26 @@ const FastCodeBlock: React.FC<{
   }, [lang, code, isStreaming]);
 
   return (
-    <div className="my-2.5 rounded-xl overflow-hidden border border-line bg-field">
-      <div className="flex items-center justify-between px-3 py-1.5 bg-tint-subtle border-b border-line-subtle text-[11px] text-slate-400">
+    <div
+      className={`${
+        compact ? "my-1.5 rounded-lg" : "my-2.5 rounded-xl"
+      } overflow-hidden border border-line bg-field text-slate-200`}
+    >
+      <div
+        className={`flex items-center justify-between ${
+          compact ? "px-2.5 py-1" : "px-3 py-1.5"
+        } bg-tint-subtle border-b border-line-subtle text-[11px] text-slate-400`}
+      >
         <span className="font-mono uppercase tracking-wider text-[10px] text-slate-400">
           {lang || "text"}
         </span>
         {!isStreaming && <CopyButton text={code} label="复制代码" />}
       </div>
-      <pre className="p-3 overflow-x-auto text-[12px] leading-[1.6] font-mono text-slate-200 m-0">
+      <pre
+        className={`${
+          compact ? "p-2.5 text-[11.5px] leading-[1.55]" : "p-3 text-[12px] leading-[1.6]"
+        } overflow-x-auto font-mono text-slate-200 m-0`}
+      >
         {highlightedHtml ? (
           <code
             className="hljs"
@@ -126,62 +170,157 @@ const FastCodeBlock: React.FC<{
   );
 });
 
-const REMARK_PLUGINS = [remarkGfm, remarkCjkFriendly];
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const REMARK_PLUGINS_DEFAULT: any[] = [remarkGfm, remarkCjkFriendly];
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const REMARK_PLUGINS_BREAKS: any[] = [remarkGfm, remarkCjkFriendly, remarkSoftBreaks];
 
-function buildMarkdownComponents(
-  isStreaming: boolean,
-  baseDir?: string
-): Components {
+interface BuildComponentOptions {
+  density: MarkdownDensity;
+  tone: MarkdownTone;
+  isStreaming: boolean;
+  baseDir?: string;
+  disableLinks: boolean;
+  inline: boolean;
+}
+
+function buildStandardMarkdownComponents({
+  density,
+  tone,
+  isStreaming,
+  baseDir,
+  disableLinks,
+}: BuildComponentOptions): Components {
+  const compact = density === "compact";
+  const isUserBubble = tone === "user-bubble";
+  const isInherit = tone === "inherit" || isUserBubble;
+
+  const headingPrimary = isInherit ? "text-inherit" : "text-slate-100";
+  const headingH3 = isInherit ? "text-inherit" : "text-indigo-100";
+  const bodyColor = isInherit ? "text-inherit" : "text-slate-200";
+  const strongColor = isInherit ? "text-inherit" : "text-slate-100";
+  const listMarker = isUserBubble
+    ? "marker:text-current/70"
+    : isInherit
+    ? "marker:text-current/65"
+    : "marker:text-indigo-400/80";
+  const dividerBorder = isUserBubble ? "border-current/25" : "border-line";
+
+  const blockquoteClass = isUserBubble
+    ? `${compact ? "my-1.5 pl-3 py-0.5" : "my-2.5 pl-3.5 py-1"} border-l-2 rounded-r-lg user-bubble-blockquote text-inherit opacity-95`
+    : isInherit
+    ? `${compact ? "my-1.5 pl-3 py-0.5" : "my-2.5 pl-3.5 py-1"} border-l-2 border-current/35 bg-tint-subtle rounded-r-lg text-inherit opacity-90`
+    : `${compact ? "my-1.5 pl-3 py-0.5" : "my-2.5 pl-3.5 py-1"} border-l-2 border-indigo-400/60 bg-indigo-500/[0.05] rounded-r-lg text-slate-300`;
+
+  const inlineCodeClass = isUserBubble
+    ? `rounded-md px-1.5 py-0.5 ${compact ? "text-[11px]" : "text-[12px]"} font-mono border user-bubble-code`
+    : isInherit
+    ? `rounded-md bg-tint-strong px-1.5 py-0.5 ${compact ? "text-[11px]" : "text-[12px]"} font-mono text-inherit border border-line-subtle`
+    : `rounded-md bg-tint-strong px-1.5 py-0.5 ${compact ? "text-[11px]" : "text-[12px]"} font-mono text-indigo-200 border border-line-subtle`;
+
+  const localLinkClass = isInherit
+    ? "underline decoration-current/55 underline-offset-2 hover:opacity-85 cursor-pointer"
+    : "text-indigo-300 hover:text-indigo-200 underline decoration-indigo-400/50 underline-offset-2 cursor-pointer";
+  const externalLinkClass = isInherit
+    ? "underline decoration-current/55 underline-offset-2 hover:opacity-85 cursor-pointer"
+    : "text-sky-400 hover:text-sky-300 underline underline-offset-2 cursor-pointer";
+
   return {
     h1: ({ children }) => (
-      <h1 className="text-[17px] font-semibold text-slate-100 mt-4 mb-2 pb-1.5 border-b border-line">
+      <h1
+        className={`${
+          compact
+            ? "text-[14px] mt-2.5 mb-1 pb-1"
+            : "text-[17px] mt-4 mb-2 pb-1.5"
+        } first:mt-0 font-semibold ${headingPrimary} border-b ${dividerBorder}`}
+      >
         {children}
       </h1>
     ),
     h2: ({ children }) => (
-      <h2 className="text-[15.5px] font-semibold text-slate-100 mt-4 mb-2">
+      <h2
+        className={`${
+          compact ? "text-[13px] mt-2.5 mb-1" : "text-[15.5px] mt-4 mb-2"
+        } first:mt-0 font-semibold ${headingPrimary}`}
+      >
         {children}
       </h2>
     ),
     h3: ({ children }) => (
-      <h3 className="text-[14px] font-semibold text-indigo-100 mt-3 mb-1.5">
+      <h3
+        className={`${
+          compact ? "text-[12.5px] mt-2 mb-1" : "text-[14px] mt-3 mb-1.5"
+        } first:mt-0 font-semibold ${headingH3}`}
+      >
         {children}
       </h3>
     ),
     h4: ({ children }) => (
-      <h4 className="text-[13.5px] font-semibold text-slate-100 mt-2.5 mb-1">
+      <h4
+        className={`${
+          compact ? "text-[12px] mt-1.5 mb-0.5" : "text-[13.5px] mt-2.5 mb-1"
+        } first:mt-0 font-semibold ${headingPrimary}`}
+      >
         {children}
       </h4>
     ),
     p: ({ children }) => (
-      <p className="my-2 first:mt-0 last:mb-0 text-slate-200">{children}</p>
+      <p
+        className={`${
+          compact ? "my-1.5" : "my-2"
+        } first:mt-0 last:mb-0 ${bodyColor}`}
+      >
+        {children}
+      </p>
     ),
     ul: ({ children }) => (
-      <ul className="my-2 pl-5 space-y-1 list-disc marker:text-indigo-400/80">
+      <ul
+        className={`${
+          compact ? "my-1.5 pl-4 space-y-0.5" : "my-2 pl-5 space-y-1"
+        } list-disc ${listMarker}`}
+      >
         {children}
       </ul>
     ),
     ol: ({ children }) => (
-      <ol className="my-2 pl-5 space-y-1 list-decimal marker:text-indigo-400/80">
+      <ol
+        className={`${
+          compact ? "my-1.5 pl-4 space-y-0.5" : "my-2 pl-5 space-y-1"
+        } list-decimal ${listMarker}`}
+      >
         {children}
       </ol>
     ),
     li: ({ children }) => (
-      <li className="text-slate-200 leading-[1.65]">{children}</li>
+      <li
+        className={`${bodyColor} ${
+          compact ? "leading-[1.55]" : "leading-[1.65]"
+        }`}
+      >
+        {children}
+      </li>
     ),
     strong: ({ children }) => (
-      <strong className="font-semibold text-slate-100">{children}</strong>
+      <strong className={`font-semibold ${strongColor}`}>{children}</strong>
     ),
     blockquote: ({ children }) => (
-      <blockquote className="my-2.5 pl-3.5 py-1 border-l-2 border-indigo-400/60 bg-indigo-500/[0.05] rounded-r-lg text-slate-300">
-        {children}
-      </blockquote>
+      <blockquote className={blockquoteClass}>{children}</blockquote>
     ),
-    hr: () => <hr className="my-4 border-line" />,
+    hr: () => (
+      <hr className={`${compact ? "my-2.5" : "my-4"} ${dividerBorder}`} />
+    ),
     img: ({ src, alt, title }) => (
       <MarkdownImage src={src} alt={alt} title={title} baseDir={baseDir} />
     ),
     a: ({ href, children }) => {
+      if (disableLinks) {
+        return (
+          <span className="underline decoration-current/50 underline-offset-2">
+            {children}
+          </span>
+        );
+      }
+
       const trimmedHref = href?.trim() || "";
       const isHttp = /^https?:\/\//i.test(trimmedHref);
       const isLocalFile = !isHttp && isLocalFileHref(trimmedHref, baseDir);
@@ -198,7 +337,7 @@ function buildMarkdownComponents(
                 baseDir,
               });
             }}
-            className="text-indigo-300 hover:text-indigo-200 underline decoration-indigo-400/50 underline-offset-2 cursor-pointer"
+            className={localLinkClass}
           >
             {children}
           </a>
@@ -216,31 +355,57 @@ function buildMarkdownComponents(
             }
           }}
           rel="noreferrer"
-          className="text-sky-400 hover:text-sky-300 underline underline-offset-2 cursor-pointer"
+          className={externalLinkClass}
         >
           {children}
         </a>
       );
     },
     table: ({ children }) => (
-      <div className="my-3 overflow-x-auto rounded-xl border border-line">
-        <table className="w-full text-left border-collapse text-[12.5px]">
+      <div
+        className={`${
+          compact ? "my-2 rounded-lg" : "my-3 rounded-xl"
+        } overflow-x-auto border ${isUserBubble ? "border-current/20" : "border-line"}`}
+      >
+        <table
+          className={`w-full text-left border-collapse ${
+            compact ? "text-[11.5px]" : "text-[12.5px]"
+          }`}
+        >
           {children}
         </table>
       </div>
     ),
     thead: ({ children }) => (
-      <thead className="bg-tint text-slate-200 border-b border-line">
+      <thead
+        className={
+          isUserBubble
+            ? "user-bubble-table-head text-inherit border-b border-current/20"
+            : "bg-tint text-slate-200 border-b border-line"
+        }
+      >
         {children}
       </thead>
     ),
     th: ({ children }) => (
-      <th className="px-3 py-2 font-semibold text-slate-100 whitespace-nowrap">
+      <th
+        className={`${
+          compact ? "px-2.5 py-1.5" : "px-3 py-2"
+        } font-semibold ${headingPrimary} whitespace-nowrap`}
+      >
         {children}
       </th>
     ),
     td: ({ children }) => (
-      <td className="px-3 py-2 border-t border-line-subtle text-slate-300 align-top">
+      <td
+        className={`${compact ? "px-2.5 py-1.5" : "px-3 py-2"} border-t ${
+          isUserBubble
+            ? "border-current/15 text-inherit"
+            : isInherit
+            ? "border-line-subtle text-inherit"
+            : "border-line-subtle text-slate-300"
+        } align-top`}
+      >
         {children}
       </td>
     ),
@@ -276,15 +441,17 @@ function buildMarkdownComponents(
 
       if (isBlock) {
         return (
-          <FastCodeBlock lang={lang} code={raw} isStreaming={isStreaming} />
+          <FastCodeBlock
+            lang={lang}
+            code={raw}
+            isStreaming={isStreaming}
+            compact={compact}
+          />
         );
       }
 
       return (
-        <code
-          className="rounded-md bg-tint-strong px-1.5 py-0.5 text-[12px] font-mono text-indigo-200 border border-line-subtle"
-          {...props}
-        >
+        <code className={inlineCodeClass} {...props}>
           {children}
         </code>
       );
@@ -292,18 +459,33 @@ function buildMarkdownComponents(
   };
 }
 
-const MD_COMPONENTS_STATIC = buildMarkdownComponents(false);
-const MD_COMPONENTS_STREAMING = buildMarkdownComponents(true);
+function buildQuoteMarkdownComponents({
+  baseDir,
+  disableLinks,
+  inline,
+  tone,
+}: Pick<
+  BuildComponentOptions,
+  "baseDir" | "disableLinks" | "inline" | "tone"
+>): Components {
+  const inlineCodeClass =
+    tone === "user-bubble"
+      ? "rounded px-1 py-0.5 text-[0.92em] font-mono border user-bubble-code"
+      : "rounded px-1 py-0.5 text-[0.92em] font-mono bg-tint-strong border border-line-subtle text-inherit";
 
-function buildQuoteMarkdownComponents(baseDir?: string): Components {
   return {
     h1: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
     h2: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
     h3: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
     h4: ({ children }) => <span className="font-semibold text-inherit">{children} </span>,
-    p: ({ children }) => (
-      <p className="my-0.5 first:mt-0 last:mb-0 text-inherit">{children}</p>
-    ),
+    p: ({ children }) =>
+      inline ? (
+        <span className="block my-0.5 first:mt-0 last:mb-0 text-inherit">
+          {children}
+        </span>
+      ) : (
+        <p className="my-0.5 first:mt-0 last:mb-0 text-inherit">{children}</p>
+      ),
     ul: ({ children }) => (
       <ul className="my-0.5 pl-4 space-y-0.5 list-disc">{children}</ul>
     ),
@@ -320,6 +502,13 @@ function buildQuoteMarkdownComponents(baseDir?: string): Components {
     hr: () => null,
     img: ({ alt }) => <span>{alt ? `[${alt}]` : "[image]"}</span>,
     a: ({ href, children }) => {
+      if (disableLinks) {
+        return (
+          <span className="underline decoration-current/50 underline-offset-2">
+            {children}
+          </span>
+        );
+      }
       const trimmedHref = href?.trim() || "";
       const isHttp = /^https?:\/\//i.test(trimmedHref);
       const isLocalFile = !isHttp && isLocalFileHref(trimmedHref, baseDir);
@@ -359,17 +548,51 @@ function buildQuoteMarkdownComponents(baseDir?: string): Components {
     },
     pre: ({ children }) => <>{children}</>,
     code: ({ children, ...props }) => (
-      <code
-        className="rounded px-1 py-0.5 text-[0.92em] font-mono bg-tint-strong border border-line-subtle text-inherit"
-        {...props}
-      >
+      <code className={inlineCodeClass} {...props}>
         {children}
       </code>
     ),
   };
 }
 
-const MD_COMPONENTS_QUOTE = buildQuoteMarkdownComponents();
+const STATIC_COMPONENTS_CACHE = new Map<string, Components>();
+
+function getCachedComponents(opts: BuildComponentOptions): Components {
+  if (opts.baseDir) {
+    return opts.density === "quote"
+      ? buildQuoteMarkdownComponents(opts)
+      : buildStandardMarkdownComponents(opts);
+  }
+  const key = `${opts.density}:${opts.tone}:${opts.isStreaming ? 1 : 0}:${
+    opts.disableLinks ? 1 : 0
+  }:${opts.inline ? 1 : 0}`;
+  let cached = STATIC_COMPONENTS_CACHE.get(key);
+  if (!cached) {
+    cached =
+      opts.density === "quote"
+        ? buildQuoteMarkdownComponents(opts)
+        : buildStandardMarkdownComponents(opts);
+    STATIC_COMPONENTS_CACHE.set(key, cached);
+  }
+  return cached;
+}
+
+const MarkdownSegment: React.FC<{
+  content: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  remarkPlugins: any[];
+  components: Components;
+}> = React.memo(({ content, remarkPlugins, components }) => (
+  <div>
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      urlTransform={safeMarkdownUrlTransform}
+      components={components}
+    >
+      {content}
+    </ReactMarkdown>
+  </div>
+));
 
 export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(
   ({
@@ -377,29 +600,146 @@ export const MarkdownBlock: React.FC<MarkdownBlockProps> = React.memo(
     className = "",
     isStreaming = false,
     density = "default",
+    tone = "default",
     baseDir,
+    preserveLineBreaks = false,
+    disableLinks = false,
+    inline = false,
+    inlineMentions,
   }) => {
-    const components = useMemo(() => {
-      if (density === "quote") {
-        return baseDir
-          ? buildQuoteMarkdownComponents(baseDir)
-          : MD_COMPONENTS_QUOTE;
-      }
-      if (!baseDir) {
-        return isStreaming ? MD_COMPONENTS_STREAMING : MD_COMPONENTS_STATIC;
-      }
-      return buildMarkdownComponents(isStreaming, baseDir);
-    }, [density, isStreaming, baseDir]);
+    const mentionHandle = useMemo(() => {
+      if (!inlineMentions) return null;
+      return createInlineMentionsRemarkPlugin({
+        context: inlineMentions.context,
+        relatedTaskIds: inlineMentions.relatedTaskIds,
+        headerMentions: inlineMentions.headerMentions,
+      });
+    }, [
+      inlineMentions?.context,
+      inlineMentions?.relatedTaskIds,
+      inlineMentions?.headerMentions,
+    ]);
 
-    const rootClass =
-      density === "quote"
-        ? `break-words ${className}`
-        : `text-[13.5px] leading-[1.7] text-slate-200 break-words ${className}`;
+    const remarkPlugins = useMemo(() => {
+      const base = preserveLineBreaks
+        ? REMARK_PLUGINS_BREAKS
+        : REMARK_PLUGINS_DEFAULT;
+      if (!mentionHandle) return base;
+      return [...base, mentionHandle.plugin];
+    }, [preserveLineBreaks, mentionHandle]);
+
+    const baseComponents = useMemo(
+      () =>
+        getCachedComponents({
+          density,
+          tone,
+          isStreaming,
+          baseDir,
+          disableLinks,
+          inline,
+        }),
+      [density, tone, isStreaming, baseDir, disableLinks, inline]
+    );
+
+    const components = useMemo<Components>(() => {
+      if (!mentionHandle || !inlineMentions) return baseComponents;
+      const renderMention = inlineMentions.renderMention;
+      return {
+        ...baseComponents,
+        span: (props) => {
+          const rawIdx = (props as Record<string, unknown>)[
+            "data-baton-mention-idx"
+          ];
+          if (typeof rawIdx === "string") {
+            const idx = Number(rawIdx);
+            const mention = Number.isFinite(idx)
+              ? mentionHandle.getMention(idx)
+              : undefined;
+            if (mention) {
+              return (
+                <span className="inline-flex align-middle mx-0.5">
+                  {renderMention(mention, `${mention.kind}:${mention.id}-${idx}`)}
+                </span>
+              );
+            }
+          }
+          const { children, ...rest } = props;
+          return <span {...rest}>{children}</span>;
+        },
+      };
+    }, [baseComponents, mentionHandle, inlineMentions?.renderMention]);
+
+    const rootClass = useMemo(() => {
+      if (density === "quote") {
+        return `break-words ${className}`.trim();
+      }
+      const sizeLeading =
+        density === "compact"
+          ? "text-[12px] leading-[1.6]"
+          : "text-[13.5px] leading-[1.7]";
+      const fg = tone === "default" ? "text-slate-200" : "text-inherit";
+      return `${sizeLeading} ${fg} break-words ${className}`.trim();
+    }, [density, tone, className]);
+
+    // Zero-overhead fast path for single-line plain text with no Markdown syntax or mentions
+    const usePlainFastPath =
+      !inlineMentions && isTrivialPlainText(content);
+
+    const streamingBlocks = useMemo(() => {
+      if (
+        usePlainFastPath ||
+        !isStreaming ||
+        density === "quote" ||
+        inlineMentions ||
+        content.length < STREAMING_BLOCK_SPLIT_MIN_CHARS
+      ) {
+        return null;
+      }
+      const blocks = splitStreamingMarkdownBlocks(content);
+      return blocks.length > 1 ? blocks : null;
+    }, [usePlainFastPath, isStreaming, density, inlineMentions, content]);
+
+    if (usePlainFastPath) {
+      if (inline) {
+        return <span className={rootClass}>{content}</span>;
+      }
+      return <div className={rootClass}>{content}</div>;
+    }
+
+    if (streamingBlocks) {
+      const segmentGap = density === "compact" ? "space-y-1.5" : "space-y-2";
+      return (
+        <div className={`${rootClass} ${segmentGap}`.trim()}>
+          {streamingBlocks.map((block, idx) => (
+            <MarkdownSegment
+              key={idx}
+              content={block}
+              remarkPlugins={remarkPlugins}
+              components={components}
+            />
+          ))}
+        </div>
+      );
+    }
+
+    if (inline) {
+      return (
+        <span className={rootClass}>
+          <ReactMarkdown
+            remarkPlugins={remarkPlugins}
+            urlTransform={safeMarkdownUrlTransform}
+            components={components}
+          >
+            {content}
+          </ReactMarkdown>
+        </span>
+      );
+    }
 
     return (
       <div className={rootClass}>
         <ReactMarkdown
-          remarkPlugins={REMARK_PLUGINS}
+          remarkPlugins={remarkPlugins}
           urlTransform={safeMarkdownUrlTransform}
           components={components}
         >

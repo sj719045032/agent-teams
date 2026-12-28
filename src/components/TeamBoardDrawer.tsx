@@ -315,9 +315,12 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             {/* Roster Strip */}
             <div className="px-4 py-2.5 border-b border-line-subtle bg-panel shrink-0 space-y-2">
               {current.team.goal && (
-                <p className="text-[11.5px] text-slate-400 line-clamp-2">
-                  {current.team.goal}
-                </p>
+                <MarkdownBlock
+                  content={current.team.goal}
+                  density="quote"
+                  tone="inherit"
+                  className="text-[11.5px] text-slate-400 line-clamp-2"
+                />
               )}
               <div className="flex items-center justify-between text-[11px] text-slate-500">
                 <span>

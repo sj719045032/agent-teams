@@ -55,6 +55,8 @@ export interface TranslationDict {
       unarchive: string;
       expand: string;
       collapse: string;
+      expandFullContent: string;
+      collapseContent: string;
       viewAll: string;
       search: string;
       reset: string;

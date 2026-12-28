@@ -64,6 +64,9 @@
   --baton-user-quote-label: rgba(224, 231, 255, 0.78);
   --baton-user-quote-code-bg: rgba(15, 23, 42, 0.36);
   --baton-user-quote-code-border: rgba(255, 255, 255, 0.18);
+  --baton-user-md-blockquote-bg: rgba(15, 23, 42, 0.22);
+  --baton-user-md-blockquote-border: rgba(255, 255, 255, 0.45);
+  --baton-user-md-table-head-bg: rgba(15, 23, 42, 0.24);
 }
 
 [data-theme="light"] {
@@ -112,6 +115,9 @@
   --baton-user-quote-label: #4338ca;
   --baton-user-quote-code-bg: rgba(79, 70, 229, 0.12);
   --baton-user-quote-code-border: rgba(79, 70, 229, 0.22);
+  --baton-user-md-blockquote-bg: rgba(79, 70, 229, 0.08);
+  --baton-user-md-blockquote-border: rgba(79, 70, 229, 0.45);
+  --baton-user-md-table-head-bg: rgba(79, 70, 229, 0.1);
 
   /* Light-mode semantic foreground polarity for neutral & status badge scales
      (keeps 500/600 saturated for solid buttons & subtle /12../20 tinted fills) */
@@ -324,6 +330,21 @@
 .user-quote-block code {
   background: var(--baton-user-quote-code-bg);
   border-color: var(--baton-user-quote-code-border);
+}
+
+.user-bubble-code {
+  background: var(--baton-user-quote-code-bg);
+  border-color: var(--baton-user-quote-code-border);
+  color: inherit;
+}
+
+.user-bubble-blockquote {
+  background: var(--baton-user-md-blockquote-bg);
+  border-color: var(--baton-user-md-blockquote-border);
+}
+
+.user-bubble-table-head {
+  background: var(--baton-user-md-table-head-bg);
 }
 
 .user-mention-chip-sub {

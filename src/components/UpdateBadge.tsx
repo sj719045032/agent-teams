@@ -19,6 +19,7 @@ import {
   useAppStore,
 } from "../store/appStore";
 import { useI18n } from "../i18n";
+import { MarkdownBlock } from "./MarkdownBlock";
 
 /**
  * Minimalist TopBar update indicator.
@@ -132,8 +133,12 @@ export const UpdateBadge: React.FC = React.memo(() => {
           </div>
 
           {updater.releaseNotes && (
-            <div className="rounded-xl bg-chrome border border-line-subtle px-3 py-2 max-h-36 overflow-y-auto text-[11.5px] leading-relaxed text-slate-300 whitespace-pre-wrap break-words">
-              {updater.releaseNotes}
+            <div className="rounded-xl bg-chrome border border-line-subtle px-3 py-2 max-h-44 overflow-y-auto">
+              <MarkdownBlock
+                content={updater.releaseNotes}
+                density="compact"
+                className="text-slate-300"
+              />
             </div>
           )}
 
