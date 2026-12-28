@@ -35,6 +35,7 @@ export type BackendBridgeApi = Pick<
   | "onMasterBusy"
   | "onMasterStream"
   | "onMasterTrace"
+  | "onMasterContextUsage"
   | "onHealthUpdated"
   | "onSettingsUpdated"
   | "onTaskStream"
@@ -127,6 +128,7 @@ export function createBackendBridge(
     masterBusy: 0,
     masterStream: 0,
     masterTrace: 0,
+    masterContextUsage: 0,
     settings: 0,
     health: 0,
     teams: 0,
@@ -233,6 +235,12 @@ export function createBackendBridge(
         }
         if (sliceVersions.masterTrace === captured.masterTrace) {
           store.setMasterTrace(runtime.trace);
+        }
+        if (
+          runtime.contextUsage &&
+          sliceVersions.masterContextUsage === captured.masterContextUsage
+        ) {
+          store.setMasterContextUsage(runtime.contextUsage);
         }
       })
       .catch(() => {});
@@ -353,6 +361,13 @@ export function createBackendBridge(
             if (cancelled) return;
             sliceVersions.masterTrace += 1;
             store.setMasterTrace(evt);
+          })
+        ),
+        attach(
+          bridgeApi.onMasterContextUsage((usage) => {
+            if (cancelled) return;
+            sliceVersions.masterContextUsage += 1;
+            store.setMasterContextUsage(usage);
           })
         ),
         attach(

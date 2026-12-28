@@ -91,6 +91,7 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
+        self.clear_master_context_usage();
         master::drop_warm_master(self).await;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
@@ -117,6 +118,7 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = session.conversation_id.clone();
         self.db.save_settings(&settings)?;
+        self.clear_master_context_usage();
         master::drop_warm_master(self).await;
         self.emit_settings_changed();
         self.emit_master_messages_changed();

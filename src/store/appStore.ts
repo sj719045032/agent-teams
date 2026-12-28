@@ -3,6 +3,7 @@ import type {
   AppSettings,
   HealthStatus,
   MasterBusyEvent,
+  MasterContextUsage,
   MasterMessage,
   MasterStreamEvent,
   MasterTraceEvent,
@@ -51,6 +52,7 @@ export interface AppState {
   masterStatusText: string;
   masterStream: MasterStreamEvent;
   masterTrace: MasterTraceEvent;
+  masterContextUsage: MasterContextUsage;
   taskStreams: Record<string, string>;
   toasts: AppToast[];
   previewFile: PreviewFileTarget | null;
@@ -60,6 +62,17 @@ export type EqualityFn<T> = (a: T, b: T) => boolean;
 export type StoreListener = () => void;
 
 export const MAX_TOASTS = 5;
+
+export const DEFAULT_MASTER_CONTEXT_USAGE: MasterContextUsage = {
+  usedTokens: null,
+  contextWindow: null,
+  usageRatio: null,
+  isExact: false,
+  autoCompactRatioThreshold: 0.65,
+  autoCompactTokenCap: 110_000,
+  activeMessageCount: 0,
+  shouldAutoCompact: false,
+};
 
 export const DEFAULT_SETTINGS: AppSettings = {
   masterConversationId: null,
@@ -101,6 +114,7 @@ export function createInitialAppState(): AppState {
       active: false,
       steps: [],
     },
+    masterContextUsage: { ...DEFAULT_MASTER_CONTEXT_USAGE },
     taskStreams: {},
     toasts: [],
     previewFile: null,
@@ -199,6 +213,7 @@ export interface AppStoreActions {
   setMasterBusy: (busyOrEvent: boolean | MasterBusyEvent, statusText?: string) => void;
   setMasterStream: (stream: MasterStreamEvent) => void;
   setMasterTrace: (trace: MasterTraceEvent) => void;
+  setMasterContextUsage: (usage: MasterContextUsage) => void;
   setTaskStream: (event: TaskStreamEvent) => void;
   pushToast: (toast: PushToastInput) => string;
   dismissToast: (id: string) => void;
@@ -454,6 +469,14 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     );
   };
 
+  const setMasterContextUsage = (masterContextUsage: MasterContextUsage) => {
+    setState((prev) =>
+      shallowEqual(prev.masterContextUsage, masterContextUsage)
+        ? prev
+        : { ...prev, masterContextUsage }
+    );
+  };
+
   const setTaskStream = (event: TaskStreamEvent) => {
     setState((prev) => {
       if (!event.active) {
@@ -536,6 +559,7 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setMasterBusy,
     setMasterStream,
     setMasterTrace,
+    setMasterContextUsage,
     setTaskStream,
     pushToast,
     dismissToast,
@@ -568,6 +592,7 @@ export const appStoreActions: AppStoreActions = {
   setMasterBusy: appStore.setMasterBusy,
   setMasterStream: appStore.setMasterStream,
   setMasterTrace: appStore.setMasterTrace,
+  setMasterContextUsage: appStore.setMasterContextUsage,
   setTaskStream: appStore.setTaskStream,
   pushToast: appStore.pushToast,
   dismissToast: appStore.dismissToast,

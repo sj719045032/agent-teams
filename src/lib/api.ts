@@ -13,6 +13,7 @@ import type {
   HealthStatus,
   LocalFilePreview,
   MasterBusyEvent,
+  MasterContextUsage,
   MasterMessage,
   MasterRuntimeState,
   MasterSession,
@@ -365,6 +366,10 @@ export const api = {
     listen<MasterStreamEvent>("master-stream", (e) => cb(e.payload)),
   onMasterTrace: (cb: (evt: MasterTraceEvent) => void): Promise<UnlistenFn> =>
     listen<MasterTraceEvent>("master-trace", (e) => cb(e.payload)),
+  onMasterContextUsage: (
+    cb: (usage: MasterContextUsage) => void
+  ): Promise<UnlistenFn> =>
+    listen<MasterContextUsage>("master-context-usage", (e) => cb(e.payload)),
   onHealthUpdated: (cb: (h: HealthStatus) => void): Promise<UnlistenFn> =>
     listen<HealthStatus>("health-updated", (e) => cb(e.payload)),
   onSettingsUpdated: (cb: (s: AppSettings) => void): Promise<UnlistenFn> =>

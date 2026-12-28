@@ -269,19 +269,19 @@ export const enUS = {
     attachImageTitle: "Attach images (or paste with Cmd+V / drag & drop)",
     newSession: "New Chat",
     newSessionTitle: "Archive current chat and start fresh",
-    compactSession: "Compact Session",
+    compactSession: "Compact",
     compactingSession: "Compacting...",
     compactSessionTitle:
-      "Compact session context: keep key summary in a fresh lightweight session",
-    compactSessionMinHint: "Available after at least {min} uncompacted messages",
-    compactRecommendedTitle: "Recommended to compact session for faster replies",
-    compactRecommendedAction:
-      "Click to keep key summary in a fresh lightweight session",
-    compactReasonMessages: "{count} uncompacted messages accumulated",
-    compactReasonContextSize:
-      "Context is around {tokens} tokens ({chars} chars)",
-    compactReasonSlowResponses: "Last {turns} replies averaged {avgSec}s",
-    compactReasonSeparator: "; ",
+      "Auto-compaction enabled · Click to compact now while preserving recent turns",
+    compactSessionMinHint:
+      "Auto-compaction enabled (manual trigger unlocks after {min} messages)",
+    compactAutoEnabledHint:
+      "Auto-compacts silently during idle gaps at {ratio}% or {cap} tokens",
+    compactUsageHeadline: "Session context {used} / {window} ({percent}%)",
+    compactUsageHeadlineNoWindow: "Session context ~{used} tokens used",
+    compactUsageAutoPolicy:
+      "Auto-compacts silently at {ratio}% or {cap} tokens (preserves structured summary & recent turns)",
+    compactUsageClickHint: "Click to compact manually now",
     shortcutHint: "⌘K focus · Drop folder to add",
     stopTurnTitle: "Cancel current Master turn",
     sendTitle: "Send (Enter)",

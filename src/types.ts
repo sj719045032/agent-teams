@@ -221,11 +221,23 @@ export interface MasterTraceEvent {
   steps: MasterTraceStep[];
 }
 
+export interface MasterContextUsage {
+  usedTokens: number | null;
+  contextWindow: number | null;
+  usageRatio: number | null;
+  isExact: boolean;
+  autoCompactRatioThreshold: number;
+  autoCompactTokenCap: number;
+  activeMessageCount: number;
+  shouldAutoCompact: boolean;
+}
+
 export interface MasterRuntimeState {
   busy: boolean;
   statusText: string;
   stream: MasterStreamEvent;
   trace: MasterTraceEvent;
+  contextUsage?: MasterContextUsage;
 }
 
 export interface TaskStreamEvent {

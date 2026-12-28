@@ -23,11 +23,23 @@ const ACP_PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MASTER_STREAM_THROTTLE: Duration = Duration::from_millis(90);
 const MASTER_THOUGHT_THROTTLE: Duration = Duration::from_millis(400);
 const COMPACTION_LLM_TIMEOUT: Duration = Duration::from_secs(25);
-const COMPACTED_SUMMARY_MAX_CHARS: usize = 600;
+const AUTO_COMPACTION_LLM_TIMEOUT: Duration = Duration::from_secs(18);
+pub const COMPACTED_SUMMARY_MAX_CHARS: usize = 1200;
+const COMPACTION_HOT_TAIL_MAX_MESSAGES: usize = 6;
+const COMPACTION_HOT_TAIL_PER_MSG_CHARS: usize = 600;
+const COMPACTION_HOT_TAIL_TOTAL_CHARS: usize = 2800;
+pub const AUTO_COMPACT_RATIO_THRESHOLD: f64 = 0.65;
+pub const AUTO_COMPACT_EMERGENCY_RATIO_THRESHOLD: f64 = 0.85;
+pub const AUTO_COMPACT_ABS_TOKEN_CAP: i64 = 110_000;
+pub const AUTO_COMPACT_MIN_ACTIVE_MESSAGES: usize = 6;
+pub const AUTO_COMPACT_FALLBACK_VISIBLE_TOKENS: i64 = 24_000;
+pub const AUTO_COMPACT_FALLBACK_MESSAGE_COUNT: usize = 80;
 const DEFAULT_AGY_MASTER_FAST_MODEL: &str = "gemini-4-hydrogen-low";
 const MASTER_RULE_FILES: [&str; 3] = ["GEMINI.md", "CLAUDE.md", "AGENTS.md"];
 pub const MASTER_COMPACTED_SUMMARY_KEY: &str = "master_compacted_summary";
 pub const MASTER_SESSION_BINDING_KEY: &str = "master_session_mcp_binding";
+pub const MASTER_CONTEXT_USED_TOKENS_KEY: &str = "master_context_used_tokens";
+pub const MASTER_CONTEXT_WINDOW_KEY: &str = "master_context_window";
 
 /// Ensures a persisted `master_conversation_id` is still bound to the live `(mcp_url, ws)`.
 ///
@@ -102,6 +114,8 @@ pub fn reconcile_master_session_mcp_binding(
 
     let _ = orch.db.set_setting("master_conversation_id", "");
     let _ = orch.db.set_setting(MASTER_SESSION_BINDING_KEY, &current_fp);
+    let _ = orch.db.set_setting(MASTER_CONTEXT_USED_TOKENS_KEY, "");
+    let _ = orch.db.set_setting(MASTER_CONTEXT_WINDOW_KEY, "");
     logging::info(
         "master-acp",
         "检测到本地 MCP 端口或工作区变更，已自动重建总控底层连接并无缝延续近期对话要点",
@@ -140,6 +154,241 @@ pub struct MasterTraceEvent {
     pub steps: Vec<MasterTraceStep>,
 }
 
+/// Authoritative backend snapshot of Master's underlying CLI context occupancy &
+/// auto-compaction readiness (single source of truth; no latency heuristics).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterContextUsage {
+    /// Real current session context tokens reported by the underlying CLI, if available.
+    pub used_tokens: Option<i64>,
+    /// Context window capacity (tokens) reported by CLI or inferred from model spec.
+    pub context_window: Option<i64>,
+    /// Real occupancy ratio `used_tokens / context_window`, if both are known.
+    pub usage_ratio: Option<f64>,
+    /// True when `used_tokens` came directly from live CLI telemetry.
+    pub is_exact: bool,
+    /// Effective auto-compaction ratio threshold (e.g. `0.65`).
+    pub auto_compact_ratio_threshold: f64,
+    /// Effective absolute token cap (e.g. `110_000`) so 1M-window sessions compact before degrading.
+    pub auto_compact_token_cap: i64,
+    /// Active uncompacted messages accumulated since the latest `📦` compaction divider.
+    pub active_message_count: usize,
+    /// Whether backend policy recommends / triggers automatic session compaction now.
+    pub should_auto_compact: bool,
+}
+
+impl Default for MasterContextUsage {
+    fn default() -> Self {
+        Self {
+            used_tokens: None,
+            context_window: None,
+            usage_ratio: None,
+            is_exact: false,
+            auto_compact_ratio_threshold: AUTO_COMPACT_RATIO_THRESHOLD,
+            auto_compact_token_cap: AUTO_COMPACT_ABS_TOKEN_CAP,
+            active_message_count: 0,
+            should_auto_compact: false,
+        }
+    }
+}
+
+/// Resolves a conservative context window fallback when a CLI reports `used_tokens`
+/// without explicitly sending its model context window (e.g. `codex exec --json`).
+pub fn infer_context_window(provider_id: &str, model: &str) -> i64 {
+    let lower_model = model.trim().to_ascii_lowercase();
+    if lower_model.contains("[1m]") || lower_model.contains("1m") {
+        return 1_000_000;
+    }
+    match normalize_provider_id(provider_id).as_str() {
+        "agy" => 1_048_576,
+        "claude" => 200_000,
+        "codex" => {
+            if lower_model.contains("gpt-5") {
+                272_000
+            } else {
+                200_000
+            }
+        }
+        _ => 200_000,
+    }
+}
+
+fn is_cjk_char(c: char) -> bool {
+    let cp = c as u32;
+    (0x3000..=0x303f).contains(&cp)
+        || (0x3040..=0x30ff).contains(&cp)
+        || (0x3400..=0x4dbf).contains(&cp)
+        || (0x4e00..=0x9fff).contains(&cp)
+        || (0xac00..=0xd7af).contains(&cp)
+        || (0xff00..=0xffef).contains(&cp)
+}
+
+/// Fast CJK-aware visible token estimator used strictly as a last-resort fallback when
+/// a CLI engine emits no native token usage telemetry at all.
+pub(crate) fn estimate_messages_tokens(messages: &[MasterMessage]) -> i64 {
+    let mut total: i64 = 0;
+    for msg in messages {
+        let mut cjk: usize = 0;
+        let mut non_cjk: usize = 0;
+        for ch in msg.content.chars() {
+            if is_cjk_char(ch) {
+                cjk += 1;
+            } else {
+                non_cjk += 1;
+            }
+        }
+        let text_tokens = ((cjk as f64) / 1.5 + (non_cjk as f64) / 4.0).ceil() as i64;
+        let attachment_tokens = (msg.attachments.len() as i64) * 512;
+        total += text_tokens + attachment_tokens + 12;
+    }
+    total
+}
+
+/// Evaluates Master's underlying context usage and auto-compaction trigger solely from
+/// real CLI context occupancy (ratio + absolute cap), falling back to visible-token /
+/// message-count bounds only when no CLI telemetry is present. Zero latency heuristics.
+pub fn evaluate_master_context_usage(
+    used_tokens: Option<i64>,
+    context_window: Option<i64>,
+    provider_id: &str,
+    model: &str,
+    active_messages: &[MasterMessage],
+) -> MasterContextUsage {
+    let clean_used = used_tokens.filter(|&u| u > 0);
+    let effective_window = context_window
+        .filter(|&w| w > 0)
+        .or_else(|| clean_used.map(|_| infer_context_window(provider_id, model)));
+    let usage_ratio = match (clean_used, effective_window) {
+        (Some(u), Some(w)) if w > 0 => Some((u as f64) / (w as f64)),
+        _ => None,
+    };
+    let active_count = active_messages.len();
+
+    let should_auto_compact = match clean_used {
+        Some(used) => {
+            let ratio_hit = usage_ratio
+                .map(|r| r >= AUTO_COMPACT_RATIO_THRESHOLD)
+                .unwrap_or(false);
+            let emergency_hit = usage_ratio
+                .map(|r| r >= AUTO_COMPACT_EMERGENCY_RATIO_THRESHOLD)
+                .unwrap_or(false);
+            let cap_hit = used >= AUTO_COMPACT_ABS_TOKEN_CAP;
+            emergency_hit || (active_count >= AUTO_COMPACT_MIN_ACTIVE_MESSAGES && (ratio_hit || cap_hit))
+        }
+        None => {
+            active_count >= AUTO_COMPACT_FALLBACK_MESSAGE_COUNT
+                || estimate_messages_tokens(active_messages) >= AUTO_COMPACT_FALLBACK_VISIBLE_TOKENS
+        }
+    };
+
+    MasterContextUsage {
+        used_tokens: clean_used,
+        context_window: effective_window,
+        usage_ratio,
+        is_exact: clean_used.is_some(),
+        auto_compact_ratio_threshold: AUTO_COMPACT_RATIO_THRESHOLD,
+        auto_compact_token_cap: AUTO_COMPACT_ABS_TOKEN_CAP,
+        active_message_count: active_count,
+        should_auto_compact,
+    }
+}
+
+/// Formats a compact human-readable token count (`112K`, `1.0M`, `850`).
+pub fn format_compact_tokens_label(tokens: i64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", (tokens as f64) / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{}K", ((tokens as f64) / 1_000.0).round() as i64)
+    } else {
+        tokens.max(0).to_string()
+    }
+}
+
+/// Parses protocol-verified real context occupancy and window size from raw NDJSON
+/// lines emitted by `claude -p --output-format stream-json --verbose` or `codex exec --json`.
+pub(crate) fn extract_provider_line_usage(
+    provider_id: &str,
+    raw_line: &str,
+    observed_used: &mut Option<i64>,
+    observed_window: &mut Option<i64>,
+) {
+    let Ok(val) = serde_json::from_str::<Value>(raw_line) else {
+        return;
+    };
+    let pid = normalize_provider_id(provider_id);
+    match pid.as_str() {
+        "claude" => {
+            let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if kind == "assistant" {
+                // Each assistant message carries the live context occupancy for that API call;
+                // keeping the latest assistant event avoids summing multi-step tool loops.
+                if let Some(usage) = val.get("message").and_then(|m| m.get("usage")) {
+                    let input = usage.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let cache_read = usage
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let cache_create = usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0);
+                    let output = usage.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let total = input + cache_read + cache_create + output;
+                    if total > 0 {
+                        *observed_used = Some(total);
+                    }
+                }
+            } else if kind == "result" {
+                // `modelUsage.<model>.contextWindow` gives exact context window capacity.
+                if let Some(model_map) = val.get("modelUsage").and_then(|v| v.as_object()) {
+                    for entry in model_map.values() {
+                        if let Some(cw) = entry.get("contextWindow").and_then(|v| v.as_i64()) {
+                            if cw > 0 {
+                                *observed_window = Some(
+                                    observed_window.map(|prev| prev.max(cw)).unwrap_or(cw),
+                                );
+                            }
+                        }
+                    }
+                }
+                // Fallback to result.usage only if no assistant-turn usage was captured.
+                if observed_used.is_none() {
+                    if let Some(usage) = val.get("usage") {
+                        let input = usage.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let cache_read = usage
+                            .get("cache_read_input_tokens")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let cache_create = usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let output = usage.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let total = input + cache_read + cache_create + output;
+                        if total > 0 {
+                            *observed_used = Some(total);
+                        }
+                    }
+                }
+            }
+        }
+        "codex" => {
+            if val.get("type").and_then(|v| v.as_str()) == Some("turn.completed") {
+                if let Some(usage) = val.get("usage") {
+                    // Verified against codex-cli 0.180.0: `cached_input_tokens` is a subset of `input_tokens`.
+                    let input = usage.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let output = usage.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let total = input + output;
+                    if total > 0 {
+                        *observed_used = Some(total);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Snapshot of Master's live execution state for frontend hydration on reload / reconnect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -148,6 +397,8 @@ pub struct MasterRuntimeState {
     pub status_text: String,
     pub stream: MasterStreamEvent,
     pub trace: MasterTraceEvent,
+    #[serde(default)]
+    pub context_usage: MasterContextUsage,
 }
 
 impl Default for MasterRuntimeState {
@@ -164,6 +415,7 @@ impl Default for MasterRuntimeState {
                 active: false,
                 steps: vec![],
             },
+            context_usage: MasterContextUsage::default(),
         }
     }
 }
@@ -504,6 +756,8 @@ pub struct PersistentMasterAcp {
 
 pub struct PromptOutcome {
     pub text: String,
+    pub used_tokens: Option<i64>,
+    pub context_window: Option<i64>,
 }
 
 pub struct PromptError {
@@ -947,6 +1201,8 @@ impl PersistentMasterAcp {
         let mut thought_buf = String::new();
         let mut saw_tool_call = false;
         let mut trace_steps: Vec<MasterTraceStep> = Vec::new();
+        let mut observed_used_tokens: Option<i64> = None;
+        let mut observed_context_window: Option<i64> = None;
         let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
         let mut last_thought_emit = Instant::now() - Duration::from_secs(10);
 
@@ -1037,6 +1293,21 @@ impl PersistentMasterAcp {
                         cancelled: true,
                     });
                 }
+                if let Some(usage) = val.get("result").and_then(|r| r.get("usage")) {
+                    if observed_used_tokens.is_none() {
+                        if let Some(tot) = usage.get("totalTokens").and_then(|v| v.as_i64()) {
+                            if tot > 0 {
+                                observed_used_tokens = Some(tot);
+                            }
+                        } else {
+                            let inp = usage.get("inputTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                            let out = usage.get("outputTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+                            if inp + out > 0 {
+                                observed_used_tokens = Some(inp + out);
+                            }
+                        }
+                    }
+                }
                 let clean = response_text.trim().to_string();
                 return Ok(PromptOutcome {
                     text: if clean.is_empty() {
@@ -1044,6 +1315,8 @@ impl PersistentMasterAcp {
                     } else {
                         clean
                     },
+                    used_tokens: observed_used_tokens,
+                    context_window: observed_context_window,
                 });
             }
 
@@ -1180,6 +1453,33 @@ impl PersistentMasterAcp {
                                         });
                                     }
                                 }
+                            }
+                        }
+                        "usage_update" => {
+                            // Verified against agy 1.6.4 ACP:
+                            // `{"sessionUpdate":"usage_update","used":16390,"size":1048576,"_meta":{"antigravity":{"turnUsage":{"totalTokens":16390,...}}}}`
+                            if let Some(used) = update
+                                .get("used")
+                                .and_then(|v| v.as_i64())
+                                .filter(|&v| v > 0)
+                                .or_else(|| {
+                                    update
+                                        .get("_meta")
+                                        .and_then(|m| m.get("antigravity"))
+                                        .and_then(|a| a.get("turnUsage"))
+                                        .and_then(|u| u.get("totalTokens"))
+                                        .and_then(|v| v.as_i64())
+                                        .filter(|&v| v > 0)
+                                })
+                            {
+                                observed_used_tokens = Some(used);
+                            }
+                            if let Some(size) = update
+                                .get("size")
+                                .and_then(|v| v.as_i64())
+                                .filter(|&v| v > 0)
+                            {
+                                observed_context_window = Some(size);
                             }
                         }
                         _ => {}
@@ -1448,6 +1748,8 @@ async fn run_provider_master_attempt(
     let mut pending_error: Option<String> = None;
     let mut trace_steps: Vec<MasterTraceStep> = Vec::new();
     let mut saw_tool_call = false;
+    let mut observed_used_tokens: Option<i64> = None;
+    let mut observed_context_window: Option<i64> = None;
     let mut last_stream_emit = Instant::now() - Duration::from_secs(10);
 
     let emit_live = !stream_role.is_empty();
@@ -1502,6 +1804,12 @@ async fn run_provider_master_attempt(
                 if trimmed.is_empty() {
                     continue;
                 }
+                extract_provider_line_usage(
+                    &provider_id,
+                    trimmed,
+                    &mut observed_used_tokens,
+                    &mut observed_context_window,
+                );
                 let events = provider.parse_stream_line(trimmed);
                 for evt in events {
                     match evt {
@@ -1640,7 +1948,11 @@ async fn run_provider_master_attempt(
                 text: crate::directives::strip_streaming_directive_tail(&best_text),
             });
         }
-        return Ok(PromptOutcome { text: best_text });
+        return Ok(PromptOutcome {
+            text: best_text,
+            used_tokens: observed_used_tokens,
+            context_window: observed_context_window,
+        });
     }
 
     clear_live_events();
@@ -1668,6 +1980,8 @@ async fn run_provider_master_attempt(
 
     Ok(PromptOutcome {
         text: "已处理完成。".to_string(),
+        used_tokens: observed_used_tokens,
+        context_window: observed_context_window,
     })
 }
 
@@ -1681,7 +1995,7 @@ async fn run_provider_master_turn(
     att_list: &[Attachment],
     stream_role: &str,
     has_compacted_summary: bool,
-) -> Result<String> {
+) -> Result<PromptOutcome> {
     // Ensure any lingering agy ACP process is stopped when Master uses another CLI
     drop_warm_master(orch).await;
 
@@ -1743,7 +2057,7 @@ async fn run_provider_master_turn(
     }
 
     match run_provider_master_attempt(orch, Arc::clone(&provider), &req, stream_role, loc).await {
-        Ok(outcome) => Ok(outcome.text),
+        Ok(outcome) => Ok(outcome),
         Err(pe) if pe.cancelled || orch.master_cancel_requested.load(Ordering::SeqCst) => {
             let msg = if pe.saw_tool_call {
                 match loc {
@@ -1756,7 +2070,11 @@ async fn run_provider_master_turn(
                     i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
                 }
             };
-            Ok(msg)
+            Ok(PromptOutcome {
+                text: msg,
+                used_tokens: None,
+                context_window: None,
+            })
         }
         Err(pe)
             if saved_session_id.is_some()
@@ -1774,10 +2092,14 @@ async fn run_provider_master_turn(
             req.session_id = None;
             req.prompt = format!("{}{}", build_master_recent_history_block(orch), full_prompt);
             match run_provider_master_attempt(orch, provider, &req, stream_role, loc).await {
-                Ok(outcome) => Ok(outcome.text),
-                Err(retry_err) if retry_err.cancelled => Ok(match loc {
-                    i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
-                    i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                Ok(outcome) => Ok(outcome),
+                Err(retry_err) if retry_err.cancelled => Ok(PromptOutcome {
+                    text: match loc {
+                        i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
+                        i18n::Locale::ZhCn => "已手动取消本轮请求。".to_string(),
+                    },
+                    used_tokens: None,
+                    context_window: None,
                 }),
                 Err(retry_err) => Err(retry_err.err),
             }
@@ -1859,70 +2181,156 @@ pub(crate) fn sanitize_compacted_summary(raw: &str, max_chars: usize) -> String 
     truncate_chars(&lines.join("\n"), max_chars)
 }
 
-/// Deterministic zero-LLM rolling digest of recent messages (4–6 crisp bullets, <= 600 chars)
+/// Deterministic zero-LLM structured digest of recent messages (<= 1200 chars)
 /// used as a guaranteed fallback whenever the fast LLM summarization turn is unavailable or times out.
 pub(crate) fn build_deterministic_compaction_digest(
     messages: &[MasterMessage],
     prior_summary: Option<&str>,
     locale: i18n::Locale,
 ) -> String {
-    let mut bullets: Vec<String> = Vec::new();
+    let mut sections: Vec<String> = Vec::new();
 
+    // 1. Prior preferences / constraints carried forward (preserve multiple lines up to 360 chars)
     if let Some(prev) = prior_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some(first_line) = prev.lines().map(str::trim).find(|l| !l.is_empty()) {
-            let stripped = first_line
-                .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
-                .trim();
-            if !stripped.is_empty() {
-                let prefix = match locale {
-                    i18n::Locale::ZhCn => "前期要点：",
-                    i18n::Locale::EnUs => "Prior context: ",
-                };
-                bullets.push(format!("- {}{}", prefix, truncate_chars(stripped, 95)));
-            }
+        let kept_lines: Vec<String> = prev
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("###"))
+            .take(4)
+            .map(|l| {
+                let stripped = l
+                    .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+                    .trim();
+                format!("- {}", truncate_chars(stripped, 110))
+            })
+            .filter(|l| l.len() > 2)
+            .collect();
+        if !kept_lines.is_empty() {
+            let heading = match locale {
+                i18n::Locale::ZhCn => "### 前期偏好与既定共识",
+                i18n::Locale::EnUs => "### Prior Preferences & Decisions",
+            };
+            sections.push(format!("{}\n{}", heading, kept_lines.join("\n")));
         }
     }
 
+    // 2. Recent user directives & constraints
     let user_snippets: Vec<String> = messages
         .iter()
         .filter(|m| m.role == "user")
         .map(|m| clean_message_for_digest(&m.content))
         .filter(|s| !s.is_empty())
         .collect();
-    let user_start = user_snippets.len().saturating_sub(3);
-    for snippet in &user_snippets[user_start..] {
+    if !user_snippets.is_empty() {
+        let user_start = user_snippets.len().saturating_sub(4);
         let prefix = match locale {
             i18n::Locale::ZhCn => "用户需求：",
             i18n::Locale::EnUs => "User request: ",
         };
-        bullets.push(format!("- {}{}", prefix, truncate_chars(snippet, 90)));
+        let heading = match locale {
+            i18n::Locale::ZhCn => "### 用户诉求与决策",
+            i18n::Locale::EnUs => "### User Requests & Decisions",
+        };
+        let lines: Vec<String> = user_snippets[user_start..]
+            .iter()
+            .map(|snippet| format!("- {}{}", prefix, truncate_chars(snippet, 120)))
+            .collect();
+        sections.push(format!("{}\n{}", heading, lines.join("\n")));
     }
 
+    // 3. Ongoing outcomes & key deliverables
     let outcome_snippets: Vec<String> = messages
         .iter()
         .filter(|m| m.role == "assistant" || m.role == "system_event")
         .map(|m| clean_message_for_digest(&m.content))
         .filter(|s| !s.is_empty())
         .collect();
-    let max_outcomes = 6usize.saturating_sub(bullets.len()).min(2);
-    let out_start = outcome_snippets.len().saturating_sub(max_outcomes);
-    for snippet in &outcome_snippets[out_start..] {
+    if !outcome_snippets.is_empty() {
+        let out_start = outcome_snippets.len().saturating_sub(3);
         let prefix = match locale {
             i18n::Locale::ZhCn => "最新进展：",
             i18n::Locale::EnUs => "Latest outcome: ",
         };
-        bullets.push(format!("- {}{}", prefix, truncate_chars(snippet, 95)));
+        let heading = match locale {
+            i18n::Locale::ZhCn => "### 进行中事项与最新进展",
+            i18n::Locale::EnUs => "### Ongoing Work & Latest Outcomes",
+        };
+        let lines: Vec<String> = outcome_snippets[out_start..]
+            .iter()
+            .map(|snippet| format!("- {}{}", prefix, truncate_chars(snippet, 130)))
+            .collect();
+        sections.push(format!("{}\n{}", heading, lines.join("\n")));
     }
 
-    if bullets.is_empty() {
-        bullets.push(match locale {
+    if sections.is_empty() {
+        return match locale {
             i18n::Locale::ZhCn => "- 已整理近期总控对话上下文。".to_string(),
             i18n::Locale::EnUs => "- Compacted recent Master conversation context.".to_string(),
-        });
+        };
     }
 
-    bullets.truncate(6);
-    truncate_chars(&bullets.join("\n"), COMPACTED_SUMMARY_MAX_CHARS)
+    truncate_chars(&sections.join("\n"), COMPACTED_SUMMARY_MAX_CHARS)
+}
+
+/// Extracts the most recent 2–3 user/assistant exchanges (up to `COMPACTION_HOT_TAIL_MAX_MESSAGES`)
+/// immediately preceding the latest `📦` compaction divider (stopping at any earlier divider),
+/// so the fresh post-compaction session never suffers amnesia on what was just discussed.
+pub(crate) fn slice_hot_tail_before_latest_divider(messages: &[MasterMessage]) -> Vec<String> {
+    let Some(latest_div_idx) = messages.iter().rposition(|m| {
+        m.role == "system_event" && m.content.trim_start().starts_with(COMPACTION_DIVIDER_PREFIX)
+    }) else {
+        return vec![];
+    };
+    let segment_start = messages[..latest_div_idx]
+        .iter()
+        .rposition(|m| {
+            m.role == "system_event"
+                && m.content.trim_start().starts_with(COMPACTION_DIVIDER_PREFIX)
+        })
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+
+    let segment = &messages[segment_start..latest_div_idx];
+    let mut picked: Vec<String> = Vec::new();
+    let mut total_chars = 0usize;
+
+    for m in segment.iter().rev() {
+        if m.role != "user" && m.role != "assistant" {
+            continue;
+        }
+        let cleaned = clean_message_for_digest(&m.content);
+        if cleaned.is_empty() {
+            continue;
+        }
+        let role_label = if m.role == "user" { "User" } else { "Master" };
+        let entry = format!(
+            "[{}] {}",
+            role_label,
+            truncate_chars(&cleaned, COMPACTION_HOT_TAIL_PER_MSG_CHARS)
+        );
+        let entry_chars = entry.chars().count();
+        if !picked.is_empty() && total_chars + entry_chars > COMPACTION_HOT_TAIL_TOTAL_CHARS {
+            break;
+        }
+        total_chars += entry_chars;
+        picked.push(entry);
+        if picked.len() >= COMPACTION_HOT_TAIL_MAX_MESSAGES {
+            break;
+        }
+    }
+
+    picked.reverse();
+    picked
+}
+
+pub(crate) fn format_hot_tail_block(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<RECENT_CONVERSATION_TAIL>\n{}\n</RECENT_CONVERSATION_TAIL>\n\n",
+        lines.join("\n")
+    )
 }
 
 pub(crate) fn format_compacted_summary_block(summary: &str) -> String {
@@ -1941,14 +2349,16 @@ pub(crate) fn assemble_master_turn_prompt(
     playbook: &str,
     att_manifest: &str,
     compacted_summary: Option<&str>,
+    hot_tail: Option<&str>,
     prompt: &str,
 ) -> String {
     let compacted_prefix = compacted_summary
         .map(format_compacted_summary_block)
         .unwrap_or_default();
+    let tail_prefix = hot_tail.unwrap_or_default();
     format!(
-        "{}{}{}{}{}",
-        live_state, playbook, att_manifest, compacted_prefix, prompt
+        "{}{}{}{}{}{}",
+        live_state, playbook, att_manifest, compacted_prefix, tail_prefix, prompt
     )
 }
 
@@ -1970,7 +2380,7 @@ fn build_compaction_llm_prompt(
     let mut transcript = String::new();
     if let Some(prev) = prior_summary.map(str::trim).filter(|s| !s.is_empty()) {
         transcript.push_str("[Prior Compacted Summary]\n");
-        transcript.push_str(&truncate_chars(prev, 500));
+        transcript.push_str(&truncate_chars(prev, 900));
         transcript.push_str("\n\n");
     }
     for m in messages {
@@ -1979,7 +2389,7 @@ fn build_compaction_llm_prompt(
             "system_event" => "System",
             _ => "Master",
         };
-        let snippet = truncate_chars(&clean_message_for_digest(&m.content), 260);
+        let snippet = truncate_chars(&clean_message_for_digest(&m.content), 320);
         if !snippet.is_empty() {
             transcript.push_str(&format!("[{}] {}\n", role, snippet));
         }
@@ -1987,20 +2397,32 @@ fn build_compaction_llm_prompt(
 
     match locale {
         i18n::Locale::ZhCn => format!(
-            "请将以下总控会话压缩为 4~6 条极简中文要点（总长度严格 <= 550 字），保留用户偏好、关键决策与进行中的事项。\n\
+            "请将以下总控会话蒸馏为结构化中文摘要（总长度严格 <= 1100 字），按以下三个固定小节输出：\n\
+             ### 用户偏好与硬约束\n\
+             - ...\n\
+             ### 已敲定决策与方案\n\
+             - ...\n\
+             ### 进行中事项与关键标识\n\
+             - （保留关键分支名、任务名、文件路径、核心参数）\n\n\
              硬性约束：\n\
              1. 禁止调用任何工具。\n\
              2. 禁止输出 <ui_cards> 或 <next_actions> 标签。\n\
-             3. 只输出以 `- ` 开头的纯要点列表，不要额外开场白或结束语。\n\n\
+             3. 省略寒暄与大段原文，只保留可复用结论；若某小节无内容可省略该小节，不要额外开场白或结束语。\n\n\
              <CONVERSATION_TO_COMPACT>\n{}\n</CONVERSATION_TO_COMPACT>",
             transcript
         ),
         i18n::Locale::EnUs => format!(
-            "Distill the following Master conversation into 4–6 crisp English bullets (strictly <= 550 chars total), preserving user preferences, key decisions, and ongoing work.\n\
+            "Distill the following Master conversation into a structured English summary (strictly <= 1100 chars total) using these three sections:\n\
+             ### User Preferences & Constraints\n\
+             - ...\n\
+             ### Confirmed Decisions\n\
+             - ...\n\
+             ### Ongoing Work & Key Identifiers\n\
+             - (preserve key branch names, task titles, file paths, core parameters)\n\n\
              Hard rules:\n\
              1. Do NOT call any tools.\n\
              2. Do NOT output <ui_cards> or <next_actions> tags.\n\
-             3. Output ONLY `- ` bullet lines with no preamble or closing remark.\n\n\
+             3. Omit filler and raw dumps; skip any empty section, with no preamble or closing remark.\n\n\
              <CONVERSATION_TO_COMPACT>\n{}\n</CONVERSATION_TO_COMPACT>",
             transcript
         ),
@@ -2010,6 +2432,7 @@ fn build_compaction_llm_prompt(
 async fn try_llm_compaction_summary(
     orch: &Orchestrator,
     compaction_prompt: &str,
+    timeout: Duration,
 ) -> Option<String> {
     let mcp_url = orch.get_mcp_url();
     if mcp_url.is_empty() {
@@ -2019,7 +2442,7 @@ async fn try_llm_compaction_summary(
     let master_provider_id = normalize_provider_id(&settings.master_provider);
     let ws = prepare_master_workspace(&mcp_url, &master_provider_id).ok()?;
 
-    let res = tokio::time::timeout(COMPACTION_LLM_TIMEOUT, async {
+    let res = tokio::time::timeout(timeout, async {
         if master_provider_id != "agy" {
             return run_provider_master_turn(
                 orch,
@@ -2032,7 +2455,8 @@ async fn try_llm_compaction_summary(
                 "",
                 true,
             )
-            .await;
+            .await
+            .map(|o| o.text);
         }
 
         let mut guard = orch.master_acp.lock().await;
@@ -2083,7 +2507,10 @@ async fn try_llm_compaction_summary(
         Err(_) => {
             logging::warn(
                 "master-compact",
-                "总控摘要 LLM 压缩超时（25s），自动回退为确定性滚动摘要",
+                &format!(
+                    "总控摘要 LLM 压缩超时（{}s），自动回退为确定性滚动摘要",
+                    timeout.as_secs()
+                ),
             );
             // Kill any hung compaction subprocess cleanly before resetting the session
             let pid = orch.master_acp_pid.swap(0, Ordering::SeqCst);
@@ -2101,17 +2528,23 @@ async fn try_llm_compaction_summary(
     }
 }
 
-/// Produces a concise distilled summary (4–6 bullets, <= 600 chars) for Master session compaction:
-/// tries 1 fast LLM summarization turn (25s timeout, no tools/tags), gracefully falling back to
-/// a deterministic rolling digest so compaction never fails.
+/// Produces a structured distilled summary (<= 1200 chars) for Master session compaction:
+/// tries 1 fast LLM summarization turn (18s auto / 25s manual, no tools/tags), gracefully
+/// falling back to a deterministic structured digest so compaction never fails.
 pub async fn distill_master_session_summary(
     orch: &Orchestrator,
     messages: &[MasterMessage],
     prior_summary: Option<&str>,
     locale: i18n::Locale,
+    is_auto: bool,
 ) -> String {
     let prompt = build_compaction_llm_prompt(messages, prior_summary, locale);
-    if let Some(llm_summary) = try_llm_compaction_summary(orch, &prompt).await {
+    let timeout = if is_auto {
+        AUTO_COMPACTION_LLM_TIMEOUT
+    } else {
+        COMPACTION_LLM_TIMEOUT
+    };
+    if let Some(llm_summary) = try_llm_compaction_summary(orch, &prompt, timeout).await {
         return llm_summary;
     }
     build_deterministic_compaction_digest(messages, prior_summary, locale)
@@ -2163,11 +2596,24 @@ pub async fn run_master_turn(
         .filter(|s| !s.is_empty());
     let had_compacted = compacted_summary.is_some();
 
+    // Events != Prompts: dynamically attach verbatim recent 2-3 turns ONLY on the first
+    // post-compaction turn so the fresh session never forgets what was just discussed.
+    let hot_tail_block = if had_compacted {
+        orch.db
+            .list_master_messages(80)
+            .ok()
+            .map(|msgs| format_hot_tail_block(&slice_hot_tail_before_latest_divider(&msgs)))
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
     let full_prompt = assemble_master_turn_prompt(
         &build_live_state_prefix(orch),
         &playbook_prefix,
         &att_manifest,
         compacted_summary.as_deref(),
+        hot_tail_block.as_deref(),
         prompt,
     );
     let stream_role = if is_system_callback {
@@ -2192,7 +2638,12 @@ pub async fn run_master_turn(
         let succeeded =
             res.is_ok() && !orch.master_cancel_requested.load(Ordering::SeqCst);
         finalize_compacted_summary_after_turn(&orch.db, had_compacted, succeeded);
-        return res;
+        return res.map(|outcome| {
+            if succeeded {
+                orch.record_master_turn_usage(outcome.used_tokens, outcome.context_window);
+            }
+            outcome.text
+        });
     }
 
     // Attempt 1 on warm persistent ACP process (`agy`); only auto-retry once if NO tool_call occurred (idempotency!)
@@ -2230,6 +2681,7 @@ pub async fn run_master_turn(
             match client.prompt(orch, &full_prompt, att_list, stream_role).await {
                 Ok(outcome) => {
                     finalize_compacted_summary_after_turn(&orch.db, had_compacted, true);
+                    orch.record_master_turn_usage(outcome.used_tokens, outcome.context_window);
                     return Ok(outcome.text);
                 }
                 Err(pe) => {
@@ -2661,10 +3113,11 @@ mod tests {
             "",
             "",
             stored.as_deref(),
+            Some("<RECENT_CONVERSATION_TAIL>\n[User] 上一轮讨论\n</RECENT_CONVERSATION_TAIL>\n\n"),
             "继续优化性能",
         );
         assert!(assembled.contains(
-            "<COMPACTED_SESSION_SUMMARY>\n- 用户偏好：优先走只读方案\n</COMPACTED_SESSION_SUMMARY>\n\n继续优化性能"
+            "<COMPACTED_SESSION_SUMMARY>\n- 用户偏好：优先走只读方案\n</COMPACTED_SESSION_SUMMARY>\n\n<RECENT_CONVERSATION_TAIL>\n[User] 上一轮讨论\n</RECENT_CONVERSATION_TAIL>\n\n继续优化性能"
         ));
 
         // Failed / cancelled turn must NOT clear the pending compacted summary
@@ -2777,5 +3230,104 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&ws);
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn test_extract_provider_line_usage_matches_live_claude_and_codex_protocols() {
+        // 1. Claude Code stream-json: latest assistant occupancy + modelUsage.contextWindow
+        let mut used = None;
+        let mut window = None;
+        extract_provider_line_usage(
+            "claude",
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":10000,"cache_read_input_tokens":500,"cache_creation_input_tokens":200,"output_tokens":100}}}"#,
+            &mut used,
+            &mut window,
+        );
+        assert_eq!(used, Some(10_800));
+        // Second assistant turn in multi-step tool loop overwrites (does NOT sum!)
+        extract_provider_line_usage(
+            "claude",
+            r#"{"type":"assistant","message":{"usage":{"input_tokens":21253,"cache_read_input_tokens":512,"cache_creation_input_tokens":0,"output_tokens":63}}}"#,
+            &mut used,
+            &mut window,
+        );
+        assert_eq!(used, Some(21_828));
+        extract_provider_line_usage(
+            "claude",
+            r#"{"type":"result","usage":{"input_tokens":50000,"output_tokens":500},"modelUsage":{"deepseek-flash[1m]":{"contextWindow":1000000}}}"#,
+            &mut used,
+            &mut window,
+        );
+        // Keeps latest assistant occupancy (21828) and captures exact 1M window
+        assert_eq!(used, Some(21_828));
+        assert_eq!(window, Some(1_000_000));
+
+        // 2. Codex exec --json: cached_input_tokens is a subset of input_tokens
+        let mut codex_used = None;
+        let mut codex_window = None;
+        extract_provider_line_usage(
+            "codex",
+            r#"{"type":"turn.completed","usage":{"input_tokens":18517,"cached_input_tokens":10368,"output_tokens":5}}"#,
+            &mut codex_used,
+            &mut codex_window,
+        );
+        assert_eq!(codex_used, Some(18_522));
+        assert_eq!(codex_window, None);
+    }
+
+    #[test]
+    fn test_evaluate_master_context_usage_ratio_and_cap_without_latency_noise() {
+        let msgs: Vec<MasterMessage> = (0..6)
+            .map(|i| make_master_msg(if i % 2 == 0 { "user" } else { "assistant" }, "短对话", i))
+            .collect();
+
+        // 16k / 1M = 1.56% -> no auto-compact
+        let low = evaluate_master_context_usage(Some(16_390), Some(1_048_576), "agy", "", &msgs);
+        assert!(low.is_exact);
+        assert!(!low.should_auto_compact);
+        assert!(low.usage_ratio.unwrap() < 0.02);
+
+        // 115k / 1M = 11% -> triggers via absolute 110k cap so 1M window doesn't bloat
+        let cap_hit =
+            evaluate_master_context_usage(Some(115_000), Some(1_048_576), "agy", "", &msgs);
+        assert!(cap_hit.should_auto_compact);
+
+        // 135k / 200k = 67.5% -> triggers via 65% ratio threshold
+        let ratio_hit =
+            evaluate_master_context_usage(Some(135_000), Some(200_000), "claude", "", &msgs);
+        assert!(ratio_hit.should_auto_compact);
+
+        // Too few active messages (< 6) doesn't compact at 65%, unless emergency >= 85%
+        let two_msgs = &msgs[..2];
+        let small_count =
+            evaluate_master_context_usage(Some(135_000), Some(200_000), "claude", "", two_msgs);
+        assert!(!small_count.should_auto_compact);
+        let emergency =
+            evaluate_master_context_usage(Some(175_000), Some(200_000), "claude", "", two_msgs);
+        assert!(emergency.should_auto_compact);
+    }
+
+    #[test]
+    fn test_slice_hot_tail_before_latest_divider_keeps_recent_turns_and_stops_at_prior_divider() {
+        let msgs = vec![
+            make_master_msg("user", "非常老的需求", 1),
+            make_master_msg("system_event", "📦 已压缩会话上下文\n\n- 旧摘要", 2),
+            make_master_msg("user", "第一轮问题", 3),
+            make_master_msg("assistant", "第一轮回答", 4),
+            make_master_msg("user", "第二轮关键追问", 5),
+            make_master_msg(
+                "assistant",
+                "第二轮详细方案\n<next_actions>[{\"label\":\"继续\"}]</next_actions>",
+                6,
+            ),
+            make_master_msg("system_event", "📦 已自动压缩会话上下文\n\n### 已敲定决策", 7),
+        ];
+
+        let tail = slice_hot_tail_before_latest_divider(&msgs);
+        assert_eq!(tail.len(), 4);
+        assert!(tail[0].contains("[User] 第一轮问题"));
+        assert!(tail[3].contains("[Master] 第二轮详细方案"));
+        assert!(!tail[3].contains("<next_actions>"));
+        assert!(!tail.iter().any(|l| l.contains("非常老的需求")));
     }
 }

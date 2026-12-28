@@ -272,12 +272,11 @@ export interface TranslationDict {
     compactingSession: string;
     compactSessionTitle: string;
     compactSessionMinHint: string;
-    compactRecommendedTitle: string;
-    compactRecommendedAction: string;
-    compactReasonMessages: string;
-    compactReasonContextSize: string;
-    compactReasonSlowResponses: string;
-    compactReasonSeparator: string;
+    compactAutoEnabledHint: string;
+    compactUsageHeadline: string;
+    compactUsageHeadlineNoWindow: string;
+    compactUsageAutoPolicy: string;
+    compactUsageClickHint: string;
     shortcutHint: string;
     stopTurnTitle: string;
     sendTitle: string;

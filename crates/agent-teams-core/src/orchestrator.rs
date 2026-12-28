@@ -5,8 +5,8 @@ use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::master::{
-    self, MasterBusyEvent, MasterRuntimeState, MasterStreamEvent, MasterTraceEvent,
-    PersistentMasterAcp, TaskStreamEvent,
+    self, MasterBusyEvent, MasterContextUsage, MasterRuntimeState, MasterStreamEvent,
+    MasterTraceEvent, PersistentMasterAcp, TaskStreamEvent,
 };
 use crate::models::{MasterMessage, ModelInfo, Project, Task, Team, UiActionEvent};
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
@@ -97,6 +97,7 @@ pub struct Orchestrator {
     pub master_acp: Arc<AsyncMutex<Option<PersistentMasterAcp>>>,
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
+    master_auto_compacting: Arc<AtomicBool>,
     master_runtime: Mutex<MasterRuntimeState>,
     in_flight_master_sends: Arc<Mutex<Vec<InFlightMasterSend>>>,
     in_flight_send_seq: std::sync::atomic::AtomicU64,
@@ -169,6 +170,7 @@ impl Orchestrator {
             master_acp: Arc::new(AsyncMutex::new(None)),
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             master_cancel_requested: Arc::new(AtomicBool::new(false)),
+            master_auto_compacting: Arc::new(AtomicBool::new(false)),
             master_runtime: Mutex::new(MasterRuntimeState::default()),
             in_flight_master_sends: Arc::new(Mutex::new(Vec::new())),
             in_flight_send_seq: std::sync::atomic::AtomicU64::new(1),
@@ -239,6 +241,9 @@ impl Orchestrator {
                 }
             });
         }
+
+        // Hydrate initial Master context usage from persisted CLI telemetry & active messages
+        let _ = orch.compute_master_context_usage();
 
         orch
     }
@@ -631,10 +636,78 @@ impl Orchestrator {
     }
 
     pub fn get_master_runtime_state(&self) -> MasterRuntimeState {
+        let _ = self.compute_master_context_usage();
         self.master_runtime
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn compute_master_context_usage(&self) -> MasterContextUsage {
+        let settings = self.db.load_settings().unwrap_or_default();
+        let used = self
+            .db
+            .get_setting(master::MASTER_CONTEXT_USED_TOKENS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&v| v > 0);
+        let window = self
+            .db
+            .get_setting(master::MASTER_CONTEXT_WINDOW_KEY)
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|&v| v > 0);
+        let recent = self.db.list_master_messages(120).unwrap_or_default();
+        let (uncompacted, _) = master::slice_uncompacted_messages(&recent, 120);
+        let usage = master::evaluate_master_context_usage(
+            used,
+            window,
+            &settings.master_provider,
+            &settings.master_model,
+            uncompacted,
+        );
+        {
+            let mut rt = self
+                .master_runtime
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            rt.context_usage = usage.clone();
+        }
+        usage
+    }
+
+    pub fn emit_master_context_usage(&self) -> MasterContextUsage {
+        let usage = self.compute_master_context_usage();
+        self.emit_event("master-context-usage", usage.clone());
+        usage
+    }
+
+    pub fn record_master_turn_usage(
+        &self,
+        used_tokens: Option<i64>,
+        context_window: Option<i64>,
+    ) {
+        if let Some(used) = used_tokens.filter(|&v| v > 0) {
+            let _ = self
+                .db
+                .set_setting(master::MASTER_CONTEXT_USED_TOKENS_KEY, &used.to_string());
+        }
+        if let Some(win) = context_window.filter(|&v| v > 0) {
+            let _ = self
+                .db
+                .set_setting(master::MASTER_CONTEXT_WINDOW_KEY, &win.to_string());
+        }
+        let _ = self.emit_master_context_usage();
+    }
+
+    pub fn clear_master_context_usage(&self) {
+        let _ = self
+            .db
+            .set_setting(master::MASTER_CONTEXT_USED_TOKENS_KEY, "");
+        let _ = self.db.set_setting(master::MASTER_CONTEXT_WINDOW_KEY, "");
+        let _ = self.emit_master_context_usage();
     }
 
     pub fn is_master_busy(&self) -> bool {
@@ -953,6 +1026,7 @@ impl Orchestrator {
         .await;
         let was_cancelled = self.master_cancel_requested.swap(false, Ordering::SeqCst);
 
+        let reply_ok = reply_res.is_ok();
         let reply_text = match reply_res {
             Ok(text) => text,
             Err(e) if was_cancelled => {
@@ -990,6 +1064,7 @@ impl Orchestrator {
         self.db.append_master_message(&assistant_msg)?;
         // Emit persisted message FIRST, then clear stream, trace & busy to prevent UI height-collapse flash
         self.emit_master_messages_changed();
+        let latest_context_usage = self.emit_master_context_usage();
         self.report_batches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1007,7 +1082,65 @@ impl Orchestrator {
         self.emit_master_busy(false, "");
         self.emit_tasks_changed();
         self.emit_projects_changed();
+        drop(_guard);
+
+        // Background idle-gap auto-compaction when real context usage crosses ratio/cap threshold
+        if reply_ok && !was_cancelled && latest_context_usage.should_auto_compact {
+            self.maybe_spawn_auto_compact();
+        }
         Ok(assistant_msg)
+    }
+
+    /// Spawns a single non-overlapping background auto-compaction pass during the idle gap
+    /// right after a Master turn finishes, serializing cleanly on `master_lock`.
+    pub fn maybe_spawn_auto_compact(self: &Arc<Self>) {
+        if self
+            .master_auto_compacting
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let orch = Arc::clone(self);
+        self.runtime.spawn(async move {
+            struct AutoCompactGuard(Arc<AtomicBool>);
+            impl Drop for AutoCompactGuard {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _flag_guard = AutoCompactGuard(Arc::clone(&orch.master_auto_compacting));
+
+            let guard = orch.master_lock.lock().await;
+            let current = orch.compute_master_context_usage();
+            if !current.should_auto_compact {
+                drop(guard);
+                return;
+            }
+            let res = orch.compact_master_context_locked(true).await;
+            drop(guard);
+
+            match res {
+                Ok(_) => {
+                    logging::info(
+                        "master-compact",
+                        "已根据底层真实上下文占用自动完成总控会话压缩并预热新会话",
+                    );
+                    if let Err(e) = master::prewarm_master(&orch).await {
+                        logging::warn(
+                            "master-compact",
+                            &format!("自动压缩后预热常驻总控失败（将在下次对话时按需拉起）: {}", e),
+                        );
+                    }
+                }
+                Err(e) => {
+                    logging::warn(
+                        "master-compact",
+                        &format!("自动压缩总控上下文跳过或失败: {}", e),
+                    );
+                }
+            }
+        });
     }
 
 fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Locale) -> String {
@@ -1086,6 +1219,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         self.db.save_settings(&settings)?;
         let _ = self.db.set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, "");
         let _ = self.db.set_setting(master::MASTER_SESSION_BINDING_KEY, "");
+        self.clear_master_context_usage();
         let _ = master::reset_warm_master(self).await;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
@@ -1094,6 +1228,13 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
 
     pub async fn compact_master_context(self: &Arc<Self>) -> Result<MasterMessage> {
         let _guard = self.master_lock.lock().await;
+        self.compact_master_context_locked(false).await
+    }
+
+    async fn compact_master_context_locked(
+        self: &Arc<Self>,
+        is_auto: bool,
+    ) -> Result<MasterMessage> {
         self.master_cancel_requested.store(false, Ordering::SeqCst);
 
         let locale = i18n::normalize_locale(
@@ -1103,9 +1244,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                 .map(|s| s.language)
                 .unwrap_or_default(),
         );
-        let busy_text = match locale {
-            i18n::Locale::ZhCn => "正在压缩总控会话上下文...",
-            i18n::Locale::EnUs => "Compacting Master context...",
+        let pre_usage = self.compute_master_context_usage();
+        let busy_text = match (is_auto, locale) {
+            (true, i18n::Locale::ZhCn) => "正在自动优化总控会话上下文...",
+            (true, i18n::Locale::EnUs) => "Auto-compacting Master context...",
+            (false, i18n::Locale::ZhCn) => "正在压缩总控会话上下文...",
+            (false, i18n::Locale::EnUs) => "Compacting Master context...",
         };
         self.emit_master_busy(true, busy_text);
 
@@ -1119,7 +1263,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
 
         let all_recent = self.db.list_master_messages(100)?;
         let (uncompacted, prior_divider_summary) =
-            master::slice_uncompacted_messages(&all_recent, 36);
+            master::slice_uncompacted_messages(&all_recent, 48);
         if uncompacted.is_empty() {
             return Err(anyhow!(match locale {
                 i18n::Locale::ZhCn => "当前没有需要压缩的新对话上下文",
@@ -1141,6 +1285,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             uncompacted,
             prior_summary.as_deref(),
             locale,
+            is_auto,
         )
         .await;
 
@@ -1150,17 +1295,41 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         self.db.save_settings(&settings)?;
         let _ = master::reset_warm_master(self).await;
 
-        // Persist distilled summary for transient injection on the next Master turn
+        // Persist distilled structured summary for transient injection (alongside verbatim hot tail) on next turn
         self.db
             .set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, &summary)?;
 
         // Keep visible chat history intact and append 1 clean compaction divider message
-        let header = match locale {
-            i18n::Locale::ZhCn => {
-                "📦 已压缩会话上下文（底层会话已重建，后续对话更轻快）"
+        let header = match (is_auto, locale) {
+            (true, i18n::Locale::ZhCn) => {
+                if let (Some(used), Some(win)) = (pre_usage.used_tokens, pre_usage.context_window) {
+                    format!(
+                        "📦 已自动压缩会话上下文（底层占用 {} / {}，已轻量重建并保留近期对话）",
+                        master::format_compact_tokens_label(used),
+                        master::format_compact_tokens_label(win)
+                    )
+                } else {
+                    "📦 已自动压缩会话上下文（底层会话已轻量重建并保留近期对话）".to_string()
+                }
             }
-            i18n::Locale::EnUs => {
-                "📦 Session context compacted (fresh lightweight session started)"
+            (true, i18n::Locale::EnUs) => {
+                if let (Some(used), Some(win)) = (pre_usage.used_tokens, pre_usage.context_window) {
+                    format!(
+                        "📦 Session auto-compacted ({} / {} → fresh lightweight session with recent turns preserved)",
+                        master::format_compact_tokens_label(used),
+                        master::format_compact_tokens_label(win)
+                    )
+                } else {
+                    "📦 Session auto-compacted (fresh lightweight session with recent turns preserved)"
+                        .to_string()
+                }
+            }
+            (false, i18n::Locale::ZhCn) => {
+                "📦 已压缩会话上下文（底层会话已重建，已保留近期对话与要点）".to_string()
+            }
+            (false, i18n::Locale::EnUs) => {
+                "📦 Session context compacted (fresh lightweight session with recent turns preserved)"
+                    .to_string()
             }
         };
         let divider_msg = MasterMessage {
@@ -1174,6 +1343,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             created_at: Utc::now().timestamp_millis(),
         };
         self.db.append_master_message(&divider_msg)?;
+        self.clear_master_context_usage();
         self.emit_settings_changed();
         self.emit_master_messages_changed();
 
@@ -2882,6 +3052,88 @@ mod tests {
             }),
             "WorkerEvent::Stopped must broadcast task-event"
         );
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_auto_compaction_triggers_from_real_context_usage_and_resets_telemetry() {
+        #[derive(Default)]
+        struct CaptureHost(Mutex<Vec<(String, serde_json::Value)>>);
+        impl HostBridge for CaptureHost {
+            fn emit_event(&self, event: &str, payload: serde_json::Value) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "baton-auto-compact-test-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let host = Arc::new(CaptureHost::default());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+
+        for i in 0..6 {
+            db.append_master_message(&MasterMessage {
+                id: Uuid::new_v4().to_string(),
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_string(),
+                content: format!("上下文对话内容 #{}", i),
+                related_task_ids: vec![],
+                attachments: vec![],
+                ui_cards: vec![],
+                next_actions: vec![],
+                created_at: 1000 + i,
+            })
+            .unwrap();
+        }
+        db.set_setting("master_conversation_id", "conv-heavy-1").unwrap();
+
+        // Record real CLI telemetry crossing the 65% ratio threshold (140K / 200K = 70%)
+        orch.record_master_turn_usage(Some(140_000), Some(200_000));
+        let rt_before = orch.get_master_runtime_state();
+        assert!(rt_before.context_usage.is_exact);
+        assert_eq!(rt_before.context_usage.used_tokens, Some(140_000));
+        assert_eq!(rt_before.context_usage.context_window, Some(200_000));
+        assert!(rt_before.context_usage.should_auto_compact);
+
+        // Trigger idle-gap background auto-compaction
+        orch.maybe_spawn_auto_compact();
+        for _ in 0..80 {
+            let msgs = db.list_master_messages(20).unwrap();
+            if msgs
+                .last()
+                .map(|m| m.content.starts_with("📦 已自动压缩会话上下文"))
+                .unwrap_or(false)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let msgs_after = db.list_master_messages(20).unwrap();
+        assert_eq!(msgs_after.len(), 7);
+        let divider = msgs_after.last().unwrap();
+        assert!(divider.content.contains("140K / 200K"));
+        assert!(divider.content.contains("上下文对话内容 #5"));
+
+        // Telemetry and underlying conversation ID are cleanly reset post-compaction
+        let rt_after = orch.get_master_runtime_state();
+        assert_eq!(rt_after.context_usage.used_tokens, None);
+        assert_eq!(rt_after.context_usage.active_message_count, 0);
+        assert!(!rt_after.context_usage.should_auto_compact);
+        assert!(db.load_settings().unwrap().master_conversation_id.is_none());
+
+        let emitted = host.0.lock().unwrap().clone();
+        assert!(emitted.iter().any(|(e, _)| e == "master-context-usage"));
 
         let _ = std::fs::remove_file(&db_path);
     }
