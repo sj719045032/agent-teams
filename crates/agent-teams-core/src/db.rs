@@ -1784,6 +1784,156 @@ impl Database {
         Ok(migrations::get_master_session(&conn, &archived_session_id)?)
     }
 
+    /// Restores a previously archived Master session back onto the active single-canvas UI
+    /// without losing the outgoing session's messages (archives the outgoing session if non-empty).
+    /// Supports exact session ID or unique prefix (>= 6 chars).
+    pub fn restore_archived_master_session(
+        &self,
+        session_id: &str,
+        outgoing_title: &str,
+        outgoing_summary: &str,
+        outgoing_conversation_id: Option<&str>,
+    ) -> Result<(MasterSession, i64)> {
+        let trimmed = session_id.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow::anyhow!("请提供要恢复的历史会话 ID"));
+        }
+
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+
+        // Resolve exact session ID or unique prefix (>= 6 chars)
+        let target_session = if let Some(exact) = migrations::get_master_session(&conn, trimmed)? {
+            exact
+        } else if trimmed.len() >= 6 {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, summary, conversation_id, archived, created_at, updated_at
+                 FROM master_sessions
+                 WHERE id LIKE ?1
+                 ORDER BY updated_at DESC
+                 LIMIT 5",
+            )?;
+            let prefix_pat = format!("{}%", trimmed);
+            let matches: Vec<MasterSession> = stmt
+                .query_map(params![prefix_pat], |row| {
+                    Ok(MasterSession {
+                        id: row.get(0)?,
+                        title: row.get(1)?,
+                        summary: row.get(2)?,
+                        conversation_id: row.get(3)?,
+                        archived: row.get::<_, i64>(4)? != 0,
+                        created_at: row.get(5)?,
+                        updated_at: row.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            match matches.len() {
+                0 => return Err(anyhow::anyhow!("找不到历史会话: {}", trimmed)),
+                1 => matches.into_iter().next().unwrap(),
+                _ => {
+                    return Err(anyhow::anyhow!(
+                        "历史会话 ID 前缀 '{}' 匹配多条记录，请使用完整 ID",
+                        trimmed
+                    ))
+                }
+            }
+        } else {
+            return Err(anyhow::anyhow!("找不到历史会话: {}", trimmed));
+        };
+
+        let active_sid: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'active_master_session_id'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .map(|s: String| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        // Archive the outgoing active session if it differs from target and has messages
+        if active_sid.as_deref() != Some(target_session.id.as_str()) {
+            let out_msg_count: i64 = if let Some(ref sid) = active_sid {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM master_messages WHERE session_id = ?1",
+                    params![sid],
+                    |r| r.get(0),
+                )?
+            } else {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM master_messages WHERE session_id IS NULL OR TRIM(session_id) = ''",
+                    [],
+                    |r| r.get(0),
+                )?
+            };
+
+            if out_msg_count > 0 {
+                let clean_title = outgoing_title.trim();
+                let effective_title = if clean_title.is_empty() {
+                    "历史会话"
+                } else {
+                    clean_title
+                };
+                let clean_summary = outgoing_summary.trim();
+                if let Some(ref sid) = active_sid {
+                    if migrations::get_master_session(&conn, sid)?.is_some() {
+                        conn.execute(
+                            "UPDATE master_sessions
+                             SET title = ?1, summary = ?2, conversation_id = COALESCE(?3, conversation_id), archived = 1, updated_at = ?4
+                             WHERE id = ?5",
+                            params![effective_title, clean_summary, outgoing_conversation_id, now, sid],
+                        )?;
+                    } else {
+                        let created = migrations::create_master_session(
+                            &conn,
+                            effective_title,
+                            outgoing_conversation_id,
+                        )?;
+                        conn.execute(
+                            "UPDATE master_messages SET session_id = ?1 WHERE session_id = ?2 OR session_id IS NULL",
+                            params![created.id, sid],
+                        )?;
+                        conn.execute(
+                            "UPDATE master_sessions SET summary = ?1, archived = 1, updated_at = ?2 WHERE id = ?3",
+                            params![clean_summary, now, created.id],
+                        )?;
+                    }
+                } else {
+                    let created = migrations::create_master_session(
+                        &conn,
+                        effective_title,
+                        outgoing_conversation_id,
+                    )?;
+                    migrations::assign_unscoped_messages_to_session(&conn, &created.id)?;
+                    conn.execute(
+                        "UPDATE master_sessions SET summary = ?1, archived = 1, updated_at = ?2 WHERE id = ?3",
+                        params![clean_summary, now, created.id],
+                    )?;
+                }
+            }
+        }
+
+        // Unarchive & activate target session
+        conn.execute(
+            "UPDATE master_sessions SET archived = 0, updated_at = ?1 WHERE id = ?2",
+            params![now, target_session.id],
+        )?;
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES ('active_master_session_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![target_session.id],
+        )?;
+
+        let msg_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM master_messages WHERE session_id = ?1",
+            params![target_session.id],
+            |r| r.get(0),
+        )?;
+        let restored = migrations::get_master_session(&conn, &target_session.id)?
+            .ok_or_else(|| anyhow::anyhow!("恢复会话后读取失败: {}", target_session.id))?;
+        Ok((restored, msg_count))
+    }
+
     /// Recalls archived Master sessions on demand by optional keyword query (supports
     /// space-separated multi-term case-insensitive search across title, summary, and
     /// archived message content). When `query` is omitted/empty, returns the most recently

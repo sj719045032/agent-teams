@@ -788,7 +788,7 @@ mod tests {
         // Must place `--` right before the positional prompt so variadic `--add-dir` / `--mcp-config` cannot swallow it
         let len = spec.args.len();
         assert_eq!(spec.args[len - 2], "--");
-        assert!(spec.args[len - 1].contains("请先调用 Read 工具查看图片内容"));
+        assert!(spec.args[len - 1].contains("请先调用 Read 工具查看附件内容"));
     }
 
     #[test]

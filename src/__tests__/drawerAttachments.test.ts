@@ -136,7 +136,63 @@ describe("Drawer image attachment rendering", () => {
     );
 
     expect(html).toContain("board-shot.png (4 KB)");
-    expect(html).toContain("Attach images (or paste with Cmd+V / drag &amp; drop)");
+    expect(html).toContain(
+      "Attach images or files (or paste with Cmd+V / drag &amp; drop)"
+    );
+  });
+
+  it("renders non-image file attachments (PDF / Markdown) as compact file chips in TeamBoardDrawer", () => {
+    const pdfAtt = makeAttachment({
+      id: "att_pdf_1",
+      fileName: "architecture-spec.pdf",
+      mimeType: "application/pdf",
+      storagePath: "/tmp/att_pdf_1.pdf",
+      byteSize: 204_800,
+    });
+    const teamDetail: TeamDetail = {
+      team: {
+        id: "team-2",
+        title: "Spec Review Team",
+        goal: "Review PDF",
+        status: "active",
+        maxHandoffRounds: 8,
+        handoffRoundsUsed: 1,
+        createdAt: 1_700_000_000_000,
+        updatedAt: 1_700_000_001_000,
+      },
+      members: [makeTask({ teamId: "team-2", memberName: "reviewer" })],
+      messages: [
+        {
+          seq: 1,
+          teamId: "team-2",
+          senderTaskId: null,
+          senderName: "user",
+          mentions: ["reviewer"],
+          content: "@reviewer check this spec",
+          artifactSummary: "",
+          attachments: [pdfAtt],
+          createdAt: 1_700_000_001_000,
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(TeamBoardDrawer, {
+          teams: [teamDetail],
+          activeTeamId: "team-2",
+          onSelectTeam: () => {},
+          onClose: () => {},
+          onInspectTask: () => {},
+          onPostMessage: async () => {},
+          onDisbandTeam: async () => {},
+        }),
+      })
+    );
+
+    expect(html).toContain("architecture-spec.pdf");
+    expect(html).toContain("PDF · 200 KB");
   });
 
   it("renders image picker button in TaskArtifactDrawer follow-up input", () => {
@@ -161,7 +217,7 @@ describe("Drawer image attachment rendering", () => {
       })
     );
 
-    expect(html).toContain("添加图片附件（或直接 Cmd+V 粘贴截图 / 拖入图片）");
+    expect(html).toContain("添加图片或文件附件（支持拖拽 / Cmd+V 粘贴）");
   });
 
   it("renders attachments on both followup and team_handoff events in AgentTimeline", () => {

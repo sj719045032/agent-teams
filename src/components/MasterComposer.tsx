@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   ArrowUp,
-  ImagePlus,
+  Paperclip,
   RotateCcw,
   Sparkles,
   Square,
@@ -429,11 +429,15 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               focusComposer();
             }
           }
-          if (classified.images.length > 0) {
+          const droppedAttachments = [
+            ...classified.images,
+            ...(classified.files ?? []),
+          ];
+          if (droppedAttachments.length > 0) {
             setUploadingImage(true);
             try {
               const { added, error } = await uploadImagePaths(
-                classified.images,
+                droppedAttachments,
                 attachments.length
               );
               if (added.length > 0) {
@@ -446,7 +450,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
           }
           if (
             classified.directories.length === 0 &&
-            classified.images.length === 0
+            droppedAttachments.length === 0
           ) {
             setAttachError(t("masterChat.dropUnsupported"));
           }
@@ -562,13 +566,8 @@ export const MasterComposer = React.memo<MasterComposerProps>(
 
     const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
       if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
-        const hasImg = Array.from(e.clipboardData.files).some((f) =>
-          f.type.startsWith("image/")
-        );
-        if (hasImg) {
-          e.preventDefault();
-          void handlePasteFiles(e.clipboardData.files);
-        }
+        e.preventDefault();
+        void handlePasteFiles(e.clipboardData.files);
       }
     };
 
@@ -884,7 +883,7 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                   title={t("composer.attachImageTitle")}
                   className="inline-flex items-center gap-0.5 px-2 py-1 rounded-md text-[11.5px] text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] transition-colors cursor-pointer disabled:opacity-35"
                 >
-                  <ImagePlus className="w-3.5 h-3.5" />
+                  <Paperclip className="w-3.5 h-3.5" />
                 </button>
 
                 {hasMessages && (

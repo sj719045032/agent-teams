@@ -384,13 +384,24 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "recall_past_sessions",
-            "description": "按关键词或时间回忆之前已自动归档的总控历史会话摘要与关键对话片段。平时无需调用；仅当用户提及之前/上次讨论过的方案、结论或历史约定时按需调用。",
+            "description": "按关键词或时间回忆之前已自动归档的总控历史会话摘要与关键对话片段。注意：Baton 是极简单画布，界面上没有左侧历史会话列表，严禁引导用户去“左侧列表”点击；若用户想恢复/切回某段历史对话记录，请先调用本工具查出 session_id，再调用 restore_past_session 直接切回。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "可选：检索关键词（支持中英文多词空格分隔）；省略则返回最近归档的历史会话摘要" },
                     "limit": { "type": "integer", "description": "可选：最多返回条数（1~10，默认 5）" }
                 }
+            }
+        },
+        {
+            "name": "restore_past_session",
+            "description": "将指定已归档的历史总控会话直接恢复并切回当前聊天画布（原历史消息完整还原显示，当前临时会话会自动归档不丢失）。先通过 recall_past_sessions 查出目标 session_id 再调用本工具。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": { "type": "string", "description": "目标历史会话 ID（从 recall_past_sessions 返回，支持完整 ID 或 >=6 位唯一前缀）" }
+                },
+                "required": ["session_id"]
             }
         },
         {
@@ -1386,6 +1397,23 @@ fn execute_tool_structured(
                 "sessions": sessions
             }))?))
         }
+        "restore_past_session" => {
+            let sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 session_id"))?;
+            let (restored, message_count) = orch.restore_past_session_from_mcp(sid)?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(
+                &json!({
+                    "restored": true,
+                    "session_id": restored.id,
+                    "title": restored.title,
+                    "message_count": message_count
+                }),
+            )?))
+        }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }
 }
@@ -2016,6 +2044,44 @@ mod tests {
         let overview_raw = execute_tool(&orch, "recall_past_sessions", &json!({})).unwrap();
         let overview: Value = serde_json::from_str(&overview_raw).unwrap();
         assert_eq!(overview["count"], 1);
+        let archived_id = overview["sessions"][0]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 5. Add a temporary message in the new session, then restore the archived session via MCP
+        db.append_master_message(&MasterMessage {
+            id: "m-temp-1".to_string(),
+            role: "user".to_string(),
+            content: "帮我把刚才的旧会话恢复回来".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            created_at: 3000,
+        })
+        .unwrap();
+
+        let prefix = &archived_id[..8];
+        let restore_raw = execute_tool(
+            &orch,
+            "restore_past_session",
+            &json!({ "session_id": prefix }),
+        )
+        .unwrap();
+        let restored: Value = serde_json::from_str(&restore_raw).unwrap();
+        assert_eq!(restored["restored"], true);
+        assert_eq!(restored["session_id"], archived_id);
+        assert_eq!(restored["message_count"], 2);
+
+        // Original 2 messages are back on the active canvas, and outgoing temp session was archived safely
+        let restored_msgs = db.list_master_messages(50).unwrap();
+        assert_eq!(restored_msgs.len(), 2);
+        assert!(restored_msgs[0].content.contains("自动更新的签名方案"));
+        let recalled_temp = db
+            .recall_archived_master_sessions(Some("旧会话恢复"), 5)
+            .unwrap();
+        assert_eq!(recalled_temp.len(), 1);
 
         let _ = std::fs::remove_file(tmp);
     }

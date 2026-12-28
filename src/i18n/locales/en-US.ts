@@ -209,11 +209,11 @@ export const enUS = {
     nextActionsLabel: "Next",
     nextActionSendHint: "{prompt}\n(Click to send · Shift+Click to edit)",
     nextActionFillHint: "{prompt}\n(Click to fill composer)",
-    dropOverlayTitle: "Drop a project folder to connect, or images to attach",
+    dropOverlayTitle: "Drop a project folder to connect, or files/images to attach",
     dropOverlayDesc:
-      "Folders are automatically registered by Master; images are attached to your message",
+      "Folders are automatically registered by Master; images, PDFs, and text/code files are attached to your message",
     dropUnsupported:
-      "Only project folders or PNG / JPEG / WebP / GIF images are supported",
+      "Only project folders, images, PDFs, Office docs, and common text/log/code files are supported",
     copyCode: "Copy code",
     inlineCard: {
       viewProgress: "Progress",
@@ -265,7 +265,7 @@ export const enUS = {
     mentionProjectTitle: "Reference a project, team, or active task (@)",
     slashMenu: "Skills",
     slashMenuTitle: "Browse quick skills (/)",
-    attachImageTitle: "Attach images (or paste with Cmd+V / drag & drop)",
+    attachImageTitle: "Attach images or files (or paste with Cmd+V / drag & drop)",
     newSession: "New Chat",
     newSessionTitle: "Archive current chat and start fresh",
     shortcutHint: "⌘K focus · Drop folder to add",
@@ -284,11 +284,12 @@ export const enUS = {
     skillSourceUser: "User",
     skillSourceWorkspace: "Repo",
     attachments: {
-      unsupportedImage: "Only PNG / JPEG / WebP / GIF images are supported",
-      maxLimit: "Up to {max} images per message",
-      removeImage: "Remove image",
-      processing: "Processing image...",
-      addMore: "Add image ({current}/{max})",
+      unsupportedImage:
+        "Unsupported file type. Images, PDFs, Office docs, and text/log/code files are supported",
+      maxLimit: "Up to {max} attachments per message",
+      removeImage: "Remove attachment",
+      processing: "Processing attachment...",
+      addMore: "Add more ({current}/{max})",
       lightboxHint: "{name} · Click outside or press Esc to close",
     },
     scanReposTemplate:
@@ -327,7 +328,7 @@ export const enUS = {
     directChatRunningPlaceholder:
       "Worker is running — wait for completion or stop before sending a follow-up…",
     directChatSend: "Send",
-    dropImagesHint: "Drop images to attach to this worker",
+    dropImagesHint: "Drop images or files to attach to this worker",
     imageOnlyFallback: "Please inspect the attached image(s) and continue based on context.",
     switchCliTitle: "Switch this task's Worker CLI (context hands off automatically on resume)",
     handoffContinue: "Continue with {provider}",
@@ -849,7 +850,7 @@ export const enUS = {
     artifactToggle: "Attached diff summary",
     inputPlaceholder: "Type @member to steer or resume the team (Enter to send)...",
     send: "Send",
-    dropImagesHint: "Drop images to attach to the team board",
+    dropImagesHint: "Drop images or files to attach to the team board",
     imageOnlyFallback: "(Attached image)",
     disband: "Disband",
     disbandConfirmTitle: "Disband this team?",

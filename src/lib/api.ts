@@ -290,7 +290,7 @@ export const api = {
   readAttachmentDataUrl: (attachmentId: string) =>
     invoke<string>("read_attachment_data_url", { attachmentId }),
   classifyDroppedPaths: (paths: string[]) =>
-    invoke<{ directories: string[]; images: string[] }>(
+    invoke<{ directories: string[]; images: string[]; files: string[] }>(
       "classify_dropped_paths",
       { paths }
     ),
@@ -322,13 +322,7 @@ export const api = {
     const selected = await openDialog({
       directory: false,
       multiple: true,
-      title: "选择图片附件",
-      filters: [
-        {
-          name: "Images",
-          extensions: ["png", "jpg", "jpeg", "webp", "gif"],
-        },
-      ],
+      title: "选择图片或文件附件",
     });
     if (typeof selected === "string") return [selected];
     if (Array.isArray(selected)) return selected;

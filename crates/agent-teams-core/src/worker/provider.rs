@@ -410,7 +410,7 @@ pub fn default_provider_env() -> HashMap<String, String> {
     env
 }
 
-/// Builds a standardized image-attachment prompt suffix for CLIs that read image attachments via file tools.
+/// Builds a standardized attachment prompt suffix for CLIs that read image/document attachments via file tools.
 pub fn append_image_attachment_instructions(
     prompt: &str,
     attachment_paths: &[String],
@@ -426,7 +426,7 @@ pub fn append_image_attachment_instructions(
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "{}\n\n[用户附带了以下图片附件，请先调用 {} 工具查看图片内容再结合执行]\n{}",
+        "{}\n\n[用户附带了以下文件/图片附件，请先调用 {} 工具查看附件内容再结合执行]\n{}",
         prompt, read_tool_hint, list
     )
 }

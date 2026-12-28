@@ -14,7 +14,6 @@ import {
   GitBranch,
   GitMerge,
   GitPullRequest,
-  ImagePlus,
   Loader2,
   Lock,
   Maximize2,
@@ -22,6 +21,7 @@ import {
   MoreHorizontal,
   Network,
   PanelRight,
+  Paperclip,
   PauseCircle,
   Play,
   RefreshCw,
@@ -588,7 +588,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         >
         {imageAttachments.draggingOver && (
           <div className="pointer-events-none absolute inset-2 z-30 rounded-2xl border-2 border-dashed border-indigo-400/75 bg-indigo-950/75 backdrop-blur-[2px] flex flex-col items-center justify-center gap-2 text-indigo-100">
-            <ImagePlus className="w-7 h-7 text-indigo-300" />
+            <Paperclip className="w-7 h-7 text-indigo-300" />
             <p className="text-[13px] font-medium">
               {t("artifactDrawer.dropImagesHint")}
             </p>
@@ -1398,7 +1398,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   aria-label={t("composer.attachImageTitle")}
                   className="p-2 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-white/[0.07] disabled:opacity-35 transition-colors cursor-pointer shrink-0"
                 >
-                  <ImagePlus className="w-4 h-4" />
+                  <Paperclip className="w-4 h-4" />
                 </button>
                 <textarea
                   rows={1}

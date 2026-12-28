@@ -472,7 +472,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
      - `request_task_elevation`: `{"task_id","message","attachment_ids"?:[...]}`（只读任务提权确认卡）
      - `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `archive_task` / `unarchive_task` / `delete_task`: `{"task_id"}`
      - `cleanup_task_worktree`: `{"task_id","delete_branch":true}` | `archive_completed_tasks`: `{"project"?}`
-   - **本地与回忆**：`open_in_ide` / `open_in_terminal`: `{"target":"<task_id|项目名>"}` | `recall_past_sessions`: `{"query"?,"limit"?:5}`（按需回忆归档会话）
+   - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions`: `{"query"?,"limit"?}` | `restore_past_session`: `{"session_id"}`（无侧栏，直接回忆/恢复）
 5. **极简回复、`<ui_cards>` 与 `<next_actions>`**：
    - 2~5 行说清结论；`[系统事件自动回调]` 用 2~3 句总结进展/卡点与建议，禁贴日志墙。
    - **防冗余**：附 `<ui_cards>`（仅 `tasks`/`projects`/`repos`）时，正文**禁列表/表格**，只写 **1 句总览（≤30字）**；调 `dispatch_task` / `send_to_task` 后**禁附 `tasks` 卡片**。
@@ -1158,6 +1158,9 @@ impl PersistentMasterAcp {
     ) -> std::result::Result<PromptOutcome, PromptError> {
         let mut prompt_blocks = vec![json!({ "type": "text", "text": full_prompt })];
         for att in att_list {
+            if !attachments::is_image_mime(&att.mime_type) {
+                continue;
+            }
             match attachments::read_attachment_base64(att) {
                 Ok(b64) => {
                     prompt_blocks.push(json!({
@@ -1169,7 +1172,7 @@ impl PersistentMasterAcp {
                 Err(e) => {
                     logging::warn(
                         "master-acp",
-                        &format!("读取附件 {} 失败: {}", att.id, e),
+                        &format!("读取图片附件 {} 失败: {}", att.id, e),
                     );
                 }
             }
@@ -2572,15 +2575,58 @@ pub async fn run_master_turn(
     let att_manifest = if att_list.is_empty() {
         String::new()
     } else {
-        let lines = att_list
-            .iter()
-            .map(|a| format!("- attachment_id: `{}` | 文件名: {} ({})", a.id, a.file_name, a.mime_type))
-            .collect::<Vec<_>>()
-            .join("\n");
-        format!(
-            "\n[用户本次消息附带了以下图片，你已可直接看到图像内容；若需转交给子 Agent，请在 dispatch_task / send_to_task 的 attachment_ids 中传入对应 ID]\n{}\n",
-            lines
-        )
+        let mut sections: Vec<String> = Vec::new();
+        let mut image_lines: Vec<String> = Vec::new();
+        let mut file_entries: Vec<String> = Vec::new();
+        let mut remaining_preview_budget: usize = 10_000;
+
+        for att in att_list {
+            if attachments::is_image_mime(&att.mime_type) {
+                image_lines.push(format!(
+                    "- attachment_id: `{}` | 图片: {} ({})",
+                    att.id, att.file_name, att.mime_type
+                ));
+            } else {
+                let staged_hint = match attachments::stage_file_into_workspace(att, &ws) {
+                    Ok(staged) => format!(" | 工作区可读路径: `{}`", staged.to_string_lossy()),
+                    Err(_) => format!(" | 路径: `{}`", att.storage_path),
+                };
+                let mut entry = format!(
+                    "- attachment_id: `{}` | 文件: {} ({}, {} bytes){}",
+                    att.id, att.file_name, att.mime_type, att.byte_size, staged_hint
+                );
+                if remaining_preview_budget >= 400 {
+                    let cap = remaining_preview_budget.min(4_000);
+                    if let Some(preview) = attachments::extract_text_preview(att, cap) {
+                        remaining_preview_budget =
+                            remaining_preview_budget.saturating_sub(preview.chars().count());
+                        entry.push_str(&format!(
+                            "\n<FILE_PREVIEW name=\"{}\">\n{}\n</FILE_PREVIEW>",
+                            att.file_name, preview
+                        ));
+                    }
+                }
+                file_entries.push(entry);
+            }
+        }
+
+        if !image_lines.is_empty() {
+            sections.push(format!(
+                "[用户本次消息附带了以下图片，你已可直接看到图像内容；若需转交给子 Agent，请在 dispatch_task / send_to_task 的 attachment_ids 中传入对应 ID]\n{}",
+                image_lines.join("\n")
+            ));
+        }
+        if !file_entries.is_empty() {
+            sections.push(format!(
+                "[用户本次消息附带了以下文件，文本类已附预览，PDF/大文件可直接读取工作区路径；若需转交给子 Agent，请在 dispatch_task / send_to_task 的 attachment_ids 中传入对应 ID]\n{}",
+                file_entries.join("\n")
+            ));
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!("\n{}\n", sections.join("\n\n"))
+        }
     };
 
     let playbook_prefix = skill_playbook

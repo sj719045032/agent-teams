@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { ImagePlus, X, Loader2 } from "lucide-react";
+import { FileCode2, FileSpreadsheet, FileText, Loader2, Paperclip, X } from "lucide-react";
 import type { Attachment } from "../types";
 import { api } from "../lib/api";
+import { appStore } from "../store/appStore";
 import {
   BoundedDataUrlLruCache,
   MAX_DATA_URL_CACHE_BYTES,
@@ -19,7 +20,8 @@ export {
 
 export interface PendingAttachment {
   meta: Attachment;
-  previewUrl: string;
+  /** Data URL thumbnail for image attachments; `null` for document/code files. */
+  previewUrl: string | null;
 }
 
 export const MAX_ATTACHMENTS = 5;
@@ -31,6 +33,52 @@ export interface AttachmentUploadMessages {
 
 const dataUrlCache = new BoundedDataUrlLruCache();
 const activeScopedDropTargets = new Set<React.RefObject<HTMLElement | null>>();
+
+export function isImageAttachment(
+  att: Pick<Attachment, "mimeType" | "fileName">
+): boolean {
+  if (att.mimeType && att.mimeType.toLowerCase().startsWith("image/")) {
+    return true;
+  }
+  return /\.(png|jpe?g|webp|gif)$/i.test(att.fileName || "");
+}
+
+export function isTextPreviewableAttachment(
+  att: Pick<Attachment, "mimeType" | "fileName">
+): boolean {
+  const mime = (att.mimeType || "").toLowerCase();
+  if (
+    mime.startsWith("text/") ||
+    mime === "application/json" ||
+    mime === "application/toml" ||
+    mime === "application/xml" ||
+    mime === "application/sql"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function getFileExtBadge(fileName: string): string {
+  const idx = fileName.lastIndexOf(".");
+  if (idx <= 0 || idx === fileName.length - 1) return "FILE";
+  return fileName.slice(idx + 1).toUpperCase().slice(0, 5);
+}
+
+function renderFileBadgeIcon(att: Pick<Attachment, "mimeType" | "fileName">) {
+  const lower = (att.fileName || "").toLowerCase();
+  if (/\.(csv|tsv|xlsx|ods)$/.test(lower)) {
+    return <FileSpreadsheet className="w-4 h-4 text-emerald-300 shrink-0" />;
+  }
+  if (
+    /\.(ts|tsx|js|jsx|rs|py|go|java|kt|swift|c|cpp|h|json|yaml|yml|toml|sql|sh|html|css|xml)$/.test(
+      lower
+    )
+  ) {
+    return <FileCode2 className="w-4 h-4 text-sky-300 shrink-0" />;
+  }
+  return <FileText className="w-4 h-4 text-indigo-300 shrink-0" />;
+}
 
 function isPointInsideElement(
   el: HTMLElement | null,
@@ -64,18 +112,19 @@ export async function loadAttachmentDataUrl(attId: string): Promise<string> {
   return url;
 }
 
+/** Uploads pasted or DOM-dropped images and supported document/code files. */
 export async function uploadImageFiles(
   files: FileList | File[],
   currentCount: number,
   messages?: AttachmentUploadMessages
 ): Promise<{ added: PendingAttachment[]; error?: string }> {
-  const arr = Array.from(files).filter((f) => f.type.startsWith("image/"));
+  const arr = Array.from(files).filter((f) => f && f.size >= 0);
   if (arr.length === 0) {
     return {
       added: [],
       error:
         messages?.unsupportedImage ??
-        "仅支持上传 PNG / JPEG / WebP / GIF 图片",
+        "不支持该文件格式，支持图片、PDF、Office 文档及常见文本/日志/代码文件",
     };
   }
   const remain = Math.max(0, MAX_ATTACHMENTS - currentCount);
@@ -83,7 +132,7 @@ export async function uploadImageFiles(
     return {
       added: [],
       error:
-        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 个附件`,
     };
   }
   const slice = arr.slice(0, remain);
@@ -94,8 +143,16 @@ export async function uploadImageFiles(
     try {
       const buf = await file.arrayBuffer();
       const bytes = Array.from(new Uint8Array(buf));
-      const meta = await api.saveAttachmentBytes(bytes, file.name || "pasted.png");
-      const previewUrl = await loadAttachmentDataUrl(meta.id);
+      const fallbackName = file.type.startsWith("image/")
+        ? "pasted.png"
+        : "attachment.txt";
+      const meta = await api.saveAttachmentBytes(
+        bytes,
+        file.name || fallbackName
+      );
+      const previewUrl = isImageAttachment(meta)
+        ? await loadAttachmentDataUrl(meta.id)
+        : null;
       added.push({ meta, previewUrl });
     } catch (e) {
       lastError = String(e);
@@ -104,20 +161,19 @@ export async function uploadImageFiles(
   return { added, error: lastError };
 }
 
+/** Uploads OS-picked or Finder-dropped file paths (backend validates allowed types & magic bytes). */
 export async function uploadImagePaths(
   paths: string[],
   currentCount: number,
   messages?: AttachmentUploadMessages
 ): Promise<{ added: PendingAttachment[]; error?: string }> {
-  const imagePaths = paths.filter((p) =>
-    /\.(png|jpe?g|webp|gif)$/i.test(p.trim())
-  );
-  if (imagePaths.length === 0) {
+  const cleanPaths = paths.map((p) => p.trim()).filter(Boolean);
+  if (cleanPaths.length === 0) {
     return {
       added: [],
       error:
         messages?.unsupportedImage ??
-        "仅支持拖入 PNG / JPEG / WebP / GIF 格式的图片",
+        "不支持该文件格式，支持图片、PDF、Office 文档及常见文本/日志/代码文件",
     };
   }
   const remain = Math.max(0, MAX_ATTACHMENTS - currentCount);
@@ -125,16 +181,18 @@ export async function uploadImagePaths(
     return {
       added: [],
       error:
-        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 个附件`,
     };
   }
   const added: PendingAttachment[] = [];
   let lastError: string | undefined;
 
-  for (const p of imagePaths.slice(0, remain)) {
+  for (const p of cleanPaths.slice(0, remain)) {
     try {
       const meta = await api.saveAttachmentPath(p);
-      const previewUrl = await loadAttachmentDataUrl(meta.id);
+      const previewUrl = isImageAttachment(meta)
+        ? await loadAttachmentDataUrl(meta.id)
+        : null;
       added.push({ meta, previewUrl });
     } catch (e) {
       lastError = String(e);
@@ -152,7 +210,7 @@ export async function pickAndUploadImages(
     return {
       added: [],
       error:
-        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 张图片`,
+        messages?.maxLimit ?? `单条消息最多附带 ${MAX_ATTACHMENTS} 个附件`,
     };
   }
   const paths = await api.pickImages();
@@ -189,9 +247,7 @@ export function useNativeImageDrop(
     let lastPathsMatch = false;
 
     const pathsMatch = (paths: string[]) =>
-      acceptAnyPath
-        ? paths.length > 0
-        : paths.some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p.trim()));
+      acceptAnyPath ? paths.length > 0 : paths.some((p) => p.trim().length > 0);
 
     const shouldHandleAt = (pos?: { x: number; y: number } | null) => {
       if (activeTarget) {
@@ -272,34 +328,45 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
 
   return (
     <div className="flex items-center gap-2 flex-wrap px-2.5 py-2 border-b border-white/[0.06] bg-[#101420]/90">
-      {items.map((item) => (
-        <div
-          key={item.meta.id}
-          className="relative group flex items-center gap-2 pl-1.5 pr-6 py-1 rounded-lg bg-white/[0.05] border border-white/[0.09] max-w-[190px]"
-        >
-          <img
-            src={item.previewUrl}
-            alt={item.meta.fileName}
-            className="w-8 h-8 rounded object-cover shrink-0 bg-black/40"
-          />
-          <div className="min-w-0">
-            <p className="text-[11px] text-slate-200 truncate">
-              {item.meta.fileName}
-            </p>
-            <p className="text-[10px] text-slate-500 font-mono tabular-nums">
-              {formatBytes(item.meta.byteSize)}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => onRemove(item.meta.id)}
-            title={t("composer.attachments.removeImage")}
-            className="absolute top-1 right-1 p-0.5 rounded-full bg-black/60 text-slate-300 hover:text-white hover:bg-rose-500/80 transition-colors cursor-pointer"
+      {items.map((item) => {
+        const isImg = isImageAttachment(item.meta) && Boolean(item.previewUrl);
+        return (
+          <div
+            key={item.meta.id}
+            className="relative group flex items-center gap-2 pl-1.5 pr-6 py-1 rounded-lg bg-white/[0.05] border border-white/[0.09] max-w-[210px]"
           >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      ))}
+            {isImg ? (
+              <img
+                src={item.previewUrl!}
+                alt={item.meta.fileName}
+                className="w-8 h-8 rounded object-cover shrink-0 bg-black/40"
+              />
+            ) : (
+              <div className="w-8 h-8 rounded bg-indigo-500/15 border border-indigo-400/20 flex flex-col items-center justify-center shrink-0">
+                {renderFileBadgeIcon(item.meta)}
+              </div>
+            )}
+            <div className="min-w-0">
+              <p className="text-[11px] text-slate-200 truncate">
+                {item.meta.fileName}
+              </p>
+              <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                {isImg
+                  ? formatBytes(item.meta.byteSize)
+                  : `${getFileExtBadge(item.meta.fileName)} · ${formatBytes(item.meta.byteSize)}`}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onRemove(item.meta.id)}
+              title={t("composer.attachments.removeImage")}
+              className="absolute top-1 right-1 p-0.5 rounded-full bg-black/60 text-slate-300 hover:text-white hover:bg-rose-500/80 transition-colors cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        );
+      })}
 
       {uploading && (
         <span className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] text-indigo-300">
@@ -314,7 +381,7 @@ export const PendingAttachmentBar: React.FC<PendingAttachmentBarProps> = ({
           onClick={onAddClick}
           className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-[11px] text-slate-400 hover:text-slate-100 hover:bg-white/[0.07] border border-dashed border-white/[0.12] cursor-pointer"
         >
-          <ImagePlus className="w-3.5 h-3.5" />
+          <Paperclip className="w-3.5 h-3.5" />
           {t("composer.attachments.addMore", {
             current: items.length,
             max: MAX_ATTACHMENTS,
@@ -342,6 +409,7 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
     if (!attachments || attachments.length === 0) return;
     let cancelled = false;
     for (const att of attachments) {
+      if (!isImageAttachment(att)) continue;
       const cached = dataUrlCache.get(att.id);
       if (cached) {
         setUrls((prev) =>
@@ -377,24 +445,55 @@ export const AttachmentGallery: React.FC<AttachmentGalleryProps> = ({
     <>
       <div className="mt-2 flex flex-wrap gap-2">
         {attachments.map((att) => {
-          const src = urls[att.id];
+          if (isImageAttachment(att)) {
+            const src = urls[att.id];
+            return (
+              <button
+                key={att.id}
+                type="button"
+                onClick={() => src && setLightbox({ src, name: att.fileName })}
+                className="rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/50 bg-black/30 w-[84px] h-[64px] flex items-center justify-center cursor-pointer transition-colors"
+                title={`${att.fileName} (${formatBytes(att.byteSize)})`}
+              >
+                {src ? (
+                  <img
+                    src={src}
+                    alt={att.fileName}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
+                )}
+              </button>
+            );
+          }
+
+          const canPreview = isTextPreviewableAttachment(att);
           return (
             <button
               key={att.id}
               type="button"
-              onClick={() => src && setLightbox({ src, name: att.fileName })}
-              className="rounded-lg overflow-hidden border border-white/[0.12] hover:border-indigo-400/50 bg-black/30 w-[84px] h-[64px] flex items-center justify-center cursor-pointer transition-colors"
+              onClick={() => {
+                if (canPreview && att.storagePath) {
+                  appStore.setPreviewFile({ path: att.storagePath });
+                }
+              }}
+              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-white/[0.12] bg-white/[0.04] max-w-[230px] text-left transition-colors ${
+                canPreview
+                  ? "hover:border-indigo-400/50 hover:bg-white/[0.08] cursor-pointer"
+                  : "cursor-default"
+              }`}
               title={`${att.fileName} (${formatBytes(att.byteSize)})`}
             >
-              {src ? (
-                <img
-                  src={src}
-                  alt={att.fileName}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-400" />
-              )}
+              {renderFileBadgeIcon(att)}
+              <div className="min-w-0">
+                <p className="text-[11.5px] text-slate-200 truncate">
+                  {att.fileName}
+                </p>
+                <p className="text-[10px] text-slate-400 font-mono tabular-nums">
+                  {getFileExtBadge(att.fileName)} · {formatBytes(att.byteSize)}
+                </p>
+              </div>
             </button>
           );
         })}

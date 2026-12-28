@@ -796,26 +796,34 @@ async fn save_settings(
 struct DroppedPathsClassification {
     directories: Vec<String>,
     images: Vec<String>,
+    files: Vec<String>,
 }
 
 #[tauri::command]
 fn classify_dropped_paths(paths: Vec<String>) -> DroppedPathsClassification {
     let mut directories = Vec::new();
     let mut images = Vec::new();
+    let mut files = Vec::new();
     for raw in paths {
-        let p = std::path::Path::new(raw.trim());
+        let trimmed = raw.trim();
+        let p = std::path::Path::new(trimmed);
         if p.is_dir() {
-            directories.push(raw.trim().to_string());
+            directories.push(trimmed.to_string());
         } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
             let low = ext.to_ascii_lowercase();
             if matches!(low.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-                images.push(raw.trim().to_string());
+                images.push(trimmed.to_string());
+            } else if agent_teams_core::attachments::is_supported_dropped_file(p) {
+                files.push(trimmed.to_string());
             }
+        } else if agent_teams_core::attachments::is_supported_dropped_file(p) {
+            files.push(trimmed.to_string());
         }
     }
     DroppedPathsClassification {
         directories,
         images,
+        files,
     }
 }
 

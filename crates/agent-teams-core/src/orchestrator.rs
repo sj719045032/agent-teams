@@ -98,6 +98,7 @@ pub struct Orchestrator {
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
     master_auto_compacting: Arc<AtomicBool>,
+    master_session_switched_in_turn: Arc<AtomicBool>,
     master_runtime: Mutex<MasterRuntimeState>,
     in_flight_master_sends: Arc<Mutex<Vec<InFlightMasterSend>>>,
     in_flight_send_seq: std::sync::atomic::AtomicU64,
@@ -171,6 +172,7 @@ impl Orchestrator {
             master_acp_pid: Arc::new(AtomicU32::new(0)),
             master_cancel_requested: Arc::new(AtomicBool::new(false)),
             master_auto_compacting: Arc::new(AtomicBool::new(false)),
+            master_session_switched_in_turn: Arc::new(AtomicBool::new(false)),
             master_runtime: Mutex::new(MasterRuntimeState::default()),
             in_flight_master_sends: Arc::new(Mutex::new(Vec::new())),
             in_flight_send_seq: std::sync::atomic::AtomicU64::new(1),
@@ -1008,6 +1010,8 @@ impl Orchestrator {
 
         let _guard = self.master_lock.lock().await;
         self.master_cancel_requested.store(false, Ordering::SeqCst);
+        self.master_session_switched_in_turn
+            .store(false, Ordering::SeqCst);
         self.clear_turn_touched_tasks();
         self.clear_turn_ui_cards();
         self.report_batches
@@ -1082,10 +1086,19 @@ impl Orchestrator {
         self.emit_master_busy(false, "");
         self.emit_tasks_changed();
         self.emit_projects_changed();
+        // If a Master MCP tool (e.g. `restore_past_session`) switched the active session during
+        // this turn, drop the warm ACP process now (after the confirmation reply is saved) so the
+        // very next user turn connects cleanly to the restored session's conversation ID.
+        let session_switched = self
+            .master_session_switched_in_turn
+            .swap(false, Ordering::SeqCst);
+        if session_switched {
+            master::drop_warm_master(self).await;
+        }
         drop(_guard);
 
         // Background idle-gap auto-compaction when real context usage crosses ratio/cap threshold
-        if reply_ok && !was_cancelled && latest_context_usage.should_auto_compact {
+        if reply_ok && !was_cancelled && !session_switched && latest_context_usage.should_auto_compact {
             self.maybe_spawn_auto_compact();
         }
         Ok(assistant_msg)
@@ -1224,6 +1237,50 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         self.emit_settings_changed();
         self.emit_master_messages_changed();
         Ok(())
+    }
+
+    /// Restores an archived Master session from the MCP orchestration plane without deadlocking
+    /// on `master_lock` (the active Master turn already holds `master_lock`). Updates the active
+    /// session & UI chat stream immediately and defers dropping the warm ACP process until the
+    /// current confirmation turn finishes.
+    pub fn restore_past_session_from_mcp(
+        &self,
+        session_id: &str,
+    ) -> Result<(crate::migrations::MasterSession, i64)> {
+        let mut settings = self.db.load_settings()?;
+        let prev_conv_id = settings.master_conversation_id.clone();
+        let locale = i18n::normalize_locale(&settings.language);
+
+        let recent_msgs = self.db.list_master_messages(100).unwrap_or_default();
+        let outgoing_title = Self::derive_archived_session_title(&recent_msgs, locale);
+        let (uncompacted, prior_divider) = master::slice_uncompacted_messages(&recent_msgs, 40);
+        let outgoing_summary = if !uncompacted.is_empty() {
+            master::build_deterministic_compaction_digest(
+                uncompacted,
+                prior_divider.as_deref(),
+                locale,
+            )
+        } else {
+            prior_divider.unwrap_or_default()
+        };
+
+        let (restored, msg_count) = self.db.restore_archived_master_session(
+            session_id,
+            &outgoing_title,
+            &outgoing_summary,
+            prev_conv_id.as_deref(),
+        )?;
+
+        settings.master_conversation_id = restored.conversation_id.clone();
+        self.db.save_settings(&settings)?;
+        let _ = self.db.set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, "");
+        let _ = self.db.set_setting(master::MASTER_SESSION_BINDING_KEY, "");
+        self.master_session_switched_in_turn
+            .store(true, Ordering::SeqCst);
+        self.clear_master_context_usage();
+        self.emit_settings_changed();
+        self.emit_master_messages_changed();
+        Ok((restored, msg_count))
     }
 
     pub async fn compact_master_context(self: &Arc<Self>) -> Result<MasterMessage> {

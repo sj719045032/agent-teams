@@ -46,6 +46,39 @@ export function extractClipboardImageFiles(
   return fromItems;
 }
 
+/**
+ * Extracts any pasted `File` objects (images, PDFs, text/code files) from clipboardData,
+ * checking `files` first and falling back to `items`.
+ */
+export function extractClipboardFiles(
+  clipboardData:
+    | {
+        files?: ArrayLike<File> | null;
+        items?: ArrayLike<{
+          kind: string;
+          type: string;
+          getAsFile: () => File | null;
+        }> | null;
+      }
+    | null
+    | undefined
+): File[] {
+  if (!clipboardData) return [];
+  const fromFiles = clipboardData.files ? Array.from(clipboardData.files) : [];
+  if (fromFiles.length > 0) return fromFiles;
+
+  if (!clipboardData.items) return [];
+  const fromItems: File[] = [];
+  for (let i = 0; i < clipboardData.items.length; i++) {
+    const item = clipboardData.items[i];
+    if (item && item.kind === "file") {
+      const f = item.getAsFile();
+      if (f) fromItems.push(f);
+    }
+  }
+  return fromItems;
+}
+
 /** Checks whether an HTML5 drag event carries file payloads. */
 export function hasFileDragTransfer(
   dataTransfer:
@@ -242,10 +275,10 @@ export function useImageAttachments({
   const handlePaste = useCallback(
     (e: React.ClipboardEvent) => {
       if (disabled) return;
-      const imageFiles = extractClipboardImageFiles(e.clipboardData);
-      if (imageFiles.length > 0) {
+      const files = extractClipboardFiles(e.clipboardData);
+      if (files.length > 0) {
         e.preventDefault();
-        void addFiles(imageFiles);
+        void addFiles(files);
       }
     },
     [disabled, addFiles]

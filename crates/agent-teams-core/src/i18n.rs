@@ -197,6 +197,8 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("更新默认权限模式", "Update default worker mode"))
     } else if lower.contains("recall_past_sessions") {
         Some(("回忆历史归档会话", "Recall archived sessions"))
+    } else if lower.contains("restore_past_session") {
+        Some(("恢复历史归档会话", "Restore archived session"))
     } else if lower.contains("open_in_ide") {
         Some(("在 IDE 中打开目录", "Open in IDE"))
     } else if lower.contains("open_in_terminal") {

@@ -203,10 +203,11 @@ export const zhCN = {
     nextActionsLabel: "下一步",
     nextActionSendHint: "{prompt}\n（点击直接发送 · Shift+点击填入编辑）",
     nextActionFillHint: "{prompt}\n（点击填入输入框继续补充）",
-    dropOverlayTitle: "松手接入项目文件夹，或附带截图给总控",
+    dropOverlayTitle: "松手接入项目文件夹，或附带图片/文件给总控",
     dropOverlayDesc:
-      "拖入代码目录会自动交由总控识别并接入；拖入图片会自动作为附件发送",
-    dropUnsupported: "仅支持拖入项目文件夹或 PNG / JPEG / WebP / GIF 图片",
+      "拖入代码目录会自动交由总控识别并接入；拖入图片或文档/代码文件会自动作为附件发送",
+    dropUnsupported:
+      "仅支持拖入项目文件夹、图片、PDF、Office 文档及常见文本/日志/代码文件",
     copyCode: "复制代码",
     inlineCard: {
       viewProgress: "看进展",
@@ -258,7 +259,7 @@ export const zhCN = {
     mentionProjectTitle: "引用项目、协作小队或活跃任务 (@)",
     slashMenu: "技能",
     slashMenuTitle: "查看快捷技能菜单 (/)",
-    attachImageTitle: "添加图片附件（或直接 Cmd+V 粘贴截图 / 拖入图片）",
+    attachImageTitle: "添加图片或文件附件（支持拖拽 / Cmd+V 粘贴）",
     newSession: "新会话",
     newSessionTitle: "归档当前对话并开启新会话",
     shortcutHint: "⌘K 聚焦 · 拖文件夹接入",
@@ -277,11 +278,12 @@ export const zhCN = {
     skillSourceUser: "个人",
     skillSourceWorkspace: "项目",
     attachments: {
-      unsupportedImage: "仅支持上传 PNG / JPEG / WebP / GIF 图片",
-      maxLimit: "单条消息最多附带 {max} 张图片",
-      removeImage: "移除图片",
-      processing: "处理图片中...",
-      addMore: "继续加图 ({current}/{max})",
+      unsupportedImage:
+        "不支持该文件格式，支持图片、PDF、Office 文档及常见文本/日志/代码文件",
+      maxLimit: "单条消息最多附带 {max} 个附件",
+      removeImage: "移除附件",
+      processing: "处理附件中...",
+      addMore: "继续添加 ({current}/{max})",
       lightboxHint: "{name} · 点击空白处或按 Esc 关闭",
     },
     scanReposTemplate:
@@ -320,7 +322,7 @@ export const zhCN = {
     directChatRunningPlaceholder:
       "子 Agent 正在执行中，待完成或停止后即可继续追问…",
     directChatSend: "发送",
-    dropImagesHint: "松手附带图片发送给此子 Agent",
+    dropImagesHint: "松手附带图片或文件发送给此子 Agent",
     imageOnlyFallback: "请查看附带的图片并结合上下文继续处理。",
     switchCliTitle: "切换该任务的工作 CLI 引擎（下次续跑自动交接上下文）",
     handoffContinue: "用 {provider} 接力",
@@ -837,7 +839,7 @@ export const zhCN = {
     artifactToggle: "附带改动摘要",
     inputPlaceholder: "输入 @成员名 直接插话或恢复协作（Enter 发送）...",
     send: "发送",
-    dropImagesHint: "松手附带图片发送到小队留言板",
+    dropImagesHint: "松手附带图片或文件发送到小队留言板",
     imageOnlyFallback: "（附带图片）",
     disband: "解散小队",
     disbandConfirmTitle: "解散该协作小队？",
