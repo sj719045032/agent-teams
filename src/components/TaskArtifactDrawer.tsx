@@ -1178,14 +1178,28 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             )}
 
             <button
-              onClick={() => api.openInIde(task.workdir)}
+              onClick={() =>
+                void api.openInIde(task.workdir).catch((err) => {
+                  appStoreActions.pushToast({
+                    type: "error",
+                    text: String(err),
+                  });
+                })
+              }
               title={t("artifactDrawer.openIdeTitle")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >
               <Code2 className="w-3.5 h-3.5" />
             </button>
             <button
-              onClick={() => api.openInTerminal(task.workdir)}
+              onClick={() =>
+                void api.openInTerminal(task.workdir).catch((err) => {
+                  appStoreActions.pushToast({
+                    type: "error",
+                    text: String(err),
+                  });
+                })
+              }
               title={t("artifactDrawer.openTerminalTitle")}
               className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
             >

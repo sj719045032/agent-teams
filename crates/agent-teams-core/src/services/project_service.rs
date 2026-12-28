@@ -90,12 +90,51 @@ impl Orchestrator {
 
     pub fn open_path_in_terminal(&self, raw_path: &str) -> Result<()> {
         let safe_path = self.validate_authorized_path(raw_path)?;
-        std::process::Command::new("open")
-            .arg("-a")
-            .arg("Terminal")
-            .arg(&safe_path)
-            .spawn()
-            .map_err(|e| anyhow!("打开终端失败: {}", e))?;
+        let target_dir = if safe_path.is_file() {
+            safe_path.parent().unwrap_or(&safe_path)
+        } else {
+            &safe_path
+        };
+        let terminal_cmd = self
+            .db
+            .load_settings()
+            .map(|s| s.terminal_command)
+            .unwrap_or_else(|_| crate::models::default_terminal_command_val());
+        let (program, args) =
+            build_terminal_open_command(&terminal_cmd, target_dir).map_err(|e| anyhow!(e))?;
+
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args)
+            .current_dir(target_dir)
+            .env("PATH", crate::worker::enriched_path_env());
+
+        #[cfg(target_os = "macos")]
+        if program == "open" {
+            let output = cmd
+                .output()
+                .map_err(|e| anyhow!("打开终端 ({}) 失败: {}", terminal_cmd.trim(), e))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                let detail = if stderr.is_empty() {
+                    format!("exit {:?}", output.status.code())
+                } else {
+                    stderr
+                };
+                return Err(anyhow!(
+                    "打开终端 ({}) 失败: {}",
+                    if terminal_cmd.trim().is_empty() {
+                        "Terminal"
+                    } else {
+                        terminal_cmd.trim()
+                    },
+                    detail
+                ));
+            }
+            return Ok(());
+        }
+
+        cmd.spawn()
+            .map_err(|e| anyhow!("打开终端 ({}) 失败: {}", terminal_cmd.trim(), e))?;
         Ok(())
     }
 
@@ -466,4 +505,367 @@ pub fn parse_ide_command(raw: &str) -> std::result::Result<(String, Vec<String>)
     }
     let extra_args = parts.into_iter().skip(1).collect();
     Ok((bin, extra_args))
+}
+
+fn contains_dangerous_shell_chars(raw: &str) -> bool {
+    raw.chars()
+        .any(|c| matches!(c, ';' | '|' | '&' | '$' | '`' | '>' | '<' | '\n' | '\r'))
+}
+
+fn split_command_tokens(raw: &str) -> std::result::Result<Vec<String>, String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                c if c.is_whitespace() => {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+
+    if quote.is_some() {
+        return Err("外置终端命令存在未闭合的引号".to_string());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+#[cfg(target_os = "macos")]
+fn is_installed_macos_app(name: &str) -> bool {
+    let trimmed = name.trim().trim_matches('"').trim_matches('\'').trim();
+    if trimmed.is_empty() || trimmed.contains('/') {
+        return false;
+    }
+    let bundle = if trimmed.to_ascii_lowercase().ends_with(".app") {
+        trimmed.to_string()
+    } else {
+        format!("{}.app", trimmed)
+    };
+    let mut roots = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/System/Applications"),
+        std::path::PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join("Applications"));
+    }
+    roots.into_iter().any(|root| root.join(&bundle).exists())
+}
+
+/// Resolves the configured `terminal_command` into an executable program + argument vector
+/// that opens `target_dir` in the user's chosen external terminal.
+///
+/// Supports:
+/// - Empty / `"Terminal"` (default macOS Terminal.app behavior)
+/// - Common terminal presets: `Terminal`, `iTerm` / `iTerm2`, `Warp`, `Ghostty`, `Alacritty`, `Kitty`, `WezTerm`
+/// - macOS `.app` bundle names or paths (e.g. `Hyper.app`, `/Applications/Tabby.app`)
+/// - Custom CLI commands with optional `{dir}` / `{path}` placeholder (e.g. `wezterm start --cwd {dir}`)
+pub fn build_terminal_open_command(
+    raw: &str,
+    target_dir: &Path,
+) -> std::result::Result<(String, Vec<String>), String> {
+    if contains_dangerous_shell_chars(raw) {
+        return Err("外置终端命令包含非法字符".to_string());
+    }
+
+    let trimmed = raw.trim();
+    let effective = if trimmed.is_empty() {
+        "Terminal"
+    } else {
+        trimmed
+    };
+    let dir_str = target_dir.to_string_lossy().to_string();
+
+    #[cfg(target_os = "macos")]
+    {
+        let unquoted = effective.trim_matches('"').trim_matches('\'').trim();
+        let preset_key = unquoted.to_ascii_lowercase();
+        let stripped = preset_key.strip_suffix(".app").unwrap_or(&preset_key);
+
+        match stripped {
+            "terminal" => {
+                return Ok((
+                    "open".to_string(),
+                    vec!["-a".to_string(), "Terminal".to_string(), dir_str],
+                ));
+            }
+            "iterm" | "iterm2" => {
+                return Ok((
+                    "open".to_string(),
+                    vec!["-a".to_string(), "iTerm".to_string(), dir_str],
+                ));
+            }
+            "warp" => {
+                return Ok((
+                    "open".to_string(),
+                    vec!["-a".to_string(), "Warp".to_string(), dir_str],
+                ));
+            }
+            "ghostty" => {
+                return Ok((
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "Ghostty".to_string(),
+                        "--args".to_string(),
+                        format!("--working-directory={}", dir_str),
+                    ],
+                ));
+            }
+            "alacritty" => {
+                return Ok((
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "Alacritty".to_string(),
+                        "--args".to_string(),
+                        "--working-directory".to_string(),
+                        dir_str,
+                    ],
+                ));
+            }
+            "kitty" => {
+                return Ok((
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "kitty".to_string(),
+                        "--args".to_string(),
+                        "--directory".to_string(),
+                        dir_str,
+                    ],
+                ));
+            }
+            "wezterm" => {
+                return Ok((
+                    "open".to_string(),
+                    vec!["-a".to_string(), "WezTerm".to_string(), dir_str],
+                ));
+            }
+            _ => {}
+        }
+
+        if unquoted.to_ascii_lowercase().ends_with(".app") {
+            let expanded = expand_tilde(unquoted);
+            return Ok((
+                "open".to_string(),
+                vec!["-a".to_string(), expanded, dir_str],
+            ));
+        }
+
+        if is_installed_macos_app(unquoted) {
+            return Ok((
+                "open".to_string(),
+                vec!["-a".to_string(), unquoted.to_string(), dir_str],
+            ));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        if effective.eq_ignore_ascii_case("terminal") {
+            #[cfg(target_os = "windows")]
+            return Ok((
+                "cmd".to_string(),
+                vec![
+                    "/C".to_string(),
+                    "start".to_string(),
+                    "cmd".to_string(),
+                    "/K".to_string(),
+                    "cd".to_string(),
+                    "/D".to_string(),
+                    dir_str,
+                ],
+            ));
+            #[cfg(all(unix, not(target_os = "macos")))]
+            return Ok((
+                "x-terminal-emulator".to_string(),
+                vec!["--working-directory".to_string(), dir_str],
+            ));
+        }
+    }
+
+    let tokens = split_command_tokens(effective)?;
+    let bin = tokens
+        .first()
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "外置终端命令不能为空".to_string())?;
+    let mut args: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut replaced_placeholder = false;
+    for tok in tokens.into_iter().skip(1) {
+        if tok.contains("{dir}") || tok.contains("{path}") {
+            replaced_placeholder = true;
+            args.push(tok.replace("{dir}", &dir_str).replace("{path}", &dir_str));
+        } else {
+            args.push(tok);
+        }
+    }
+    if !replaced_placeholder {
+        args.push(dir_str);
+    }
+    Ok((bin, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn test_build_terminal_open_command_presets_and_custom() {
+        let dir = PathBuf::from("/tmp/my-repo");
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                build_terminal_open_command("", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec!["-a".to_string(), "Terminal".to_string(), "/tmp/my-repo".to_string()]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("Terminal", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec!["-a".to_string(), "Terminal".to_string(), "/tmp/my-repo".to_string()]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("iTerm2", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec!["-a".to_string(), "iTerm".to_string(), "/tmp/my-repo".to_string()]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("iterm", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec!["-a".to_string(), "iTerm".to_string(), "/tmp/my-repo".to_string()]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("Warp", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec!["-a".to_string(), "Warp".to_string(), "/tmp/my-repo".to_string()]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("Ghostty", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "Ghostty".to_string(),
+                        "--args".to_string(),
+                        "--working-directory=/tmp/my-repo".to_string(),
+                    ]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("Alacritty", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "Alacritty".to_string(),
+                        "--args".to_string(),
+                        "--working-directory".to_string(),
+                        "/tmp/my-repo".to_string(),
+                    ]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("Kitty", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec![
+                        "-na".to_string(),
+                        "kitty".to_string(),
+                        "--args".to_string(),
+                        "--directory".to_string(),
+                        "/tmp/my-repo".to_string(),
+                    ]
+                )
+            );
+            assert_eq!(
+                build_terminal_open_command("/Applications/Tabby.app", &dir).unwrap(),
+                (
+                    "open".to_string(),
+                    vec![
+                        "-a".to_string(),
+                        "/Applications/Tabby.app".to_string(),
+                        "/tmp/my-repo".to_string(),
+                    ]
+                )
+            );
+        }
+
+        // Custom command with {dir} placeholder
+        assert_eq!(
+            build_terminal_open_command("wezterm start --cwd {dir}", &dir).unwrap(),
+            (
+                "wezterm".to_string(),
+                vec![
+                    "start".to_string(),
+                    "--cwd".to_string(),
+                    "/tmp/my-repo".to_string(),
+                ]
+            )
+        );
+
+        // Custom command without placeholder appends target dir
+        assert_eq!(
+            build_terminal_open_command("open -a \"My Term\"", &dir).unwrap(),
+            (
+                "open".to_string(),
+                vec![
+                    "-a".to_string(),
+                    "My Term".to_string(),
+                    "/tmp/my-repo".to_string(),
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn test_build_terminal_open_command_blocks_shell_injection_and_bad_quotes() {
+        let dir = PathBuf::from("/tmp/my-repo");
+        for bad in [
+            "Terminal; rm -rf /",
+            "iTerm && whoami",
+            "Warp | cat",
+            "$(whoami)",
+            "`id`",
+            "Ghostty > /tmp/out",
+            "Kitty\nwhoami",
+            "open -a \"Unclosed",
+        ] {
+            assert!(
+                build_terminal_open_command(bad, &dir).is_err(),
+                "expected {:?} to be rejected",
+                bad
+            );
+        }
+    }
 }

@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use uuid::Uuid;
 
-pub use crate::services::project_service::parse_ide_command;
+pub use crate::services::project_service::{build_terminal_open_command, parse_ide_command};
 
 /// Interrupted tasks & teams detected at application startup that can be resumed in one click
 /// (or automatically when `AppSettings::auto_resume_interrupted` is enabled).

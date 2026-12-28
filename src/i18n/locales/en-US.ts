@@ -655,6 +655,19 @@ export const enUS = {
     ide: {
       label: "External IDE Command",
       placeholder: "code or cursor",
+      hint: "Supports CLI commands like code, cursor, or open -a Cursor",
+    },
+    terminal: {
+      label: "Default External Terminal",
+      placeholder: "Terminal, iTerm2, Warp, or custom command",
+      hint: "Pick a preset or enter a terminal app name / custom launch command",
+    },
+    cliPaths: {
+      sectionTitle: "CLI Engine Binary Paths (Optional Overrides)",
+      sectionDesc:
+        "Both Master and Workers support agy, Codex, and Claude Code. Leave blank to auto-detect from PATH; set only for non-standard installs.",
+      autoDetectedPlaceholder: "Auto-detected: {path}",
+      notDetectedHint: "Not detected — enter full binary path if installed",
     },
     skills: {
       dirTitle: "Skills Directory (~/.baton/skills/)",

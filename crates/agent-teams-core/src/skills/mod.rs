@@ -436,8 +436,8 @@ mod tests {
                     spec.id
                 );
                 assert!(
-                    !lower.contains("ide_command"),
-                    "skill {} playbook must not reference ide_command",
+                    !lower.contains("ide_command") && !lower.contains("terminal_command"),
+                    "skill {} playbook must not reference ide_command or terminal_command",
                     spec.id
                 );
             }

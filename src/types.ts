@@ -136,6 +136,7 @@ export interface AppSettings {
   notificationsEnabled: boolean;
   autoResumeInterrupted?: boolean;
   ideCommand: string;
+  terminalCommand?: string;
   agyPath: string;
   defaultWorkerMode: WorkerMode;
   masterModel: string;

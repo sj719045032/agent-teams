@@ -1,7 +1,10 @@
 use crate::i18n;
 use crate::logging;
 use crate::master;
-use crate::models::{normalize_mode, normalize_provider_id, AppSettings, HealthStatus, ModelInfo};
+use crate::models::{
+    default_terminal_command_val, normalize_mode, normalize_provider_id,
+    resolve_default_agy_path, AppSettings, HealthStatus, ModelInfo,
+};
 use crate::orchestrator::Orchestrator;
 use crate::scheduler::{SchedulerConfig, MAX_CONCURRENCY, MIN_CONCURRENCY};
 use crate::worker::provider::ProviderBinaryStatus;
@@ -24,9 +27,12 @@ impl Orchestrator {
             .and_then(|s| s.resolved_path.clone())
             .unwrap_or_else(|| {
                 if master_provider_id == "agy" {
-                    settings.agy_path.clone()
+                    self.resolve_agy_binary_path(&settings)
                 } else {
-                    master_provider_id.clone()
+                    custom_paths
+                        .get(&master_provider_id)
+                        .cloned()
+                        .unwrap_or_else(|| master_provider_id.clone())
                 }
             });
         let mcp_ready = !self.get_mcp_url().is_empty();
@@ -82,11 +88,39 @@ impl Orchestrator {
     }
 
     pub(crate) fn effective_provider_paths(&self, settings: &AppSettings) -> HashMap<String, String> {
-        let mut custom_paths = settings.provider_paths.clone();
+        let mut custom_paths: HashMap<String, String> = settings
+            .provider_paths
+            .iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    None
+                } else {
+                    Some((key.to_string(), val.to_string()))
+                }
+            })
+            .collect();
         if !settings.agy_path.trim().is_empty() && !custom_paths.contains_key("agy") {
-            custom_paths.insert("agy".to_string(), settings.agy_path.clone());
+            custom_paths.insert("agy".to_string(), settings.agy_path.trim().to_string());
         }
         custom_paths
+    }
+
+    pub fn resolve_agy_binary_path(&self, settings: &AppSettings) -> String {
+        if let Some(p) = settings
+            .provider_paths
+            .get("agy")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            return p.to_string();
+        }
+        let legacy = settings.agy_path.trim();
+        if !legacy.is_empty() {
+            return legacy.to_string();
+        }
+        resolve_default_agy_path()
     }
 
     pub fn detect_providers(&self) -> Vec<ProviderBinaryStatus> {
@@ -174,12 +208,43 @@ impl Orchestrator {
             .to_string();
         settings.default_worker_provider = normalize_provider_id(&settings.default_worker_provider);
         settings.master_provider = normalize_provider_id(&settings.master_provider);
+        settings.terminal_command = {
+            let trimmed = settings.terminal_command.trim();
+            if trimmed.is_empty() {
+                default_terminal_command_val()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        settings.provider_paths = settings
+            .provider_paths
+            .into_iter()
+            .filter_map(|(k, v)| {
+                let key = k.trim();
+                let val = v.trim();
+                if key.is_empty() || val.is_empty() {
+                    None
+                } else {
+                    Some((normalize_provider_id(key), val.to_string()))
+                }
+            })
+            .collect();
+        if let Some(agy_override) = settings.provider_paths.get("agy").cloned() {
+            settings.agy_path = agy_override;
+        } else {
+            let trimmed_agy = settings.agy_path.trim();
+            settings.agy_path = if trimmed_agy.is_empty() {
+                resolve_default_agy_path()
+            } else {
+                trimmed_agy.to_string()
+            };
+        }
         settings.max_concurrent_workers = settings
             .max_concurrent_workers
             .clamp(MIN_CONCURRENCY, MAX_CONCURRENCY);
 
         // Guard against stale cross-CLI worker_model / master_model / master_conversation_id
-        let mut master_provider_changed = false;
+        let mut should_emit_health = false;
         if let Some(ref cur) = prev {
             let prev_worker_prov = normalize_provider_id(&cur.default_worker_provider);
             if prev_worker_prov != settings.default_worker_provider
@@ -191,7 +256,7 @@ impl Orchestrator {
 
             let prev_master_prov = normalize_provider_id(&cur.master_provider);
             if prev_master_prov != settings.master_provider {
-                master_provider_changed = true;
+                should_emit_health = true;
                 settings.master_conversation_id = None;
                 if !settings.master_model.trim().is_empty()
                     && settings.master_model == cur.master_model
@@ -201,10 +266,15 @@ impl Orchestrator {
             }
 
             if cur.agy_path != settings.agy_path || cur.provider_paths != settings.provider_paths {
+                should_emit_health = true;
                 *self
                     .cached_providers
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = None;
+                self.cached_models
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
             }
         }
 
@@ -218,11 +288,68 @@ impl Orchestrator {
             self.launch_promoted_task(&task.task_id);
         }
 
-        if master_provider_changed {
+        if should_emit_health {
             self.emit_health_changed();
         }
 
         self.emit_event("settings-updated", settings.clone());
         Ok(settings)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::host::HostBridge;
+    use uuid::Uuid;
+
+    struct NoopHost;
+    impl HostBridge for NoopHost {
+        fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+        fn notify(&self, _title: &str, _body: &str) {}
+    }
+
+    #[tokio::test]
+    async fn test_update_settings_normalizes_terminal_and_provider_paths() {
+        let tmp = std::env::temp_dir().join(format!("agent-teams-settings-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        // Blank terminal_command falls back to "Terminal"; provider_paths trims & prunes blanks
+        let mut s = db.load_settings().unwrap();
+        s.terminal_command = "   ".to_string();
+        s.provider_paths
+            .insert("claude-code".to_string(), " /usr/local/bin/claude ".to_string());
+        s.provider_paths
+            .insert("codex".to_string(), "   ".to_string());
+        s.provider_paths
+            .insert("agy".to_string(), "/custom/bin/agy".to_string());
+
+        let saved = orch.update_settings(s).unwrap();
+        assert_eq!(saved.terminal_command, "Terminal");
+        assert_eq!(saved.agy_path, "/custom/bin/agy");
+        assert_eq!(orch.resolve_agy_binary_path(&saved), "/custom/bin/agy");
+        assert_eq!(
+            saved.provider_paths.get("claude").map(String::as_str),
+            Some("/usr/local/bin/claude")
+        );
+        assert!(!saved.provider_paths.contains_key("codex"));
+
+        // Explicit terminal_command persists cleanly
+        let mut s2 = saved.clone();
+        s2.terminal_command = "  iTerm2  ".to_string();
+        s2.provider_paths.remove("agy");
+        s2.agy_path = "".to_string();
+        let saved2 = orch.update_settings(s2).unwrap();
+        assert_eq!(saved2.terminal_command, "iTerm2");
+        assert!(!saved2.agy_path.is_empty());
+        assert!(!saved2.provider_paths.contains_key("agy"));
+
+        let _ = std::fs::remove_file(tmp);
     }
 }

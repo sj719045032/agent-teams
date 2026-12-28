@@ -838,7 +838,13 @@ async fn save_settings(
         .map(|s| models::normalize_provider_id(&s.master_provider))
         .unwrap_or_else(|| "agy".to_string());
     let next_master_provider = models::normalize_provider_id(&saved.master_provider);
-    if prev_master_provider != next_master_provider {
+    let agy_binary_changed = prev
+        .as_ref()
+        .map(|s| state.orch.resolve_agy_binary_path(s) != state.orch.resolve_agy_binary_path(&saved))
+        .unwrap_or(false);
+    if prev_master_provider != next_master_provider
+        || (next_master_provider == "agy" && agy_binary_changed)
+    {
         master::drop_warm_master(&state.orch).await;
     } else if next_master_provider == "agy"
         && prev

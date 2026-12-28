@@ -82,6 +82,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notificationsEnabled: true,
   autoResumeInterrupted: false,
   ideCommand: "code",
+  terminalCommand: "Terminal",
   agyPath: "agy",
   defaultWorkerMode: "turbo",
   masterModel: "gemini-4-hydrogen-low",
