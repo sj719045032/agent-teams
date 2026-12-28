@@ -32,10 +32,7 @@ import {
 } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
 import { filterSkills, groupSkills } from "./composer/skillHelpers";
-import {
-  CompactSessionToolbarButton,
-  LongSessionHint,
-} from "./composer/LongSessionHint";
+import { CompactSessionToolbarButton } from "./composer/CompactSessionButton";
 import { MentionChipBar } from "./composer/MentionChip";
 import { MentionPalette } from "./composer/MentionPalette";
 import {
@@ -758,13 +755,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               ))}
             </div>
           )}
-
-          {/* Unobtrusive Long-Session Speedup Hint (>= 60 active messages) */}
-          <LongSessionHint
-            isWorking={isWorking}
-            compacting={compacting}
-            onCompact={handleCompactSession}
-          />
 
           {/* Sleek Single-Entry Native Composer */}
           <div
