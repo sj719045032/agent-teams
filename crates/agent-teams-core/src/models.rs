@@ -664,7 +664,7 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
             Self::Running => "running",
@@ -682,7 +682,7 @@ impl TaskStatus {
             "queued" => Some(Self::Queued),
             "running" => Some(Self::Running),
             "standby" => Some(Self::Standby),
-            "waiting_input" => Some(Self::WaitingInput),
+            "waiting_input" | "waiting-input" => Some(Self::WaitingInput),
             "done" => Some(Self::Done),
             "error" => Some(Self::Error),
             "stopped" => Some(Self::Stopped),
@@ -691,13 +691,22 @@ impl TaskStatus {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::from_str_opt(raw)
+    }
+
     /// True when the task expects a live worker or in-memory scheduler entry.
-    pub fn is_live(self) -> bool {
+    pub const fn is_live(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::WaitingInput)
     }
 
+    /// Alias for [`Self::is_live`].
+    pub const fn is_active(self) -> bool {
+        self.is_live()
+    }
+
     /// True when the task has completed or been archived and must never be re-dispatched by recovery.
-    pub fn is_completed_or_archived(self) -> bool {
+    pub const fn is_completed_or_archived(self) -> bool {
         matches!(self, Self::Done | Self::Archived)
     }
 }
@@ -713,7 +722,7 @@ pub enum TeamStatus {
 }
 
 impl TeamStatus {
-    pub fn as_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Active => "active",
             Self::Paused => "paused",
@@ -732,7 +741,11 @@ impl TeamStatus {
         }
     }
 
-    pub fn is_terminal(self) -> bool {
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::from_str_opt(raw)
+    }
+
+    pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Disbanded)
     }
 }
@@ -785,6 +798,11 @@ pub struct Task {
 }
 
 impl Task {
+    /// Parses `self.status` into the strongly-typed [`TaskStatus`] enum.
+    pub fn status_enum(&self) -> Option<TaskStatus> {
+        TaskStatus::parse(&self.status)
+    }
+
     /// Returns whether this task owns/tracks workspace code diffs.
     /// Team members sharing another member's worktree (`team_id.is_some() && isolation_type == "shared"`,
     /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, while
@@ -806,6 +824,13 @@ pub struct Team {
     pub handoff_rounds_used: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Team {
+    /// Parses `self.status` into the strongly-typed [`TeamStatus`] enum.
+    pub fn status_enum(&self) -> Option<TeamStatus> {
+        TeamStatus::parse(&self.status)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

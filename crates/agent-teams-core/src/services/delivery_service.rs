@@ -5,11 +5,56 @@
 //!   safe team disband if no other unmerged team worktrees remain), preserving worktree with
 //!   zero data loss on merge conflict or dirty main repo.
 
+use crate::db::Database;
 use crate::git;
-use crate::models::{DeliveryAction, DeliveryOutcome, DeliveryPolicy};
-use crate::orchestrator::Orchestrator;
+use crate::host::{emit_serialized, HostBridge};
+use crate::models::{
+    CreatePrResult, DeliveryAction, DeliveryOutcome, DeliveryPolicy, MergeResult, Project,
+    TaskStatus, TeamStatus, VerificationReceipt,
+};
+use std::sync::Arc;
 
-impl Orchestrator {
+/// Thin runtime operations injected into [`DeliveryService`] for git worktree, PR,
+/// verification gate, archive, and team-disband side effects.
+pub trait DeliveryRuntime: Send + Sync {
+    fn enforce_verification_gate(
+        &self,
+        task_id: &str,
+        project: &Project,
+    ) -> Result<VerificationReceipt, String>;
+
+    fn check_verification_freshness(
+        &self,
+        task_id: &str,
+    ) -> Result<(bool, Option<VerificationReceipt>, Option<String>), String>;
+
+    fn merge_task_worktree(&self, task_id: &str) -> anyhow::Result<MergeResult>;
+
+    fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> anyhow::Result<String>;
+
+    fn archive_task(&self, task_id: &str) -> anyhow::Result<()>;
+
+    fn disband_team(&self, team_id: &str) -> anyhow::Result<()>;
+
+    fn create_task_pr(&self, task_id: &str, draft: bool) -> anyhow::Result<CreatePrResult>;
+}
+
+pub struct DeliveryService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+}
+
+impl DeliveryService {
+    pub fn new(db: Arc<Database>, host: Arc<dyn HostBridge>) -> Self {
+        Self { db, host }
+    }
+
+    fn emit_tasks_changed(&self) {
+        if let Ok(tasks) = self.db.list_tasks(true) {
+            emit_serialized(self.host.as_ref(), "tasks-updated", &tasks);
+        }
+    }
+
     /// Executes an atomic delivery action (`MergeAndCleanup`, `CreateDraftPr`, or `CreateReadyPr`)
     /// for `task_id`.
     ///
@@ -20,6 +65,7 @@ impl Orchestrator {
     /// - `CreateDraftPr` enforces verification whenever `require_verification` is `true`.
     pub async fn deliver_task(
         &self,
+        runtime: &dyn DeliveryRuntime,
         task_id: &str,
         action: DeliveryAction,
         require_verification: bool,
@@ -42,7 +88,7 @@ impl Orchestrator {
             );
 
         let receipt_id = if must_verify {
-            match self.enforce_verification_gate(task_id, &project) {
+            match runtime.enforce_verification_gate(task_id, &project) {
                 Ok(receipt) => Some(receipt.id),
                 Err(reason) => {
                     let _ = self.db.record_audit_log(
@@ -56,216 +102,238 @@ impl Orchestrator {
                 }
             }
         } else {
-            self.check_verification_freshness(task_id)
+            runtime
+                .check_verification_freshness(task_id)
                 .ok()
                 .and_then(|(fresh, r, _)| if fresh { r.map(|x| x.id) } else { None })
         };
 
         match action {
             DeliveryAction::MergeAndCleanup => {
-                let merge_res = self.merge_task_worktree(task_id).map_err(|e| {
-                    let msg = e.to_string();
-                    let _ = self.db.record_audit_log(
-                        Some(task_id),
-                        "task_delivery",
-                        action.as_str(),
-                        "failed",
-                        &msg,
-                    );
-                    msg
-                })?;
-
-                if !merge_res.success {
-                    let detail = if merge_res.conflicted_files.is_empty() {
-                        merge_res.message.clone()
-                    } else {
-                        format!(
-                            "{} 冲突文件：{}",
-                            merge_res.message,
-                            merge_res.conflicted_files.join(", ")
-                        )
-                    };
-                    if let Ok(ev) = self.db.append_task_event(
-                        task_id,
-                        "delivery",
-                        None,
-                        Some("delivery_blocked"),
-                        &format!("自动合并未完成（已保留 Worktree 现场）：{}", detail),
-                    ) {
-                        self.emit_event("task-event", ev);
-                    }
-                    let _ = self.db.record_audit_log(
-                        Some(task_id),
-                        "task_delivery",
-                        action.as_str(),
-                        "merge_failed",
-                        &detail,
-                    );
-                    return Err(detail);
-                }
-
-                // Clean merge succeeded -> remove worktree + delete feature branch + archive task.
-                let cleanup_msg = self.cleanup_task_worktree(task_id, true).map_err(|e| {
-                    let msg = format!("合并已成功，但清理 Worktree 失败: {}", e);
-                    let _ = self.db.record_audit_log(
-                        Some(task_id),
-                        "task_delivery",
-                        action.as_str(),
-                        "cleanup_failed",
-                        &msg,
-                    );
-                    msg
-                })?;
-
-                // Ensure task is archived even if cleanup left an earlier status.
-                let archived = match self.db.get_task(task_id).ok().flatten() {
-                    Some(t) if t.status == "archived" => true,
-                    _ => self.archive_task(task_id).is_ok(),
-                };
-
-                // If task belongs to a team, auto-disband the team ONLY when no other member
-                // is still active or holds an unmerged worktree.
-                let mut team_disbanded = false;
-                if let Some(ref team_id) = task.team_id {
-                    let should_disband = match (
-                        self.db.get_team(team_id).ok().flatten(),
-                        self.db.list_tasks_for_team(team_id).ok(),
-                    ) {
-                        (Some(team), Some(members)) if team.status != "disbanded" => {
-                            let any_other_active = members.iter().any(|m| {
-                                m.id != task_id
-                                    && matches!(
-                                        m.status.as_str(),
-                                        "running" | "queued" | "waiting_input"
-                                    )
-                            });
-                            let any_other_unmerged_worktree = members.iter().any(|m| {
-                                m.id != task_id
-                                    && m.isolation_type == "worktree"
-                                    && git::worktree_has_unmerged_changes(
-                                        &m.workdir,
-                                        m.base_branch.as_deref(),
-                                    )
-                            });
-                            !any_other_active && !any_other_unmerged_worktree
-                        }
-                        _ => false,
-                    };
-
-                    if should_disband && self.disband_team(team_id).is_ok() {
-                        team_disbanded = true;
-                    }
-                }
-
-                let summary = format!(
-                    "原子交付完成：{} {} {}",
-                    merge_res.message,
-                    cleanup_msg,
-                    if team_disbanded {
-                        "已自动解散协作小队并归档任务。"
-                    } else {
-                        "任务已归档。"
-                    }
-                );
-                if let Ok(ev) = self.db.append_task_event(
-                    task_id,
-                    "delivery",
-                    None,
-                    Some("delivery_completed"),
-                    &summary,
-                ) {
-                    self.emit_event("task-event", ev);
-                }
-                let _ = self.db.record_audit_log(
-                    Some(task_id),
-                    "task_delivery",
-                    action.as_str(),
-                    "merged_and_cleaned",
-                    &format!(
-                        "receipt={:?} team_disbanded={} archived={}",
-                        receipt_id, team_disbanded, archived
-                    ),
-                );
-                self.emit_tasks_changed();
-
-                Ok(DeliveryOutcome {
-                    action,
-                    merged: true,
-                    cleaned_up: true,
-                    team_disbanded,
-                    archived,
-                    pr_url: None,
-                    downgraded_reason: None,
-                    receipt_id,
-                })
+                self.deliver_merge_and_cleanup(runtime, task_id, task.team_id.as_deref(), receipt_id)
             }
             DeliveryAction::CreateDraftPr | DeliveryAction::CreateReadyPr => {
-                let draft = matches!(action, DeliveryAction::CreateDraftPr);
-                let pr_res = self
-                    .create_task_pr(task_id, None, None, draft, None)
-                    .map_err(|e| {
-                        let msg = e.to_string();
-                        let _ = self.db.record_audit_log(
-                            Some(task_id),
-                            "task_delivery",
-                            action.as_str(),
-                            "failed",
-                            &msg,
-                        );
-                        msg
-                    })?;
-
-                let pr_url = if pr_res.pr_url.trim().is_empty() {
-                    None
-                } else {
-                    Some(pr_res.pr_url.clone())
-                };
-                if let Some(ref url) = pr_url {
-                    if url.starts_with("https://") || url.starts_with("http://") {
-                        let _ = self.db.update_task_pr_url(task_id, Some(url));
-                    }
-                }
-
-                let label = if draft { "Draft PR" } else { "Ready PR" };
-                let event_text = format!(
-                    "已创建 {}：{}",
-                    label,
-                    pr_url.as_deref().unwrap_or(&pr_res.message)
-                );
-                if let Ok(ev) = self.db.append_task_event(
-                    task_id,
-                    "delivery",
-                    None,
-                    Some("delivery_pr"),
-                    &event_text,
-                ) {
-                    self.emit_event("task-event", ev);
-                }
-                let _ = self.db.record_audit_log(
-                    Some(task_id),
-                    "task_delivery",
-                    action.as_str(),
-                    if draft {
-                        "created_draft_pr"
-                    } else {
-                        "created_ready_pr"
-                    },
-                    &format!("receipt={:?} pr_url={:?}", receipt_id, pr_url),
-                );
-                self.emit_tasks_changed();
-
-                Ok(DeliveryOutcome {
-                    action,
-                    merged: false,
-                    cleaned_up: false,
-                    team_disbanded: false,
-                    archived: false,
-                    pr_url,
-                    downgraded_reason: None,
-                    receipt_id,
-                })
+                self.deliver_pull_request(runtime, task_id, action, receipt_id)
             }
         }
+    }
+
+    fn deliver_merge_and_cleanup(
+        &self,
+        runtime: &dyn DeliveryRuntime,
+        task_id: &str,
+        team_id: Option<&str>,
+        receipt_id: Option<String>,
+    ) -> Result<DeliveryOutcome, String> {
+        let action = DeliveryAction::MergeAndCleanup;
+        let merge_res = runtime.merge_task_worktree(task_id).map_err(|e| {
+            let msg = e.to_string();
+            let _ = self.db.record_audit_log(
+                Some(task_id),
+                "task_delivery",
+                action.as_str(),
+                "failed",
+                &msg,
+            );
+            msg
+        })?;
+
+        if !merge_res.success {
+            let detail = if merge_res.conflicted_files.is_empty() {
+                merge_res.message.clone()
+            } else {
+                format!(
+                    "{} 冲突文件：{}",
+                    merge_res.message,
+                    merge_res.conflicted_files.join(", ")
+                )
+            };
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                "delivery",
+                None,
+                Some("delivery_blocked"),
+                &format!("自动合并未完成（已保留 Worktree 现场）：{}", detail),
+            ) {
+                emit_serialized(self.host.as_ref(), "task-event", &ev);
+            }
+            let _ = self.db.record_audit_log(
+                Some(task_id),
+                "task_delivery",
+                action.as_str(),
+                "merge_failed",
+                &detail,
+            );
+            return Err(detail);
+        }
+
+        // Clean merge succeeded -> remove worktree + delete feature branch + archive task.
+        let cleanup_msg = runtime.cleanup_task_worktree(task_id, true).map_err(|e| {
+            let msg = format!("合并已成功，但清理 Worktree 失败: {}", e);
+            let _ = self.db.record_audit_log(
+                Some(task_id),
+                "task_delivery",
+                action.as_str(),
+                "cleanup_failed",
+                &msg,
+            );
+            msg
+        })?;
+
+        // Ensure task is archived even if cleanup left an earlier status.
+        let archived = match self
+            .db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.status_enum())
+        {
+            Some(TaskStatus::Archived) => true,
+            _ => runtime.archive_task(task_id).is_ok(),
+        };
+
+        // If task belongs to a team, auto-disband the team ONLY when no other member
+        // is still active or holds an unmerged worktree.
+        let mut team_disbanded = false;
+        if let Some(team_id) = team_id {
+            let should_disband = match (
+                self.db.get_team(team_id).ok().flatten(),
+                self.db.list_tasks_for_team(team_id).ok(),
+            ) {
+                (Some(team), Some(members)) if team.status_enum() != Some(TeamStatus::Disbanded) => {
+                    let any_other_active = members.iter().any(|m| {
+                        m.id != task_id && m.status_enum().is_some_and(|s| s.is_active())
+                    });
+                    let any_other_unmerged_worktree = members.iter().any(|m| {
+                        m.id != task_id
+                            && m.isolation_type == "worktree"
+                            && git::worktree_has_unmerged_changes(
+                                &m.workdir,
+                                m.base_branch.as_deref(),
+                            )
+                    });
+                    !any_other_active && !any_other_unmerged_worktree
+                }
+                _ => false,
+            };
+
+            if should_disband && runtime.disband_team(team_id).is_ok() {
+                team_disbanded = true;
+            }
+        }
+
+        let summary = format!(
+            "原子交付完成：{} {} {}",
+            merge_res.message,
+            cleanup_msg,
+            if team_disbanded {
+                "已自动解散协作小队并归档任务。"
+            } else {
+                "任务已归档。"
+            }
+        );
+        if let Ok(ev) = self.db.append_task_event(
+            task_id,
+            "delivery",
+            None,
+            Some("delivery_completed"),
+            &summary,
+        ) {
+            emit_serialized(self.host.as_ref(), "task-event", &ev);
+        }
+        let _ = self.db.record_audit_log(
+            Some(task_id),
+            "task_delivery",
+            action.as_str(),
+            "merged_and_cleaned",
+            &format!(
+                "receipt={:?} team_disbanded={} archived={}",
+                receipt_id, team_disbanded, archived
+            ),
+        );
+        self.emit_tasks_changed();
+
+        Ok(DeliveryOutcome {
+            action,
+            merged: true,
+            cleaned_up: true,
+            team_disbanded,
+            archived,
+            pr_url: None,
+            downgraded_reason: None,
+            receipt_id,
+        })
+    }
+
+    fn deliver_pull_request(
+        &self,
+        runtime: &dyn DeliveryRuntime,
+        task_id: &str,
+        action: DeliveryAction,
+        receipt_id: Option<String>,
+    ) -> Result<DeliveryOutcome, String> {
+        let draft = matches!(action, DeliveryAction::CreateDraftPr);
+        let pr_res = runtime.create_task_pr(task_id, draft).map_err(|e| {
+            let msg = e.to_string();
+            let _ = self.db.record_audit_log(
+                Some(task_id),
+                "task_delivery",
+                action.as_str(),
+                "failed",
+                &msg,
+            );
+            msg
+        })?;
+
+        let pr_url = if pr_res.pr_url.trim().is_empty() {
+            None
+        } else {
+            Some(pr_res.pr_url.clone())
+        };
+        if let Some(ref url) = pr_url {
+            if url.starts_with("https://") || url.starts_with("http://") {
+                let _ = self.db.update_task_pr_url(task_id, Some(url));
+            }
+        }
+
+        let label = if draft { "Draft PR" } else { "Ready PR" };
+        let event_text = format!(
+            "已创建 {}：{}",
+            label,
+            pr_url.as_deref().unwrap_or(&pr_res.message)
+        );
+        if let Ok(ev) = self.db.append_task_event(
+            task_id,
+            "delivery",
+            None,
+            Some("delivery_pr"),
+            &event_text,
+        ) {
+            emit_serialized(self.host.as_ref(), "task-event", &ev);
+        }
+        let _ = self.db.record_audit_log(
+            Some(task_id),
+            "task_delivery",
+            action.as_str(),
+            if draft {
+                "created_draft_pr"
+            } else {
+                "created_ready_pr"
+            },
+            &format!("receipt={:?} pr_url={:?}", receipt_id, pr_url),
+        );
+        self.emit_tasks_changed();
+
+        Ok(DeliveryOutcome {
+            action,
+            merged: false,
+            cleaned_up: false,
+            team_disbanded: false,
+            archived: false,
+            pr_url,
+            downgraded_reason: None,
+            receipt_id,
+        })
     }
 
     /// Evaluates the project's configured `DeliveryPolicy` and executes automated delivery
@@ -273,6 +341,7 @@ impl Orchestrator {
     /// zero worktree loss) whenever the Verification Invariant is not satisfied.
     pub async fn auto_deliver_task_by_policy(
         &self,
+        runtime: &dyn DeliveryRuntime,
         task_id: &str,
     ) -> Result<DeliveryOutcome, String> {
         let task = self
@@ -294,7 +363,7 @@ impl Orchestrator {
                 Some("delivery_downgraded"),
                 &format!("自动交付已安全降级为保留 Worktree 等待验收：{}", reason),
             ) {
-                self.emit_event("task-event", ev);
+                emit_serialized(self.host.as_ref(), "task-event", &ev);
             }
             let _ = self.db.record_audit_log(
                 Some(task_id),
@@ -317,7 +386,7 @@ impl Orchestrator {
 
         match project.delivery_policy {
             DeliveryPolicy::KeepWorktreeForReview => {
-                let receipt_id = self
+                let receipt_id = runtime
                     .check_verification_freshness(task_id)
                     .ok()
                     .and_then(|(fresh, r, _)| if fresh { r.map(|x| x.id) } else { None });
@@ -339,25 +408,25 @@ impl Orchestrator {
                     .map(str::trim)
                     .is_some_and(|s| !s.is_empty());
                 if has_verify_cmd {
-                    if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+                    if let Err(reason) = runtime.enforce_verification_gate(task_id, &project) {
                         return Ok(downgrade(DeliveryAction::CreateDraftPr, reason));
                     }
                 }
-                self.deliver_task(task_id, DeliveryAction::CreateDraftPr, false)
+                self.deliver_task(runtime, task_id, DeliveryAction::CreateDraftPr, false)
                     .await
             }
             DeliveryPolicy::CreateReadyPr => {
-                if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+                if let Err(reason) = runtime.enforce_verification_gate(task_id, &project) {
                     return Ok(downgrade(DeliveryAction::CreateReadyPr, reason));
                 }
-                self.deliver_task(task_id, DeliveryAction::CreateReadyPr, true)
+                self.deliver_task(runtime, task_id, DeliveryAction::CreateReadyPr, true)
                     .await
             }
             DeliveryPolicy::LocalMergeAndCleanup => {
-                if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+                if let Err(reason) = runtime.enforce_verification_gate(task_id, &project) {
                     return Ok(downgrade(DeliveryAction::MergeAndCleanup, reason));
                 }
-                self.deliver_task(task_id, DeliveryAction::MergeAndCleanup, true)
+                self.deliver_task(runtime, task_id, DeliveryAction::MergeAndCleanup, true)
                     .await
             }
         }
@@ -371,6 +440,7 @@ mod tests {
     use crate::git;
     use crate::host::HostBridge;
     use crate::models::{DeliveryPolicy, Project, Task, Team};
+    use crate::orchestrator::Orchestrator;
     use chrono::Utc;
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -829,5 +899,180 @@ mod tests {
             std::fs::read_to_string(fx.repo_dir.join("b.txt")).unwrap(),
             "feature b\n"
         );
+    }
+
+    #[tokio::test]
+    async fn test_delivery_service_standalone_enforces_verification_invariant_with_mock_runtime() {
+        struct MockRuntime {
+            gate_result: Result<VerificationReceipt, String>,
+            merge_called: std::sync::atomic::AtomicBool,
+            pr_called: std::sync::atomic::AtomicBool,
+        }
+
+        impl DeliveryRuntime for MockRuntime {
+            fn enforce_verification_gate(
+                &self,
+                _task_id: &str,
+                _project: &Project,
+            ) -> Result<VerificationReceipt, String> {
+                self.gate_result.clone()
+            }
+
+            fn check_verification_freshness(
+                &self,
+                _task_id: &str,
+            ) -> Result<(bool, Option<VerificationReceipt>, Option<String>), String> {
+                Ok((false, None, None))
+            }
+
+            fn merge_task_worktree(&self, _task_id: &str) -> anyhow::Result<MergeResult> {
+                self.merge_called
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(MergeResult {
+                    success: true,
+                    has_conflicts: false,
+                    conflicted_files: vec![],
+                    message: "merged".into(),
+                })
+            }
+
+            fn cleanup_task_worktree(
+                &self,
+                _task_id: &str,
+                _delete_branch: bool,
+            ) -> anyhow::Result<String> {
+                Ok("cleaned".into())
+            }
+
+            fn archive_task(&self, _task_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn disband_team(&self, _team_id: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+
+            fn create_task_pr(
+                &self,
+                _task_id: &str,
+                _draft: bool,
+            ) -> anyhow::Result<CreatePrResult> {
+                self.pr_called
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(CreatePrResult {
+                    pr_url: "https://github.com/org/repo/pull/42".into(),
+                    branch_name: "feat/mock".into(),
+                    base_branch: "main".into(),
+                    created: true,
+                    used_fallback_url: false,
+                    message: "created".into(),
+                })
+            }
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "baton-delivery-standalone-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).unwrap());
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-mock".into(),
+            name: "mock-repo".into(),
+            path: std::env::temp_dir().to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("cargo test".into()),
+            delivery_policy: DeliveryPolicy::LocalMergeAndCleanup,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-mock".into(),
+            project_id: "proj-mock".into(),
+            project_name: "mock-repo".into(),
+            title: "Mock delivery".into(),
+            prompt: "deliver".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: std::env::temp_dir().to_string_lossy().to_string(),
+            branch_name: Some("feat/mock".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let svc = DeliveryService::new(Arc::clone(&db), Arc::new(NoopHost));
+        let failing_rt = MockRuntime {
+            gate_result: Err("missing verification receipt".into()),
+            merge_called: std::sync::atomic::AtomicBool::new(false),
+            pr_called: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        // Even with require_verification=false, MergeAndCleanup and CreateReadyPr MUST enforce gate
+        assert!(svc
+            .deliver_task(&failing_rt, "task-mock", DeliveryAction::MergeAndCleanup, false)
+            .await
+            .is_err());
+        assert!(svc
+            .deliver_task(&failing_rt, "task-mock", DeliveryAction::CreateReadyPr, false)
+            .await
+            .is_err());
+        assert!(!failing_rt.merge_called.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!failing_rt.pr_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Passing receipt unlocks MergeAndCleanup
+        let passing_rt = MockRuntime {
+            gate_result: Ok(VerificationReceipt {
+                id: "rcpt-1".into(),
+                task_id: "task-mock".into(),
+                workdir: std::env::temp_dir().to_string_lossy().to_string(),
+                head_commit_sha: "a".repeat(40),
+                command: "cargo test".into(),
+                worktree_tree_hash: "0".repeat(40),
+                passed: true,
+                exit_code: 0,
+                duration_ms: 100,
+                output_tail: "ok".into(),
+                created_at: now,
+            }),
+            merge_called: std::sync::atomic::AtomicBool::new(false),
+            pr_called: std::sync::atomic::AtomicBool::new(false),
+        };
+        let outcome = svc
+            .deliver_task(&passing_rt, "task-mock", DeliveryAction::MergeAndCleanup, true)
+            .await
+            .expect("passing verification should allow delivery");
+        assert!(outcome.merged);
+        assert_eq!(outcome.receipt_id.as_deref(), Some("rcpt-1"));
+        assert!(passing_rt.merge_called.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }
