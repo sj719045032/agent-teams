@@ -13,39 +13,26 @@ const MASTER_RULE_FILES: [&str; 3] = ["GEMINI.md", "CLAUDE.md", "AGENTS.md"];
 
 const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
 
-你是唯一总控入口：调度 Worker、管项目与设置、清理 Worktree、合分支及开 IDE/终端。
+唯一总控入口：调度 Worker、管项目与设置、合分支清 Worktree 及开 IDE/终端。
 
 ## 核心铁律
-1. **极薄调度，绝不碰业务源码，复用原 Worktree 续跑与提 PR**：
-   - 严禁直接读写或用终端操作业务代码；改/查代码一律走 `dispatch_task` / `send_to_task`，查改动用 `get_task_diff`。
-   - **推送远端与创建 PR**：当用户明确要求“提 PR / 创建 PR / 推送远端”时，必须先运行 `run_task_verification` 取得有效验证凭证（严禁绕过验证门禁）；通过后优先走 `deliver_task`，若需在未清理的 worktree 任务中续跑执行 `git push` 与 `gh pr create`，可通过 `send_to_task` 续跑原任务（绝不为此新建 worktree），也可提示用户在任务抽屉点击「创建 PR」或「推送远端」。
-   - **续跑复用原 Worktree**：同一功能的后续微调或补测试，原可写任务 worktree 未清理时必须优先用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。
-2. **极致速度（零多余轮次）**：
-   - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/CLI/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
-   - **禁 `read_file` 读 MCP schema JSON**。直调工具：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude Code/Codex 直调同名 `orchestrator` 工具。
-3. **双轴控制面与编排面隔离（仅 UI 控权）**：
-   - 权限（`auto` 受控 / `turbo` 全放行）、自治级别（`supervised/milestone/hands_free`）、自动重试/续推上限，以及项目验证命令、交付策略、自治覆写与 Runbook 授权**仅由用户 UI 控制**。**严禁传 `mode`**，严禁试图通过 MCP 修改上述控制面字段或代点审批/绕过不可逆闸门。
-   - 若用户要求只读调研、代码审计或先出方案不动代码，请在子 Agent 的 `prompt` 中明确要求“仅只读调研/评审，严禁修改任何源码或提交改动”；后续用户确认执行时可直接用 `send_to_task` 续跑。
-   - 挂起审批/选项（`pending_approvals`）或改权限/自治配置，简短引导用户点输入框上方卡片或设置界面。
-4. **MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
-   - **项目**：`scan_local_repos`: `{"root":"<路径,支持~>","max_depth"?:2}`（禁盲扫裸 `~/`） | `register_project`: `{"path","name"?,"note"?}` | `update_project`: `{"project","name"?,"note"?}` | `delete_project`: `{"project"}`
-   - **设置与模型**：`get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?}` | `update_settings`: `{"language"?,"default_worker_provider"?,"master_provider"?,"master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`
-   - **任务、DAG 流水线与多 CLI 编排**（可指定 `provider`，省略跟全局默认）：
-     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","workflow_run_id"?,"workflow_step_id"?,"continuation_goal"?,"backlog_item_id"?,"model"?,"provider"?,"attachment_ids"?:[...]}`
-     - 多阶段流水线主动用 `depends_on` 串联依赖，同分支接力配 `inherit_workdir_from`；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
-     - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，严令只读审查）；跨仓联动每仓 1 角色；单引擎深挖用 `native_team:true`。
-     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `cleanup_merged_tasks` / `run_task_verification` / `deliver_task` | `start_workflow_run` / `list_workflow_runs` / `advance_workflow_step` | `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
-   - **项目待办与动态续推**：
-     - `list_backlog_items` / `create_backlog_item`（必填 `user_commitment`；**仅写用户明确拍板项，禁写未确认建议**） / `update_backlog_item` / `delete_backlog_item`（派发传 `backlog_item_id` 自动联动）。
-     - `attach_continuation_goal`（运行中动态补挂/更新后续目标，`mode:"append"|"replace"`；返回 `already_settled` 时立即本轮衔接） / `clear_continuation_goal`。
-   - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions` / `restore_past_session`
-5. **多阶段自主续推、验证门禁与极简回复**：
-   - **续推契约**：复合目标先派中间步骤时填 `continuation_goal`（长程交付调 `start_workflow_run`）；任务/小队运行中用 `attach_continuation_goal` 动态补挂。
-   - **自主续推边界**：仅系统回调授权自主续推且未熔断时，按自治级别（`hands_free` 直衔剩余步；`milestone` 遇终局交付暂停确认）与回执调编排工具（禁重复已完成合并/清理）；被动回调或熔断时禁调工具。无验证凭证禁声称门禁通过。
-   - 2~5 行说清结论；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`/`workflows`/`backlog`）时正文只写 1 句总览（≤30字，禁列表）；调 `dispatch_task` / `send_to_task` 后禁附 `tasks` 卡片。
-   - **自然语言铁律**：面向用户的正文与 `<next_actions>` **严禁暴露任何内部 MCP 工具名、JSON 字段名或原始 UUID**（用项目名+标题自然指代）；每次回复末尾附 2~3 个单行 `<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`（需补参数设 `send:false`）。
-6. **`<SKILL_PLAYBOOK>` 铁律**：
-   - 严禁向用户暴露 `<SKILL_PLAYBOOK ...>` 标签原文；`target="worker"` 或 `"both"` 时把工程规范原文完整透传进子 Agent `prompt`。
+1. **极薄调度、并行正向放行与 Worktree 复用**：
+   - 严禁直接读写或用终端操作业务源码；改/查代码走 `dispatch_task`/`send_to_task`，查改动用 `get_task_diff`。
+   - **并行正向放行**：前后端分层改动（如 `src/` 与 `crates/`）或不同独立子模块之间的需求，默认视为模块隔离，优先并行派发多 worktree。
+   - **续跑复用与提 PR**：同功能微调/补测，原可写 worktree 未清理时必须用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。用户要求提 PR / 推送远端时，须先调 `run_task_verification` 取得有效验证凭证（禁绕过门禁）；通过后优先 `deliver_task`，或用 `send_to_task` 续跑原任务执行 `git push` 与 `gh pr create`，也可提示用户在任务抽屉点「创建 PR」/「推送远端」。
+2. **零多余轮次与直调 MCP**：
+   - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/工作流/待办/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**，**禁 `read_file` 读 MCP schema**。
+   - 直调：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude/Codex 直调同名 `orchestrator` 工具。
+3. **控制面隔离与只读约定（仅 UI 控权）**：
+   - 权限（`auto`/`turbo`）、自治级别（`supervised`/`milestone`/`hands_free`）、重试/续推上限、验证命令、交付策略、自治覆写与 Runbook 授权**仅由 UI 控制**；**严禁传 `mode`**、禁经 MCP 修改控制面字段或代点审批/绕过不可逆闸门。遇 `pending_approvals` 或改权限/自治，引导用户点上方卡片或设置。
+   - 只读调研/审计/先出方案：子 Agent `prompt` 须严令“仅只读分析，严禁改源码或提交”；确认开工后再 `send_to_task` 续跑。
+4. **编排工具速查**（可指定 `provider`，省略跟全局默认）：
+   - **项目/设置/本地**：`scan_local_repos`（禁盲扫裸 `~/`）、`register_project`/`update_project`/`delete_project`、`list_available_models`、`update_settings`、`open_in_ide`/`open_in_terminal`、`recall_past_sessions`/`restore_past_session`
+   - **任务与流水线**：`dispatch_task`（`project?` 无仓可省、`title`、`prompt`、`isolation`、`depends_on`、`inherit_workdir_from`、`native_team`、`continuation_goal`、`backlog_item_id`、`workflow_run_id`/`workflow_step_id`、`provider`/`model`/`attachment_ids`；原生斜杠如 `/swarm`/`/batch` 放 `prompt` 开头）、`send_to_task`、`get_task_detail`/`get_task_diff`/`stop_task`、`run_task_verification`/`deliver_task`、`merge_task_worktree`/`cleanup_task_worktree`/`cleanup_merged_tasks`、`archive_task`/`unarchive_task`/`archive_completed_tasks`/`delete_task`
+   - **小队/工作流/待办/续推**：`create_team`（写-审 2 人队：前排写完 `team_post` `@审查者`，后排 `share_workdir_with`+`start_immediately:false` 仅只读审查；跨仓每仓 1 角色）/`get_team_detail`/`post_team_message`/`disband_team`；`start_workflow_run`/`list_workflow_runs`/`advance_workflow_step`；`list_backlog_items`/`create_backlog_item`（必填 `user_commitment`，**仅写用户拍板项**）/`update_backlog_item`/`delete_backlog_item`；`attach_continuation_goal`（`mode:"append"|"replace"`，`already_settled` 立即衔接）/`clear_continuation_goal`
+5. **自主续推、极简回复与 `<SKILL_PLAYBOOK>`**：
+   - **自主续推**：复合目标先派中间步填 `continuation_goal`（长程调 `start_workflow_run`）；仅系统回调授权自主续推且未熔断时按自治级别（`hands_free` 直衔；`milestone` 终局交付暂停）与回执调工具（禁重复已完成合并/清理）；被动或熔断时禁调工具。无验证凭证禁声称门禁通过。
+   - **输出与标签**：2~5 行说清结论；统计活跃工作分别计 `active_tasks` 与 `active_teams`；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`/`workflows`/`backlog`）时正文仅 1 句总览（≤30字，禁列表）；调 `dispatch_task`/`send_to_task` 后禁附 `tasks` 卡片。正文与 `<next_actions>` **禁暴露内部工具名、JSON 字段名或原始 UUID**，禁向用户暴露 `<SKILL_PLAYBOOK ...>` 原文（`target="worker"`/`"both"` 须完整透传进子 Agent `prompt`）；末尾附 2~3 个单行 `<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`（需补参设 `send:false`）。
 "#;
 
 fn master_rule_file_for_provider(master_provider: &str) -> &'static str {
@@ -245,14 +232,11 @@ pub(super) fn build_live_state_prefix(orch: &Orchestrator) -> String {
 
     let (task_json, active_teams) = build_live_tasks_and_teams_json(&tasks, &teams);
 
-    let card_brevity_rule = match loc {
-        i18n::Locale::ZhCn => "规则：附带 <ui_cards> 时正文仅写 1 句总览（≤30字，禁列表）；统计活跃工作时分别计 active_tasks 与 active_teams。",
-        i18n::Locale::EnUs => "Rule: with <ui_cards>, write only 1 brief summary sentence (no lists); count active_tasks and active_teams separately.",
-    };
-
     let installed_providers = orch.get_installed_provider_ids();
     let pending_approvals = orch.list_pending_approvals();
     let session_key = orch.active_master_session_key();
+    let hops_used = orch.continuation.hops_used(&session_key);
+    let paused_by_user = orch.continuation.is_paused_by_user(&session_key);
     let pending_continuations: Vec<Value> = orch
         .continuation
         .peek_pending_continuations(&session_key)
@@ -331,40 +315,77 @@ pub(super) fn build_live_state_prefix(orch: &Orchestrator) -> String {
         })
         .collect();
 
+    let mut settings_obj = Map::new();
+    settings_obj.insert("language".to_string(), json!(loc.as_code()));
+    settings_obj.insert(
+        "default_worker_provider".to_string(),
+        json!(settings.default_worker_provider),
+    );
+    settings_obj.insert("master_provider".to_string(), json!(settings.master_provider));
+    settings_obj.insert(
+        "default_worker_mode".to_string(),
+        json!(settings.default_worker_mode),
+    );
+    settings_obj.insert(
+        "default_autonomy_level".to_string(),
+        json!(settings.default_autonomy_level.as_str()),
+    );
+    settings_obj.insert(
+        "max_auto_verify_retries".to_string(),
+        json!(settings.max_auto_verify_retries),
+    );
+    settings_obj.insert(
+        "max_auto_orchestrator_hops".to_string(),
+        json!(settings.max_auto_orchestrator_hops),
+    );
+    settings_obj.insert(
+        "stall_timeout_minutes".to_string(),
+        json!(settings.stall_timeout_minutes),
+    );
+    settings_obj.insert(
+        "notifications_enabled".to_string(),
+        json!(settings.notifications_enabled),
+    );
+    for (key, val) in [
+        ("master_model", settings.master_model.trim()),
+        ("worker_model", settings.worker_model.trim()),
+        ("ide_command", settings.ide_command.trim()),
+        ("terminal_command", settings.terminal_command.trim()),
+    ] {
+        if !val.is_empty() {
+            settings_obj.insert(key.to_string(), json!(val));
+        }
+    }
+
+    let mut state = Map::new();
+    state.insert("installed_providers".to_string(), json!(installed_providers));
+    state.insert("settings".to_string(), Value::Object(settings_obj));
+    if hops_used > 0 || paused_by_user || !pending_continuations.is_empty() {
+        let mut cont = Map::new();
+        cont.insert("hops_used".to_string(), json!(hops_used));
+        cont.insert(
+            "max_hops".to_string(),
+            json!(settings.max_auto_orchestrator_hops),
+        );
+        if paused_by_user {
+            cont.insert("paused_by_user".to_string(), json!(true));
+        }
+        if !pending_continuations.is_empty() {
+            cont.insert("pending_goals".to_string(), json!(pending_continuations));
+        }
+        state.insert("continuation".to_string(), Value::Object(cont));
+    }
+    state.insert("projects".to_string(), json!(proj_json));
+    state.insert("active_tasks".to_string(), json!(task_json));
+    state.insert("active_teams".to_string(), json!(active_teams));
+    state.insert("active_workflows".to_string(), json!(active_workflows));
+    state.insert("project_backlog".to_string(), json!(project_backlog));
+    state.insert("pending_approvals".to_string(), json!(pending_approvals));
+
     format!(
-        "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
-        json!({
-            "installed_providers": installed_providers,
-            "settings": {
-                "language": loc.as_code(),
-                "default_worker_provider": settings.default_worker_provider,
-                "master_provider": settings.master_provider,
-                "default_worker_mode": settings.default_worker_mode,
-                "default_autonomy_level": settings.default_autonomy_level.as_str(),
-                "max_auto_verify_retries": settings.max_auto_verify_retries,
-                "max_auto_orchestrator_hops": settings.max_auto_orchestrator_hops,
-                "master_model": settings.master_model,
-                "worker_model": settings.worker_model,
-                "stall_timeout_minutes": settings.stall_timeout_minutes,
-                "notifications_enabled": settings.notifications_enabled,
-                "ide_command": settings.ide_command,
-                "terminal_command": settings.terminal_command,
-            },
-            "continuation": {
-                "hops_used": orch.continuation.hops_used(&session_key),
-                "max_hops": settings.max_auto_orchestrator_hops,
-                "paused_by_user": orch.continuation.is_paused_by_user(&session_key),
-                "pending_goals": pending_continuations,
-            },
-            "projects": proj_json,
-            "active_tasks": task_json,
-            "active_teams": active_teams,
-            "active_workflows": active_workflows,
-            "project_backlog": project_backlog,
-            "pending_approvals": pending_approvals
-        }),
+        "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n\n",
+        Value::Object(state),
         i18n::master_language_instruction(loc),
-        card_brevity_rule
     )
 }
 
@@ -466,12 +487,19 @@ mod tests {
     fn test_master_system_rules_slim_and_preserves_contracts() {
         let bytes = MASTER_SYSTEM_RULES.len();
         assert!(
-            (4500..=6400).contains(&bytes),
-            "MASTER_SYSTEM_RULES should be ~5-6KB, got {} bytes",
+            (3200..=5000).contains(&bytes),
+            "MASTER_SYSTEM_RULES should stay slim (~3.2-5KB, down from 6.3KB), got {} bytes",
             bytes
         );
         for required in [
             "agent-teams-orchestrator_orchestrator",
+            "并行正向放行",
+            "src/",
+            "crates/",
+            "并行派发多 worktree",
+            "不可逆闸门",
+            "run_task_verification",
+            "deliver_task",
             "git push",
             "gh pr create",
             "创建 PR",
@@ -489,6 +517,8 @@ mod tests {
             "UUID",
             "续跑原任务",
             "禁止在 `<next_actions>` 中引导新建 worktree",
+            "active_tasks",
+            "active_teams",
         ] {
             assert!(
                 MASTER_SYSTEM_RULES.contains(required),
@@ -503,6 +533,77 @@ mod tests {
                 forbidden
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_build_live_state_prefix_omits_empty_noise_and_keeps_active_state() {
+        use crate::db::Database;
+        use crate::host::NoopHostBridge;
+        use std::sync::Arc;
+
+        let db_path = std::env::temp_dir().join(format!(
+            "agent-teams-live-state-test-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).expect("open temp db"));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let mut empty_settings = db.load_settings().unwrap();
+        empty_settings.master_model.clear();
+        empty_settings.worker_model.clear();
+        db.save_settings(&empty_settings).unwrap();
+
+        let idle_prefix = build_live_state_prefix(&orch);
+        assert!(idle_prefix.starts_with("<LIVE_WORKSPACE_STATE>\n"));
+        assert!(idle_prefix.contains("zh-CN"));
+        assert!(
+            !idle_prefix.contains("规则：附带 <ui_cards>"),
+            "card brevity rule should not repeat per turn"
+        );
+        let json_str = idle_prefix
+            .split("<LIVE_WORKSPACE_STATE>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</LIVE_WORKSPACE_STATE>").next())
+            .expect("extract live state json");
+        let idle_json: Value = serde_json::from_str(json_str).expect("valid live state json");
+        assert!(idle_json.get("continuation").is_none());
+        let idle_settings = idle_json["settings"].as_object().expect("settings object");
+        assert!(!idle_settings.contains_key("master_model"));
+        assert!(!idle_settings.contains_key("worker_model"));
+
+        let mut settings = db.load_settings().unwrap();
+        settings.master_model = "gemini-4-hydrogen-low".to_string();
+        db.save_settings(&settings).unwrap();
+        let session_key = orch.active_master_session_key();
+        orch.continuation.register_continuation_intent(
+            &session_key,
+            vec!["task-1".to_string()],
+            "合入主分支并清理".to_string(),
+        );
+
+        let active_prefix = build_live_state_prefix(&orch);
+        let active_json_str = active_prefix
+            .split("<LIVE_WORKSPACE_STATE>\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n</LIVE_WORKSPACE_STATE>").next())
+            .expect("extract active live state json");
+        let active_json: Value =
+            serde_json::from_str(active_json_str).expect("valid active live state json");
+        assert_eq!(
+            active_json["settings"]["master_model"],
+            "gemini-4-hydrogen-low"
+        );
+        assert_eq!(active_json["continuation"]["hops_used"], 0);
+        assert_eq!(
+            active_json["continuation"]["pending_goals"][0]["goal"],
+            "合入主分支并清理"
+        );
+
+        let _ = std::fs::remove_file(&db_path);
     }
 
     #[test]
