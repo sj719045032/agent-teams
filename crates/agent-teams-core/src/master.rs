@@ -452,13 +452,14 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - **项目**：`scan_local_repos`: `{"root":"<路径,支持~>","max_depth"?:2}`（禁盲扫裸 `~/`） | `register_project`: `{"path","name"?,"note"?}` | `update_project`: `{"project","name"?,"note"?}` | `delete_project`: `{"project"}`
    - **设置与模型**：`get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?}` | `update_settings`: `{"language"?,"default_worker_provider"?,"master_provider"?,"master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`
    - **任务、DAG 流水线与多 CLI 编排**（可指定 `provider`，省略跟全局默认）：
-     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","model"?,"provider"?,"attachment_ids"?:[...]}`
-     - 多阶段流水线主动用 `depends_on` 串联依赖，需要同分支接力时配 `inherit_workdir_from` 继承上游 Worktree；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
-     - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，并在其 `prompt` 中严令只读审查、绝不修改源码）；跨仓联动每仓 1 角色；单引擎深度攻坚用 `native_team:true`。
-     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
+     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","workflow_run_id"?,"workflow_step_id"?,"continuation_goal"?,"model"?,"provider"?,"attachment_ids"?:[...]}`
+     - 多阶段流水线主动用 `depends_on` 串联依赖，同分支接力配 `inherit_workdir_from`；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
+     - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，严令只读审查）；跨仓联动每仓 1 角色；单引擎深挖用 `native_team:true`。
+     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `run_task_verification` / `deliver_task` | `start_workflow_run` / `list_workflow_runs` / `advance_workflow_step` | `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
    - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions` / `restore_past_session`
 5. **多阶段自主续推、验证门禁与极简回复**：
-   - **自主续推边界**：仅当系统回调明确授权自主续推（未触达跳数熔断）且多阶段目标仍有明确下一环节时，才调编排工具衔接下一阶段（如调研转修复/写审、推进工作流或验证交付）；被动回调或触达熔断时严禁调工具，直接精简汇报并给 `<next_actions>`。严禁在无验证凭证时声称门禁通过。
+   - **续推契约**：复合目标中途先派中间步骤（`dispatch_task`/`send_to_task`/`create_team`）时，填写 `continuation_goal` 说明待衔接动作（长程交付可调 `start_workflow_run`）。
+   - **自主续推边界**：仅在系统回调明确授权自主续推（未熔断）且仍有待衔接环节时，结合自治级别（`hands_free` 直接衔接剩余步骤；`milestone` 遇最终交付里程碑暂停确认）与后置回执调用编排工具（禁重复执行系统已自动完成的合并/清理）；被动回调或熔断时严禁调工具，直接简报并给 `<next_actions>`。无验证凭证禁声称门禁通过。
    - 2~5 行说清结论；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`）时正文只写 1 句总览（≤30字，禁列表）；调 `dispatch_task` / `send_to_task` 后禁附 `tasks` 卡片。
    - **自然语言铁律**：面向用户的正文与 `<next_actions>` **严禁暴露任何内部 MCP 工具名、JSON 字段名或原始 UUID**（用项目名+标题自然指代）；每次回复末尾附 2~3 个单行 `<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`（需补参数设 `send:false`）。
 6. **`<SKILL_PLAYBOOK>` 铁律**：
@@ -684,6 +685,54 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
 
     let installed_providers = orch.get_installed_provider_ids();
     let pending_approvals = orch.list_pending_approvals();
+    let session_key = orch.active_master_session_key();
+    let pending_continuations: Vec<Value> = orch
+        .continuation
+        .peek_pending_continuations(&session_key)
+        .into_iter()
+        .take(6)
+        .map(|c| {
+            json!({
+                "triggers": c.trigger_ids,
+                "goal": truncate_chars(&c.goal, 140),
+            })
+        })
+        .collect();
+    let active_workflows: Vec<Value> = orch
+        .db
+        .list_workflow_runs(None)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            !matches!(
+                r.status,
+                crate::models::WorkflowRunStatus::Completed
+                    | crate::models::WorkflowRunStatus::Cancelled
+            )
+        })
+        .take(4)
+        .map(|r| {
+            let cur_idx =
+                (r.current_step_index.max(0) as usize).min(r.steps.len().saturating_sub(1));
+            let cur_step = r.steps.get(cur_idx).map(|s| {
+                json!({
+                    "index": cur_idx,
+                    "name": s.name,
+                    "kind": s.kind.as_str(),
+                    "status": s.status.as_str(),
+                })
+            });
+            json!({
+                "id": r.id,
+                "project_id": r.project_id,
+                "goal": truncate_chars(&r.goal, 120),
+                "autonomy": r.autonomy_level.as_str(),
+                "status": r.status.as_str(),
+                "step_progress": format!("{}/{}", cur_idx + 1, r.steps.len()),
+                "current_step": cur_step,
+            })
+        })
+        .collect();
 
     format!(
         "<LIVE_WORKSPACE_STATE>\n{}\n</LIVE_WORKSPACE_STATE>\n\n{}\n{}\n\n",
@@ -704,9 +753,16 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
                 "ide_command": settings.ide_command,
                 "terminal_command": settings.terminal_command,
             },
+            "continuation": {
+                "hops_used": orch.continuation.hops_used(&session_key),
+                "max_hops": settings.max_auto_orchestrator_hops,
+                "paused_by_user": orch.continuation.is_paused_by_user(&session_key),
+                "pending_goals": pending_continuations,
+            },
             "projects": proj_json,
             "active_tasks": task_json,
             "active_teams": active_teams,
+            "active_workflows": active_workflows,
             "pending_approvals": pending_approvals
         }),
         i18n::master_language_instruction(loc),
