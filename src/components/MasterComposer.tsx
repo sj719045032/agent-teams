@@ -21,6 +21,7 @@ import type {
 } from "../types";
 import { useAppStore } from "../store/appStore";
 import { EngineConfigPopover } from "./EngineConfigPopover";
+import { AutonomyLevelPopover } from "./AutonomyLevelPopover";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -1185,6 +1186,13 @@ export const MasterComposer = React.memo<MasterComposerProps>(
                     onChangeModel={onChangeWorkerModel ?? (() => {})}
                     onChangeMode={onChangeWorkerMode}
                     onChangeAutonomyLevel={onChangeAutonomyLevel}
+                  />
+                )}
+
+                {onChangeAutonomyLevel && (
+                  <AutonomyLevelPopover
+                    value={defaultAutonomyLevel}
+                    onChange={onChangeAutonomyLevel}
                   />
                 )}
 

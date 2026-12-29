@@ -170,6 +170,7 @@ export const enUS = {
       scanRepos: "Scan Local Repos",
       pickFolder: "Pick Folder",
       openIde: "Open in IDE",
+      configureProject: "Verification & Delivery Settings",
       removeProject: "Remove project",
     },
     compact: {
@@ -584,6 +585,12 @@ export const enUS = {
       preferences: "Runtime & Preferences",
       skills: "Skills",
       diagnostics: "Updates & Diagnostics",
+    },
+    preferencesGroups: {
+      appearance: "Appearance & Language",
+      runtime: "Runtime & Concurrency",
+      orchestration: "Orchestration Safety Limits",
+      tools: "Local Tools & Notifications",
     },
     language: {
       label: "Interface & Master Language",
@@ -1040,6 +1047,8 @@ export const enUS = {
     autoSettleStalledLabel: "Auto-Settle Stalled Background Tools",
     autoSettleStalledDesc: "Safely close orphaned background commands after final output is flushed",
     levelSwitchedToast: "Default autonomy level switched to {level}",
+    pillPrefix: "Autonomy",
+    composerTooltip: "Autonomy: {level} ({desc}) · Permission governs inside sandbox; Autonomy governs across stages",
     topBarTooltip: "Autonomy: {level} · Permission governs inside sandbox; Autonomy governs across stages",
     project: {
       sectionTitle: "Project Verification & Delivery",

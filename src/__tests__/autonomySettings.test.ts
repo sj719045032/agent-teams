@@ -9,7 +9,10 @@ import {
   clampVerifyRetries,
 } from "../components/settings/AutonomySettingsSection";
 import { ProjectAutonomySection } from "../components/settings/ProjectAutonomySection";
+import { ProjectSettingsModal } from "../components/settings/ProjectSettingsModal";
 import { PreferencesTab } from "../components/settings/PreferencesTab";
+import { AutonomyLevelPopover } from "../components/AutonomyLevelPopover";
+import { TopBar } from "../components/TopBar";
 import { appStoreActions, DEFAULT_SETTINGS } from "../store/appStore";
 import type { Project, ProjectRunbook } from "../types";
 
@@ -169,7 +172,7 @@ describe("ProjectAutonomySection & PreferencesTab reuse", () => {
     expect(rb2Slice).toContain("disabled");
   });
 
-  it("reuses AutonomySettingsSection and ProjectAutonomySection inside PreferencesTab", () => {
+  it("orders PreferencesTab into 4 frequency groups without duplicating autonomy level cards or project policy", () => {
     appStoreActions.setProjects([SAMPLE_PROJECT]);
     try {
       const html = renderToStaticMarkup(
@@ -177,19 +180,143 @@ describe("ProjectAutonomySection & PreferencesTab reuse", () => {
           children: React.createElement(I18nProvider, {
             initialLocale: "zh-CN",
             children: React.createElement(PreferencesTab, {
-              form: { ...DEFAULT_SETTINGS, defaultAutonomyLevel: "milestone" },
+              form: {
+                ...DEFAULT_SETTINGS,
+                defaultAutonomyLevel: "milestone",
+                maxAutoVerifyRetries: 3,
+                maxAutoOrchestratorHops: 7,
+                autoSettleStalledTools: true,
+              },
               onPatchForm: () => {},
             }),
           }),
         })
       );
 
-      expect(html).toContain('data-testid="autonomy-settings-section"');
-      expect(html).toContain('data-testid="project-autonomy-section"');
-      expect(html).toContain("编排自治策略");
-      expect(html).toContain("项目门禁与交付策略");
+      // No duplicate 3-card autonomy level selector or per-project section in global preferences
+      expect(html).not.toContain('data-testid="autonomy-settings-section"');
+      expect(html).not.toContain("跨阶段自治级别");
+      expect(html).not.toContain('data-testid="project-autonomy-section"');
+      expect(html).not.toContain("项目门禁与交付策略");
+
+      // 4 frequency-ordered groups exist in exact order
+      const appearanceIdx = html.indexOf('data-testid="preferences-group-appearance"');
+      const runtimeIdx = html.indexOf('data-testid="preferences-group-runtime"');
+      const orchestrationIdx = html.indexOf('data-testid="preferences-group-orchestration"');
+      const toolsIdx = html.indexOf('data-testid="preferences-group-tools"');
+
+      expect(appearanceIdx).toBeGreaterThan(-1);
+      expect(runtimeIdx).toBeGreaterThan(appearanceIdx);
+      expect(orchestrationIdx).toBeGreaterThan(runtimeIdx);
+      expect(toolsIdx).toBeGreaterThan(orchestrationIdx);
+
+      // Group titles and relocated controls
+      expect(html).toContain("外观与语言");
+      expect(html).toContain("运行与并发");
+      expect(html).toContain("编排容错上限");
+      expect(html).toContain("本地工具与通知");
+
+      // Verify controls sit inside their designated groups
+      const runtimeSlice = html.slice(runtimeIdx, orchestrationIdx);
+      expect(runtimeSlice).toContain("最大并发子 Agent 数");
+      expect(runtimeSlice).toContain("静默超时提醒");
+      expect(runtimeSlice).toContain("孤儿后台命令安全自动收尾");
+
+      const orchestrationSlice = html.slice(orchestrationIdx, toolsIdx);
+      expect(orchestrationSlice).toContain("验证失败自动修复次数");
+      expect(orchestrationSlice).toContain('value="3"');
+      expect(orchestrationSlice).toContain("总控自动续推步数上限");
+      expect(orchestrationSlice).toContain('value="7"');
+
+      const toolsSlice = html.slice(toolsIdx);
+      expect(toolsSlice).toContain("默认外置终端");
+      expect(toolsSlice).toContain("通知");
     } finally {
       appStoreActions.resetStore();
     }
+  });
+
+  it("renders ProjectSettingsModal reusing ProjectAutonomySection at full density", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(ProjectSettingsModal, {
+          project: SAMPLE_PROJECT,
+          globalAutonomyLevel: "milestone",
+          initialRunbooks: SAMPLE_RUNBOOKS,
+          onClose: () => {},
+        }),
+      })
+    );
+
+    expect(html).toContain('data-testid="project-settings-modal"');
+    expect(html).toContain('data-testid="project-autonomy-section"');
+    expect(html).toContain('data-density="full"');
+    expect(html).toContain("agent-teams");
+    expect(html).toContain("/workspace/agent-teams");
+    expect(html).toContain("项目门禁与交付策略");
+    expect(html).toContain('value="pnpm test &amp;&amp; cargo test"');
+  });
+
+  it("renders AutonomyLevelPopover in composer with prefix and tooltip, and omits autonomy capsule from TopBar", () => {
+    const popoverZh = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AutonomyLevelPopover, {
+          value: "milestone",
+          onChange: () => {},
+        }),
+      })
+    );
+    expect(popoverZh).toContain('data-testid="composer-autonomy-toggle"');
+    expect(popoverZh).toContain("自治");
+    expect(popoverZh).toContain("里程碑");
+    expect(popoverZh).toContain("权限模式管沙箱内工具放行");
+
+    const popoverEn = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(AutonomyLevelPopover, {
+          value: "hands_free",
+          onChange: () => {},
+        }),
+      })
+    );
+    expect(popoverEn).toContain("Autonomy");
+    expect(popoverEn).toContain("Hands-Free");
+    expect(popoverEn).toContain("Permission governs inside sandbox");
+
+    const topBarHtml = renderToStaticMarkup(
+      React.createElement(ThemeProvider, {
+        children: React.createElement(I18nProvider, {
+          initialLocale: "zh-CN",
+          children: React.createElement(TopBar, {
+            tasks: [],
+            projects: [SAMPLE_PROJECT],
+            teams: [],
+            runningCount: 0,
+            attentionCount: 0,
+            compact: false,
+            onToggleCompact: () => {},
+            onOpenSettings: () => {},
+            onInspectTask: () => {},
+            onStopTask: () => {},
+            onResumeTask: () => {},
+            onQuickApprove: () => {},
+            onQuickMerge: () => {},
+            onArchiveTask: () => {},
+            onArchiveAllDone: () => {},
+            onUnarchiveTask: () => {},
+            onDeleteTask: () => {},
+            onQuoteTaskToMaster: () => {},
+            onQuoteProjectToMaster: () => {},
+            onConfigureProject: () => {},
+            onDeleteProject: () => {},
+            onPromptMaster: () => {},
+          }),
+        }),
+      })
+    );
+    expect(topBarHtml).not.toContain('data-testid="topbar-autonomy-toggle"');
   });
 });

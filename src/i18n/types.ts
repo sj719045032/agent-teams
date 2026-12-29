@@ -179,6 +179,7 @@ export interface TranslationDict {
       scanRepos: string;
       pickFolder: string;
       openIde: string;
+      configureProject: string;
       removeProject: string;
     };
     compact: {
@@ -569,6 +570,12 @@ export interface TranslationDict {
       preferences: string;
       skills: string;
       diagnostics: string;
+    };
+    preferencesGroups: {
+      appearance: string;
+      runtime: string;
+      orchestration: string;
+      tools: string;
     };
     language: {
       label: string;
@@ -974,6 +981,8 @@ export interface TranslationDict {
     autoSettleStalledLabel: string;
     autoSettleStalledDesc: string;
     levelSwitchedToast: string;
+    pillPrefix: string;
+    composerTooltip: string;
     topBarTooltip: string;
     project: {
       sectionTitle: string;
