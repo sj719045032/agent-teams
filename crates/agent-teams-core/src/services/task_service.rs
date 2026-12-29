@@ -1162,7 +1162,7 @@ impl Orchestrator {
         terminal_status: &str,
         total_tokens: Option<i64>,
         record_telemetry: bool,
-    ) {
+    ) -> bool {
         let now = Utc::now().timestamp_millis();
         let started_at = self
             .task_started_at
@@ -1196,11 +1196,14 @@ impl Orchestrator {
         }
 
         // 2. Check DAG downstream unblocking (when done) or failure notification
-        if terminal_status == "done" {
-            self.promote_ready_dag_dependents(task_id);
-        } else if terminal_status == "error" || terminal_status == "stopped" {
-            self.mark_blocked_dag_dependents();
-        }
+        let promoted_dag_downstream = if terminal_status == "done" {
+            self.promote_ready_dag_dependents(task_id) > 0
+        } else {
+            if terminal_status == "error" || terminal_status == "stopped" {
+                self.mark_blocked_dag_dependents();
+            }
+            false
+        };
 
         // 3. Release concurrency slot & automatically promote queued tasks
         let promoted = self.scheduler.mark_finished(task_id);
@@ -1210,20 +1213,23 @@ impl Orchestrator {
 
         // 4. Notify report batch tracker in case a stashed sibling batch can now flush
         self.notify_callback_batches_changed();
+
+        promoted_dag_downstream
     }
 
-    fn promote_ready_dag_dependents(&self, completed_task_id: &str) {
+    fn promote_ready_dag_dependents(&self, completed_task_id: &str) -> usize {
         let Ok(dag) = self.build_dag_from_db() else {
-            return;
+            return 0;
         };
         let direct_dependents = dag.dependents_of(completed_task_id);
         if direct_dependents.is_empty() {
-            return;
+            return 0;
         }
         let Ok(status_map) = self.db.list_task_status_map() else {
-            return;
+            return 0;
         };
         let ready_set: HashSet<String> = dag.ready_tasks(&status_map).into_iter().collect();
+        let mut promoted_count = 0usize;
 
         for downstream_id in direct_dependents {
             if !ready_set.contains(&downstream_id) {
@@ -1277,6 +1283,7 @@ impl Orchestrator {
             ) {
                 ScheduleDecision::RunNow => {
                     self.launch_promoted_task(&downstream_id);
+                    promoted_count += 1;
                 }
                 ScheduleDecision::Queued { position } => {
                     let step = format!("前置依赖已完成，排队等待槽位（第 {} 位）...", position);
@@ -1290,9 +1297,11 @@ impl Orchestrator {
                         None,
                     );
                     self.emit_task_updated(&downstream_id);
+                    promoted_count += 1;
                 }
             }
         }
+        promoted_count
     }
 
     fn mark_blocked_dag_dependents(&self) {
@@ -1412,12 +1421,49 @@ impl Orchestrator {
         force_skip_permissions: bool,
         attachment_ids: Vec<String>,
     ) -> Result<Task> {
+        self.send_to_task_inner(
+            task_id,
+            message,
+            override_mode,
+            override_model,
+            override_provider,
+            force_skip_permissions,
+            attachment_ids,
+            true,
+        )
+    }
+
+    /// Internal self-heal follow-up invoked by deterministic post-task verification retries:
+    /// preserves `verify_retries_used` so retry budgets are strictly enforced.
+    pub(crate) fn send_to_task_for_verify_retry(
+        &self,
+        task_id: &str,
+        message: String,
+    ) -> Result<Task> {
+        self.send_to_task_inner(task_id, message, None, None, None, false, vec![], false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_to_task_inner(
+        &self,
+        task_id: &str,
+        message: String,
+        override_mode: Option<String>,
+        override_model: Option<String>,
+        override_provider: Option<String>,
+        force_skip_permissions: bool,
+        attachment_ids: Vec<String>,
+        reset_verify_retries: bool,
+    ) -> Result<Task> {
         let prev_task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
         if prev_task.status == "archived" {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
+        }
+        if reset_verify_retries && prev_task.verify_retries_used > 0 {
+            let _ = self.db.reset_task_verify_retries(task_id);
         }
 
         let resolved_attachments = self.db.get_attachments_by_ids(

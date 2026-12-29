@@ -13,6 +13,7 @@ use crate::models::{
     WorkflowGateDecision,
 };
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
+use crate::services::continuation_service::MasterContinuationEngine;
 use crate::services::report_batch::ReportBatchTracker;
 pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
 use crate::worker::approval::{ApprovalBroker, ApprovalDecision, PendingApproval};
@@ -92,6 +93,7 @@ pub struct Orchestrator {
     pub workers: Arc<WorkerPool>,
     pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
+    pub continuation: MasterContinuationEngine,
     pub provider_registry: Arc<ProviderRegistry>,
     pub host: Arc<dyn HostBridge>,
     pub runtime: tokio::runtime::Handle,
@@ -174,6 +176,7 @@ impl Orchestrator {
             workers: Arc::new(WorkerPool::new()),
             approvals: Arc::new(ApprovalBroker::new()),
             scheduler,
+            continuation: MasterContinuationEngine::new(),
             provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
             host,
             runtime: runtime.clone(),
@@ -640,6 +643,9 @@ impl Orchestrator {
 
     pub fn record_turn_dispatched_task(&self, task_id: &str) {
         self.record_turn_touched_task(task_id);
+        let session_key = self.active_master_session_key();
+        self.continuation
+            .record_session_dispatch(&session_key, task_id);
         self.report_batches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -858,6 +864,8 @@ impl Orchestrator {
 
     pub fn cancel_master_turn(&self) -> bool {
         self.master_cancel_requested.store(true, Ordering::SeqCst);
+        let session_key = self.active_master_session_key();
+        self.continuation.mark_user_cancelled(&session_key);
         let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
@@ -1090,6 +1098,8 @@ impl Orchestrator {
 
         let _guard = self.master_lock.lock().await;
         self.master_cancel_requested.store(false, Ordering::SeqCst);
+        let active_session_key = self.active_master_session_key();
+        self.continuation.on_new_user_turn(&active_session_key);
         self.master_session_switched_in_turn
             .store(false, Ordering::SeqCst);
         self.clear_turn_touched_tasks();
@@ -1290,6 +1300,8 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
 
     pub async fn reset_master_context(self: &Arc<Self>) -> Result<()> {
         let _guard = self.master_lock.lock().await;
+        let prev_session_key = self.active_master_session_key();
+        self.continuation.reset_session(&prev_session_key);
         let mut settings = self.db.load_settings()?;
         let prev_conv_id = settings.master_conversation_id.clone();
         let locale = i18n::normalize_locale(&settings.language);
@@ -1345,6 +1357,8 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         &self,
         session_id: &str,
     ) -> Result<(crate::migrations::MasterSession, i64)> {
+        let prev_session_key = self.active_master_session_key();
+        self.continuation.reset_session(&prev_session_key);
         let mut settings = self.db.load_settings()?;
         let prev_conv_id = settings.master_conversation_id.clone();
         let locale = i18n::normalize_locale(&settings.language);
@@ -1892,13 +1906,15 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         );
                         self.send_native_notification(&notif.title, &notif.body);
                         let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                            SystemCallbackEvent {
-                                task_id: t.id,
-                                project_name: t.project_name,
-                                task_title: t.title,
-                                kind: "error".to_string(),
-                                detail: message,
-                            },
+                            SystemCallbackEvent::new(
+                                t.id,
+                                t.project_name,
+                                t.title,
+                                "error",
+                                message,
+                            )
+                            .with_project_id(t.project_id)
+                            .with_workflow(t.workflow_run_id, t.workflow_step_id),
                         ));
                     }
                 }
@@ -1958,7 +1974,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
     }
 
     fn settle_worker_done(
-        &self,
+        self: &Arc<Self>,
         task_id: String,
         run_id: u64,
         response: String,
@@ -2057,7 +2073,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         self.emit_tasks_changed();
 
         let updated_task = self.db.get_task(&task_id).ok().flatten();
-        self.on_task_terminal_state(
+        let promoted_downstream = self.on_task_terminal_state(
             updated_task.as_ref().or(task_opt.as_ref()),
             &task_id,
             new_status,
@@ -2103,24 +2119,33 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             );
             self.send_native_notification(&notif.title, &notif.body);
 
-            let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                SystemCallbackEvent {
-                    task_id: t.id,
-                    project_name: t.project_name,
-                    task_title: t.title,
-                    kind: cb_kind.to_string(),
-                    detail: format!(
-                        "状态: {}\n权限模式: {}\n变更: {} 个文件 (+{} -{})\n等待原因: {}\n子 Agent 输出摘要:\n{}",
+            let base_detail = format!(
+                "状态: {}\n权限模式: {}\n变更: {} 个文件 (+{} -{})\n等待原因: {}\n子 Agent 输出摘要:\n{}",
+                cb_kind,
+                t.mode,
+                t.diff_files_count,
+                t.diff_additions,
+                t.diff_deletions,
+                waiting_reason.unwrap_or_else(|| "无".to_string()),
+                callback_summary
+            );
+
+            if new_status == "done" {
+                self.spawn_post_task_governance_and_notify(t, base_detail, promoted_downstream);
+            } else {
+                let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                    SystemCallbackEvent::new(
+                        t.id,
+                        t.project_name,
+                        t.title,
                         cb_kind,
-                        t.mode,
-                        t.diff_files_count,
-                        t.diff_additions,
-                        t.diff_deletions,
-                        waiting_reason.unwrap_or_else(|| "无".to_string()),
-                        callback_summary
-                    ),
-                },
-            ));
+                        base_detail,
+                    )
+                    .with_project_id(t.project_id)
+                    .with_workflow(t.workflow_run_id, t.workflow_step_id)
+                    .with_auto_promoted_downstream(promoted_downstream),
+                ));
+            }
         }
     }
 
@@ -2152,7 +2177,12 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                 }
             }
 
-            let live_statuses = self.db.list_task_status_map().unwrap_or_default();
+            let mut live_statuses = self.db.list_task_status_map().unwrap_or_default();
+            if let Ok(teams) = self.db.list_teams(48) {
+                for team in teams {
+                    live_statuses.insert(format!("team:{}", team.id), team.status);
+                }
+            }
             let mut flush_groups: Vec<Vec<SystemCallbackEvent>> = Vec::new();
             {
                 let mut tracker = self
@@ -2192,31 +2222,29 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
             }
 
             let related_ids: Vec<String> = batch.iter().map(|e| e.task_id.clone()).collect();
-            let mut prompt = if batch.len() > 1 {
-                String::from(
-                    "[同批后台任务全部完成汇总 — 请直接向用户做极简合并汇报（无需调用任何工具）：用 1 句总览 + 每个任务 1 行精炼结论（≤40字/条，不要贴大段原始命令输出或冗余代码框），严禁附带 <ui_cards>；末尾附 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步动作]\n\n",
-                )
+            let _guard = self.master_lock.lock().await;
+            let plan = self.resolve_callback_batch_plan(&batch);
+            let is_autonomous = plan.directive.is_autonomous();
+            self.master_cancel_requested.store(false, Ordering::SeqCst);
+            self.master_session_switched_in_turn
+                .store(false, Ordering::SeqCst);
+
+            if is_autonomous {
+                self.clear_turn_touched_tasks();
+                self.clear_turn_ui_cards();
+                self.report_batches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .begin_turn_batch();
+                self.emit_master_busy(true, "总控正在自主衔接下一阶段...");
             } else {
-                String::from(
-                    "[系统事件自动回调 — 请直接向用户做极简汇报（无需调用任何工具）：用 2~3 句说清结果或报错原因及建议下一步（不要贴冗长日志墙，严禁附带 <ui_cards>）；末尾附 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步动作]\n\n",
-                )
-            };
-            for (idx, ev) in batch.iter().enumerate() {
-                prompt.push_str(&format!(
-                    "{}. [{}] 任务《{}》(task_id: {}) — 事件类型: {}\n{}\n\n",
-                    idx + 1,
-                    ev.project_name,
-                    ev.task_title,
-                    ev.task_id,
-                    ev.kind,
-                    ev.detail
-                ));
+                self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
             }
 
-            let _guard = self.master_lock.lock().await;
-            self.master_cancel_requested.store(false, Ordering::SeqCst);
-            self.emit_master_busy(true, "总控正在汇总子 Agent 进展...");
-            let summary = match master::run_master_turn(&self, &prompt, &[], true, None).await {
+            let turn_res = master::run_master_turn(&self, &plan.prompt, &[], true, None).await;
+            let was_cancelled = self.master_cancel_requested.swap(false, Ordering::SeqCst);
+            let turn_ok = turn_res.is_ok();
+            let summary = match turn_res {
                 Ok(text) if !text.trim().is_empty() => text,
                 _ => batch
                     .iter()
@@ -2233,23 +2261,55 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                     .join("\n"),
             };
 
+            let (touched_in_turn, turn_cards) = if is_autonomous {
+                let touched = self.take_turn_touched_tasks();
+                let cards = self.take_turn_ui_cards();
+                self.report_batches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .seal_turn_batch();
+                self.notify_callback_batches_changed();
+                (touched, cards)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
             let extracted = crate::directives::extract_master_directives(&summary);
             if self.shutting_down.load(Ordering::SeqCst) {
                 continue;
             }
+
+            let mut merged_related_ids = related_ids;
+            for tid in &touched_in_turn {
+                if !merged_related_ids.iter().any(|x| x == tid) {
+                    merged_related_ids.push(tid.clone());
+                }
+            }
+            let ui_cards =
+                crate::directives::merge_structured_ui_cards(extracted.ui_cards, turn_cards);
+
             let msg = MasterMessage {
                 id: Uuid::new_v4().to_string(),
                 role: "system_event".to_string(),
                 content: extracted.clean_text,
-                related_task_ids: related_ids,
+                related_task_ids: merged_related_ids,
                 attachments: vec![],
-                ui_cards: extracted.ui_cards,
+                ui_cards,
                 next_actions: extracted.next_actions,
                 quoted_message_id: None,
                 created_at: Utc::now().timestamp_millis(),
             };
-            let _ = self.db.upsert_or_append_system_event(&msg);
+
+            // Preserve distinct multi-hop audit trail when Master actively invoked orchestration
+            // tools during an autonomous continuation hop; deduplicate consecutive passive reports.
+            if is_autonomous && !touched_in_turn.is_empty() {
+                let _ = self.db.append_master_message(&msg);
+            } else {
+                let _ = self.db.upsert_or_append_system_event(&msg);
+            }
+
             self.emit_master_messages_changed();
+            let latest_context_usage = self.emit_master_context_usage();
             self.emit_master_stream(MasterStreamEvent {
                 active: false,
                 role: "system_event".to_string(),
@@ -2260,6 +2320,23 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                 steps: vec![],
             });
             self.emit_master_busy(false, "");
+            if is_autonomous {
+                self.emit_tasks_changed();
+                self.emit_teams_changed();
+                self.emit_projects_changed();
+            }
+            let session_switched = self
+                .master_session_switched_in_turn
+                .swap(false, Ordering::SeqCst);
+            if session_switched {
+                master::drop_warm_master(&self).await;
+            }
+            drop(_guard);
+
+            if turn_ok && !was_cancelled && !session_switched && latest_context_usage.should_auto_compact
+            {
+                self.maybe_spawn_auto_compact();
+            }
         }
     }
 }

@@ -558,11 +558,19 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let orch = Arc::clone(&state.orch);
-            let exec_res = tokio::task::spawn_blocking(move || {
-                master_tools::execute_tool_structured(&orch, &tool_name, &args)
-                    .map(|res| res.into_mcp_content(&orch))
-            })
-            .await;
+            let exec_res = if master_tools::is_async_tool(&tool_name) {
+                Ok(
+                    master_tools::execute_async_tool_structured(&orch, &tool_name, &args)
+                        .await
+                        .map(|res| res.into_mcp_content(&orch)),
+                )
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    master_tools::execute_tool_structured(&orch, &tool_name, &args)
+                        .map(|res| res.into_mcp_content(&orch))
+                })
+                .await
+            };
             match exec_res {
                 Ok(Ok(content_blocks)) => Ok(json!({
                     "content": content_blocks,

@@ -205,7 +205,7 @@ impl Orchestrator {
     ///   (`event_type = "auto_settle"`), writes an `audit_logs` entry, marks the task `done`,
     ///   and triggers normal terminal-state promotion / team reconciliation.
     pub fn try_auto_settle_stalled_tool(
-        &self,
+        self: &Arc<Self>,
         task_id: &str,
         finding: &StallFinding,
     ) -> Result<bool, String> {
@@ -353,7 +353,7 @@ impl Orchestrator {
 
         self.emit_tasks_changed();
         let updated_task = self.db.get_task(task_id).ok().flatten();
-        self.on_task_terminal_state(
+        let promoted_downstream = self.on_task_terminal_state(
             updated_task.as_ref().or(Some(&task)),
             task_id,
             "done",
@@ -375,18 +375,11 @@ impl Orchestrator {
             );
             self.send_native_notification(&notif.title, &notif.body);
             let summary_preview: String = preserved_summary.chars().take(1800).collect();
-            let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                SystemCallbackEvent {
-                    task_id: t.id,
-                    project_name: t.project_name,
-                    task_title: t.title,
-                    kind: "done".to_string(),
-                    detail: format!(
-                        "状态: done（自动收口阻塞后台命令: {}）\n子 Agent 输出摘要:\n{}",
-                        tool_desc, summary_preview
-                    ),
-                },
-            ));
+            let base_detail = format!(
+                "状态: done（自动收口阻塞后台命令: {}）\n子 Agent 输出摘要:\n{}",
+                tool_desc, summary_preview
+            );
+            self.spawn_post_task_governance_and_notify(t, base_detail, promoted_downstream);
         }
 
         Ok(true)
@@ -469,13 +462,15 @@ impl Orchestrator {
                     );
                     self.send_native_notification(&notif.title, &notif.body);
                     let _ = self.system_callback_tx.send(CallbackSignal::Event(
-                        SystemCallbackEvent {
-                            task_id: t.id,
-                            project_name: t.project_name,
-                            task_title: t.title,
-                            kind: "stalled".to_string(),
+                        SystemCallbackEvent::new(
+                            t.id,
+                            t.project_name,
+                            t.title,
+                            "stalled",
                             detail,
-                        },
+                        )
+                        .with_project_id(t.project_id)
+                        .with_workflow(t.workflow_run_id, t.workflow_step_id),
                     ));
                 }
             }

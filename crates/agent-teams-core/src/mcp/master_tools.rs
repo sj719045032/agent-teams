@@ -6,9 +6,11 @@ use crate::i18n;
 use crate::mcp::result::ToolExecResult;
 use crate::models::{
     is_builtin_workspace_id, normalize_provider_id, CreateTeamInput, CreateTeamMemberInput,
-    DispatchTaskInput,
+    DeliveryAction, DispatchTaskInput, WorkflowFailurePolicy, WorkflowStepKind,
 };
 use crate::orchestrator::Orchestrator;
+use crate::services::task_service::TaskDispatchOptions;
+use crate::services::workflow_service::{WorkflowStepOutcome, WorkflowStepSpec};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -110,6 +112,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
                     "title": { "type": "string", "description": "小队名称（4~20字）" },
                     "goal": { "type": "string", "description": "小队共同目标与验收标准" },
                     "max_handoff_rounds": { "type": "integer", "description": "最大自动互唤轮次上限（默认 8，范围 1~30）" },
+                    "continuation_goal": { "type": "string", "description": "可选：小队收敛后仍需总控自动衔接的后续目标（例如合并、清理并构建新包）" },
                     "members": {
                         "type": "array",
                         "description": "小队成员列表（1~8 人，按顺序创建，后排成员可用 share_workdir_with 引用前排成员的 Worktree）",
@@ -158,7 +161,8 @@ fn team_master_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "team_id": { "type": "string" },
                     "content": { "type": "string" },
-                    "mentions": { "type": "array", "items": { "type": "string" } }
+                    "mentions": { "type": "array", "items": { "type": "string" } },
+                    "continuation_goal": { "type": "string", "description": "可选：被唤醒的小队成员收敛后仍需总控自动衔接的后续目标" }
                 },
                 "required": ["team_id", "content"]
             }
@@ -172,6 +176,87 @@ fn team_master_tool_definitions() -> Vec<Value> {
                     "team_id": { "type": "string" }
                 },
                 "required": ["team_id"]
+            }
+        }),
+    ]
+}
+
+fn workflow_and_delivery_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "start_workflow_run",
+            "description": "为多阶段端到端目标落盘持久化工作流（WorkflowRun），跨上下文压缩与重启不丢进度；不可逆发布步骤会自动停在闸门卡片等待用户确认。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "项目 ID 或名称" },
+                    "goal": { "type": "string", "description": "工作流总目标" },
+                    "steps": {
+                        "type": "array",
+                        "description": "有序步骤列表",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": { "type": "string" },
+                                "kind": { "type": "string", "enum": ["research", "implement", "team_review", "verify_gate", "deliver", "release_checkpoint"] },
+                                "on_failure": { "type": "string", "enum": ["retry", "escalate", "pause"] },
+                                "irreversible": { "type": "boolean" }
+                            },
+                            "required": ["name", "kind"]
+                        }
+                    }
+                },
+                "required": ["project", "goal", "steps"]
+            }
+        }),
+        json!({
+            "name": "list_workflow_runs",
+            "description": "查看当前持久化的多阶段工作流状态与步骤进度。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "可选：按项目 ID 或名称过滤" }
+                }
+            }
+        }),
+        json!({
+            "name": "advance_workflow_step",
+            "description": "推进非闸门工作流步骤的状态（不可逆闸门步骤必须由用户在 UI 批准，MCP 无法绕过）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "workflow_run_id": { "type": "string" },
+                    "step_index": { "type": "integer" },
+                    "outcome": { "type": "string", "enum": ["passed", "failed", "skipped"] },
+                    "summary": { "type": "string" },
+                    "error": { "type": "string" },
+                    "linked_task_id": { "type": "string" },
+                    "linked_team_id": { "type": "string" }
+                },
+                "required": ["workflow_run_id", "step_index", "outcome"]
+            }
+        }),
+        json!({
+            "name": "run_task_verification",
+            "description": "执行项目在设置 UI 中已配置的确定性验证门禁命令（verify_command），并签发绑定当前工作区树哈希的验证凭证（不可由 MCP 自定义命令）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "任务 ID（或 >=6 位唯一前缀）" }
+                },
+                "required": ["task_id"]
+            }
+        }),
+        json!({
+            "name": "deliver_task",
+            "description": "在验证门禁全绿且工作区树哈希新鲜的前提下，执行原子交付（本地合并+清理+归档，或创建 Draft/Ready PR）；未通过验证或遇冲突时自动拒绝并保留 Worktree。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "description": "任务 ID（或 >=6 位唯一前缀）" },
+                    "action": { "type": "string", "enum": ["merge_and_cleanup", "create_draft_pr", "create_ready_pr"] }
+                },
+                "required": ["task_id", "action"]
             }
         }),
     ]
@@ -312,6 +397,22 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
+                    },
+                    "inherit_workdir_from": {
+                        "type": "string",
+                        "description": "可选：继承上游任务的 Worktree/分支（用于跨阶段同分支无缝接力）"
+                    },
+                    "workflow_run_id": {
+                        "type": "string",
+                        "description": "可选：关联的持久化工作流 ID"
+                    },
+                    "workflow_step_id": {
+                        "type": "string",
+                        "description": "可选：关联的工作流步骤 ID"
+                    },
+                    "continuation_goal": {
+                        "type": "string",
+                        "description": "可选：本任务完成后仍需总控自动衔接的后续目标（多步复合指令时填写）"
                     }
                 },
                 "required": ["title", "prompt"]
@@ -354,6 +455,10 @@ pub(crate) fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "可选：透传用户附带的图片附件 ID 列表"
+                    },
+                    "continuation_goal": {
+                        "type": "string",
+                        "description": "可选：子 Agent 完成本轮续跑（如 rebase/修复冲突）后仍需总控自动衔接的后续目标（如合并主分支、清理工作区并构建新包）"
                     }
                 },
                 "required": ["task_id", "message"]
@@ -496,6 +601,7 @@ pub(crate) fn tool_definitions() -> Value {
         _ => Vec::new(),
     };
     tools.extend(team_master_tool_definitions());
+    tools.extend(workflow_and_delivery_tool_definitions());
     Value::Array(tools)
 }
 
@@ -581,6 +687,53 @@ pub(crate) fn execute_tool(
 ) -> anyhow::Result<String> {
     let result = execute_tool_structured(orch, name, args)?;
     Ok(result.apply_to(orch))
+}
+
+pub(super) fn is_async_tool(name: &str) -> bool {
+    matches!(name, "run_task_verification" | "deliver_task")
+}
+
+pub(super) async fn execute_async_tool_structured(
+    orch: &Arc<Orchestrator>,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<ToolExecResult> {
+    match name {
+        "run_task_verification" => {
+            let raw_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
+            let task_id = resolve_task_id(orch, raw_id)?;
+            let receipt = orch
+                .run_task_verification(&task_id)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&receipt)?)
+                .with_touched_task(task_id))
+        }
+        "deliver_task" => {
+            let raw_id = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
+            let task_id = resolve_task_id(orch, raw_id)?;
+            let raw_action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 action"))?;
+            let action = DeliveryAction::from_str_opt(raw_action)
+                .ok_or_else(|| anyhow::anyhow!("不支持的交付动作: {}", raw_action))?;
+            // Control-plane invariant: MCP delivery ALWAYS enforces verification gate.
+            let outcome = orch
+                .deliver_task(&task_id, action, true)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&outcome)?)
+                .with_touched_task(task_id))
+        }
+        other => Err(anyhow::anyhow!("未知异步工具: {}", other)),
+    }
 }
 
 pub(super) fn execute_tool_structured(
@@ -926,26 +1079,69 @@ pub(super) fn execute_tool_structured(
             for raw_dep in raw_deps {
                 depends_on.push(resolve_task_id(orch, &raw_dep)?);
             }
+            let inherit_workdir_from = match args
+                .get("inherit_workdir_from")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_up) => Some(resolve_task_id(orch, raw_up)?),
+                None => None,
+            };
+            let workflow_run_id = args
+                .get("workflow_run_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let workflow_step_id = args
+                .get("workflow_step_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
-            let task = orch.dispatch_task(DispatchTaskInput {
-                project_id: project,
-                title,
-                prompt,
-                isolation,
-                mode,
-                model,
-                provider,
-                attachment_ids,
-                depends_on,
-                allow_mode_escalation: false,
-                native_team,
-                team_id: None,
-                member_name: None,
-                share_workdir_from_task_id: None,
-                extra_dirs: vec![],
-                start_immediately: true,
-            })?;
+            let task = orch.dispatch_task_with_options(
+                DispatchTaskInput {
+                    project_id: project,
+                    title,
+                    prompt,
+                    isolation,
+                    mode,
+                    model,
+                    provider,
+                    attachment_ids,
+                    depends_on,
+                    allow_mode_escalation: false,
+                    native_team,
+                    team_id: None,
+                    member_name: None,
+                    share_workdir_from_task_id: None,
+                    extra_dirs: vec![],
+                    start_immediately: true,
+                },
+                TaskDispatchOptions {
+                    inherit_workdir_from,
+                    workflow_run_id,
+                    workflow_step_id,
+                    transient_handoff_prefix: None,
+                },
+            )?;
             let task_id = task.id.clone();
+            if let Some(goal) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![task_id.clone()],
+                    goal,
+                );
+            }
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -1040,12 +1236,27 @@ pub(super) fn execute_tool_structured(
                 });
             }
 
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let detail = orch.create_team(CreateTeamInput {
                 title,
                 goal,
                 max_handoff_rounds,
                 members,
             })?;
+            let team_entity_id = format!("team:{}", detail.team.id);
+            if let Some(goal_text) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![team_entity_id.clone()],
+                    goal_text,
+                );
+            }
             let res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "team_id": detail.team.id,
                 "title": detail.team.title,
@@ -1062,7 +1273,7 @@ pub(super) fn execute_tool_structured(
                     "isolation_type": m.isolation_type
                 })).collect::<Vec<_>>()
             }))?)
-            .with_touched_task(format!("team:{}", detail.team.id));
+            .with_dispatched_task(team_entity_id);
             Ok(res)
         }
         "get_team_detail" => {
@@ -1091,9 +1302,28 @@ pub(super) fn execute_tool_structured(
                         .collect()
                 })
                 .unwrap_or_default();
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let msg = orch.post_team_message(team_id, None, "master", &mentions, content, false, &[])?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?)
-                .with_touched_task(format!("team:{}", team_id)))
+            let team_entity_id = format!("team:{}", team_id);
+            if let Some(goal_text) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![team_entity_id.clone()],
+                    goal_text,
+                );
+            }
+            let res = ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?);
+            if !msg.mentions.is_empty() {
+                Ok(res.with_dispatched_task(team_entity_id))
+            } else {
+                Ok(res.with_touched_task(team_entity_id))
+            }
         }
         "disband_team" => {
             let team_id = args
@@ -1284,6 +1514,12 @@ pub(super) fn execute_tool_structured(
                 .and_then(|v| v.as_str())
                 .map(normalize_provider_id);
             let attachment_ids = parse_attachment_ids(args);
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let task = orch.send_to_task(
                 &task_id,
                 message,
@@ -1294,6 +1530,14 @@ pub(super) fn execute_tool_structured(
                 attachment_ids,
             )?;
             let dispatched_id = task.id.clone();
+            if let Some(goal_text) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![dispatched_id.clone()],
+                    goal_text,
+                );
+            }
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -1483,6 +1727,126 @@ pub(super) fn execute_tool_structured(
                     "message_count": message_count
                 }),
             )?))
+        }
+        "start_workflow_run" => {
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?;
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 goal"))?;
+            let raw_steps = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("缺少 steps"))?;
+            let mut specs = Vec::with_capacity(raw_steps.len());
+            for item in raw_steps {
+                let name = item
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("步骤缺少 name"))?
+                    .to_string();
+                let kind_raw = item
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("步骤缺少 kind"))?;
+                let kind = WorkflowStepKind::from_str_lossy(kind_raw);
+                let on_failure = item
+                    .get("on_failure")
+                    .and_then(|v| v.as_str())
+                    .map(WorkflowFailurePolicy::from_str_lossy)
+                    .unwrap_or_default();
+                let irreversible = item
+                    .get("irreversible")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                specs.push(WorkflowStepSpec {
+                    name,
+                    kind,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    on_failure,
+                    max_retries: None,
+                    command: None,
+                    irreversible,
+                    summary: None,
+                });
+            }
+            let session_key = orch.active_master_session_key();
+            let run = orch
+                .start_workflow_run(project, Some(&session_key), goal, specs, None)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&run)?))
+        }
+        "list_workflow_runs" => {
+            let project_filter = match args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(key) => {
+                    let resolved = orch
+                        .db
+                        .find_project_by_name_or_id(key)?
+                        .map(|p| p.id)
+                        .unwrap_or_else(|| key.to_string());
+                    Some(resolved)
+                }
+                None => None,
+            };
+            let runs = orch
+                .list_workflow_runs(project_filter.as_deref())
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&runs)?))
+        }
+        "advance_workflow_step" => {
+            let run_id = args
+                .get("workflow_run_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 workflow_run_id"))?;
+            let step_index = args
+                .get("step_index")
+                .and_then(|v| v.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("缺少 step_index"))?
+                as usize;
+            let outcome_raw = args
+                .get("outcome")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 outcome"))?;
+            let outcome = match outcome_raw.trim().to_ascii_lowercase().as_str() {
+                "passed" => WorkflowStepOutcome::Passed {
+                    summary: args.get("summary").and_then(|v| v.as_str()).map(str::to_string),
+                    linked_task_id: args
+                        .get("linked_task_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    linked_team_id: args
+                        .get("linked_team_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    verification_receipt_id: None,
+                },
+                "failed" => WorkflowStepOutcome::Failed {
+                    error: args
+                        .get("error")
+                        .or_else(|| args.get("summary"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("步骤执行失败")
+                        .to_string(),
+                    verification_receipt_id: None,
+                },
+                "skipped" => WorkflowStepOutcome::Skipped {
+                    reason: args.get("summary").and_then(|v| v.as_str()).map(str::to_string),
+                },
+                other => return Err(anyhow::anyhow!("不支持的 outcome: {}", other)),
+            };
+            let updated = orch
+                .advance_workflow_step(run_id, step_index, outcome)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&updated)?))
         }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }
@@ -2287,5 +2651,173 @@ mod tests {
             .filter_map(|t| t["name"].as_str())
             .collect();
         assert_eq!(names, vec!["team_roster", "team_read", "team_post"]);
+    }
+
+    #[tokio::test]
+    async fn test_master_tools_expose_continuation_workflow_and_enforce_gate_and_verify() {
+        use crate::db::Database;
+        use crate::host::NoopHostBridge;
+        use crate::models::{DeliveryPolicy, Project, Task};
+        use chrono::Utc;
+        use uuid::Uuid;
+
+        // 1. Tool schema checks
+        let defs = tool_definitions();
+        let arr = defs.as_array().unwrap();
+        let find_tool = |name: &str| arr.iter().find(|t| t["name"] == name).unwrap();
+
+        let dispatch_props = find_tool("dispatch_task")["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(dispatch_props.contains_key("inherit_workdir_from"));
+        assert!(dispatch_props.contains_key("workflow_run_id"));
+        assert!(dispatch_props.contains_key("workflow_step_id"));
+        assert!(dispatch_props.contains_key("continuation_goal"));
+
+        let send_props = find_tool("send_to_task")["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(send_props.contains_key("continuation_goal"));
+
+        let team_props = find_tool("create_team")["inputSchema"]["properties"]
+            .as_object()
+            .unwrap();
+        assert!(team_props.contains_key("continuation_goal"));
+
+        for expected in [
+            "start_workflow_run",
+            "list_workflow_runs",
+            "advance_workflow_step",
+            "run_task_verification",
+            "deliver_task",
+        ] {
+            assert!(
+                arr.iter().any(|t| t["name"] == expected),
+                "missing expected MCP orchestration tool: {}",
+                expected
+            );
+        }
+
+        // 2. Workflow MCP roundtrip + irreversible gate rejection + deliver_task verification guard
+        let dir = std::env::temp_dir().join(format!("baton-mcp-wf-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-wf-mcp".into(),
+            name: "mcp-demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::LocalMergeAndCleanup,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let started_raw = execute_tool(
+            &orch,
+            "start_workflow_run",
+            &json!({
+                "project": "mcp-demo",
+                "goal": "端到端交付",
+                "steps": [
+                    { "name": "编码", "kind": "implement" },
+                    { "name": "发版闸门", "kind": "release_checkpoint", "irreversible": true }
+                ]
+            }),
+        )
+        .unwrap();
+        let started: Value = serde_json::from_str(&started_raw).unwrap();
+        let run_id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["status"], "running");
+
+        // Advance step 0 -> hits irreversible step 1 (AwaitingGate)
+        let advanced_raw = execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 0,
+                "outcome": "passed",
+                "summary": "编码完成"
+            }),
+        )
+        .unwrap();
+        let advanced: Value = serde_json::from_str(&advanced_raw).unwrap();
+        assert_eq!(advanced["status"], "awaiting_gate");
+
+        // Attempting to bypass AwaitingGate via MCP MUST fail
+        let gate_err = execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 1,
+                "outcome": "passed"
+            }),
+        )
+        .unwrap_err();
+        assert!(gate_err.to_string().contains("闸门"));
+
+        // `deliver_task` via MCP MUST enforce verification invariant (fails when verify_command is missing)
+        db.insert_task(&Task {
+            id: "task-unverified-1".into(),
+            project_id: "proj-wf-mcp".into(),
+            project_name: "mcp-demo".into(),
+            title: "Unverified".into(),
+            prompt: "test".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let deliv_err = execute_async_tool_structured(
+            &orch,
+            "deliver_task",
+            &json!({
+                "task_id": "task-unverified-1",
+                "action": "merge_and_cleanup"
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(deliv_err.to_string().contains("verify_command"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

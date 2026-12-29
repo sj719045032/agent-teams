@@ -8,6 +8,7 @@ use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_HANDOFF_ROUNDS: i64 = 8;
@@ -1070,8 +1071,18 @@ impl Orchestrator {
     ///   - ALL members finished cleanly (`done | archived`, with zero `error`, `stopped`, or un-woken `standby`) -> `completed`
     ///   - Any member in `error`, `stopped`, or still un-woken in `standby` -> `paused`
     ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
-    pub fn reconcile_team_lifecycle(&self, team_id: &str) {
-        let auto_handoff_targets: Option<Vec<Task>> = {
+    pub fn reconcile_team_lifecycle(self: &Arc<Self>, team_id: &str) {
+        enum TeamPostAction {
+            WakeStandby(Vec<Task>),
+            CompletedGovernance {
+                team: Team,
+                members: Vec<Task>,
+                base_detail: String,
+            },
+            None,
+        }
+
+        let post_action: TeamPostAction = {
             let t_lock = self.team_lock(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1221,7 +1232,7 @@ impl Orchestrator {
                         );
                         let targets: Vec<Task> =
                             standby_members.into_iter().cloned().collect();
-                        Some(targets)
+                        TeamPostAction::WakeStandby(targets)
                     } else {
                         // `max_handoff_rounds` exhausted -> fall through cleanly to `paused` below.
                         let is_fully_completed = false;
@@ -1241,7 +1252,7 @@ impl Orchestrator {
                             &stopped_members,
                             is_fully_completed,
                         );
-                        None
+                        TeamPostAction::None
                     }
                 } else {
                     let is_fully_completed = false;
@@ -1261,7 +1272,7 @@ impl Orchestrator {
                         &stopped_members,
                         is_fully_completed,
                     );
-                    None
+                    TeamPostAction::None
                 }
             } else {
                 let is_fully_completed = error_members.is_empty()
@@ -1281,7 +1292,7 @@ impl Orchestrator {
                 {
                     return;
                 }
-                self.finalize_reconciled_team_locked(
+                let maybe_completed_detail = self.finalize_reconciled_team_locked(
                     &team,
                     &members,
                     &error_members,
@@ -1289,19 +1300,41 @@ impl Orchestrator {
                     &stopped_members,
                     is_fully_completed,
                 );
-                None
+                if let Some(base_detail) = maybe_completed_detail {
+                    TeamPostAction::CompletedGovernance {
+                        team,
+                        members,
+                        base_detail,
+                    }
+                } else {
+                    TeamPostAction::None
+                }
             }
         };
 
-        // Wake standby members AFTER releasing `team_lock` to avoid lock ordering deadlocks.
-        if let Some(targets) = auto_handoff_targets {
-            for target in targets {
-                self.wake_team_member_with_unread(team_id, &target);
+        // Run follow-up actions AFTER releasing `team_lock` to avoid lock ordering deadlocks.
+        match post_action {
+            TeamPostAction::WakeStandby(targets) => {
+                for target in targets {
+                    self.wake_team_member_with_unread(team_id, &target);
+                }
+                self.emit_teams_changed();
             }
-            self.emit_teams_changed();
+            TeamPostAction::CompletedGovernance {
+                team,
+                members,
+                base_detail,
+            } => {
+                self.spawn_team_post_completion_governance_and_notify(team, members, base_detail);
+            }
+            TeamPostAction::None => {}
         }
     }
 
+    /// Persists the board summary and sends the desktop notification under `team_lock`.
+    /// - For `paused` teams: immediately enqueues a `team_paused` callback event.
+    /// - For `completed` teams: returns `Some(base_detail)` so the caller runs non-blocking
+    ///   post-completion verification/delivery governance AFTER releasing `team_lock`.
     fn finalize_reconciled_team_locked(
         &self,
         team: &Team,
@@ -1310,7 +1343,7 @@ impl Orchestrator {
         standby_members: &[&Task],
         stopped_members: &[&Task],
         is_fully_completed: bool,
-    ) {
+    ) -> Option<String> {
         let team_id = team.id.as_str();
         let member_digest: Vec<String> = members
             .iter()
@@ -1430,19 +1463,35 @@ impl Orchestrator {
             detail.push_str(&format!("\n\n最新留言（@{}）：\n{}", msg.sender_name, snippet));
         }
 
-        let _ = self
-            .system_callback_tx
-            .send(CallbackSignal::Event(SystemCallbackEvent {
-                task_id: format!("team:{}", team.id),
-                project_name: "协作小队".to_string(),
-                task_title: team.title.clone(),
-                kind: if is_fully_completed {
-                    "team_completed".to_string()
-                } else {
-                    "team_paused".to_string()
-                },
-                detail,
-            }));
+        if is_fully_completed {
+            return Some(detail);
+        }
+
+        let primary_project_id = members
+            .iter()
+            .find(|m| !m.project_id.trim().is_empty())
+            .map(|m| m.project_id.clone());
+        let linked_wf = members
+            .iter()
+            .find(|m| m.workflow_run_id.is_some())
+            .map(|m| (m.workflow_run_id.clone(), m.workflow_step_id.clone()));
+
+        let mut ev = SystemCallbackEvent::new(
+            format!("team:{}", team.id),
+            "协作小队",
+            team.title.clone(),
+            "team_paused",
+            detail,
+        )
+        .with_team_id(team.id.clone());
+        if let Some(pid) = primary_project_id {
+            ev = ev.with_project_id(pid);
+        }
+        if let Some((wf_run, wf_step)) = linked_wf {
+            ev = ev.with_workflow(wf_run, wf_step);
+        }
+        let _ = self.system_callback_tx.send(CallbackSignal::Event(ev));
+        None
     }
 
     /// Called when a team member finishes a turn (`WorkerEvent::Done`):

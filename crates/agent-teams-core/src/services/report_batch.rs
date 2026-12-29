@@ -3,13 +3,92 @@
 
 use std::collections::HashMap;
 
+/// Structured summary of deterministic post-task governance actions (verification gate,
+/// self-heal exhaustion, or policy-driven auto-delivery) carried into the Master callback.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostTaskOutcomeSummary {
+    pub verification_receipt_id: Option<String>,
+    pub verification_passed: Option<bool>,
+    pub auto_delivered: bool,
+    pub delivery_summary: Option<String>,
+    pub delivery_downgraded_reason: Option<String>,
+    pub delivery_blocked_reason: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemCallbackEvent {
     pub task_id: String,
+    pub project_id: Option<String>,
     pub project_name: String,
     pub task_title: String,
-    pub kind: String, // done | error | waiting_input | stalled | team_completed | team_paused
+    /// `done | delivered | delivery_blocked | verification_failed | error | waiting_input | stalled | team_completed | team_paused`
+    pub kind: String,
     pub detail: String,
+    pub team_id: Option<String>,
+    pub workflow_run_id: Option<String>,
+    pub workflow_step_id: Option<String>,
+    pub has_auto_promoted_downstream: bool,
+    pub post_task_outcome: Option<PostTaskOutcomeSummary>,
+}
+
+impl SystemCallbackEvent {
+    pub fn new(
+        task_id: impl Into<String>,
+        project_name: impl Into<String>,
+        task_title: impl Into<String>,
+        kind: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            task_id: task_id.into(),
+            project_id: None,
+            project_name: project_name.into(),
+            task_title: task_title.into(),
+            kind: kind.into(),
+            detail: detail.into(),
+            team_id: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            has_auto_promoted_downstream: false,
+            post_task_outcome: None,
+        }
+    }
+
+    pub fn with_project_id(mut self, project_id: impl Into<String>) -> Self {
+        let pid = project_id.into();
+        if !pid.trim().is_empty() {
+            self.project_id = Some(pid);
+        }
+        self
+    }
+
+    pub fn with_team_id(mut self, team_id: impl Into<String>) -> Self {
+        let tid = team_id.into();
+        if !tid.trim().is_empty() {
+            self.team_id = Some(tid);
+        }
+        self
+    }
+
+    pub fn with_workflow(
+        mut self,
+        run_id: Option<String>,
+        step_id: Option<String>,
+    ) -> Self {
+        self.workflow_run_id = run_id.filter(|s| !s.trim().is_empty());
+        self.workflow_step_id = step_id.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_auto_promoted_downstream(mut self, promoted: bool) -> Self {
+        self.has_auto_promoted_downstream = promoted;
+        self
+    }
+
+    pub fn with_post_task_outcome(mut self, outcome: PostTaskOutcomeSummary) -> Self {
+        self.post_task_outcome = Some(outcome);
+        self
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -90,7 +169,7 @@ impl ReportBatchTracker {
     }
 
     fn is_task_still_active(status: Option<&str>) -> bool {
-        matches!(status, Some("running" | "queued" | "waiting_input"))
+        matches!(status, Some("running" | "queued" | "waiting_input" | "active"))
     }
 
     fn is_batch_ready(batch: &ReportBatch, live_statuses: &HashMap<String, String>) -> bool {
@@ -127,7 +206,10 @@ impl ReportBatchTracker {
         event: SystemCallbackEvent,
         live_statuses: &HashMap<String, String>,
     ) -> Vec<SystemCallbackEvent> {
-        let is_urgent = matches!(event.kind.as_str(), "error" | "stalled");
+        let is_urgent = matches!(
+            event.kind.as_str(),
+            "error" | "stalled" | "verification_failed" | "delivery_blocked"
+        );
         let batch_id_opt = self.task_to_batch.get(&event.task_id).copied();
 
         let Some(batch_id) = batch_id_opt else {
@@ -191,12 +273,8 @@ mod tests {
         tracker.record_dispatched_task("t2");
         tracker.seal_turn_batch();
 
-        let mk_ev = |id: &str, kind: &str| SystemCallbackEvent {
-            task_id: id.to_string(),
-            project_name: "demo".to_string(),
-            task_title: format!("Task {}", id),
-            kind: kind.to_string(),
-            detail: "ok".to_string(),
+        let mk_ev = |id: &str, kind: &str| {
+            SystemCallbackEvent::new(id, "demo", format!("Task {}", id), kind, "ok")
         };
 
         let mut statuses = HashMap::new();
