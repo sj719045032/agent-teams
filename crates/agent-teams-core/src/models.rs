@@ -1260,8 +1260,18 @@ pub struct RemotePrInfo {
     pub url: Option<String>,
     /// Canonical lowercase state: `"open" | "merged" | "closed"`.
     pub state: String,
+    /// RFC3339 merge timestamp reported by `gh pr view --json mergedAt`, if merged.
+    #[serde(default)]
+    pub merged_at: Option<String>,
     /// Commit SHA at the tip of the PR head branch when queried/merged.
     pub head_ref_oid: Option<String>,
+}
+
+impl RemotePrInfo {
+    /// Returns `true` only when the remote PR state is canonically `"merged"`.
+    pub fn is_merged(&self) -> bool {
+        self.state.eq_ignore_ascii_case("merged")
+    }
 }
 
 /// Structured reason why a worktree is verified safe to remove and archive.

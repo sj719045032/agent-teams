@@ -45,6 +45,7 @@ use crate::services::file_preview::LocalFilePreview;
 use crate::services::git_service::GitService;
 use crate::services::master_session_service::MasterSessionService;
 use crate::services::native_swarm::{NativeMultiAgentSnapshot, NativeSwarmService};
+use crate::services::pr_sync_service::{PrMergeSyncReport, PrSyncService, PrSyncServiceDeps};
 use crate::services::project_service::ProjectService;
 use crate::services::settings_service::SettingsService;
 use crate::services::task_service::{TaskDispatchOptions, TaskService, TaskServiceDeps};
@@ -102,6 +103,7 @@ pub struct Orchestrator {
     pub project_service: Arc<ProjectService>,
     pub continuation_service: Arc<ContinuationService>,
     pub team_service: Arc<TeamService>,
+    pub pr_sync_service: Arc<PrSyncService>,
     pub watchdog_service: Arc<WatchdogService>,
     pub worker_event_service: Arc<WorkerEventService>,
 
@@ -278,6 +280,14 @@ impl Orchestrator {
             git_service: Arc::clone(&git_service),
             continuation_service: Arc::clone(&continuation_service),
         }));
+        let pr_sync_service = Arc::new(PrSyncService::new(PrSyncServiceDeps {
+            db: Arc::clone(&db),
+            host: Arc::clone(&host),
+            git_service: Arc::clone(&git_service),
+            task_service: Arc::clone(&task_service),
+            team_service: Arc::clone(&team_service),
+            shutting_down: Arc::clone(&shutting_down),
+        }));
         let watchdog_service = Arc::new(WatchdogService::new(WatchdogServiceDeps {
             db: Arc::clone(&db),
             host: Arc::clone(&host),
@@ -325,6 +335,7 @@ impl Orchestrator {
             project_service,
             continuation_service,
             team_service,
+            pr_sync_service,
             watchdog_service,
             worker_event_service,
             worker_event_tx,
@@ -370,8 +381,13 @@ impl Orchestrator {
             });
         }
 
-        // 4. Background safe orphan worktree GC scan (primary data dir only)
+        // 4. Background safe orphan worktree GC scan & remote PR merge patrol (primary data dir only)
         if enable_startup_gc {
+            let pr_sync_svc = Arc::clone(&orch.pr_sync_service);
+            runtime.spawn(async move {
+                pr_sync_svc.run_pr_sync_loop().await;
+            });
+
             let git_svc = Arc::clone(&orch.git_service);
             runtime.spawn(async move {
                 let res =
@@ -932,6 +948,10 @@ impl Orchestrator {
             .cleanup_merged_worktrees(project_filter, dry_run, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
             })
+    }
+
+    pub fn sync_merged_prs(&self) -> Result<PrMergeSyncReport> {
+        self.pr_sync_service.sync_merged_prs_once()
     }
 
     pub fn run_worktree_gc(&self, dry_run: bool, min_age_secs: u64) -> Result<WorktreeGcReport> {

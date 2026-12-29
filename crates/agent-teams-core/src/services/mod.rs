@@ -13,6 +13,7 @@ pub mod file_preview;
 pub mod git_service;
 pub mod master_session_service;
 pub mod native_swarm;
+pub mod pr_sync_service;
 pub mod project_service;
 pub mod recovery_service;
 pub mod report_batch;

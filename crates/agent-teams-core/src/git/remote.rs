@@ -421,7 +421,66 @@ fn parse_gh_pr_state_json(stdout: &[u8]) -> Option<String> {
     parse_gh_pr_info_json(stdout).map(|info| info.state)
 }
 
-/// Parses `gh pr view --json url,state,headRefOid` output into structured [`RemotePrInfo`].
+/// Structured Fail-Closed error classification for read-only remote PR status lookups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemotePrLookupError {
+    /// Directory is not a git repo, lacks `origin`, lacks a PR/branch reference, or is not GitHub.
+    UnsupportedRemote,
+    /// `gh` CLI binary is not installed or unavailable in PATH.
+    CliUnavailable,
+    /// `gh` CLI is not authenticated for the target GitHub host.
+    NotAuthenticated,
+    /// GitHub API rate limit (primary or secondary) exceeded.
+    RateLimited,
+    /// Network offline, DNS resolution failure, connection error, or CLI wall-clock timeout.
+    NetworkOrTimeout,
+    /// Other non-zero CLI failure or malformed JSON response.
+    Other(String),
+}
+
+pub(crate) fn classify_gh_pr_view_stderr(stderr: &str) -> RemotePrLookupError {
+    let trimmed = stderr.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("http 429")
+    {
+        return RemotePrLookupError::RateLimited;
+    }
+    if lower.contains("gh auth login")
+        || lower.contains("not logged into")
+        || lower.contains("bad credentials")
+        || lower.contains("http 401")
+        || lower.contains("token is invalid")
+        || lower.contains("requires authentication")
+        || lower.contains("authentication failed")
+    {
+        return RemotePrLookupError::NotAuthenticated;
+    }
+    if lower.contains("could not resolve host")
+        || lower.contains("no such host")
+        || lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection timed out")
+        || lower.contains("i/o timeout")
+        || lower.contains("tls handshake timeout")
+        || lower.contains("context deadline exceeded")
+        || lower.contains("client.timeout exceeded")
+        || lower.contains("error connecting to")
+        || lower.contains("dial tcp")
+        || lower.contains("failed to connect")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("unexpected eof")
+    {
+        return RemotePrLookupError::NetworkOrTimeout;
+    }
+    let snippet: String = trimmed.chars().take(160).collect();
+    RemotePrLookupError::Other(snippet)
+}
+
+/// Parses `gh pr view --json url,state,mergedAt,headRefOid` output into structured [`RemotePrInfo`].
 pub(crate) fn parse_gh_pr_info_json(stdout: &[u8]) -> Option<RemotePrInfo> {
     let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
     let raw = val.get("state").and_then(|v| v.as_str())?.trim();
@@ -437,6 +496,12 @@ pub(crate) fn parse_gh_pr_info_json(stdout: &[u8]) -> Option<RemotePrInfo> {
         .map(str::trim)
         .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
         .map(str::to_string);
+    let merged_at = val
+        .get("mergedAt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let head_ref_oid = val
         .get("headRefOid")
         .and_then(|v| v.as_str())
@@ -446,48 +511,93 @@ pub(crate) fn parse_gh_pr_info_json(stdout: &[u8]) -> Option<RemotePrInfo> {
     Some(RemotePrInfo {
         url,
         state,
+        merged_at,
         head_ref_oid,
     })
 }
 
-/// Read-only lookup of GitHub PR state & `headRefOid` via `gh pr view` (using per-subprocess
-/// matching `GH_TOKEN`, never mutating global `gh` active account state).
+/// Read-only lookup of GitHub PR state, `mergedAt`, and `headRefOid` via `gh pr view`
+/// (using per-subprocess matching `GH_TOKEN`, never mutating global `gh` active account state).
 ///
 /// Prefers explicit `pr_url` over `branch_name` so deleted or reused branch names never
-/// mis-resolve to an unrelated historical PR.
-pub fn inspect_github_pr_info(
+/// mis-resolve to an unrelated historical PR. Returns structured [`RemotePrLookupError`] on
+/// offline, unauthenticated, rate-limited, or missing-CLI conditions so callers fail closed.
+pub fn probe_github_pr_info(
     repo_dir: &str,
     branch_name: Option<&str>,
     pr_url: Option<&str>,
-) -> Option<RemotePrInfo> {
+) -> std::result::Result<RemotePrInfo, RemotePrLookupError> {
     if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
-        return None;
+        return Err(RemotePrLookupError::UnsupportedRemote);
     }
     let remote_url = git_cmd(repo_dir, &["remote", "get-url", "origin"])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .ok_or(RemotePrLookupError::UnsupportedRemote)?;
     let is_github = parse_git_remote(&remote_url)
         .map(|p| p.kind == GitHostKind::GitHub)
         .unwrap_or(false);
     if !is_github {
-        return None;
+        return Err(RemotePrLookupError::UnsupportedRemote);
     }
 
-    let pr_ref = pr_url.map(str::trim).filter(|s| !s.is_empty());
-    let br_ref = branch_name.map(str::trim).filter(|s| !s.is_empty());
-    let target = pr_ref.or(br_ref)?;
+    let pr_ref = pr_url.filter(|s| !s.trim().is_empty());
+    let br_ref = branch_name.filter(|s| !s.trim().is_empty());
+    let raw_target = pr_ref
+        .or(br_ref)
+        .ok_or(RemotePrLookupError::UnsupportedRemote)?;
+    if raw_target.chars().any(char::is_control) {
+        return Err(RemotePrLookupError::UnsupportedRemote);
+    }
+    let target = raw_target.trim();
+    if target.is_empty() || target.starts_with('-') || target.chars().any(char::is_whitespace) {
+        return Err(RemotePrLookupError::UnsupportedRemote);
+    }
     let token = resolve_github_token_for_remote(repo_dir, &remote_url);
 
-    let out = run_gh_cmd(
+    let out = match run_gh_cmd(
         repo_dir,
-        &["pr", "view", target, "--json", "url,state,headRefOid"],
+        &[
+            "pr",
+            "view",
+            "--json",
+            "url,state,mergedAt,headRefOid",
+            "--",
+            target,
+        ],
         token.as_deref(),
-    )
-    .ok()
-    .filter(|o| o.status.success())?;
+    ) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RemotePrLookupError::CliUnavailable);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(RemotePrLookupError::NetworkOrTimeout);
+        }
+        Err(err) => {
+            return Err(RemotePrLookupError::Other(err.to_string()));
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(classify_gh_pr_view_stderr(&stderr));
+    }
+
     parse_gh_pr_info_json(&out.stdout)
+        .ok_or_else(|| RemotePrLookupError::Other("invalid gh pr view json".to_string()))
+}
+
+/// Convenience wrapper around [`probe_github_pr_info`] returning `Option<RemotePrInfo>`
+/// (Fail-Closed: any offline, unauthenticated, rate-limit, or CLI error yields `None`).
+pub fn inspect_github_pr_info(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    pr_url: Option<&str>,
+) -> Option<RemotePrInfo> {
+    probe_github_pr_info(repo_dir, branch_name, pr_url).ok()
 }
 
 fn is_priority_target_branch(name: &str) -> bool {
@@ -877,15 +987,77 @@ mod tests {
         assert_eq!(parse_gh_pr_state_json(b"not-json"), None);
 
         let full_pr = parse_gh_pr_info_json(
-            br#"{"url":"https://github.com/acme/repo/pull/99","state":"MERGED","headRefOid":"abc123def456"}"#,
+            br#"{"url":"https://github.com/acme/repo/pull/99","state":"MERGED","mergedAt":"2026-12-30T01:23:45Z","headRefOid":"abc123def456"}"#,
         )
         .expect("full PR JSON should parse");
         assert_eq!(full_pr.state, "merged");
+        assert!(full_pr.is_merged());
         assert_eq!(
             full_pr.url.as_deref(),
             Some("https://github.com/acme/repo/pull/99")
         );
+        assert_eq!(full_pr.merged_at.as_deref(), Some("2026-12-30T01:23:45Z"));
         assert_eq!(full_pr.head_ref_oid.as_deref(), Some("abc123def456"));
+
+        let open_pr = parse_gh_pr_info_json(
+            br#"{"state":"OPEN","mergedAt":null,"headRefOid":"111222"}"#,
+        )
+        .expect("open PR JSON with null mergedAt should parse");
+        assert!(!open_pr.is_merged());
+        assert_eq!(open_pr.merged_at, None);
+
+        // Structured stderr classification for silent Fail-Closed handling
+        assert_eq!(
+            classify_gh_pr_view_stderr("GraphQL: API rate limit exceeded for user ID 123"),
+            RemotePrLookupError::RateLimited
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("HTTP 429: Too Many Requests"),
+            RemotePrLookupError::RateLimited
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("To get started with GitHub CLI, please run: gh auth login"),
+            RemotePrLookupError::NotAuthenticated
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("You are not logged into any GitHub hosts."),
+            RemotePrLookupError::NotAuthenticated
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("Post \"https://api.github.com/graphql\": dial tcp: lookup api.github.com: no such host"),
+            RemotePrLookupError::NetworkOrTimeout
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("Get \"https://api.github.com/\": net/http: TLS handshake timeout"),
+            RemotePrLookupError::NetworkOrTimeout
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("Post \"https://api.github.com/graphql\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"),
+            RemotePrLookupError::NetworkOrTimeout
+        );
+        assert_eq!(
+            classify_gh_pr_view_stderr("error connecting to api.github.com: no route to host"),
+            RemotePrLookupError::NetworkOrTimeout
+        );
+        assert!(matches!(
+            classify_gh_pr_view_stderr("no pull requests found for branch \"feat/x\""),
+            RemotePrLookupError::Other(_)
+        ));
+
+        // Argument injection targets starting with `-` or containing whitespace/control chars
+        // must fail closed with UnsupportedRemote before invoking `gh`.
+        assert!(git_cmd(&repo_str, &["remote", "set-url", "origin", "https://github.com/acme/demo.git"])
+            .unwrap()
+            .status
+            .success());
+        for malicious in ["--web", "-R", "https://github.com/acme/demo/pull/1 --web", "feat\n--web"] {
+            assert_eq!(
+                probe_github_pr_info(&repo_str, None, Some(malicious)),
+                Err(RemotePrLookupError::UnsupportedRemote),
+                "target {:?} must be rejected before spawning gh",
+                malicious
+            );
+        }
 
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);

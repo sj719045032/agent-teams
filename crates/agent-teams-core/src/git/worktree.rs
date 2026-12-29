@@ -618,18 +618,31 @@ pub fn evaluate_worktree_cleanup_safety_with_pr(
 
     let local_head = head_commit_sha(wt_path).ok();
 
-    // Fast local path: zero unmerged commits/diff against base_branch (covers no-op and local merges).
-    if let Ok(diff) = get_diff(workdir, base_branch, "worktree") {
-        if diff.files.is_empty() && diff.raw_diff.trim().is_empty() {
-            return WorktreeCleanupSafety {
-                safe: true,
-                safe_reason: Some(WorktreeCleanupSafeReason::NoUnmergedChanges),
-                block_reason: None,
-                detail: "本地工作区干净且相对基线分支无未合并改动，可安全清理。".to_string(),
-                pr_url,
-                pr_state,
-                verified_head_sha: local_head,
-            };
+    // Fast local path: zero unmerged commits/diff against a verified existing `base_branch`
+    // (covers no-op and local merges). When `base_branch` is missing or deleted, `get_diff`
+    // falls back to `HEAD` which would falsely report empty diff — skip fast path and fall
+    // through to strict Step 5 (`headRefOid` ancestry) or Fail-Closed.
+    let has_valid_base_ref = base_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !b.starts_with('-'))
+        .is_some_and(|base| {
+            git_cmd(workdir, &["merge-base", base, "HEAD"])
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                .unwrap_or(false)
+        });
+    if has_valid_base_ref {
+        if let Ok(diff) = get_diff(workdir, base_branch, "worktree") {
+            if diff.files.is_empty() && diff.raw_diff.trim().is_empty() {
+                return WorktreeCleanupSafety {
+                    safe: true,
+                    safe_reason: Some(WorktreeCleanupSafeReason::NoUnmergedChanges),
+                    block_reason: None,
+                    detail: "本地工作区干净且相对基线分支无未合并改动，可安全清理。".to_string(),
+                    pr_url,
+                    pr_state,
+                    verified_head_sha: local_head,
+                };
+            }
         }
     }
 
@@ -1299,6 +1312,7 @@ mod tests {
         let open_pr = RemotePrInfo {
             url: Some("https://github.com/acme/demo/pull/10".into()),
             state: "open".into(),
+            merged_at: None,
             head_ref_oid: Some(commit1_sha.clone()),
         };
         let v_open = evaluate_worktree_cleanup_safety_with_pr(
@@ -1317,6 +1331,7 @@ mod tests {
         let closed_pr = RemotePrInfo {
             url: Some("https://github.com/acme/demo/pull/10".into()),
             state: "closed".into(),
+            merged_at: None,
             head_ref_oid: Some(commit1_sha.clone()),
         };
         let v_closed = evaluate_worktree_cleanup_safety_with_pr(
@@ -1335,6 +1350,7 @@ mod tests {
         let merged_no_oid = RemotePrInfo {
             url: Some("https://github.com/acme/demo/pull/10".into()),
             state: "merged".into(),
+            merged_at: Some("2026-12-30T01:00:00Z".into()),
             head_ref_oid: None,
         };
         let v_no_oid = evaluate_worktree_cleanup_safety_with_pr(
@@ -1353,6 +1369,7 @@ mod tests {
         let merged_pr = RemotePrInfo {
             url: Some("https://github.com/acme/demo/pull/10".into()),
             state: "merged".into(),
+            merged_at: Some("2026-12-30T01:00:00Z".into()),
             head_ref_oid: Some(commit1_sha.clone()),
         };
         let v_merged = evaluate_worktree_cleanup_safety_with_pr(
@@ -1396,6 +1413,33 @@ mod tests {
             v_post_merge.block_reason,
             Some(WorktreeCleanupBlockReason::LocalCommitsAfterPrMerge)
         );
+
+        // 5b. Missing or deleted base_branch MUST NOT bypass Step 5 via empty HEAD-vs-HEAD diff
+        for invalid_base in [None, Some("deleted-base-branch")] {
+            let v_no_pr_missing_base = evaluate_worktree_cleanup_safety_with_pr(
+                &wt.workdir,
+                invalid_base,
+                false,
+                None,
+            );
+            assert!(!v_no_pr_missing_base.safe);
+            assert_eq!(
+                v_no_pr_missing_base.block_reason,
+                Some(WorktreeCleanupBlockReason::UnmergedChanges)
+            );
+
+            let v_post_merge_missing_base = evaluate_worktree_cleanup_safety_with_pr(
+                &wt.workdir,
+                invalid_base,
+                false,
+                Some(&merged_pr),
+            );
+            assert!(!v_post_merge_missing_base.safe);
+            assert_eq!(
+                v_post_merge_missing_base.block_reason,
+                Some(WorktreeCleanupBlockReason::LocalCommitsAfterPrMerge)
+            );
+        }
 
         // 6. Missing worktree dir -> safe (AlreadyMissing)
         cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true).unwrap();

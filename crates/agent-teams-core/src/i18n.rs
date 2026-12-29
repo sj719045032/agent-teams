@@ -142,6 +142,10 @@ pub fn notification_text_with_detail(
         match (kind.trim().to_ascii_lowercase().as_str(), locale) {
             ("stalled", Locale::ZhCn) => format!("⏱ [{}] 任务疑似卡住", project),
             ("stalled", Locale::EnUs) => format!("⏱ [{}] Task Appears Stalled", project),
+            ("pr_merged", Locale::ZhCn) => format!("✓ [{}] PR 已合入并自动清理 Worktree", project),
+            ("pr_merged", Locale::EnUs) => {
+                format!("✓ [{}] PR Merged & Worktree Cleaned", project)
+            }
             (_, Locale::ZhCn) => format!("• [{}] 任务状态更新", project),
             (_, Locale::EnUs) => format!("• [{}] Task Update", project),
         }
