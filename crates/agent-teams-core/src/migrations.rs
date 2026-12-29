@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 16;
+pub const LATEST_SCHEMA_VERSION: u32 = 17;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -60,11 +60,38 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
-/// Single model/CLI invocation telemetry record (schema v4).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Execution category for a [`TelemetryRun`] row (schema v17).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryRunKind {
+    #[default]
+    Worker,
+    Master,
+}
+
+impl TelemetryRunKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Master => "master",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "master" => Self::Master,
+            _ => Self::Worker,
+        }
+    }
+}
+
+/// Single model/CLI invocation telemetry record (schema v4, enriched in v17).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryRun {
     pub id: String,
+    #[serde(default)]
+    pub run_kind: TelemetryRunKind,
     pub task_id: Option<String>,
     pub project_id: Option<String>,
     pub provider: String,
@@ -73,6 +100,27 @@ pub struct TelemetryRun {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub total_tokens: i64,
+    pub duration_ms: i64,
+    #[serde(default)]
+    pub stall_count: i64,
+    #[serde(default)]
+    pub retry_count: i64,
+    #[serde(default)]
+    pub auto_settled: bool,
+    pub created_at: i64,
+}
+
+/// Single MCP tool call telemetry record across Master and Team planes (schema v17).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolCallTelemetry {
+    pub id: String,
+    pub plane: String,
+    pub tool_name: String,
+    pub task_id: Option<String>,
+    pub team_id: Option<String>,
+    pub ok: bool,
+    pub error_kind: String,
     pub duration_ms: i64,
     pub created_at: i64,
 }
@@ -92,8 +140,74 @@ pub struct TelemetryBreakdown {
     pub avg_duration_ms: i64,
 }
 
-/// Overall telemetry aggregation across projects, providers, and models.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Aggregated Worker execution metrics (duration, failure rate, stalls, auto-settle, retries).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerTelemetryStats {
+    pub total_runs: i64,
+    pub success_runs: i64,
+    pub error_runs: i64,
+    pub stopped_runs: i64,
+    pub failure_rate: f64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+    pub max_duration_ms: i64,
+    pub total_stalls: i64,
+    pub stalled_runs: i64,
+    pub auto_settled_runs: i64,
+    pub total_retries: i64,
+    pub retried_runs: i64,
+}
+
+/// Aggregated Master orchestrator turn metrics (latency, failure rate, retries, tokens).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterTelemetryStats {
+    pub total_turns: i64,
+    pub success_turns: i64,
+    pub error_turns: i64,
+    pub cancelled_turns: i64,
+    pub failure_rate: f64,
+    pub total_tokens: i64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+    pub max_duration_ms: i64,
+    pub total_retries: i64,
+}
+
+/// Per-tool MCP invocation telemetry bucket.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolTelemetryBreakdown {
+    pub plane: String,
+    pub tool_name: String,
+    pub call_count: i64,
+    pub success_count: i64,
+    pub error_count: i64,
+    pub validation_error_count: i64,
+    pub failure_rate: f64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+    pub max_duration_ms: i64,
+}
+
+/// Aggregated MCP tool invocation metrics across master and team planes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpTelemetryStats {
+    pub total_calls: i64,
+    pub success_calls: i64,
+    pub error_calls: i64,
+    pub validation_error_calls: i64,
+    pub failure_rate: f64,
+    pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
+    pub max_duration_ms: i64,
+    pub by_tool: Vec<McpToolTelemetryBreakdown>,
+}
+
+/// Overall telemetry aggregation across projects, providers, models, workers, master, and MCP tools.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetrySummary {
     pub total_runs: i64,
@@ -107,6 +221,9 @@ pub struct TelemetrySummary {
     pub by_project: Vec<TelemetryBreakdown>,
     pub by_provider: Vec<TelemetryBreakdown>,
     pub by_model: Vec<TelemetryBreakdown>,
+    pub worker: WorkerTelemetryStats,
+    pub master: MasterTelemetryStats,
+    pub mcp_tools: McpTelemetryStats,
 }
 
 static MIGRATIONS: &[Migration] = &[
@@ -189,6 +306,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 16,
         name: "project_backlog_and_pending_continuations",
         up: migrate_v16_project_backlog_and_pending_continuations,
+    },
+    Migration {
+        version: 17,
+        name: "observability_telemetry_metrics",
+        up: migrate_v17_observability_telemetry,
     },
 ];
 
@@ -949,6 +1071,59 @@ fn migrate_v16_project_backlog_and_pending_continuations(conn: &Connection) -> R
     Ok(())
 }
 
+fn migrate_v17_observability_telemetry(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "telemetry_runs",
+        "run_kind",
+        "TEXT NOT NULL DEFAULT 'worker'",
+    )?;
+    ensure_column(
+        conn,
+        "telemetry_runs",
+        "stall_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "telemetry_runs",
+        "retry_count",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "telemetry_runs",
+        "auto_settled",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    conn.execute_batch(
+        "
+        CREATE INDEX IF NOT EXISTS idx_telemetry_kind_created
+            ON telemetry_runs(run_kind, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS telemetry_tool_calls (
+            id TEXT PRIMARY KEY,
+            plane TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            task_id TEXT,
+            team_id TEXT,
+            ok INTEGER NOT NULL DEFAULT 1,
+            error_kind TEXT NOT NULL DEFAULT '',
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_telemetry_tool_calls_created
+            ON telemetry_tool_calls(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_tool_calls_plane_tool
+            ON telemetry_tool_calls(plane, tool_name, created_at DESC);
+        ",
+    )?;
+
+    Ok(())
+}
+
 // ---------- Master Sessions CRUD & Compaction ----------
 
 pub fn create_master_session(
@@ -1239,26 +1414,306 @@ pub fn record_telemetry_run(conn: &Connection, run: &TelemetryRun) -> Result<()>
     } else {
         run.input_tokens.saturating_add(run.output_tokens)
     };
+    if column_exists(conn, "telemetry_runs", "run_kind")? {
+        conn.execute(
+            "INSERT INTO telemetry_runs (
+                id, run_kind, task_id, project_id, provider, model, status,
+                input_tokens, output_tokens, total_tokens, duration_ms,
+                stall_count, retry_count, auto_settled, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                id,
+                run.run_kind.as_str(),
+                run.task_id,
+                run.project_id,
+                run.provider,
+                run.model,
+                run.status,
+                run.input_tokens,
+                run.output_tokens,
+                total_tokens,
+                run.duration_ms.max(0),
+                run.stall_count.max(0),
+                run.retry_count.max(0),
+                if run.auto_settled { 1_i64 } else { 0_i64 },
+                run.created_at,
+            ],
+        )?;
+    } else {
+        conn.execute(
+            "INSERT INTO telemetry_runs (
+                id, task_id, project_id, provider, model, status,
+                input_tokens, output_tokens, total_tokens, duration_ms, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                run.task_id,
+                run.project_id,
+                run.provider,
+                run.model,
+                run.status,
+                run.input_tokens,
+                run.output_tokens,
+                total_tokens,
+                run.duration_ms.max(0),
+                run.created_at,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn record_mcp_tool_call(conn: &Connection, call: &McpToolCallTelemetry) -> Result<()> {
+    if !table_exists(conn, "telemetry_tool_calls")? {
+        return Ok(());
+    }
+    let id = if call.id.trim().is_empty() {
+        Uuid::new_v4().to_string()
+    } else {
+        call.id.clone()
+    };
+    let created_at = if call.created_at > 0 {
+        call.created_at
+    } else {
+        Utc::now().timestamp_millis()
+    };
     conn.execute(
-        "INSERT INTO telemetry_runs (
-            id, task_id, project_id, provider, model, status,
-            input_tokens, output_tokens, total_tokens, duration_ms, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO telemetry_tool_calls (
+            id, plane, tool_name, task_id, team_id, ok, error_kind, duration_ms, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id,
-            run.task_id,
-            run.project_id,
-            run.provider,
-            run.model,
-            run.status,
-            run.input_tokens,
-            run.output_tokens,
-            total_tokens,
-            run.duration_ms,
-            run.created_at,
+            call.plane.trim(),
+            call.tool_name.trim(),
+            call.task_id,
+            call.team_id,
+            if call.ok { 1_i64 } else { 0_i64 },
+            call.error_kind.trim(),
+            call.duration_ms.max(0),
+            created_at,
         ],
     )?;
     Ok(())
+}
+
+fn compute_rate(numerator: i64, denominator: i64) -> f64 {
+    if denominator <= 0 {
+        0.0
+    } else {
+        (numerator.max(0) as f64) / (denominator as f64)
+    }
+}
+
+fn query_worker_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<WorkerTelemetryStats> {
+    let has_v17 = column_exists(conn, "telemetry_runs", "run_kind")?;
+    let sql = if has_v17 {
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('done', 'ok', 'success', 'completed') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('error', 'failed', 'timeout') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('stopped', 'cancelled', 'canceled') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(duration_ms), 0),
+            COALESCE(MAX(duration_ms), 0),
+            COALESCE(SUM(stall_count), 0),
+            COALESCE(SUM(CASE WHEN stall_count > 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN auto_settled != 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(retry_count), 0),
+            COALESCE(SUM(CASE WHEN retry_count > 0 THEN 1 ELSE 0 END), 0)
+         FROM telemetry_runs
+         WHERE lower(COALESCE(NULLIF(TRIM(run_kind), ''), 'worker')) = 'worker'
+           AND (?1 IS NULL OR created_at >= ?1)"
+    } else {
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('done', 'ok', 'success', 'completed') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('error', 'failed', 'timeout') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('stopped', 'cancelled', 'canceled') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(duration_ms), 0),
+            COALESCE(MAX(duration_ms), 0),
+            0, 0, 0, 0, 0
+         FROM telemetry_runs
+         WHERE (?1 IS NULL OR created_at >= ?1)"
+    };
+
+    conn.query_row(sql, params![since_ms], |row| {
+        let total_runs: i64 = row.get(0)?;
+        let success_runs: i64 = row.get(1)?;
+        let error_runs: i64 = row.get(2)?;
+        let stopped_runs: i64 = row.get(3)?;
+        let total_duration_ms: i64 = row.get(4)?;
+        let max_duration_ms: i64 = row.get(5)?;
+        let total_stalls: i64 = row.get(6)?;
+        let stalled_runs: i64 = row.get(7)?;
+        let auto_settled_runs: i64 = row.get(8)?;
+        let total_retries: i64 = row.get(9)?;
+        let retried_runs: i64 = row.get(10)?;
+        let avg_duration_ms = if total_runs > 0 {
+            total_duration_ms / total_runs
+        } else {
+            0
+        };
+        Ok(WorkerTelemetryStats {
+            total_runs,
+            success_runs,
+            error_runs,
+            stopped_runs,
+            failure_rate: compute_rate(error_runs, total_runs),
+            total_duration_ms,
+            avg_duration_ms,
+            max_duration_ms,
+            total_stalls,
+            stalled_runs,
+            auto_settled_runs,
+            total_retries,
+            retried_runs,
+        })
+    })
+    .map_err(Into::into)
+}
+
+fn query_master_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<MasterTelemetryStats> {
+    if !column_exists(conn, "telemetry_runs", "run_kind")? {
+        return Ok(MasterTelemetryStats::default());
+    }
+    conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('done', 'ok', 'success', 'completed') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('error', 'failed', 'timeout') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN lower(status) IN ('stopped', 'cancelled', 'canceled') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(total_tokens), 0),
+            COALESCE(SUM(duration_ms), 0),
+            COALESCE(MAX(duration_ms), 0),
+            COALESCE(SUM(retry_count), 0)
+         FROM telemetry_runs
+         WHERE lower(run_kind) = 'master'
+           AND (?1 IS NULL OR created_at >= ?1)",
+        params![since_ms],
+        |row| {
+            let total_turns: i64 = row.get(0)?;
+            let success_turns: i64 = row.get(1)?;
+            let error_turns: i64 = row.get(2)?;
+            let cancelled_turns: i64 = row.get(3)?;
+            let total_tokens: i64 = row.get(4)?;
+            let total_duration_ms: i64 = row.get(5)?;
+            let max_duration_ms: i64 = row.get(6)?;
+            let total_retries: i64 = row.get(7)?;
+            let avg_duration_ms = if total_turns > 0 {
+                total_duration_ms / total_turns
+            } else {
+                0
+            };
+            Ok(MasterTelemetryStats {
+                total_turns,
+                success_turns,
+                error_turns,
+                cancelled_turns,
+                failure_rate: compute_rate(error_turns, total_turns),
+                total_tokens,
+                total_duration_ms,
+                avg_duration_ms,
+                max_duration_ms,
+                total_retries,
+            })
+        },
+    )
+    .map_err(Into::into)
+}
+
+fn query_mcp_tool_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<McpTelemetryStats> {
+    if !table_exists(conn, "telemetry_tool_calls")? {
+        return Ok(McpTelemetryStats::default());
+    }
+
+    let (
+        total_calls,
+        success_calls,
+        error_calls,
+        validation_error_calls,
+        total_duration_ms,
+        max_duration_ms,
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN ok = 0 AND lower(error_kind) IN ('validation', 'control_plane', 'unknown_tool') THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(duration_ms), 0),
+            COALESCE(MAX(duration_ms), 0)
+         FROM telemetry_tool_calls
+         WHERE (?1 IS NULL OR created_at >= ?1)",
+        params![since_ms],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        },
+    )?;
+
+    let mut stmt = conn.prepare(
+        "SELECT
+            COALESCE(NULLIF(TRIM(plane), ''), 'master') AS p,
+            COALESCE(NULLIF(TRIM(tool_name), ''), 'unknown') AS tn,
+            COUNT(*) AS call_count,
+            COALESCE(SUM(CASE WHEN ok != 0 THEN 1 ELSE 0 END), 0) AS success_count,
+            COALESCE(SUM(CASE WHEN ok = 0 THEN 1 ELSE 0 END), 0) AS error_count,
+            COALESCE(SUM(CASE WHEN ok = 0 AND lower(error_kind) IN ('validation', 'control_plane', 'unknown_tool') THEN 1 ELSE 0 END), 0) AS validation_error_count,
+            COALESCE(SUM(duration_ms), 0) AS total_duration_ms,
+            COALESCE(MAX(duration_ms), 0) AS max_duration_ms
+         FROM telemetry_tool_calls
+         WHERE (?1 IS NULL OR created_at >= ?1)
+         GROUP BY p, tn
+         ORDER BY call_count DESC, error_count DESC, p ASC, tn ASC",
+    )?;
+    let rows = stmt.query_map(params![since_ms], |row| {
+        let call_count: i64 = row.get(2)?;
+        let success_count: i64 = row.get(3)?;
+        let error_count: i64 = row.get(4)?;
+        let validation_error_count: i64 = row.get(5)?;
+        let tool_total_duration_ms: i64 = row.get(6)?;
+        let tool_max_duration_ms: i64 = row.get(7)?;
+        let tool_avg_duration_ms = if call_count > 0 {
+            tool_total_duration_ms / call_count
+        } else {
+            0
+        };
+        Ok(McpToolTelemetryBreakdown {
+            plane: row.get(0)?,
+            tool_name: row.get(1)?,
+            call_count,
+            success_count,
+            error_count,
+            validation_error_count,
+            failure_rate: compute_rate(error_count, call_count),
+            total_duration_ms: tool_total_duration_ms,
+            avg_duration_ms: tool_avg_duration_ms,
+            max_duration_ms: tool_max_duration_ms,
+        })
+    })?;
+    let by_tool = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+
+    let avg_duration_ms = if total_calls > 0 {
+        total_duration_ms / total_calls
+    } else {
+        0
+    };
+
+    Ok(McpTelemetryStats {
+        total_calls,
+        success_calls,
+        error_calls,
+        validation_error_calls,
+        failure_rate: compute_rate(error_calls, total_calls),
+        total_duration_ms,
+        avg_duration_ms,
+        max_duration_ms,
+        by_tool,
+    })
 }
 
 fn query_breakdown(
@@ -1363,6 +1818,10 @@ pub fn summarize_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<T
         since_ms,
     )?;
 
+    let worker = query_worker_telemetry(conn, since_ms)?;
+    let master = query_master_telemetry(conn, since_ms)?;
+    let mcp_tools = query_mcp_tool_telemetry(conn, since_ms)?;
+
     Ok(TelemetrySummary {
         total_runs,
         success_runs,
@@ -1375,6 +1834,9 @@ pub fn summarize_telemetry(conn: &Connection, since_ms: Option<i64>) -> Result<T
         by_project,
         by_provider,
         by_model,
+        worker,
+        master,
+        mcp_tools,
     })
 }
 
@@ -1400,7 +1862,10 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 13);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![14, 15, 16]);
+        assert_eq!(
+            report.applied_versions,
+            (14..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
 
         // Verify all v14 columns on projects & tasks
         for col in ["verify_command", "delivery_policy", "autonomy_override"] {
@@ -1492,7 +1957,10 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 14);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![15, 16]);
+        assert_eq!(
+            report.applied_versions,
+            (15..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
 
         let default_mode: String = conn
             .query_row(
@@ -1540,7 +2008,10 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 15);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![16]);
+        assert_eq!(
+            report.applied_versions,
+            (16..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
 
         assert!(table_exists(&conn, "project_backlog_items").unwrap());
         assert!(table_exists(&conn, "pending_continuations").unwrap());
@@ -1581,6 +2052,54 @@ mod tests {
         }
 
         // Re-running is idempotent
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v17_observability_telemetry_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v16: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 16)
+            .collect();
+        run_migration_list(&conn, &up_to_v16).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 16);
+
+        // Seed a legacy v16 telemetry_runs row to verify lossless upgrade defaults
+        conn.execute(
+            "INSERT INTO telemetry_runs (id, task_id, project_id, provider, model, status, input_tokens, output_tokens, total_tokens, duration_ms, created_at)
+             VALUES ('legacy-run-1', 't-old', 'p-old', 'agy', 'gemini', 'done', 100, 50, 150, 1200, 500)",
+            [],
+        )
+        .unwrap();
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 16);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![17]);
+
+        for col in ["run_kind", "stall_count", "retry_count", "auto_settled"] {
+            assert!(
+                column_exists(&conn, "telemetry_runs", col).unwrap(),
+                "expected telemetry_runs.{col}"
+            );
+        }
+        assert!(table_exists(&conn, "telemetry_tool_calls").unwrap());
+
+        let (kind, stalls, retries, settled): (String, i64, i64, i64) = conn
+            .query_row(
+                "SELECT run_kind, stall_count, retry_count, auto_settled FROM telemetry_runs WHERE id = 'legacy-run-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "worker");
+        assert_eq!(stalls, 0);
+        assert_eq!(retries, 0);
+        assert_eq!(settled, 0);
+
         let second = run_migrations(&conn).unwrap();
         assert!(second.applied_versions.is_empty());
     }

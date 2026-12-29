@@ -16,7 +16,6 @@ use crate::worker::permission::PermissionMode;
 use crate::worker::provider::{select_program_binary, AgentCliKind};
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
-use chrono::Utc;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -109,10 +108,7 @@ impl TaskService {
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         // Allocates a fresh run_id and cancels any older run cleanly without race clobbering
         let run_id = self.workers.start_new_run(task.id.clone(), cancel_tx);
-        self.task_started_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(task.id.clone(), Utc::now().timestamp_millis());
+        self.record_task_run_started(&task.id);
 
         let workspace_prep = self.claim_workspace_prep(task, run_id);
 

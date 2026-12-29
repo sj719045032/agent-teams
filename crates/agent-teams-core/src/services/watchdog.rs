@@ -4,6 +4,7 @@
 use crate::db::Database;
 use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
+use crate::logging;
 use crate::models::TaskStatus;
 use crate::services::approval_service::ApprovalService;
 use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
@@ -409,6 +410,18 @@ impl WatchdogService {
             ),
         );
 
+        let elapsed_str = tool_elapsed_ms.to_string();
+        logging::info_fields(
+            "watchdog",
+            "stalled_tool_auto_settled",
+            &[
+                ("task_id", task_id),
+                ("tool", tool_name),
+                ("elapsed_ms", &elapsed_str),
+            ],
+        );
+        self.task_service.record_task_stall(task_id, true);
+
         self.task_service.emit_tasks_changed();
         let updated_task = self.db.get_task(task_id).ok().flatten();
         let promoted_downstream = self.task_service.on_task_terminal_state(
@@ -515,6 +528,22 @@ impl WatchdogService {
                     {
                         continue;
                     }
+                    self.task_service.record_task_stall(&t.id, false);
+                    let stall_kind = match &finding.reason {
+                        StallReason::SilentInactivity { .. } => "silent_inactivity",
+                        StallReason::StalledBackgroundTool { .. } => "stalled_background_tool",
+                    };
+                    let thresh_str = finding.effective_threshold_ms.to_string();
+                    logging::warn_fields(
+                        "watchdog",
+                        "task_stalled",
+                        &[
+                            ("task_id", &t.id),
+                            ("project_id", &t.project_id),
+                            ("kind", stall_kind),
+                            ("threshold_ms", &thresh_str),
+                        ],
+                    );
                     let (detail, drawer_alert, stall_detail) =
                         format_stall_messages(&finding, &t.latest_step_text, loc);
                     if let Ok(ev) = self.db.append_task_event(
@@ -855,6 +884,13 @@ mod tests {
             .expect("auto_settle task_event should be persisted");
         assert!(!settle_ev.content.contains("<TEAM_"));
         assert!(!settle_ev.content.contains("<LIVE_"));
+
+        // Verify telemetry recorded the stall and auto-settlement accurately
+        let summary = orch.get_telemetry_summary(None).unwrap();
+        assert_eq!(summary.worker.total_runs, 1);
+        assert_eq!(summary.worker.total_stalls, 1);
+        assert_eq!(summary.worker.stalled_runs, 1);
+        assert_eq!(summary.worker.auto_settled_runs, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

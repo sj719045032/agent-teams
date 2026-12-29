@@ -4,6 +4,7 @@ use crate::db::Database;
 use crate::git;
 use crate::guardrails::{self, GuardrailDecision, GuardrailPolicy};
 use crate::host::{emit_serialized, HostBridge};
+use crate::logging;
 use crate::models::{Project, Task, VerificationReceipt};
 use crate::shell_env::{self, ResolvedShellEnv};
 use chrono::Utc;
@@ -297,6 +298,16 @@ impl VerificationService {
                     "验证命令被安全护栏拦截（规则 {}）: {}",
                     rule_id, reason
                 );
+                logging::warn_fields(
+                    "verification",
+                    "verify_guardrail_blocked",
+                    &[
+                        ("task_id", task_id),
+                        ("project_id", &project.id),
+                        ("rule_id", &rule_id),
+                        ("reason", &reason),
+                    ],
+                );
                 let _ = self.db.record_audit_log(
                     Some(task_id),
                     "task_verification",
@@ -307,6 +318,17 @@ impl VerificationService {
                 return Err(err_msg);
             }
         }
+
+        let timeout_s = timeout.as_secs().to_string();
+        logging::info_fields(
+            "verification",
+            "verify_start",
+            &[
+                ("task_id", task_id),
+                ("project_id", &project.id),
+                ("timeout_s", &timeout_s),
+            ],
+        );
 
         let exec =
             execute_shell_command_with_timeout(&verify_command, workdir_path, timeout).await?;
@@ -376,6 +398,25 @@ impl VerificationService {
         } else {
             "failed"
         };
+        let exit_str = receipt.exit_code.to_string();
+        let dur_str = receipt.duration_ms.to_string();
+        let timed_out_str = if exec.timed_out { "true" } else { "false" };
+        let log_fields = [
+            ("task_id", task_id),
+            ("project_id", project.id.as_str()),
+            ("receipt_id", receipt.id.as_str()),
+            ("decision", audit_decision),
+            ("exit_code", exit_str.as_str()),
+            ("timed_out", timed_out_str),
+            ("duration_ms", dur_str.as_str()),
+            ("head", short_sha.as_str()),
+            ("tree", short_tree.as_str()),
+        ];
+        if receipt.passed {
+            logging::info_fields("verification", "verify_completed", &log_fields);
+        } else {
+            logging::warn_fields("verification", "verify_completed", &log_fields);
+        }
         let audit_detail = format!(
             "receipt={} exit={} duration_ms={} tree={} cmd={}",
             receipt.id,
@@ -471,10 +512,20 @@ impl VerificationService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let Some(cmd) = configured_cmd else {
-            return Err(format!(
+            let reason = format!(
                 "项目「{}」未配置确定性验证门禁命令（verify_command），已拒绝合并或交付操作（已保留 Worktree 等待人工验收）。",
                 project.name
-            ));
+            );
+            logging::warn_fields(
+                "verification",
+                "verify_gate_rejected",
+                &[
+                    ("task_id", task_id),
+                    ("project_id", &project.id),
+                    ("cause", "missing_verify_command"),
+                ],
+            );
+            return Err(reason);
         };
 
         let (is_fresh_and_passed, latest_receipt, _current_tree_hash) =
@@ -486,22 +537,38 @@ impl VerificationService {
             }
         }
 
-        match latest_receipt {
-            None => Err(
+        let (cause, err_msg) = match latest_receipt {
+            None => (
+                "missing_receipt",
                 "该任务尚未运行或通过确定性验证门禁，请先执行验证后再合并或交付。".to_string(),
             ),
-            Some(r) if !r.passed => Err(format!(
-                "最近一次验证门禁未通过（exit {}），拒绝合并或交付，请先修复并重新验证。",
-                r.exit_code
-            )),
-            Some(r) if r.command.trim() != cmd => Err(
+            Some(r) if !r.passed => (
+                "receipt_failed",
+                format!(
+                    "最近一次验证门禁未通过（exit {}），拒绝合并或交付，请先修复并重新验证。",
+                    r.exit_code
+                ),
+            ),
+            Some(r) if r.command.trim() != cmd => (
+                "command_changed",
                 "项目验证门禁命令已变更，旧验证凭证已失效，请重新运行验证门禁。".to_string(),
             ),
-            Some(_) => Err(
+            Some(_) => (
+                "tree_hash_mismatch",
                 "工作区代码在最近一次验证通过后发生了新的改动（tree hash 不匹配），请重新运行验证门禁。"
                     .to_string(),
             ),
-        }
+        };
+        logging::warn_fields(
+            "verification",
+            "verify_gate_rejected",
+            &[
+                ("task_id", task_id),
+                ("project_id", &project.id),
+                ("cause", cause),
+            ],
+        );
+        Err(err_msg)
     }
 
     /// Guards `send_to_task` follow-up instructions against bypassing the Verification Invariant:
@@ -528,6 +595,15 @@ impl VerificationService {
             Ok(_) => Ok(()),
             Err(reason) => {
                 let target = format!("send_to_task:{}", intent);
+                logging::warn_fields(
+                    "verification",
+                    "delivery_bypass_rejected",
+                    &[
+                        ("task_id", &task.id),
+                        ("project_id", &project.id),
+                        ("intent", intent),
+                    ],
+                );
                 let _ = self.db.record_audit_log(
                     Some(&task.id),
                     "task_delivery",

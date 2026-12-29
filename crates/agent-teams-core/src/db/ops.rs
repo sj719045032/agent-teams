@@ -3,7 +3,7 @@
 use super::Database;
 use crate::diagnostics::{self, DiagnosticExportResult};
 use crate::guardrails::{self, AuditEntry};
-use crate::migrations::{self, TelemetryRun, TelemetrySummary};
+use crate::migrations::{self, McpToolCallTelemetry, TelemetryRun, TelemetrySummary};
 use crate::recovery::{self, RecoveryReport};
 use anyhow::Result;
 use chrono::Utc;
@@ -99,6 +99,11 @@ impl Database {
     pub fn record_telemetry_run(&self, run: &TelemetryRun) -> Result<()> {
         let conn = self.lock_conn();
         migrations::record_telemetry_run(&conn, run)
+    }
+
+    pub fn record_mcp_tool_call(&self, call: &McpToolCallTelemetry) -> Result<()> {
+        let conn = self.lock_conn();
+        migrations::record_mcp_tool_call(&conn, call)
     }
 
     pub fn summarize_telemetry(&self, since_ms: Option<i64>) -> Result<TelemetrySummary> {
@@ -251,6 +256,7 @@ mod tests {
             total_tokens: 1200,
             duration_ms: 3500,
             created_at: 2000,
+            ..Default::default()
         })
         .unwrap();
         let summary = db.summarize_telemetry(None).unwrap();

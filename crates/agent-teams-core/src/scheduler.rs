@@ -1,3 +1,4 @@
+use crate::logging;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -266,40 +267,95 @@ impl TaskScheduler {
         let task_id = task_id.into();
         let project_id = project_id.into();
         let now = Utc::now().timestamp_millis();
-        let mut state = self.lock_state();
 
-        if state.running.contains_key(&task_id) {
-            return ScheduleDecision::RunNow;
+        let (decision, running_count, queued_count, cfg) = {
+            let mut state = self.lock_state();
+
+            if state.running.contains_key(&task_id) {
+                return ScheduleDecision::RunNow;
+            }
+
+            if let Some(pos) = state.queue.iter().position(|t| t.task_id == task_id) {
+                return ScheduleDecision::Queued { position: pos + 1 };
+            }
+
+            if state.can_run_project(&project_id) {
+                state.insert_running(task_id.clone(), project_id.clone(), now);
+                (
+                    ScheduleDecision::RunNow,
+                    state.running.len(),
+                    state.queue.len(),
+                    state.config,
+                )
+            } else {
+                state.next_seq += 1;
+                let seq = state.next_seq;
+                state.queue.push(QueuedTask {
+                    task_id: task_id.clone(),
+                    project_id: project_id.clone(),
+                    priority,
+                    enqueued_seq: seq,
+                    enqueued_at: now,
+                });
+                state.sort_queue();
+
+                let position = state
+                    .queue
+                    .iter()
+                    .position(|t| t.task_id == task_id)
+                    .map(|idx| idx + 1)
+                    .unwrap_or(state.queue.len());
+
+                (
+                    ScheduleDecision::Queued { position },
+                    state.running.len(),
+                    state.queue.len(),
+                    state.config,
+                )
+            }
+        };
+
+        let running_str = running_count.to_string();
+        let queued_str = queued_count.to_string();
+        let max_g_str = cfg.max_global_concurrent.to_string();
+        let max_p_str = cfg.max_per_project_concurrent.to_string();
+        let prio_str = format!("{:?}", priority);
+        match decision {
+            ScheduleDecision::RunNow => {
+                logging::info_fields(
+                    "scheduler",
+                    "slot_acquired",
+                    &[
+                        ("task_id", &task_id),
+                        ("project_id", &project_id),
+                        ("priority", &prio_str),
+                        ("running", &running_str),
+                        ("queued", &queued_str),
+                        ("max_global", &max_g_str),
+                        ("max_per_project", &max_p_str),
+                    ],
+                );
+            }
+            ScheduleDecision::Queued { position } => {
+                let pos_str = position.to_string();
+                logging::info_fields(
+                    "scheduler",
+                    "task_queued",
+                    &[
+                        ("task_id", &task_id),
+                        ("project_id", &project_id),
+                        ("priority", &prio_str),
+                        ("position", &pos_str),
+                        ("running", &running_str),
+                        ("queued", &queued_str),
+                        ("max_global", &max_g_str),
+                        ("max_per_project", &max_p_str),
+                    ],
+                );
+            }
         }
 
-        if let Some(pos) = state.queue.iter().position(|t| t.task_id == task_id) {
-            return ScheduleDecision::Queued { position: pos + 1 };
-        }
-
-        if state.can_run_project(&project_id) {
-            state.insert_running(task_id, project_id, now);
-            return ScheduleDecision::RunNow;
-        }
-
-        state.next_seq += 1;
-        let seq = state.next_seq;
-        state.queue.push(QueuedTask {
-            task_id: task_id.clone(),
-            project_id,
-            priority,
-            enqueued_seq: seq,
-            enqueued_at: now,
-        });
-        state.sort_queue();
-
-        let position = state
-            .queue
-            .iter()
-            .position(|t| t.task_id == task_id)
-            .map(|idx| idx + 1)
-            .unwrap_or(state.queue.len());
-
-        ScheduleDecision::Queued { position }
+        decision
     }
 
     /// Marks `task_id` as running for `project_id`.
@@ -321,57 +377,127 @@ impl TaskScheduler {
     /// satisfy both global and per-project concurrency limits.
     pub fn mark_finished(&self, task_id: &str) -> Vec<QueuedTask> {
         let now = Utc::now().timestamp_millis();
-        let mut state = self.lock_state();
-
-        let removed = state.remove_running(task_id);
-        if !removed {
-            // Also ensure a task that finished externally is not stuck in the queue.
-            state.queue.retain(|t| t.task_id != task_id);
-            return Vec::new();
+        let (removed, promoted, running_count, queued_count) = {
+            let mut state = self.lock_state();
+            let removed = state.remove_running(task_id);
+            if !removed {
+                // Also ensure a task that finished externally is not stuck in the queue.
+                state.queue.retain(|t| t.task_id != task_id);
+                return Vec::new();
+            }
+            let promoted = state.promote_eligible(now);
+            (true, promoted, state.running.len(), state.queue.len())
+        };
+        if removed {
+            let promoted_str = promoted.len().to_string();
+            let running_str = running_count.to_string();
+            let queued_str = queued_count.to_string();
+            logging::info_fields(
+                "scheduler",
+                "slot_released",
+                &[
+                    ("task_id", task_id),
+                    ("promoted", &promoted_str),
+                    ("running", &running_str),
+                    ("queued", &queued_str),
+                ],
+            );
         }
-
-        state.promote_eligible(now)
+        promoted
     }
 
     /// Cancels a queued or running task. If the task was running, releases its
     /// slot and returns any newly promoted tasks in `CancelResult::promoted`.
     pub fn cancel(&self, task_id: &str) -> CancelResult {
         let now = Utc::now().timestamp_millis();
-        let mut state = self.lock_state();
+        let (result, running_count, queued_count) = {
+            let mut state = self.lock_state();
 
-        if let Some(pos) = state.queue.iter().position(|t| t.task_id == task_id) {
-            state.queue.remove(pos);
-            return CancelResult {
-                found: true,
-                was_running: false,
-                promoted: Vec::new(),
-            };
+            if let Some(pos) = state.queue.iter().position(|t| t.task_id == task_id) {
+                state.queue.remove(pos);
+                (
+                    CancelResult {
+                        found: true,
+                        was_running: false,
+                        promoted: Vec::new(),
+                    },
+                    state.running.len(),
+                    state.queue.len(),
+                )
+            } else if state.remove_running(task_id) {
+                let promoted = state.promote_eligible(now);
+                (
+                    CancelResult {
+                        found: true,
+                        was_running: true,
+                        promoted,
+                    },
+                    state.running.len(),
+                    state.queue.len(),
+                )
+            } else {
+                (
+                    CancelResult {
+                        found: false,
+                        was_running: false,
+                        promoted: Vec::new(),
+                    },
+                    state.running.len(),
+                    state.queue.len(),
+                )
+            }
+        };
+
+        if result.found {
+            let was_running_str = if result.was_running { "true" } else { "false" };
+            let promoted_str = result.promoted.len().to_string();
+            let running_str = running_count.to_string();
+            let queued_str = queued_count.to_string();
+            logging::info_fields(
+                "scheduler",
+                "task_cancelled",
+                &[
+                    ("task_id", task_id),
+                    ("was_running", was_running_str),
+                    ("promoted", &promoted_str),
+                    ("running", &running_str),
+                    ("queued", &queued_str),
+                ],
+            );
         }
 
-        if state.remove_running(task_id) {
-            let promoted = state.promote_eligible(now);
-            return CancelResult {
-                found: true,
-                was_running: true,
-                promoted,
-            };
-        }
-
-        CancelResult {
-            found: false,
-            was_running: false,
-            promoted: Vec::new(),
-        }
+        result
     }
 
-    /// Updates concurrency limits (clamped to `1..=16`). If limits increased,
+    /// Updates concurrency limits (clamped to `1..=24`). If limits increased,
     /// immediately promotes and returns any queued tasks that can now run.
     /// If limits decreased, already-running tasks are allowed to finish gracefully.
     pub fn update_config(&self, cfg: SchedulerConfig) -> Vec<QueuedTask> {
         let now = Utc::now().timestamp_millis();
-        let mut state = self.lock_state();
-        state.config = cfg.clamped();
-        state.promote_eligible(now)
+        let (clamped, promoted, running_count, queued_count) = {
+            let mut state = self.lock_state();
+            let clamped = cfg.clamped();
+            state.config = clamped;
+            let promoted = state.promote_eligible(now);
+            (clamped, promoted, state.running.len(), state.queue.len())
+        };
+        let max_g_str = clamped.max_global_concurrent.to_string();
+        let max_p_str = clamped.max_per_project_concurrent.to_string();
+        let promoted_str = promoted.len().to_string();
+        let running_str = running_count.to_string();
+        let queued_str = queued_count.to_string();
+        logging::info_fields(
+            "scheduler",
+            "config_updated",
+            &[
+                ("max_global", &max_g_str),
+                ("max_per_project", &max_p_str),
+                ("promoted", &promoted_str),
+                ("running", &running_str),
+                ("queued", &queued_str),
+            ],
+        );
+        promoted
     }
 
     /// Returns a consistent point-in-time snapshot of running tasks, queue order,

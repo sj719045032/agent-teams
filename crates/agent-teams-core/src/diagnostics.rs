@@ -1,3 +1,6 @@
+use crate::migrations::{
+    self, MasterTelemetryStats, McpTelemetryStats, WorkerTelemetryStats,
+};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -45,15 +48,21 @@ pub struct ProviderTelemetryStat {
     pub total_duration_ms: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TelemetryDiagnosticStats {
     pub total_runs: i64,
+    pub success_runs: i64,
+    pub error_runs: i64,
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_tokens: i64,
     pub total_duration_ms: i64,
+    pub avg_duration_ms: i64,
     pub by_provider: Vec<ProviderTelemetryStat>,
+    pub worker: WorkerTelemetryStats,
+    pub master: MasterTelemetryStats,
+    pub mcp_tools: McpTelemetryStats,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,13 +87,88 @@ pub struct DiagnosticExportResult {
 
 // ---------- Secret & Local Path Redaction ----------
 
-/// Redacts common API keys, tokens, Bearer headers, secret key-value pairs,
-/// and local user home paths from arbitrary UTF-8 text.
+/// Redacts common API keys, tokens, Bearer headers, tokenized MCP URLs,
+/// secret key-value pairs, and local user home paths from arbitrary UTF-8 text.
 pub fn sanitize_sensitive_text(raw: &str) -> String {
     let pass1 = redact_auth_headers(raw);
-    let pass2 = redact_kv_secrets(&pass1);
-    let pass3 = redact_prefixed_secrets(&pass2);
-    redact_user_home_paths(&pass3)
+    let pass2 = redact_mcp_tokenized_urls(&pass1);
+    let pass3 = redact_kv_secrets(&pass2);
+    let pass4 = redact_prefixed_secrets(&pass3);
+    redact_user_home_paths(&pass4)
+}
+
+fn is_url_segment_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+}
+
+fn take_url_segment(input: &str) -> usize {
+    input
+        .char_indices()
+        .take_while(|&(_, c)| is_url_segment_char(c))
+        .last()
+        .map(|(idx, c)| idx + c.len_utf8())
+        .unwrap_or(0)
+}
+
+/// Redacts embedded tokenized MCP endpoint URLs:
+/// - `/mcp/team/<token>/<team_id>/<task_id>` -> `/mcp/team/[REDACTED]/<team_id>/<task_id>`
+/// - Truncated `/mcp/team/<hex-token>` (when `<hex-token>` is >= 32 ASCII hex chars) -> `/mcp/team/[REDACTED]`
+/// - `/mcp/<token>` or `/mcp/<token>/` -> `/mcp/[REDACTED]` (when `<token>` is >= 16 chars)
+fn redact_mcp_tokenized_urls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < input.len() {
+        let rest = &input[i..];
+
+        if let Some(after) = rest.strip_prefix("/mcp/team/") {
+            if !after.starts_with("[REDACTED]") {
+                let seg1_len = take_url_segment(after);
+                let is_three_segments = if seg1_len >= 16 && after[seg1_len..].starts_with('/') {
+                    let after_seg1 = &after[seg1_len + 1..];
+                    let seg2_len = take_url_segment(after_seg1);
+                    if seg2_len > 0 && after_seg1[seg2_len..].starts_with('/') {
+                        let after_seg2 = &after_seg1[seg2_len + 1..];
+                        take_url_segment(after_seg2) > 0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                // Derived team worker HMAC tokens are 64-char hex strings; catching >= 32 pure hex
+                // chars also protects truncated URLs (e.g. `/mcp/team/<token>/team-1` or `/mcp/team/<token>`)
+                // without false-positiving on UUID team IDs in Bearer routes (UUIDs contain `-`).
+                let is_hex_team_token = seg1_len >= 32
+                    && after[..seg1_len]
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit());
+                if is_three_segments || is_hex_team_token {
+                    out.push_str("/mcp/team/[REDACTED]");
+                    i += "/mcp/team/".len() + seg1_len;
+                    continue;
+                }
+            }
+        } else if let Some(after) = rest.strip_prefix("/mcp/") {
+            if !after.starts_with("[REDACTED]") && !after.starts_with("team/") {
+                let token_len = take_url_segment(after);
+                let ends_master_segment = after[token_len..]
+                    .strip_prefix('/')
+                    .is_none_or(|r| take_url_segment(r) == 0);
+                if token_len >= 16 && ends_master_segment {
+                    out.push_str("/mcp/[REDACTED]");
+                    i += "/mcp/".len() + token_len;
+                    continue;
+                }
+            }
+        }
+
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
 }
 
 fn is_token_char(c: char) -> bool {
@@ -439,16 +523,15 @@ fn redact_user_home_paths(input: &str) -> String {
     out
 }
 
-fn is_sensitive_json_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    if lower.contains("tokens") || lower == "token_count" || lower == "tokencount" {
+pub(crate) fn is_sensitive_json_key(key: &str) -> bool {
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    if normalized.contains("tokens") || normalized == "token_count" || normalized == "tokencount" {
         return false;
     }
     matches!(
-        lower.as_str(),
+        normalized.as_str(),
         "apikey"
             | "api_key"
-            | "api-key"
             | "token"
             | "accesstoken"
             | "access_token"
@@ -462,10 +545,10 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "authorization"
             | "privatekey"
             | "private_key"
-    ) || lower.ends_with("_api_key")
-        || lower.ends_with("_token")
-        || lower.ends_with("_secret")
-        || lower.ends_with("_password")
+    ) || normalized.ends_with("_api_key")
+        || normalized.ends_with("_token")
+        || normalized.ends_with("_secret")
+        || normalized.ends_with("_password")
 }
 
 /// Recursively sanitizes all strings and secret-named fields in a JSON value.
@@ -519,6 +602,7 @@ fn collect_db_stats(conn: &Connection) -> Result<DbDiagnosticStats> {
         "task_dependencies",
         "audit_logs",
         "telemetry_runs",
+        "telemetry_tool_calls",
     ];
 
     let mut tables = Vec::new();
@@ -554,59 +638,31 @@ fn collect_db_stats(conn: &Connection) -> Result<DbDiagnosticStats> {
 
 fn collect_telemetry_stats(conn: &Connection) -> Result<TelemetryDiagnosticStats> {
     if table_exists(conn, "telemetry_runs")? {
-        let (total_runs, total_input_tokens, total_output_tokens, total_tokens, total_duration_ms): (
-            i64,
-            i64,
-            i64,
-            i64,
-            i64,
-        ) = conn.query_row(
-            "SELECT
-                COUNT(*),
-                COALESCE(SUM(input_tokens), 0),
-                COALESCE(SUM(output_tokens), 0),
-                COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(duration_ms), 0)
-             FROM telemetry_runs",
-            [],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            },
-        )?;
-
-        let mut stmt = conn.prepare(
-            "SELECT
-                COALESCE(NULLIF(TRIM(provider), ''), 'unknown') AS p,
-                COUNT(*),
-                COALESCE(SUM(total_tokens), 0),
-                COALESCE(SUM(duration_ms), 0)
-             FROM telemetry_runs
-             GROUP BY p
-             ORDER BY SUM(total_tokens) DESC, p ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ProviderTelemetryStat {
-                provider: row.get(0)?,
-                run_count: row.get(1)?,
-                total_tokens: row.get(2)?,
-                total_duration_ms: row.get(3)?,
+        let summary = migrations::summarize_telemetry(conn, None)?;
+        let by_provider = summary
+            .by_provider
+            .into_iter()
+            .map(|p| ProviderTelemetryStat {
+                provider: p.key,
+                run_count: p.run_count,
+                total_tokens: p.total_tokens,
+                total_duration_ms: p.total_duration_ms,
             })
-        })?;
-        let by_provider = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+            .collect();
 
         return Ok(TelemetryDiagnosticStats {
-            total_runs,
-            total_input_tokens,
-            total_output_tokens,
-            total_tokens,
-            total_duration_ms,
+            total_runs: summary.total_runs,
+            success_runs: summary.success_runs,
+            error_runs: summary.error_runs,
+            total_input_tokens: summary.total_input_tokens,
+            total_output_tokens: summary.total_output_tokens,
+            total_tokens: summary.total_tokens,
+            total_duration_ms: summary.total_duration_ms,
+            avg_duration_ms: summary.avg_duration_ms,
             by_provider,
+            worker: summary.worker,
+            master: summary.master,
+            mcp_tools: summary.mcp_tools,
         });
     }
 
@@ -619,21 +675,33 @@ fn collect_telemetry_stats(conn: &Connection) -> Result<TelemetryDiagnosticStats
         )?;
         return Ok(TelemetryDiagnosticStats {
             total_runs: task_count,
+            success_runs: 0,
+            error_runs: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
             total_tokens,
             total_duration_ms: 0,
+            avg_duration_ms: 0,
             by_provider: Vec::new(),
+            worker: WorkerTelemetryStats::default(),
+            master: MasterTelemetryStats::default(),
+            mcp_tools: McpTelemetryStats::default(),
         });
     }
 
     Ok(TelemetryDiagnosticStats {
         total_runs: 0,
+        success_runs: 0,
+        error_runs: 0,
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_tokens: 0,
         total_duration_ms: 0,
+        avg_duration_ms: 0,
         by_provider: Vec::new(),
+        worker: WorkerTelemetryStats::default(),
+        master: MasterTelemetryStats::default(),
+        mcp_tools: McpTelemetryStats::default(),
     })
 }
 
@@ -738,7 +806,10 @@ pub fn render_diagnostic_markdown(bundle: &DiagnosticBundle) -> String {
     md.push('\n');
 
     md.push_str("## 3. Telemetry & Token / Latency Report\n");
-    md.push_str(&format!("- **Total Runs**: {}\n", bundle.telemetry.total_runs));
+    md.push_str(&format!(
+        "- **Total Runs**: {} (success: {}, error: {})\n",
+        bundle.telemetry.total_runs, bundle.telemetry.success_runs, bundle.telemetry.error_runs
+    ));
     md.push_str(&format!(
         "- **Total Tokens**: {} (input: {}, output: {})\n",
         bundle.telemetry.total_tokens,
@@ -746,9 +817,82 @@ pub fn render_diagnostic_markdown(bundle: &DiagnosticBundle) -> String {
         bundle.telemetry.total_output_tokens
     ));
     md.push_str(&format!(
-        "- **Total Duration**: {} ms\n\n",
-        bundle.telemetry.total_duration_ms
+        "- **Total Duration**: {} ms (avg: {} ms)\n\n",
+        bundle.telemetry.total_duration_ms, bundle.telemetry.avg_duration_ms
     ));
+
+    let w = &bundle.telemetry.worker;
+    if w.total_runs > 0 {
+        md.push_str("### Worker Execution Metrics\n");
+        md.push_str(&format!(
+            "- **Runs**: {} (success: {}, error: {}, stopped: {}, failure rate: {:.1}%)\n",
+            w.total_runs,
+            w.success_runs,
+            w.error_runs,
+            w.stopped_runs,
+            w.failure_rate * 100.0
+        ));
+        md.push_str(&format!(
+            "- **Duration**: total {} ms | avg {} ms | max {} ms\n",
+            w.total_duration_ms, w.avg_duration_ms, w.max_duration_ms
+        ));
+        md.push_str(&format!(
+            "- **Reliability**: stalls {} ({} runs, {} auto-settled) | retries {} ({} runs)\n\n",
+            w.total_stalls, w.stalled_runs, w.auto_settled_runs, w.total_retries, w.retried_runs
+        ));
+    }
+
+    let m = &bundle.telemetry.master;
+    if m.total_turns > 0 {
+        md.push_str("### Master Orchestrator Metrics\n");
+        md.push_str(&format!(
+            "- **Turns**: {} (success: {}, error: {}, cancelled: {}, failure rate: {:.1}%)\n",
+            m.total_turns,
+            m.success_turns,
+            m.error_turns,
+            m.cancelled_turns,
+            m.failure_rate * 100.0
+        ));
+        md.push_str(&format!(
+            "- **Duration & Retries**: avg {} ms | max {} ms | retries {} | tokens {}\n\n",
+            m.avg_duration_ms, m.max_duration_ms, m.total_retries, m.total_tokens
+        ));
+    }
+
+    let mcp = &bundle.telemetry.mcp_tools;
+    if mcp.total_calls > 0 {
+        md.push_str("### MCP Tool Call Metrics\n");
+        md.push_str(&format!(
+            "- **Calls**: {} (success: {}, error: {}, validation/policy errors: {}, failure rate: {:.1}%)\n",
+            mcp.total_calls,
+            mcp.success_calls,
+            mcp.error_calls,
+            mcp.validation_error_calls,
+            mcp.failure_rate * 100.0
+        ));
+        md.push_str(&format!(
+            "- **Latency**: total {} ms | avg {} ms | max {} ms\n\n",
+            mcp.total_duration_ms, mcp.avg_duration_ms, mcp.max_duration_ms
+        ));
+        if !mcp.by_tool.is_empty() {
+            md.push_str("| Plane | Tool | Calls | Errors | Validation Errors | Failure Rate | Avg (ms) | Max (ms) |\n|---|---|---:|---:|---:|---:|---:|---:|\n");
+            for t in &mcp.by_tool {
+                md.push_str(&format!(
+                    "| `{}` | `{}` | {} | {} | {} | {:.1}% | {} | {} |\n",
+                    t.plane,
+                    t.tool_name,
+                    t.call_count,
+                    t.error_count,
+                    t.validation_error_count,
+                    t.failure_rate * 100.0,
+                    t.avg_duration_ms,
+                    t.max_duration_ms
+                ));
+            }
+            md.push('\n');
+        }
+    }
+
     if !bundle.telemetry.by_provider.is_empty() {
         md.push_str("| Provider | Runs | Total Tokens | Total Duration (ms) |\n|---|---:|---:|---:|\n");
         for p in &bundle.telemetry.by_provider {

@@ -45,6 +45,7 @@ impl DiagnosticsService {
     }
 
     pub fn export_diagnostics(&self) -> Result<DiagnosticExportResult> {
+        logging::flush();
         let providers = self.settings_service.detect_providers();
         let health = self.settings_service.check_health();
         let providers_json = serde_json::json!({

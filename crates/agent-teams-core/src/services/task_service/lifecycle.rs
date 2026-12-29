@@ -144,6 +144,7 @@ impl TaskService {
         // so late WorkerEvent::Stopped cannot overwrite it and UI has zero stale cards.
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
+        self.clear_task_run_metrics(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -642,6 +643,86 @@ mod tests {
         let long_title = "a".repeat(MAX_TASK_TITLE_CHARS + 30);
         let capped = orch.rename_task("t-rename", &long_title).unwrap();
         assert_eq!(capped.title.chars().count(), MAX_TASK_TITLE_CHARS);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_archive_task_clears_pending_run_metrics() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-teams-archive-metrics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "p-arch".into(),
+            name: "demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: crate::models::PROJECT_KIND_USER.into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "t-arch".into(),
+            project_id: "p-arch".into(),
+            project_name: "demo".into(),
+            title: "Archive clears metrics".into(),
+            prompt: "work".into(),
+            status: TaskStatus::Running.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // Simulate a running retried task with recorded stall metrics, then archive directly.
+        orch.task_service.mark_task_next_run_retry("t-arch");
+        orch.task_service.record_task_run_started("t-arch");
+        orch.task_service.record_task_stall("t-arch", false);
+        orch.archive_task("t-arch").unwrap();
+
+        // Archived task must have zero residual metrics so a later unarchive+run starts clean.
+        assert!(
+            orch.task_service.take_task_run_metrics("t-arch").is_none(),
+            "archive_task must clear pending task_run_metrics"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

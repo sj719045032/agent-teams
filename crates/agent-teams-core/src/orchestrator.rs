@@ -1599,6 +1599,7 @@ impl Orchestrator {
             }
             *guard = None;
         }
+        logging::flush();
     }
 
     pub fn list_skills(&self) -> Vec<crate::skills::SkillDef> {

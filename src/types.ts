@@ -691,6 +691,60 @@ export interface TelemetryBreakdown {
   avgDurationMs: number;
 }
 
+export interface WorkerTelemetryStats {
+  totalRuns: number;
+  successRuns: number;
+  errorRuns: number;
+  stoppedRuns: number;
+  failureRate: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  maxDurationMs: number;
+  totalStalls: number;
+  stalledRuns: number;
+  autoSettledRuns: number;
+  totalRetries: number;
+  retriedRuns: number;
+}
+
+export interface MasterTelemetryStats {
+  totalTurns: number;
+  successTurns: number;
+  errorTurns: number;
+  cancelledTurns: number;
+  failureRate: number;
+  totalTokens: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  maxDurationMs: number;
+  totalRetries: number;
+}
+
+export interface McpToolTelemetryBreakdown {
+  plane: string;
+  toolName: string;
+  callCount: number;
+  successCount: number;
+  errorCount: number;
+  validationErrorCount: number;
+  failureRate: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  maxDurationMs: number;
+}
+
+export interface McpTelemetryStats {
+  totalCalls: number;
+  successCalls: number;
+  errorCalls: number;
+  validationErrorCalls: number;
+  failureRate: number;
+  totalDurationMs: number;
+  avgDurationMs: number;
+  maxDurationMs: number;
+  byTool: McpToolTelemetryBreakdown[];
+}
+
 export interface TelemetrySummary {
   totalRuns: number;
   successRuns: number;
@@ -703,6 +757,9 @@ export interface TelemetrySummary {
   byProject: TelemetryBreakdown[];
   byProvider: TelemetryBreakdown[];
   byModel: TelemetryBreakdown[];
+  worker: WorkerTelemetryStats;
+  master: MasterTelemetryStats;
+  mcpTools: McpTelemetryStats;
 }
 
 export interface SystemInfo {
@@ -733,11 +790,17 @@ export interface ProviderTelemetryStat {
 
 export interface TelemetryDiagnosticStats {
   totalRuns: number;
+  successRuns: number;
+  errorRuns: number;
   totalInputTokens: number;
   totalOutputTokens: number;
   totalTokens: number;
   totalDurationMs: number;
+  avgDurationMs: number;
   byProvider: ProviderTelemetryStat[];
+  worker: WorkerTelemetryStats;
+  master: MasterTelemetryStats;
+  mcpTools: McpTelemetryStats;
 }
 
 export interface DiagnosticBundle {

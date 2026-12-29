@@ -7,6 +7,8 @@ pub mod master_tools;
 pub mod result;
 pub mod team_tools;
 
+use crate::logging;
+use crate::migrations::McpToolCallTelemetry;
 use crate::orchestrator::Orchestrator;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -14,10 +16,12 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
 use serde_json::{json, Value};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -450,9 +454,110 @@ pub(crate) fn validate_loopback_request(
     Ok(())
 }
 
+/// Classifies an MCP tool error message into a low-cardinality telemetry bucket.
+pub(crate) fn classify_mcp_error_kind(err_msg: &str) -> &'static str {
+    let trimmed = err_msg.trim();
+    if trimmed.contains("控制面隔离") {
+        "control_plane"
+    } else if trimmed.starts_with("未知工具") || trimmed.starts_with("未知团队协作工具")
+    {
+        "unknown_tool"
+    } else if trimmed.contains("缺少")
+        || trimmed.contains("不能为空")
+        || trimmed.contains("过短")
+        || trimmed.contains("歧义")
+        || trimmed.contains("无效")
+        || trimmed.contains("非法")
+        || trimmed.contains("格式")
+        || trimmed.contains("参数")
+    {
+        "validation"
+    } else {
+        "execution"
+    }
+}
+
+fn record_mcp_tool_observability(
+    orch: &Orchestrator,
+    plane: &str,
+    tool_name: &str,
+    task_id: Option<&str>,
+    team_id: Option<&str>,
+    ok: bool,
+    error_kind: &str,
+    duration_ms: i64,
+    err_detail: Option<&str>,
+) {
+    let duration_str = duration_ms.to_string();
+    let ok_str = if ok { "true" } else { "false" };
+    let tool_label = if tool_name.trim().is_empty() {
+        "<empty>"
+    } else {
+        tool_name.trim()
+    };
+
+    if ok {
+        let mut fields = vec![
+            ("plane", plane),
+            ("tool", tool_label),
+            ("ok", ok_str),
+            ("duration_ms", duration_str.as_str()),
+        ];
+        if let Some(tid) = team_id {
+            fields.push(("team_id", tid));
+        }
+        if let Some(wid) = task_id {
+            fields.push(("task_id", wid));
+        }
+        logging::info_fields("mcp", "tool_call", &fields);
+    } else {
+        let preview: String = err_detail
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        let mut fields = vec![
+            ("plane", plane),
+            ("tool", tool_label),
+            ("ok", ok_str),
+            ("error_kind", error_kind),
+            ("duration_ms", duration_str.as_str()),
+            ("error", preview.as_str()),
+        ];
+        if let Some(tid) = team_id {
+            fields.push(("team_id", tid));
+        }
+        if let Some(wid) = task_id {
+            fields.push(("task_id", wid));
+        }
+        if error_kind == "internal" {
+            logging::error_fields("mcp", "tool_call_failed", &fields);
+        } else {
+            logging::warn_fields("mcp", "tool_call_failed", &fields);
+        }
+    }
+
+    let rec = McpToolCallTelemetry {
+        id: Uuid::new_v4().to_string(),
+        plane: plane.to_string(),
+        tool_name: tool_label.to_string(),
+        task_id: task_id.map(str::to_string),
+        team_id: team_id.map(str::to_string),
+        ok,
+        error_kind: error_kind.to_string(),
+        duration_ms,
+        created_at: Utc::now().timestamp_millis(),
+    };
+    if let Err(e) = orch.db.record_mcp_tool_call(&rec) {
+        logging::warn("telemetry", &format!("记录 MCP 工具遥测失败: {}", e));
+    }
+}
+
 async fn loopback_guard_middleware(req: Request, next: Next) -> Response {
     let authority = req.uri().authority().map(|a| a.as_str());
     if let Err(msg) = validate_loopback_request(req.headers(), authority) {
+        logging::warn_fields("mcp", "loopback_rejected", &[("reason", msg)]);
         return (StatusCode::FORBIDDEN, msg).into_response();
     }
     next.run(req).await
@@ -507,6 +612,11 @@ async fn handle_mcp_post_bearer(
     Json(req): Json<Value>,
 ) -> Response {
     let Some(token) = extract_bearer_token(&headers) else {
+        logging::warn_fields(
+            "mcp",
+            "auth_rejected",
+            &[("plane", "master"), ("reason", "missing_bearer")],
+        );
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
     dispatch_master_mcp_post(state, token, req).await
@@ -524,6 +634,11 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
     if state.master_secret.is_empty()
         || !constant_time_eq(token.as_bytes(), state.master_secret.as_bytes())
     {
+        logging::warn_fields(
+            "mcp",
+            "auth_rejected",
+            &[("plane", "master"), ("reason", "invalid_token")],
+        );
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -550,6 +665,7 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": master_tools::tool_definitions() })),
         "tools/call" => {
+            let started = Instant::now();
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let tool_name = params
                 .get("name")
@@ -558,16 +674,73 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
                 .to_string();
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let orch = Arc::clone(&state.orch);
+            let tool_name_for_exec = tool_name.clone();
             let exec_res = if master_tools::is_async_tool(&tool_name) {
-                Ok(
-                    master_tools::execute_async_tool_structured(&orch, &tool_name, &args)
-                        .await
-                        .map(|res| res.into_mcp_content(&orch)),
-                )
+                let res = master_tools::execute_async_tool_structured(&orch, &tool_name, &args)
+                    .await
+                    .map(|r| r.into_mcp_content(&orch));
+                let duration_ms = started.elapsed().as_millis() as i64;
+                let (ok, err_kind, err_detail) = match &res {
+                    Ok(_) => (true, "", None),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        (false, classify_mcp_error_kind(&msg), Some(msg))
+                    }
+                };
+                let orch_obs = Arc::clone(&orch);
+                let tn = tool_name.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_mcp_tool_observability(
+                        &orch_obs,
+                        "master",
+                        &tn,
+                        None,
+                        None,
+                        ok,
+                        err_kind,
+                        duration_ms,
+                        err_detail.as_deref(),
+                    );
+                })
+                .await;
+                Ok(res)
             } else {
                 tokio::task::spawn_blocking(move || {
-                    master_tools::execute_tool_structured(&orch, &tool_name, &args)
-                        .map(|res| res.into_mcp_content(&orch))
+                    let res = master_tools::execute_tool_structured(
+                        &orch,
+                        &tool_name_for_exec,
+                        &args,
+                    )
+                    .map(|r| r.into_mcp_content(&orch));
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    match &res {
+                        Ok(_) => record_mcp_tool_observability(
+                            &orch,
+                            "master",
+                            &tool_name_for_exec,
+                            None,
+                            None,
+                            true,
+                            "",
+                            duration_ms,
+                            None,
+                        ),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            record_mcp_tool_observability(
+                                &orch,
+                                "master",
+                                &tool_name_for_exec,
+                                None,
+                                None,
+                                false,
+                                classify_mcp_error_kind(&msg),
+                                duration_ms,
+                                Some(&msg),
+                            );
+                        }
+                    }
+                    res
                 })
                 .await
             };
@@ -580,13 +753,41 @@ async fn dispatch_master_mcp_post(state: McpAppState, token: &str, req: Value) -
                     "content": [{ "type": "text", "text": format!("错误: {}", err) }],
                     "isError": true
                 })),
-                Err(join_err) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
-                    "isError": true
-                })),
+                Err(join_err) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = join_err.to_string();
+                    let orch_obs = Arc::clone(&state.orch);
+                    let tn = tool_name.clone();
+                    let err_for_obs = err_msg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        record_mcp_tool_observability(
+                            &orch_obs,
+                            "master",
+                            &tn,
+                            None,
+                            None,
+                            false,
+                            "internal",
+                            duration_ms,
+                            Some(&err_for_obs),
+                        );
+                    })
+                    .await;
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": format!("内部执行异常: {}", err_msg) }],
+                        "isError": true
+                    }))
+                }
             }
         }
-        other => Err(format!("Unsupported method: {}", other)),
+        other => {
+            logging::warn_fields(
+                "mcp",
+                "unsupported_method",
+                &[("plane", "master"), ("method", other)],
+            );
+            Err(format!("Unsupported method: {}", other))
+        }
     };
 
     let body = match result_val {
@@ -615,6 +816,16 @@ async fn handle_team_mcp_post_bearer(
     Json(req): Json<Value>,
 ) -> Response {
     let Some(token) = extract_bearer_token(&headers) else {
+        logging::warn_fields(
+            "mcp",
+            "auth_rejected",
+            &[
+                ("plane", "team"),
+                ("team_id", &team_id),
+                ("task_id", &task_id),
+                ("reason", "missing_bearer"),
+            ],
+        );
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
     dispatch_team_mcp_post(state, token, team_id, task_id, req).await
@@ -644,10 +855,30 @@ async fn dispatch_team_mcp_post(
         || team_id.trim().is_empty()
         || task_id.trim().is_empty()
     {
+        logging::warn_fields(
+            "mcp",
+            "auth_rejected",
+            &[
+                ("plane", "team"),
+                ("team_id", &team_id),
+                ("task_id", &task_id),
+                ("reason", "invalid_context"),
+            ],
+        );
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     let expected = derive_team_worker_token(&state.team_signing_secret, &team_id, &task_id);
     if !constant_time_eq(token.as_bytes(), expected.as_bytes()) {
+        logging::warn_fields(
+            "mcp",
+            "auth_rejected",
+            &[
+                ("plane", "team"),
+                ("team_id", &team_id),
+                ("task_id", &task_id),
+                ("reason", "invalid_token"),
+            ],
+        );
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
 
@@ -670,6 +901,7 @@ async fn dispatch_team_mcp_post(
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": team_tools::team_worker_tool_definitions() })),
         "tools/call" => {
+            let started = Instant::now();
             let params = req.get("params").cloned().unwrap_or(json!({}));
             let tool_name = params
                 .get("name")
@@ -680,8 +912,44 @@ async fn dispatch_team_mcp_post(
             let orch = Arc::clone(&state.orch);
             let tid = team_id.clone();
             let worker_tid = task_id.clone();
+            let tool_name_for_exec = tool_name.clone();
             let exec_res = tokio::task::spawn_blocking(move || {
-                team_tools::execute_team_worker_tool(&orch, &tid, &worker_tid, &tool_name, &args)
+                let res = team_tools::execute_team_worker_tool(
+                    &orch,
+                    &tid,
+                    &worker_tid,
+                    &tool_name_for_exec,
+                    &args,
+                );
+                let duration_ms = started.elapsed().as_millis() as i64;
+                match &res {
+                    Ok(_) => record_mcp_tool_observability(
+                        &orch,
+                        "team",
+                        &tool_name_for_exec,
+                        Some(&worker_tid),
+                        Some(&tid),
+                        true,
+                        "",
+                        duration_ms,
+                        None,
+                    ),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        record_mcp_tool_observability(
+                            &orch,
+                            "team",
+                            &tool_name_for_exec,
+                            Some(&worker_tid),
+                            Some(&tid),
+                            false,
+                            classify_mcp_error_kind(&msg),
+                            duration_ms,
+                            Some(&msg),
+                        );
+                    }
+                }
+                res
             })
             .await;
             match exec_res {
@@ -693,13 +961,43 @@ async fn dispatch_team_mcp_post(
                     "content": [{ "type": "text", "text": format!("错误: {}", err) }],
                     "isError": true
                 })),
-                Err(join_err) => Ok(json!({
-                    "content": [{ "type": "text", "text": format!("内部执行异常: {}", join_err) }],
-                    "isError": true
-                })),
+                Err(join_err) => {
+                    let duration_ms = started.elapsed().as_millis() as i64;
+                    let err_msg = join_err.to_string();
+                    let orch_obs = Arc::clone(&state.orch);
+                    let tn = tool_name.clone();
+                    let tid = team_id.clone();
+                    let wid = task_id.clone();
+                    let err_for_obs = err_msg.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        record_mcp_tool_observability(
+                            &orch_obs,
+                            "team",
+                            &tn,
+                            Some(&wid),
+                            Some(&tid),
+                            false,
+                            "internal",
+                            duration_ms,
+                            Some(&err_for_obs),
+                        );
+                    })
+                    .await;
+                    Ok(json!({
+                        "content": [{ "type": "text", "text": format!("内部执行异常: {}", err_msg) }],
+                        "isError": true
+                    }))
+                }
             }
         }
-        other => Err(format!("Unsupported method: {}", other)),
+        other => {
+            logging::warn_fields(
+                "mcp",
+                "unsupported_method",
+                &[("plane", "team"), ("method", other)],
+            );
+            Err(format!("Unsupported method: {}", other))
+        }
     };
 
     let body = match result_val {
@@ -1206,6 +1504,75 @@ mod tests {
 
         drop(l2);
         drop(l3);
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_calls_record_latency_and_error_telemetry() {
+        let tmp = std::env::temp_dir().join(format!("baton-mcp-telemetry-{}.db", Uuid::new_v4()));
+        let db = Arc::new(Database::open(tmp.clone()).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let url = start_mcp_server(Arc::clone(&orch)).await.unwrap();
+        let (clean_url, secret) = split_mcp_url_and_token(&url).unwrap();
+        let port: u16 = clean_url
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.strip_suffix("/mcp"))
+            .and_then(|p| p.parse().ok())
+            .unwrap();
+        let host = format!("127.0.0.1:{}", port);
+        let auth = format!("Bearer {}", secret);
+
+        // 1. Valid tool call: list_projects
+        let ok_call = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "list_projects", "arguments": {} }
+        })
+        .to_string();
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, Some(&auth), &ok_call).await,
+            200
+        );
+
+        // 2. Parameter validation error: get_task_detail with empty task_id
+        let bad_param_call = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_task_detail", "arguments": { "task_id": "" } }
+        })
+        .to_string();
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, Some(&auth), &bad_param_call).await,
+            200
+        );
+
+        // 3. Control-plane rejection: update_settings with protected mode field
+        let cp_call = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "update_settings", "arguments": { "default_worker_mode": "turbo" } }
+        })
+        .to_string();
+        assert_eq!(
+            send_raw_http_post_with_auth(port, "/mcp", &host, Some(&auth), &cp_call).await,
+            200
+        );
+
+        let summary = orch.get_telemetry_summary(None).unwrap();
+        assert_eq!(summary.mcp_tools.total_calls, 3);
+        assert_eq!(summary.mcp_tools.success_calls, 1);
+        assert_eq!(summary.mcp_tools.error_calls, 2);
+        assert_eq!(summary.mcp_tools.validation_error_calls, 2);
+        assert!((summary.mcp_tools.failure_rate - (2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(summary.mcp_tools.by_tool.len(), 3);
+
         let _ = std::fs::remove_file(tmp);
     }
 }

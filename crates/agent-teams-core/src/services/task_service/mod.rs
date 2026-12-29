@@ -43,6 +43,14 @@ pub(crate) struct QueuedLaunchSpec {
     pub native_team: bool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TaskRunMetrics {
+    pub started_at: Option<i64>,
+    pub stall_count: i64,
+    pub retry_count: i64,
+    pub auto_settled: bool,
+}
+
 /// Explicit dependency bundle for constructing [`TaskService`].
 pub struct TaskServiceDeps {
     pub db: Arc<Database>,
@@ -89,7 +97,7 @@ pub struct TaskService {
     verification_service: Arc<VerificationService>,
     diagnostics_service: Arc<DiagnosticsService>,
     worktree_prep: Arc<WorktreePrepTracker>,
-    task_started_at: Mutex<HashMap<String, i64>>,
+    task_run_metrics: Mutex<HashMap<String, TaskRunMetrics>>,
     queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
     queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
 }
@@ -117,7 +125,7 @@ impl TaskService {
             verification_service: deps.verification_service,
             diagnostics_service: deps.diagnostics_service,
             worktree_prep: Arc::new(WorktreePrepTracker::default()),
-            task_started_at: Mutex::new(HashMap::new()),
+            task_run_metrics: Mutex::new(HashMap::new()),
             queued_launches: Mutex::new(HashMap::new()),
             queued_followups: Mutex::new(HashMap::new()),
         }
@@ -163,8 +171,48 @@ impl TaskService {
             .remove(task_id);
     }
 
-    pub(crate) fn remove_task_started_at(&self, task_id: &str) {
-        self.task_started_at
+    pub(crate) fn record_task_run_started(&self, task_id: &str) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut guard = self
+            .task_run_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(task_id.to_string()).or_default();
+        entry.started_at = Some(now);
+        entry.stall_count = 0;
+        entry.auto_settled = false;
+    }
+
+    pub(crate) fn mark_task_next_run_retry(&self, task_id: &str) {
+        let mut guard = self
+            .task_run_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(task_id.to_string()).or_default();
+        entry.retry_count = entry.retry_count.saturating_add(1);
+    }
+
+    pub(crate) fn record_task_stall(&self, task_id: &str, auto_settled: bool) {
+        let mut guard = self
+            .task_run_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(task_id.to_string()).or_default();
+        entry.stall_count = entry.stall_count.saturating_add(1);
+        if auto_settled {
+            entry.auto_settled = true;
+        }
+    }
+
+    pub(crate) fn take_task_run_metrics(&self, task_id: &str) -> Option<TaskRunMetrics> {
+        self.task_run_metrics
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id)
+    }
+
+    pub(crate) fn clear_task_run_metrics(&self, task_id: &str) {
+        self.task_run_metrics
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
@@ -174,7 +222,7 @@ impl TaskService {
         self.approval_service.cancel_for_task(task_id);
         self.detach_and_stop_task_worker(task_id);
         self.remove_queued_launch(task_id);
-        self.remove_task_started_at(task_id);
+        self.clear_task_run_metrics(task_id);
         self.clear_queued_task_followups(task_id);
         self.stalled_notified
             .lock()
