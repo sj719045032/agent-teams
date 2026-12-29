@@ -26,6 +26,7 @@ import {
   type ComposerPrefill,
 } from "./components/composer/mentionHelpers";
 import { SettingsModal } from "./components/SettingsModal";
+import { ProjectSettingsModal } from "./components/settings/ProjectSettingsModal";
 import { getAutonomyLevelLabelKey } from "./components/settings/AutonomySettingsSection";
 import {
   OnboardingQuickstart,
@@ -105,6 +106,7 @@ function AppWorkspace({
     useState<StartupRecoveryState | null>(null);
   const [resumingInterrupted, setResumingInterrupted] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [chatPrefill, setChatPrefill] = useState<
     string | ComposerPrefill | undefined
   >(undefined);
@@ -968,6 +970,9 @@ function AppWorkspace({
   const activeArtifactTask = inspectedTask
     ? tasks.find((t) => t.id === inspectedTask.id) ?? null
     : null;
+  const editingProject = editingProjectId
+    ? projects.find((p) => p.id === editingProjectId) ?? null
+    : null;
 
   const anyDrawerOpen =
     teamBoardDrawer.open || Boolean(activeArtifactTask);
@@ -988,8 +993,9 @@ function AppWorkspace({
     (!activeArtifactTask &&
       !teamBoardDrawer.open &&
       !previewFile &&
-      !settingsOpen) ||
-    (effectiveDrawerPinned && !previewFile && !settingsOpen);
+      !settingsOpen &&
+      !editingProject) ||
+    (effectiveDrawerPinned && !previewFile && !settingsOpen && !editingProject);
 
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
@@ -1000,6 +1006,7 @@ function AppWorkspace({
 
   const canEscCancelMaster =
     !settingsOpen &&
+    !editingProject &&
     !previewFile &&
     !showOnboardingModal &&
     !onboarding.tourOpen &&
@@ -1074,8 +1081,6 @@ function AppWorkspace({
         tasks={tasks}
         projects={projects}
         teams={teams}
-        defaultAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
-        onChangeAutonomyLevel={handleChangeAutonomyLevel}
         runningCount={runningCount}
         attentionCount={attentionCount}
         compact={compact}
@@ -1096,6 +1101,7 @@ function AppWorkspace({
         onDeleteTask={handleDeleteTask}
         onQuoteTaskToMaster={handleQuoteTaskToMaster}
         onQuoteProjectToMaster={handleQuoteProjectToMaster}
+        onConfigureProject={setEditingProjectId}
         onDeleteProject={handleDeleteProject}
         onPromptMaster={handlePromptMaster}
       />
@@ -1243,7 +1249,7 @@ function AppWorkspace({
             activeTeamId={teamBoardDrawer.teamId}
             isTopLayer={!activeArtifactTask && !previewFile}
             pinned={effectiveDrawerPinned}
-            nativeDropEnabled={!previewFile && !settingsOpen}
+            nativeDropEnabled={!previewFile && !settingsOpen && !editingProject}
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             onSelectTeam={(tid) =>
               setTeamBoardDrawer({ open: true, teamId: tid })
@@ -1276,7 +1282,7 @@ function AppWorkspace({
             initialTab={inspectedTask?.tab}
             stacked={teamBoardDrawer.open}
             pinned={effectiveDrawerPinned}
-            nativeDropEnabled={!previewFile && !settingsOpen}
+            nativeDropEnabled={!previewFile && !settingsOpen && !editingProject}
             onTogglePin={isWideViewport && !compact ? toggleDrawerPin : undefined}
             providers={providers}
             onClose={() => setInspectedTask(null)}
@@ -1314,6 +1320,15 @@ function AppWorkspace({
             onClose={() => appStoreActions.setPreviewFile(null)}
           />
         </Suspense>
+      )}
+
+      {/* Per-Project Verification Gate, Delivery Policy & Autonomy Override Modal */}
+      {editingProject && (
+        <ProjectSettingsModal
+          project={editingProject}
+          globalAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
+          onClose={() => setEditingProjectId(null)}
+        />
       )}
 
       {/* Discoverable Settings Overview (Synced with AI) */}

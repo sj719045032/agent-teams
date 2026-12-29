@@ -38,6 +38,17 @@ export function getAutonomyLevelLabelKey(level: AutonomyLevel) {
   }
 }
 
+export function getAutonomyLevelDescKey(level: AutonomyLevel) {
+  switch (level) {
+    case "supervised":
+      return "autonomy.levelSupervisedDesc" as const;
+    case "hands_free":
+      return "autonomy.levelHandsFreeDesc" as const;
+    default:
+      return "autonomy.levelMilestoneDesc" as const;
+  }
+}
+
 export interface AutonomySettingsSectionProps {
   defaultAutonomyLevel: AutonomyLevel;
   maxAutoVerifyRetries: number;

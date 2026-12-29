@@ -164,6 +164,7 @@ export const zhCN = {
       scanRepos: "AI 扫描本地仓库",
       pickFolder: "选文件夹接入",
       openIde: "在 IDE 中打开",
+      configureProject: "项目门禁与交付策略",
       removeProject: "移除项目",
     },
     compact: {
@@ -577,6 +578,12 @@ export const zhCN = {
       preferences: "运行与偏好",
       skills: "技能",
       diagnostics: "更新与诊断",
+    },
+    preferencesGroups: {
+      appearance: "外观与语言",
+      runtime: "运行与并发",
+      orchestration: "编排容错上限",
+      tools: "本地工具与通知",
     },
     language: {
       label: "界面与总控语言",
@@ -1029,6 +1036,8 @@ export const zhCN = {
     autoSettleStalledLabel: "孤儿后台命令安全自动收尾",
     autoSettleStalledDesc: "结论已输出完毕但后台命令卡死时，自动温和收口并保留已产出内容",
     levelSwitchedToast: "默认自治级别已切换为「{level}」",
+    pillPrefix: "自治",
+    composerTooltip: "自治: {level}（{desc}）· 权限模式管沙箱内工具放行，自治级别管跨阶段自动推进与收尾",
     topBarTooltip: "自治级别：{level} · 权限管沙箱内，自治管跨阶段",
     project: {
       sectionTitle: "项目门禁与交付策略",

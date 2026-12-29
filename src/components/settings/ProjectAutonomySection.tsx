@@ -35,7 +35,7 @@ export interface ProjectAutonomySectionProps {
 /**
  * Single source of truth for per-project verification gate, delivery policy,
  * autonomy override, and Project Runbooks authorization/execution.
- * Shared across `SettingsModal` (`PreferencesTab`, `density="full"`) and
+ * Shared across `ProjectSettingsModal` (`density="full"`) and
  * `ProjectsWidget` (`density="compact"`).
  */
 export const ProjectAutonomySection: React.FC<ProjectAutonomySectionProps> = ({
