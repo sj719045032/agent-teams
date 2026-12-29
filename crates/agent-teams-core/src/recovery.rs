@@ -418,7 +418,7 @@ pub fn scan_and_gc_orphan_worktrees_with_cwd(
 
     let now = SystemTime::now();
     let mut top_entries = read_sorted_dir_entries(&root_canon)?;
-    top_entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    top_entries.sort_by_key(|a| a.file_name());
 
     for entry in top_entries {
         let entry_path = entry.path();
@@ -493,7 +493,7 @@ pub fn scan_and_gc_orphan_worktrees_with_cwd(
                     continue;
                 }
             };
-            sub_entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            sub_entries.sort_by_key(|a| a.file_name());
 
             let mut removed_any_child = false;
             for sub in sub_entries {

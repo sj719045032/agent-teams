@@ -404,7 +404,7 @@ impl TaskDag {
             if !is_queued_status(status) {
                 continue;
             }
-            let all_deps_done = self.dependencies.get(task_id).map_or(true, |deps| {
+            let all_deps_done = self.dependencies.get(task_id).is_none_or(|deps| {
                 deps.iter().all(|dep_id| {
                     task_statuses
                         .get(dep_id)

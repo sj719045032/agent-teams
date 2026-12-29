@@ -34,8 +34,8 @@ const DEFAULT_THOUGHT_HINT: &str = "正在分析与规划...";
 fn clean_thought_fragment(raw: &str) -> String {
     let trimmed = raw
         .trim()
-        .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '•' | '·'))
-        .trim_end_matches(|c: char| matches!(c, '*' | ':' | '：'))
+        .trim_start_matches(['#', '>', '-', '*', '•', '·'])
+        .trim_end_matches(['*', ':', '：'])
         .trim();
     let collapsed = trimmed
         .split_whitespace()
@@ -506,8 +506,6 @@ pub(crate) fn pick_acp_option_id(params: &Value, decision: &ApprovalDecision) ->
         }
     }
 }
-
-/// Parses Claude Code `AskUserQuestion` inside a `can_use_tool` `control_request`.
 
 pub(crate) fn is_acp_terminal_tool_status(status: &str) -> bool {
     matches!(

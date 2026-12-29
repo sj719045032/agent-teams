@@ -186,8 +186,6 @@ pub(crate) fn build_claude_question_response(
     }
 }
 
-/// Parses Codex `app-server` `item/tool/requestUserInput` (`ToolRequestUserInputParams`).
-
 pub(crate) fn parse_claude_control_request(req_obj: &Value) -> (String, String, String, String) {
     let tool_name = req_obj
         .get("tool_name")
@@ -428,8 +426,6 @@ impl ClaudeSubagentTracker {
     }
 }
 
-/// Extracts `(tool_name, kind, title, detail)` from Codex `app-server` approval server requests.
-
 fn track_claude_active_tools(
     val: &Value,
     workers: &WorkerPool,
@@ -514,9 +510,9 @@ pub(super) async fn run_claude_interactive_worker(
         args.push("--effort".to_string());
         args.push(eff.to_string());
     }
-    if let Some(ref sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    if let Some(sid) = req.session_id.as_deref().filter(|s| !s.trim().is_empty()) {
         args.push("--resume".to_string());
-        args.push((*sid).to_string());
+        args.push(sid.to_string());
     }
     let _mcp_config_guard = if let Some(url) = req
         .mcp_url

@@ -20,11 +20,10 @@ pub fn sanitize_member_name(raw: &str) -> String {
     for ch in raw.trim().chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
             out.push(ch.to_ascii_lowercase());
-        } else if ch.is_whitespace() {
-            if !out.ends_with('-') && !out.is_empty() {
+        } else if ch.is_whitespace()
+            && !out.ends_with('-') && !out.is_empty() {
                 out.push('-');
             }
-        }
     }
     let trimmed = out.trim_matches('-').to_string();
     if trimmed.is_empty() {
@@ -406,7 +405,7 @@ impl Orchestrator {
         let mut name_to_task_id: HashMap<String, String> = HashMap::new();
         let mut created_tasks: Vec<Task> = Vec::with_capacity(input.members.len());
 
-        for (member, norm_name) in input.members.into_iter().zip(normalized_names.into_iter()) {
+        for (member, norm_name) in input.members.into_iter().zip(normalized_names) {
             let share_task_id = member.share_workdir_with.as_deref().and_then(|target| {
                 let key = sanitize_member_name(target);
                 name_to_task_id.get(&key).cloned()

@@ -92,6 +92,7 @@ impl SystemCallbackEvent {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum CallbackSignal {
     Event(SystemCallbackEvent),
     CheckBatches,

@@ -5,7 +5,7 @@
 //!   verification gate trigger, bounded verification-failure self-heal retries,
 //!   `HandsFree` auto-delivery vs `Milestone` delivery gate, and `Supervised` passive reporting.
 //! - Bounded Master callback continuation (`MasterContinuationEngine` + `decide_callback_mode`
-//!   + `build_callback_prompt`): per-session hop accounting with a hard circuit breaker at
+//!   `+ build_callback_prompt`): per-session hop accounting with a hard circuit breaker at
 //!   `max_auto_orchestrator_hops` and dynamic transient prompt assembly (NEVER persisted to DB
 //!   per `AGENTS.md §1.3`).
 
@@ -1702,7 +1702,7 @@ impl Orchestrator {
                             &team.id,
                             None,
                             "system",
-                            &[member.member_name.clone()],
+                            std::slice::from_ref(&member.member_name),
                             &format!(
                                 "验证门禁未通过，已自动唤醒 @{} 修复（第 {}/{} 次重试）。",
                                 member.member_name, attempt, max_retries

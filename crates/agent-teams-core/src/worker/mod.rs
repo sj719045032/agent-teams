@@ -172,6 +172,12 @@ pub async fn kill_process_group_async(pid: u32) {
     }
 }
 
+impl Default for WorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl WorkerPool {
     pub fn new() -> Self {
         Self {

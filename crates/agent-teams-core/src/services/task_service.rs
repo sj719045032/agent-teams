@@ -1464,6 +1464,10 @@ impl Orchestrator {
         if prev_task.status == "archived" {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
         }
+        if reset_verify_retries {
+            self.enforce_send_to_task_delivery_gate(&prev_task, &message)
+                .map_err(|e| anyhow!("{}", e))?;
+        }
         if reset_verify_retries && prev_task.verify_retries_used > 0 {
             let _ = self.db.reset_task_verify_retries(task_id);
         }

@@ -444,6 +444,330 @@ impl Orchestrator {
 
         Ok((is_fresh_and_passed, latest_receipt, current_tree_hash))
     }
+
+    /// Single source of truth for enforcing the Verification Invariant (`AGENTS.md §1.10`):
+    /// checks that `project` has a non-empty UI-configured `verify_command` AND `task_id` holds
+    /// a fresh, passing `VerificationReceipt` whose `worktree_tree_hash` matches the current
+    /// on-disk working tree (including tracked edits and untracked files) and `command`.
+    pub(crate) fn enforce_verification_gate(
+        &self,
+        task_id: &str,
+        project: &Project,
+    ) -> Result<VerificationReceipt, String> {
+        let configured_cmd = project
+            .verify_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(cmd) = configured_cmd else {
+            return Err(format!(
+                "项目「{}」未配置确定性验证门禁命令（verify_command），已拒绝合并或交付操作（已保留 Worktree 等待人工验收）。",
+                project.name
+            ));
+        };
+
+        let (is_fresh_and_passed, latest_receipt, _current_tree_hash) =
+            self.check_verification_freshness(task_id)?;
+
+        if is_fresh_and_passed {
+            if let Some(receipt) = latest_receipt {
+                return Ok(receipt);
+            }
+        }
+
+        match latest_receipt {
+            None => Err(
+                "该任务尚未运行或通过确定性验证门禁，请先执行验证后再合并或交付。".to_string(),
+            ),
+            Some(r) if !r.passed => Err(format!(
+                "最近一次验证门禁未通过（exit {}），拒绝合并或交付，请先修复并重新验证。",
+                r.exit_code
+            )),
+            Some(r) if r.command.trim() != cmd => Err(
+                "项目验证门禁命令已变更，旧验证凭证已失效，请重新运行验证门禁。".to_string(),
+            ),
+            Some(_) => Err(
+                "工作区代码在最近一次验证通过后发生了新的改动（tree hash 不匹配），请重新运行验证门禁。"
+                    .to_string(),
+            ),
+        }
+    }
+
+    /// Guards `send_to_task` follow-up instructions against bypassing the Verification Invariant:
+    /// if `message` instructs a worker to execute a merge/push/PR delivery action, requires a
+    /// fresh passing `VerificationReceipt` for the task's current working tree before dispatch.
+    pub(crate) fn enforce_send_to_task_delivery_gate(
+        &self,
+        task: &Task,
+        message: &str,
+    ) -> Result<(), String> {
+        let Some(intent) = detect_delivery_bypass_intent(message) else {
+            return Ok(());
+        };
+        if crate::models::is_builtin_workspace_id(&task.project_id) {
+            return Ok(());
+        }
+        let project = self
+            .db
+            .get_project(&task.project_id)
+            .map_err(|e| format!("读取所属项目失败: {}", e))?
+            .ok_or_else(|| format!("找不到所属项目: {}", task.project_id))?;
+
+        match self.enforce_verification_gate(&task.id, &project) {
+            Ok(_) => Ok(()),
+            Err(reason) => {
+                let target = format!("send_to_task:{}", intent);
+                let _ = self.db.record_audit_log(
+                    Some(&task.id),
+                    "task_delivery",
+                    &target,
+                    "rejected",
+                    &reason,
+                );
+                Err(format!(
+                    "安全门禁拒绝通过续跑指令（{}）绕过确定性验证：{} 请先运行验证门禁通过后再执行交付。",
+                    intent, reason
+                ))
+            }
+        }
+    }
+}
+
+/// Detects whether a follow-up prompt (`send_to_task`) attempts to trigger a code delivery
+/// action (pushing to remote, creating/merging a PR, or merging a worktree branch into main/master)
+/// while avoiding false positives on normal coding, testing, review, or upstream sync prompts.
+pub fn detect_delivery_bypass_intent(message: &str) -> Option<&'static str> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Tokenized CLI command checks (`git push`, `gh pr create/merge/ready`, `git merge` into main/base).
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '&' | '|' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '，' | '。' | '；' | '、'
+                )
+        })
+        .map(|raw| {
+            raw.trim_matches(|c: char| matches!(c, '`' | '\'' | '"' | ':' | '：' | '<' | '>'))
+                .to_ascii_lowercase()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut switches_to_base_branch = false;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        if tok == "git" {
+            if let Some((sub, sub_idx)) = find_git_subcommand_in_tokens(&tokens, i + 1) {
+                if sub == "push" {
+                    return Some("git_push");
+                }
+                if matches!(sub, "checkout" | "switch") {
+                    if let Some(target) = first_non_flag_arg(&tokens, sub_idx + 1) {
+                        if matches!(target, "main" | "master") {
+                            switches_to_base_branch = true;
+                        }
+                    }
+                }
+                if sub == "merge" {
+                    let merge_target = first_non_flag_arg(&tokens, sub_idx + 1);
+                    let is_sync_or_abort = tokens
+                        .get(sub_idx + 1)
+                        .is_some_and(|a| matches!(a.as_str(), "--abort" | "--continue" | "--quit"))
+                        || merge_target.is_some_and(|t| {
+                            matches!(t, "main" | "master" | "origin/main" | "origin/master")
+                        });
+                    if switches_to_base_branch || !is_sync_or_abort {
+                        return Some("git_merge_delivery");
+                    }
+                }
+            }
+        } else if tok == "gh" {
+            if let Some((sub, sub_idx)) = find_gh_subcommand_in_tokens(&tokens, i + 1) {
+                if sub == "pr"
+                    && matches!(
+                        tokens.get(sub_idx + 1).map(String::as_str),
+                        Some("create" | "merge" | "ready")
+                    )
+                {
+                    return Some("gh_pr");
+                }
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Collapse whitespace & lowercase for Chinese/English delivery directive detection.
+    let collapsed: String = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+
+    const MERGE_DELIVERY_PHRASES: &[&str] = &[
+        "合并回主分支",
+        "合并到主分支",
+        "合入主分支",
+        "合并回主干",
+        "合并到主干",
+        "合入主干",
+        "合并回 main",
+        "合并回main",
+        "合并到 main",
+        "合并到main",
+        "合入 main",
+        "合入main",
+        "合并回 master",
+        "合并回master",
+        "合并到 master",
+        "合并到master",
+        "合入 master",
+        "合入master",
+        "合并 worktree",
+        "合并worktree",
+        "合并该 worktree",
+        "合并该worktree",
+        "把分支合并回",
+        "把分支合并到",
+        "把改动合并回",
+        "把改动合并到",
+        "合并当前分支到",
+        "merge into main",
+        "merge into master",
+        "merge to main",
+        "merge to master",
+        "merge back to main",
+        "merge back to master",
+        "merge back into main",
+        "merge back into master",
+        "merge worktree",
+        "merge the worktree",
+        "merge and cleanup",
+    ];
+    if MERGE_DELIVERY_PHRASES
+        .iter()
+        .any(|phrase| collapsed.contains(phrase))
+    {
+        return Some("merge_delivery");
+    }
+
+    const PUSH_OR_PR_DELIVERY_PHRASES: &[&str] = &[
+        "推送远端",
+        "推送到远端",
+        "推到远端",
+        "推送分支",
+        "推分支",
+        "推送到 origin",
+        "推送到origin",
+        "推送到 github",
+        "推送到github",
+        "创建 pr",
+        "创建pr",
+        "提 pr",
+        "提pr",
+        "提一个 pr",
+        "提一个pr",
+        "提个 pr",
+        "提个pr",
+        "提交 pr",
+        "提交pr",
+        "发布 pr",
+        "发布pr",
+        "发起 pr",
+        "发起pr",
+        "开 pr",
+        "开pr",
+        "开一个 pr",
+        "开个 pr",
+        "合并 pr",
+        "合并pr",
+        "create pr",
+        "create a pr",
+        "create pull request",
+        "create a pull request",
+        "open pr",
+        "open a pr",
+        "open pull request",
+        "open a pull request",
+        "submit pr",
+        "submit a pr",
+        "publish pr",
+        "publish a pr",
+        "merge pr",
+        "merge the pr",
+        "push to origin",
+        "push to remote",
+        "push the branch",
+        "push branch",
+        "push this branch",
+    ];
+    if PUSH_OR_PR_DELIVERY_PHRASES
+        .iter()
+        .any(|phrase| collapsed.contains(phrase))
+    {
+        return Some("push_or_pr_delivery");
+    }
+
+    None
+}
+
+fn find_git_subcommand_in_tokens(tokens: &[String], start: usize) -> Option<(&str, usize)> {
+    let mut idx = start;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if matches!(
+            tok,
+            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some((tok, idx));
+    }
+    None
+}
+
+fn find_gh_subcommand_in_tokens(tokens: &[String], start: usize) -> Option<(&str, usize)> {
+    let mut idx = start;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if matches!(tok, "-r" | "--repo" | "--hostname") {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some((tok, idx));
+    }
+    None
+}
+
+fn first_non_flag_arg(tokens: &[String], start: usize) -> Option<&str> {
+    let mut idx = start;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if matches!(tok, "-m" | "-s" | "-x" | "--strategy" | "--strategy-option") {
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            idx += 1;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -794,5 +1118,57 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_detect_delivery_bypass_intent_precision_and_recall() {
+        // Explicit delivery/merge/push/PR instructions MUST be caught.
+        let bypass_prompts = [
+            ("请直接执行 git push -u origin HEAD", "git_push"),
+            ("git -C /tmp/wt push origin feat/x", "git_push"),
+            ("运行 `gh pr create --title fix`", "gh_pr"),
+            ("gh -R org/repo pr merge 42", "gh_pr"),
+            ("gh pr ready 42", "gh_pr"),
+            ("git checkout main && git merge feat/demo", "git_merge_delivery"),
+            ("git switch master && git merge agent/1234", "git_merge_delivery"),
+            ("git merge agent/fix-p0", "git_merge_delivery"),
+            ("请帮我把当前分支合并回主分支", "merge_delivery"),
+            ("直接合入 main 并清理", "merge_delivery"),
+            ("please merge into main now", "merge_delivery"),
+            ("请推送远端并创建 PR", "push_or_pr_delivery"),
+            ("帮我提 PR", "push_or_pr_delivery"),
+            ("Please push to origin and open a pull request", "push_or_pr_delivery"),
+        ];
+        for (prompt, expected) in bypass_prompts {
+            assert_eq!(
+                detect_delivery_bypass_intent(prompt),
+                Some(expected),
+                "expected delivery bypass detection '{}' for prompt: {}",
+                expected,
+                prompt
+            );
+        }
+
+        // Legitimate coding, testing, review, and upstream sync prompts MUST NOT false-positive.
+        let safe_prompts = [
+            "",
+            "修复 merge_task_worktree 绕过 VerificationReceipt 的问题",
+            "把 main rebase 过来解决冲突并跑通测试",
+            "请执行 git merge origin/main 同步主分支最新代码并解决冲突",
+            "git merge main",
+            "git merge --abort",
+            "优化 PR 抽屉组件样式与文案",
+            "检查 create_task_pr 的错误处理并补充单元测试",
+            "运行 cargo test --workspace 并修复所有失败用例",
+            "继续完善实现，补齐边界测试",
+        ];
+        for prompt in safe_prompts {
+            assert_eq!(
+                detect_delivery_bypass_intent(prompt),
+                None,
+                "safe follow-up prompt must NOT be flagged as delivery bypass: {}",
+                prompt
+            );
+        }
     }
 }

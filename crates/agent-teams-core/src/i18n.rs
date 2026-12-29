@@ -41,8 +41,6 @@ pub fn normalize_locale(raw: &str) -> Locale {
     }
     if normalized == "en" || normalized.starts_with("en-") || normalized == "english" {
         Locale::EnUs
-    } else if normalized == "zh" || normalized.starts_with("zh-") || normalized == "chinese" {
-        Locale::ZhCn
     } else {
         Locale::ZhCn
     }

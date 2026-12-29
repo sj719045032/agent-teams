@@ -6,62 +6,18 @@
 //!   zero data loss on merge conflict or dirty main repo.
 
 use crate::git;
-use crate::models::{DeliveryAction, DeliveryOutcome, DeliveryPolicy, Project, VerificationReceipt};
+use crate::models::{DeliveryAction, DeliveryOutcome, DeliveryPolicy};
 use crate::orchestrator::Orchestrator;
 
 impl Orchestrator {
-    /// Checks that `project` has a configured `verify_command` AND `task_id` holds a fresh,
-    /// passing `VerificationReceipt` whose `worktree_tree_hash` matches the current on-disk tree.
-    fn enforce_verification_gate(
-        &self,
-        task_id: &str,
-        project: &Project,
-    ) -> Result<VerificationReceipt, String> {
-        let configured_cmd = project
-            .verify_command
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(cmd) = configured_cmd else {
-            return Err(format!(
-                "项目「{}」未配置确定性验证门禁命令（verify_command），已拒绝自动合并或发布 Ready PR（已保留 Worktree 等待人工验收）。",
-                project.name
-            ));
-        };
-
-        let (is_fresh_and_passed, latest_receipt, _current_tree_hash) =
-            self.check_verification_freshness(task_id)?;
-
-        if is_fresh_and_passed {
-            if let Some(receipt) = latest_receipt {
-                return Ok(receipt);
-            }
-        }
-
-        match latest_receipt {
-            None => Err(
-                "该任务尚未运行或通过确定性验证门禁，请先执行验证后再交付。".to_string(),
-            ),
-            Some(r) if !r.passed => Err(format!(
-                "最近一次验证门禁未通过（exit {}），拒绝自动交付，请先修复并重新验证。",
-                r.exit_code
-            )),
-            Some(r) if r.command.trim() != cmd => Err(
-                "项目验证门禁命令已变更，旧验证凭证已失效，请重新运行验证门禁。".to_string(),
-            ),
-            Some(_) => Err(
-                "工作区代码在最近一次验证通过后发生了新的改动（tree hash 不匹配），请重新运行验证门禁。"
-                    .to_string(),
-            ),
-        }
-    }
-
     /// Executes an atomic delivery action (`MergeAndCleanup`, `CreateDraftPr`, or `CreateReadyPr`)
     /// for `task_id`.
     ///
-    /// When `require_verification` is `true`, strictly enforces the Verification Invariant and
-    /// returns `Err(reason)` if no fresh passing `VerificationReceipt` exists for the current
-    /// worktree state.
+    /// Security invariant (`AGENTS.md §1.10`):
+    /// - `MergeAndCleanup` and `CreateReadyPr` ALWAYS enforce the Verification Invariant
+    ///   (a fresh, passing `VerificationReceipt` bound to the current worktree tree hash),
+    ///   even if `require_verification` is `false`.
+    /// - `CreateDraftPr` enforces verification whenever `require_verification` is `true`.
     pub async fn deliver_task(
         &self,
         task_id: &str,
@@ -79,7 +35,13 @@ impl Orchestrator {
             .map_err(|e| format!("读取所属项目失败: {}", e))?
             .ok_or_else(|| format!("找不到所属项目: {}", task.project_id))?;
 
-        let receipt_id = if require_verification {
+        let must_verify = require_verification
+            || matches!(
+                action,
+                DeliveryAction::MergeAndCleanup | DeliveryAction::CreateReadyPr
+            );
+
+        let receipt_id = if must_verify {
             match self.enforce_verification_gate(task_id, &project) {
                 Ok(receipt) => Some(receipt.id),
                 Err(reason) => {

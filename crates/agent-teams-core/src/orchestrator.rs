@@ -348,6 +348,62 @@ impl Orchestrator {
         self.resolve_approval(approval_id, action, reason, answers)
     }
 
+    /// Persists a live approval/question pause into `waiting_reason` (never polluting
+    /// `error_message`), records the clean timeline step event, and notifies the UI host.
+    pub fn apply_approval_requested(&self, approval: &crate::worker::approval::PendingApproval) {
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&approval.task_id);
+        let is_question = approval.interaction_type == "question";
+        let step_summary = if is_question {
+            format!("等待确认选项: {}", approval.title)
+        } else {
+            format!("等待权限审批: {}", approval.title)
+        };
+        let waiting_detail = if approval.detail.trim().is_empty() {
+            approval.title.trim()
+        } else {
+            approval.detail.trim()
+        };
+        let _ = self.db.update_task_status_if(
+            &approval.task_id,
+            &["running", "waiting_input"],
+            "waiting_input",
+            Some(&step_summary),
+            None,
+            None,
+            Some(waiting_detail),
+        );
+        if let Ok(ev) = self.db.append_task_event(
+            &approval.task_id,
+            "step",
+            None,
+            Some(if is_question { "question" } else { "approval" }),
+            &format!(
+                "[{}:{}] {}",
+                if is_question { "question" } else { "approval" },
+                approval.tool_name,
+                waiting_detail
+            ),
+        ) {
+            self.emit_event("task-event", ev);
+        }
+        self.emit_event("approval-requested", approval);
+        self.emit_task_updated(&approval.task_id);
+        if is_question {
+            self.send_native_notification(
+                &format!("需要确认选项 · {}", approval.project_name),
+                &format!("《{}》询问: {}", approval.task_title, approval.title),
+            );
+        } else {
+            self.send_native_notification(
+                &format!("需要权限审批 · {}", approval.project_name),
+                &format!("《{}》请求执行: {}", approval.task_title, approval.title),
+            );
+        }
+    }
+
     pub(crate) fn cancel_task_approvals(&self, task_id: &str) {
         for removed in self.approvals.cancel_for_task(task_id) {
             self.emit_event(
@@ -1654,52 +1710,7 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                         self.cancel_task_approvals(&approval.task_id);
                         continue;
                     }
-                    self.stalled_notified
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&approval.task_id);
-                    let is_question = approval.interaction_type == "question";
-                    let step_summary = if is_question {
-                        format!("等待确认选项: {}", approval.title)
-                    } else {
-                        format!("等待权限审批: {}", approval.title)
-                    };
-                    let _ = self.db.update_task_status_if(
-                        &approval.task_id,
-                        &["running", "waiting_input"],
-                        "waiting_input",
-                        Some(&step_summary),
-                        None,
-                        Some(&approval.detail),
-                        None,
-                    );
-                    if let Ok(ev) = self.db.append_task_event(
-                        &approval.task_id,
-                        "step",
-                        None,
-                        Some(if is_question { "question" } else { "approval" }),
-                        &format!(
-                            "[{}:{}] {}",
-                            if is_question { "question" } else { "approval" },
-                            approval.tool_name,
-                            approval.detail
-                        ),
-                    ) {
-                        self.emit_event("task-event", ev);
-                    }
-                    self.emit_event("approval-requested", &approval);
-                    self.emit_task_updated(&approval.task_id);
-                    if is_question {
-                        self.send_native_notification(
-                            &format!("需要确认选项 · {}", approval.project_name),
-                            &format!("《{}》询问: {}", approval.task_title, approval.title),
-                        );
-                    } else {
-                        self.send_native_notification(
-                            &format!("需要权限审批 · {}", approval.project_name),
-                            &format!("《{}》请求执行: {}", approval.task_title, approval.title),
-                        );
-                    }
+                    self.apply_approval_requested(&approval);
                 }
                 WorkerEvent::ApprovalResolved {
                     task_id,
@@ -2353,16 +2364,14 @@ fn normalize_repo_path_key(raw: &str) -> String {
 fn merge_repos_card(existing: &mut serde_json::Value, incoming: &serde_json::Value) {
     let mut roots: Vec<String> = Vec::new();
     let mut seen_roots: HashSet<String> = HashSet::new();
-    for source in [
+    for raw_root in [
         existing.get("root").and_then(|v| v.as_str()),
         incoming.get("root").and_then(|v| v.as_str()),
-    ] {
-        if let Some(raw_root) = source {
-            for part in raw_root.split(',') {
-                let cleaned = part.trim();
-                if !cleaned.is_empty() && seen_roots.insert(cleaned.to_string()) {
-                    roots.push(cleaned.to_string());
-                }
+    ].into_iter().flatten() {
+        for part in raw_root.split(',') {
+            let cleaned = part.trim();
+            if !cleaned.is_empty() && seen_roots.insert(cleaned.to_string()) {
+                roots.push(cleaned.to_string());
             }
         }
     }

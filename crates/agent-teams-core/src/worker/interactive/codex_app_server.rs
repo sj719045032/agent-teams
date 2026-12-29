@@ -148,8 +148,6 @@ pub(crate) fn build_codex_user_input_response(
     })
 }
 
-/// Extracts `(tool_name, kind, title, detail)` from Claude Code `control_request` (`can_use_tool`).
-
 pub(crate) struct CodexApprovalRequest {
     pub tool_name: String,
     pub kind: String,

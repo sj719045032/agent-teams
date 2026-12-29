@@ -239,12 +239,10 @@ pub trait AgentCliProvider: Send + Sync {
     fn parse_stream_line(&self, line: &str) -> Vec<NormalizedStreamEvent>;
 }
 
-/// Normalizes a user-facing Agent Teams permission mode into the canonical 2-tier set (`auto` | `turbo`).
+/// Normalizes a user-facing Agent Teams permission mode into the canonical 2-tier set (`auto` | `turbo`)
+/// via the single Fail-Closed parser (`PermissionMode::parse`).
 pub fn normalize_worker_mode(mode: &str) -> &'static str {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => "turbo",
-        _ => "auto",
-    }
+    crate::worker::permission::PermissionMode::parse(mode).as_str()
 }
 
 /// Splits an optional `<model>@<effort>` specification (used for `codex` and `claude`
