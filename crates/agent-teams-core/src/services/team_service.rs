@@ -3,7 +3,8 @@ use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::models::{
-    CreateTeamInput, DispatchTaskInput, Task, Team, TeamDetail, TeamMessage,
+    CreateTeamInput, DispatchTaskInput, Task, TaskStatus, Team, TeamDetail, TeamMessage,
+    TeamStatus,
 };
 use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
@@ -459,7 +460,7 @@ impl TeamService {
             id: Uuid::new_v4().to_string(),
             title: title.clone(),
             goal: input.goal.trim().to_string(),
-            status: "active".to_string(),
+            status: TeamStatus::Active.as_str().to_string(),
             max_handoff_rounds: input
                 .max_handoff_rounds
                 .unwrap_or(DEFAULT_MAX_HANDOFF_ROUNDS)
@@ -681,7 +682,7 @@ impl TeamService {
                 .db
                 .get_team(team_id)?
                 .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
-            if team.status == "disbanded" {
+            if team.is_disbanded() {
                 return Err(anyhow!("该协作小队已解散，无法继续发言"));
             }
 
@@ -696,13 +697,13 @@ impl TeamService {
             // User or Master intervention with @mentions automatically resumes a
             // settled (`completed` | `paused`) team back to `active` and resets
             // the handoff fuse for the new round (AGENTS.md §1.2).
-            let mut effective_status = team.status.clone();
+            let mut effective_status = team.status_enum();
             if matches!(sender_name, "user" | "master")
-                && matches!(team.status.as_str(), "paused" | "completed")
+                && team.is_resumable()
                 && !mentions.is_empty()
             {
                 let _ = self.db.reset_team_handoff_rounds(team_id);
-                effective_status = "active".to_string();
+                effective_status = Some(TeamStatus::Active);
             }
 
             let msg = self.db.append_team_message_with_attachments(
@@ -721,7 +722,7 @@ impl TeamService {
             let mut wake_targets: Vec<Task> = Vec::new();
             let mut fuse_tripped_title: Option<String> = None;
 
-            if !msg.mentions.is_empty() && effective_status == "active" {
+            if !msg.mentions.is_empty() && effective_status == Some(TeamStatus::Active) {
                 let mention_all = msg
                     .mentions
                     .iter()
@@ -741,10 +742,8 @@ impl TeamService {
                                 .iter()
                                 .any(|x| x.eq_ignore_ascii_case(&m.member_name));
                         matched
-                            && matches!(
-                                m.status.as_str(),
-                                "done" | "stopped" | "standby" | "error"
-                            )
+                            && m.status_enum()
+                                .is_some_and(TaskStatus::is_wakeable_team_member)
                     })
                     .collect();
 
@@ -760,7 +759,11 @@ impl TeamService {
                             Ok(None) => {
                                 if self
                                     .db
-                                    .update_team_status_if(team_id, "active", "paused")
+                                    .update_team_status_if(
+                                        team_id,
+                                        TeamStatus::Active.as_str(),
+                                        TeamStatus::Paused.as_str(),
+                                    )
                                     .unwrap_or(false)
                                 {
                                     let _ = self.db.append_team_message(
@@ -826,14 +829,14 @@ impl TeamService {
         let team_member_ids: HashSet<String> = members.iter().map(|m| m.id.clone()).collect();
         let error_member_ids: HashSet<String> = members
             .iter()
-            .filter(|m| m.status == "error")
+            .filter(|m| m.has_status(TaskStatus::Error))
             .map(|m| m.id.clone())
             .collect();
 
         // Phase 1: Stop & detach ALL active members BEFORE inspecting or cleaning any worktree.
         for m in &members {
             self.task_service.clear_worktree_tracking(&m.id);
-            if matches!(m.status.as_str(), "running" | "queued" | "waiting_input") {
+            if m.is_live() {
                 self.approval_service.cancel_for_task(&m.id);
                 self.stalled_notified
                     .lock()
@@ -843,8 +846,8 @@ impl TeamService {
                 self.task_service.detach_and_stop_task_worker(&m.id);
                 let _ = self.db.update_task_status_if(
                     &m.id,
-                    &["running", "queued", "waiting_input"],
-                    "stopped",
+                    TaskStatus::LIVE_STATUS_STRS,
+                    TaskStatus::Stopped.as_str(),
                     Some("小队解散，已停止成员"),
                     None,
                     None,
@@ -852,13 +855,18 @@ impl TeamService {
                 );
                 let _ = self.db.append_task_event(
                     &m.id,
-                    "stopped",
+                    TaskStatus::Stopped.as_str(),
                     None,
                     None,
                     "小队解散，进程已中止",
                 );
-                self.task_service
-                    .on_task_terminal_state(Some(m), &m.id, "stopped", None, true);
+                self.task_service.on_task_terminal_state(
+                    Some(m),
+                    &m.id,
+                    TaskStatus::Stopped.as_str(),
+                    None,
+                    true,
+                );
             }
         }
 
@@ -940,10 +948,9 @@ impl TeamService {
                 .db
                 .list_tasks_for_project(&group.project_id)
                 .unwrap_or_default();
-            let any_active_in_wt = project_tasks.iter().any(|t| {
-                git::normalize_workdir_key(&t.workdir) == group_key
-                    && matches!(t.status.as_str(), "running" | "queued" | "waiting_input")
-            });
+            let any_active_in_wt = project_tasks
+                .iter()
+                .any(|t| git::normalize_workdir_key(&t.workdir) == group_key && t.is_live());
             let any_external_ref = project_tasks.iter().any(|t| {
                 !team_member_ids.contains(&t.id)
                     && git::normalize_workdir_key(&t.workdir) == group_key
@@ -999,7 +1006,7 @@ impl TeamService {
 
         // Archive non-error members cleanly while retaining error members for inspection.
         for m in &members {
-            if !error_member_ids.contains(&m.id) && m.status != "archived" {
+            if !error_member_ids.contains(&m.id) && !m.has_status(TaskStatus::Archived) {
                 let step = if cleaned_task_ids.contains(&m.id) {
                     "已清理 Worktree 并归档"
                 } else {
@@ -1007,15 +1014,8 @@ impl TeamService {
                 };
                 let _ = self.db.update_task_status_if(
                     &m.id,
-                    &[
-                        "queued",
-                        "running",
-                        "standby",
-                        "waiting_input",
-                        "done",
-                        "stopped",
-                    ],
-                    "archived",
+                    TaskStatus::DISBAND_ARCHIVE_STATUS_STRS,
+                    TaskStatus::Archived.as_str(),
                     Some(step),
                     None,
                     None,
@@ -1024,7 +1024,8 @@ impl TeamService {
             }
         }
 
-        self.db.update_team_status(team_id, "disbanded")?;
+        self.db
+            .update_team_status(team_id, TeamStatus::Disbanded.as_str())?;
 
         let mut note_parts = vec!["小队已解散，所有活跃成员已停止。".to_string()];
         if !cleaned_members.is_empty() {
@@ -1066,7 +1067,7 @@ impl TeamService {
                 .db
                 .get_team(team_id)?
                 .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
-            if team.status == "disbanded" {
+            if team.is_disbanded() {
                 return Err(anyhow!("该小队已解散，无法恢复"));
             }
 
@@ -1077,11 +1078,13 @@ impl TeamService {
 
             let mut targets: Vec<Task> = members
                 .iter()
-                .filter(|m| matches!(m.status.as_str(), "stopped" | "error"))
+                .filter(|m| m.status_enum().is_some_and(TaskStatus::is_stopped_or_error))
                 .cloned()
                 .collect();
             if targets.is_empty() {
-                if let Some(first_standby) = members.iter().find(|m| m.status == "standby") {
+                if let Some(first_standby) =
+                    members.iter().find(|m| m.has_status(TaskStatus::Standby))
+                {
                     targets.push(first_standby.clone());
                 }
             }
@@ -1089,10 +1092,12 @@ impl TeamService {
                 return Err(anyhow!("该小队当前没有暂停或待恢复的成员"));
             }
 
-            if team.status != "active"
-                && !self
-                    .db
-                    .update_team_status_if(team_id, &team.status, "active")?
+            if !team.is_active()
+                && !self.db.update_team_status_if(
+                    team_id,
+                    &team.status,
+                    TeamStatus::Active.as_str(),
+                )?
             {
                 return Err(anyhow!("小队状态已发生变化，无法恢复"));
             }
@@ -1121,7 +1126,7 @@ impl TeamService {
         let mut first_err: Option<anyhow::Error> = None;
         let mut resumed_any = false;
         for member in &targets {
-            let prompt = if member.status == "standby" {
+            let prompt = if member.has_status(TaskStatus::Standby) {
                 "请开始执行你在小队中的分工，完成后按小队协作规范通过留言板汇报结果。".to_string()
             } else {
                 "上次运行被中断，请从断点继续完成你在小队中的分工，完成后按小队协作规范汇报结果。"
@@ -1144,7 +1149,11 @@ impl TeamService {
         if !resumed_any {
             let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.db.update_team_status_if(team_id, "active", "paused");
+            let _ = self.db.update_team_status_if(
+                team_id,
+                TeamStatus::Active.as_str(),
+                TeamStatus::Paused.as_str(),
+            );
             self.emit_teams_changed();
             return Err(first_err.unwrap_or_else(|| anyhow!("恢复小队成员失败")));
         }
@@ -1189,7 +1198,7 @@ impl TeamService {
             let Ok(Some(team)) = self.db.get_team(team_id) else {
                 return;
             };
-            if team.status != "active" {
+            if !team.is_active() {
                 return;
             }
             let Ok(members) = self.db.list_tasks_for_team(team_id) else {
@@ -1199,16 +1208,14 @@ impl TeamService {
                 return;
             }
 
-            let any_active = members
-                .iter()
-                .any(|m| matches!(m.status.as_str(), "running" | "queued" | "waiting_input"));
+            let any_active = members.iter().any(Task::is_live);
             if any_active {
                 return;
             }
 
             // Check if any member still has an unconsumed `@mention` waiting to be processed
             for m in &members {
-                if m.member_name.is_empty() || m.status == "error" {
+                if m.member_name.is_empty() || m.has_status(TaskStatus::Error) {
                     continue;
                 }
                 let cursor = self.db.get_task_last_read_team_seq(&m.id).unwrap_or(0);
@@ -1227,12 +1234,18 @@ impl TeamService {
                 }
             }
 
-            let error_members: Vec<&Task> =
-                members.iter().filter(|m| m.status == "error").collect();
-            let standby_members: Vec<&Task> =
-                members.iter().filter(|m| m.status == "standby").collect();
-            let stopped_members: Vec<&Task> =
-                members.iter().filter(|m| m.status == "stopped").collect();
+            let error_members: Vec<&Task> = members
+                .iter()
+                .filter(|m| m.has_status(TaskStatus::Error))
+                .collect();
+            let standby_members: Vec<&Task> = members
+                .iter()
+                .filter(|m| m.has_status(TaskStatus::Standby))
+                .collect();
+            let stopped_members: Vec<&Task> = members
+                .iter()
+                .filter(|m| m.has_status(TaskStatus::Stopped))
+                .collect();
 
             // Deterministic self-healing: when no member errored or stopped, un-woken `standby`
             // members exist (e.g., coder forgot to `@reviewer`), and at least one upstream writable
@@ -1246,7 +1259,7 @@ impl TeamService {
                 let done_writable: Vec<&Task> = members
                     .iter()
                     .filter(|m| {
-                        m.status == "done"
+                        m.has_status(TaskStatus::Done)
                             && m.tracks_code_diff()
                             && (m.diff_files_count > 0
                                 || m.diff_additions > 0
@@ -1336,10 +1349,14 @@ impl TeamService {
                     } else {
                         // `max_handoff_rounds` exhausted -> fall through cleanly to `paused` below.
                         let is_fully_completed = false;
-                        let next_status = "paused";
+                        let next_status = TeamStatus::Paused;
                         if !self
                             .db
-                            .update_team_status_if(team_id, "active", next_status)
+                            .update_team_status_if(
+                                team_id,
+                                TeamStatus::Active.as_str(),
+                                next_status.as_str(),
+                            )
                             .unwrap_or(false)
                         {
                             return;
@@ -1356,10 +1373,14 @@ impl TeamService {
                     }
                 } else {
                     let is_fully_completed = false;
-                    let next_status = "paused";
+                    let next_status = TeamStatus::Paused;
                     if !self
                         .db
-                        .update_team_status_if(team_id, "active", next_status)
+                        .update_team_status_if(
+                            team_id,
+                            TeamStatus::Active.as_str(),
+                            next_status.as_str(),
+                        )
                         .unwrap_or(false)
                     {
                         return;
@@ -1379,9 +1400,9 @@ impl TeamService {
                     && standby_members.is_empty()
                     && stopped_members.is_empty();
                 let next_status = if is_fully_completed {
-                    "completed"
+                    TeamStatus::Completed
                 } else {
-                    "paused"
+                    TeamStatus::Paused
                 };
 
                 if is_fully_completed {
@@ -1394,7 +1415,11 @@ impl TeamService {
                 // Atomic CAS (`WHERE status = 'active'`) guarantees at-most-once phase convergence & callback.
                 if !self
                     .db
-                    .update_team_status_if(team_id, "active", next_status)
+                    .update_team_status_if(
+                        team_id,
+                        TeamStatus::Active.as_str(),
+                        next_status.as_str(),
+                    )
                     .unwrap_or(false)
                 {
                     return;
@@ -1633,7 +1658,7 @@ impl TeamService {
             let Ok(Some(team)) = self.db.get_team(team_id) else {
                 return;
             };
-            if team.status != "active" {
+            if !team.is_active() {
                 return;
             }
 
@@ -1660,7 +1685,11 @@ impl TeamService {
                 Ok(None) => {
                     if self
                         .db
-                        .update_team_status_if(team_id, "active", "paused")
+                        .update_team_status_if(
+                            team_id,
+                            TeamStatus::Active.as_str(),
+                            TeamStatus::Paused.as_str(),
+                        )
                         .unwrap_or(false)
                     {
                         let _ = self.db.append_team_message(

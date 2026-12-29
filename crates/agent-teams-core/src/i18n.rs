@@ -1,3 +1,4 @@
+use crate::models::TaskStatus;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -67,23 +68,27 @@ pub fn master_language_instruction(locale: Locale) -> &'static str {
 
 /// Returns the localized human-readable label for a task status string.
 pub fn status_label(status: &str, locale: Locale) -> &'static str {
+    if let Some(parsed) = TaskStatus::parse(status) {
+        return match (parsed, locale) {
+            (TaskStatus::Queued, Locale::ZhCn) => "排队中",
+            (TaskStatus::Queued, Locale::EnUs) => "Queued",
+            (TaskStatus::Standby, Locale::ZhCn) => "待命中",
+            (TaskStatus::Standby, Locale::EnUs) => "Standby",
+            (TaskStatus::Running, Locale::ZhCn) => "运行中",
+            (TaskStatus::Running, Locale::EnUs) => "Running",
+            (TaskStatus::WaitingInput, Locale::ZhCn) => "待处理",
+            (TaskStatus::WaitingInput, Locale::EnUs) => "Needs Attention",
+            (TaskStatus::Done, Locale::ZhCn) => "已完成",
+            (TaskStatus::Done, Locale::EnUs) => "Done",
+            (TaskStatus::Error, Locale::ZhCn) => "报错",
+            (TaskStatus::Error, Locale::EnUs) => "Error",
+            (TaskStatus::Stopped, Locale::ZhCn) => "已停止",
+            (TaskStatus::Stopped, Locale::EnUs) => "Stopped",
+            (TaskStatus::Archived, Locale::ZhCn) => "已归档",
+            (TaskStatus::Archived, Locale::EnUs) => "Archived",
+        };
+    }
     match (status.trim().to_ascii_lowercase().as_str(), locale) {
-        ("queued", Locale::ZhCn) => "排队中",
-        ("queued", Locale::EnUs) => "Queued",
-        ("standby", Locale::ZhCn) => "待命中",
-        ("standby", Locale::EnUs) => "Standby",
-        ("running", Locale::ZhCn) => "运行中",
-        ("running", Locale::EnUs) => "Running",
-        ("waiting_input", Locale::ZhCn) => "待处理",
-        ("waiting_input", Locale::EnUs) => "Needs Attention",
-        ("done", Locale::ZhCn) => "已完成",
-        ("done", Locale::EnUs) => "Done",
-        ("error", Locale::ZhCn) => "报错",
-        ("error", Locale::EnUs) => "Error",
-        ("stopped", Locale::ZhCn) => "已停止",
-        ("stopped", Locale::EnUs) => "Stopped",
-        ("archived", Locale::ZhCn) => "已归档",
-        ("archived", Locale::EnUs) => "Archived",
         ("stalled", Locale::ZhCn) => "疑似卡住",
         ("stalled", Locale::EnUs) => "Stalled",
         (_, Locale::ZhCn) => "未知状态",
@@ -118,19 +123,28 @@ pub fn notification_text_with_detail(
 ) -> NotificationText {
     let clean_detail = detail.map(str::trim).filter(|s| !s.is_empty());
 
-    let notif_title = match (kind.trim().to_ascii_lowercase().as_str(), locale) {
-        ("done", Locale::ZhCn) => format!("✓ [{}] 任务已完成", project),
-        ("done", Locale::EnUs) => format!("✓ [{}] Task Completed", project),
-        ("waiting_input", Locale::ZhCn) => format!("⚠ [{}] 需要你确认", project),
-        ("waiting_input", Locale::EnUs) => format!("⚠ [{}] Needs Your Attention", project),
-        ("error", Locale::ZhCn) => format!("✕ [{}] 任务出错", project),
-        ("error", Locale::EnUs) => format!("✕ [{}] Task Failed", project),
-        ("stalled", Locale::ZhCn) => format!("⏱ [{}] 任务疑似卡住", project),
-        ("stalled", Locale::EnUs) => format!("⏱ [{}] Task Appears Stalled", project),
-        ("stopped", Locale::ZhCn) => format!("■ [{}] 任务已停止", project),
-        ("stopped", Locale::EnUs) => format!("■ [{}] Task Stopped", project),
-        (_, Locale::ZhCn) => format!("• [{}] 任务状态更新", project),
-        (_, Locale::EnUs) => format!("• [{}] Task Update", project),
+    let notif_title = if let Some(parsed) = TaskStatus::parse(kind) {
+        match (parsed, locale) {
+            (TaskStatus::Done, Locale::ZhCn) => format!("✓ [{}] 任务已完成", project),
+            (TaskStatus::Done, Locale::EnUs) => format!("✓ [{}] Task Completed", project),
+            (TaskStatus::WaitingInput, Locale::ZhCn) => format!("⚠ [{}] 需要你确认", project),
+            (TaskStatus::WaitingInput, Locale::EnUs) => {
+                format!("⚠ [{}] Needs Your Attention", project)
+            }
+            (TaskStatus::Error, Locale::ZhCn) => format!("✕ [{}] 任务出错", project),
+            (TaskStatus::Error, Locale::EnUs) => format!("✕ [{}] Task Failed", project),
+            (TaskStatus::Stopped, Locale::ZhCn) => format!("■ [{}] 任务已停止", project),
+            (TaskStatus::Stopped, Locale::EnUs) => format!("■ [{}] Task Stopped", project),
+            (_, Locale::ZhCn) => format!("• [{}] 任务状态更新", project),
+            (_, Locale::EnUs) => format!("• [{}] Task Update", project),
+        }
+    } else {
+        match (kind.trim().to_ascii_lowercase().as_str(), locale) {
+            ("stalled", Locale::ZhCn) => format!("⏱ [{}] 任务疑似卡住", project),
+            ("stalled", Locale::EnUs) => format!("⏱ [{}] Task Appears Stalled", project),
+            (_, Locale::ZhCn) => format!("• [{}] 任务状态更新", project),
+            (_, Locale::EnUs) => format!("• [{}] Task Update", project),
+        }
     };
 
     let notif_body = match (clean_detail, locale) {

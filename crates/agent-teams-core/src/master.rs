@@ -533,14 +533,6 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn is_non_terminal_task_status(status: &str) -> bool {
-    matches!(status, "queued" | "running" | "waiting_input" | "standby")
-}
-
-fn is_terminal_visible_task_status(status: &str) -> bool {
-    matches!(status, "done" | "error" | "stopped")
-}
-
 fn build_live_tasks_and_teams_json(tasks: &[Task], teams: &[Team]) -> (Vec<Value>, Vec<Value>) {
     const MAX_STANDALONE_TOTAL: usize = 14;
     const MAX_STANDALONE_TERMINAL: usize = 6;
@@ -553,9 +545,9 @@ fn build_live_tasks_and_teams_json(tasks: &[Task], teams: &[Team]) -> (Vec<Value
     for t in tasks {
         if let Some(tid) = t.team_id.as_deref() {
             members_by_team.entry(tid).or_default().push(t);
-        } else if is_non_terminal_task_status(&t.status) {
+        } else if t.is_non_terminal() {
             non_terminal.push(t);
-        } else if is_terminal_visible_task_status(&t.status) {
+        } else if t.is_terminal_visible() {
             terminal.push(t);
         }
     }
@@ -614,7 +606,7 @@ fn build_live_tasks_and_teams_json(tasks: &[Task], teams: &[Team]) -> (Vec<Value
 
     let active_teams: Vec<Value> = teams
         .iter()
-        .filter(|t| t.status != "disbanded")
+        .filter(|t| !t.is_disbanded())
         .take(MAX_ACTIVE_TEAMS)
         .map(|t| {
             let mut team_members = members_by_team

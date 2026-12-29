@@ -664,6 +664,34 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// Live statuses (`running | queued | waiting_input`) as canonical DB strings for CAS checks.
+    pub const LIVE_STATUS_STRS: &'static [&'static str] = &[
+        Self::Running.as_str(),
+        Self::Queued.as_str(),
+        Self::WaitingInput.as_str(),
+    ];
+
+    /// All non-archived task statuses as canonical DB strings for archive CAS transitions.
+    pub const NON_ARCHIVED_STATUS_STRS: &'static [&'static str] = &[
+        Self::Queued.as_str(),
+        Self::Running.as_str(),
+        Self::Standby.as_str(),
+        Self::WaitingInput.as_str(),
+        Self::Done.as_str(),
+        Self::Error.as_str(),
+        Self::Stopped.as_str(),
+    ];
+
+    /// Non-archived, non-error statuses archived when disbanding a team (retains `error` members).
+    pub const DISBAND_ARCHIVE_STATUS_STRS: &'static [&'static str] = &[
+        Self::Queued.as_str(),
+        Self::Running.as_str(),
+        Self::Standby.as_str(),
+        Self::WaitingInput.as_str(),
+        Self::Done.as_str(),
+        Self::Stopped.as_str(),
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Queued => "queued",
@@ -695,7 +723,8 @@ impl TaskStatus {
         Self::from_str_opt(raw)
     }
 
-    /// True when the task expects a live worker or in-memory scheduler entry.
+    /// True when the task expects a live worker or in-memory scheduler entry
+    /// (`queued | running | waiting_input`).
     pub const fn is_live(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::WaitingInput)
     }
@@ -705,9 +734,50 @@ impl TaskStatus {
         self.is_live()
     }
 
+    /// True when the task is actively running or queued for execution (`running | queued`).
+    pub const fn is_running_or_queued(self) -> bool {
+        matches!(self, Self::Running | Self::Queued)
+    }
+
+    /// True when the task has not reached any terminal state
+    /// (`queued | running | waiting_input | standby`).
+    pub const fn is_non_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Queued | Self::Running | Self::WaitingInput | Self::Standby
+        )
+    }
+
+    /// True when the task has reached any terminal state (`done | error | stopped | archived`).
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Error | Self::Stopped | Self::Archived
+        )
+    }
+
+    /// True when the task is in a visible terminal state (`done | error | stopped`, excluding `archived`).
+    pub const fn is_terminal_visible(self) -> bool {
+        matches!(self, Self::Done | Self::Error | Self::Stopped)
+    }
+
     /// True when the task has completed or been archived and must never be re-dispatched by recovery.
     pub const fn is_completed_or_archived(self) -> bool {
         matches!(self, Self::Done | Self::Archived)
+    }
+
+    /// True when the task is stopped or errored (`stopped | error`).
+    pub const fn is_stopped_or_error(self) -> bool {
+        matches!(self, Self::Stopped | Self::Error)
+    }
+
+    /// True when a settled/idle team member can be woken by an `@mention`
+    /// (`done | stopped | standby | error`).
+    pub const fn is_wakeable_team_member(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Stopped | Self::Standby | Self::Error
+        )
     }
 }
 
@@ -743,6 +813,15 @@ impl TeamStatus {
 
     pub fn parse(raw: &str) -> Option<Self> {
         Self::from_str_opt(raw)
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    /// True when a settled team (`paused | completed`) can be reactivated back to `active`.
+    pub const fn is_resumable(self) -> bool {
+        matches!(self, Self::Paused | Self::Completed)
     }
 
     pub const fn is_terminal(self) -> bool {
@@ -803,6 +882,44 @@ impl Task {
         TaskStatus::parse(&self.status)
     }
 
+    /// Returns true when `self.status` matches the given [`TaskStatus`].
+    pub fn has_status(&self, status: TaskStatus) -> bool {
+        self.status_enum() == Some(status)
+    }
+
+    /// Returns true when this task is live (`queued | running | waiting_input`).
+    pub fn is_live(&self) -> bool {
+        self.status_enum().is_some_and(TaskStatus::is_live)
+    }
+
+    /// Returns true when this task is `running` or `queued`.
+    pub fn is_running_or_queued(&self) -> bool {
+        self.status_enum()
+            .is_some_and(TaskStatus::is_running_or_queued)
+    }
+
+    /// Returns true when this task is non-terminal (`queued | running | waiting_input | standby`).
+    pub fn is_non_terminal(&self) -> bool {
+        self.status_enum().is_some_and(TaskStatus::is_non_terminal)
+    }
+
+    /// Returns true when this task has reached a terminal state (`done | error | stopped | archived`).
+    pub fn is_terminal(&self) -> bool {
+        self.status_enum().is_some_and(TaskStatus::is_terminal)
+    }
+
+    /// Returns true when this task is in a visible terminal state (`done | error | stopped`).
+    pub fn is_terminal_visible(&self) -> bool {
+        self.status_enum()
+            .is_some_and(TaskStatus::is_terminal_visible)
+    }
+
+    /// Returns true when this task is `done` or `archived`.
+    pub fn is_completed_or_archived(&self) -> bool {
+        self.status_enum()
+            .is_some_and(TaskStatus::is_completed_or_archived)
+    }
+
     /// Returns whether this task owns/tracks workspace code diffs.
     /// Team members sharing another member's worktree (`team_id.is_some() && isolation_type == "shared"`,
     /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, while
@@ -830,6 +947,26 @@ impl Team {
     /// Parses `self.status` into the strongly-typed [`TeamStatus`] enum.
     pub fn status_enum(&self) -> Option<TeamStatus> {
         TeamStatus::parse(&self.status)
+    }
+
+    /// Returns true when `self.status` matches the given [`TeamStatus`].
+    pub fn has_status(&self, status: TeamStatus) -> bool {
+        self.status_enum() == Some(status)
+    }
+
+    /// Returns true when this team is currently `active`.
+    pub fn is_active(&self) -> bool {
+        self.has_status(TeamStatus::Active)
+    }
+
+    /// Returns true when this team is `disbanded`.
+    pub fn is_disbanded(&self) -> bool {
+        self.has_status(TeamStatus::Disbanded)
+    }
+
+    /// Returns true when this team is settled (`paused | completed`) and resumable.
+    pub fn is_resumable(&self) -> bool {
+        self.status_enum().is_some_and(TeamStatus::is_resumable)
     }
 }
 
@@ -1498,5 +1635,59 @@ mod tests {
                 safe_or_invalid
             );
         }
+    }
+
+    #[test]
+    fn test_task_and_team_status_predicates() {
+        assert!(TaskStatus::Queued.is_live());
+        assert!(TaskStatus::Running.is_live());
+        assert!(TaskStatus::WaitingInput.is_live());
+        assert!(!TaskStatus::Standby.is_live());
+        assert!(!TaskStatus::Done.is_live());
+
+        assert!(TaskStatus::Running.is_running_or_queued());
+        assert!(TaskStatus::Queued.is_running_or_queued());
+        assert!(!TaskStatus::WaitingInput.is_running_or_queued());
+
+        assert!(TaskStatus::Standby.is_non_terminal());
+        assert!(!TaskStatus::Standby.is_terminal());
+        assert!(TaskStatus::Done.is_terminal());
+        assert!(TaskStatus::Archived.is_terminal());
+        assert!(TaskStatus::Done.is_terminal_visible());
+        assert!(TaskStatus::Error.is_terminal_visible());
+        assert!(TaskStatus::Stopped.is_terminal_visible());
+        assert!(!TaskStatus::Archived.is_terminal_visible());
+
+        assert!(TaskStatus::Stopped.is_stopped_or_error());
+        assert!(TaskStatus::Error.is_stopped_or_error());
+        assert!(!TaskStatus::Done.is_stopped_or_error());
+
+        for wakeable in [
+            TaskStatus::Done,
+            TaskStatus::Stopped,
+            TaskStatus::Standby,
+            TaskStatus::Error,
+        ] {
+            assert!(wakeable.is_wakeable_team_member());
+        }
+        for non_wakeable in [
+            TaskStatus::Queued,
+            TaskStatus::Running,
+            TaskStatus::WaitingInput,
+            TaskStatus::Archived,
+        ] {
+            assert!(!non_wakeable.is_wakeable_team_member());
+        }
+
+        assert_eq!(TaskStatus::LIVE_STATUS_STRS.len(), 3);
+        assert_eq!(TaskStatus::NON_ARCHIVED_STATUS_STRS.len(), 7);
+        assert_eq!(TaskStatus::DISBAND_ARCHIVE_STATUS_STRS.len(), 6);
+
+        assert!(TeamStatus::Active.is_active());
+        assert!(!TeamStatus::Paused.is_active());
+        assert!(TeamStatus::Paused.is_resumable());
+        assert!(TeamStatus::Completed.is_resumable());
+        assert!(!TeamStatus::Active.is_resumable());
+        assert!(!TeamStatus::Disbanded.is_resumable());
     }
 }

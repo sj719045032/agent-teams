@@ -9,6 +9,7 @@ use crate::master::TaskStreamEvent;
 use crate::migrations::TelemetryRun;
 use crate::models::{
     normalize_mode, normalize_provider_id, DispatchTaskInput, QueuedTaskFollowup, Task, TaskEvent,
+    TaskStatus, TeamStatus,
 };
 use crate::scheduler::{ScheduleDecision, TaskPriority, TaskScheduler};
 use crate::services::approval_service::ApprovalService;
@@ -546,7 +547,7 @@ impl TaskService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if matches!(prev.status.as_str(), "running" | "queued") {
+        if prev.is_running_or_queued() {
             return Err(anyhow!("任务正在运行中，请先停止后再切换工作 CLI 引擎"));
         }
         let next_prov = normalize_provider_id(provider);
@@ -793,7 +794,7 @@ impl TaskService {
                     .get_task(dep_id)?
                     .ok_or_else(|| anyhow!("前置依赖任务不存在: {}", dep_id))?;
                 dag.add_dependency(&task_id, dep_id)?;
-                if upstream.status != "done" {
+                if !upstream.has_status(TaskStatus::Done) {
                     pending_deps_count += 1;
                 }
             }
@@ -869,10 +870,7 @@ impl TaskService {
                     matches!(upstream.isolation_type.as_str(), "worktree" | "shared");
                 let upstream_dir_exists =
                     !upstream.workdir.trim().is_empty() && Path::new(&upstream.workdir).exists();
-                let upstream_pending_wt = matches!(
-                    upstream.status.as_str(),
-                    "queued" | "running" | "standby" | "waiting_input"
-                );
+                let upstream_pending_wt = upstream.is_non_terminal();
                 if upstream_has_worktree && (upstream_dir_exists || upstream_pending_wt) {
                     // Seamlessly reuse upstream's live/pending worktree so committed & uncommitted
                     // changes flow directly into the next pipeline stage with zero code loss.
@@ -1002,9 +1000,9 @@ impl TaskService {
 
             let now = Utc::now().timestamp_millis();
             let initial_status = if input.start_immediately {
-                "queued"
+                TaskStatus::Queued
             } else {
-                "standby"
+                TaskStatus::Standby
             };
             let task = Task {
                 id: task_id.clone(),
@@ -1012,7 +1010,7 @@ impl TaskService {
                 project_name: project.name.clone(),
                 title: input.title.trim().to_string(),
                 prompt: input.prompt.trim().to_string(),
-                status: initial_status.to_string(),
+                status: initial_status.as_str().to_string(),
                 mode: mode.clone(),
                 model,
                 provider: provider.clone(),
@@ -1089,7 +1087,7 @@ impl TaskService {
         if let Some(warn_msg) = guardrail_warning {
             let _ = self.db.append_task_event(
                 &task.id,
-                "waiting_input",
+                TaskStatus::WaitingInput.as_str(),
                 None,
                 Some("guardrail"),
                 &warn_msg,
@@ -1182,8 +1180,8 @@ impl TaskService {
                         .db
                         .update_task_status_if(
                             &task.id,
-                            &["queued"],
-                            "running",
+                            &[TaskStatus::Queued.as_str()],
+                            TaskStatus::Running.as_str(),
                             Some(&step),
                             None,
                             None,
@@ -1198,7 +1196,7 @@ impl TaskService {
                         self.emit_tasks_changed();
                         return Ok(task);
                     }
-                    task.status = "running".to_string();
+                    task.status = TaskStatus::Running.as_str().to_string();
                     task.latest_step_text = step;
                     self.emit_tasks_changed();
 
@@ -1225,8 +1223,8 @@ impl TaskService {
                         .db
                         .update_task_status_if(
                             &task.id,
-                            &["queued"],
-                            "queued",
+                            &[TaskStatus::Queued.as_str()],
+                            TaskStatus::Queued.as_str(),
                             Some(&step),
                             None,
                             None,
@@ -1253,17 +1251,21 @@ impl TaskService {
         self.detach_and_stop_task_worker(&task.id);
         let _ = self.db.update_task_status_if(
             &task.id,
-            &["running", "queued"],
-            "error",
+            &[TaskStatus::Running.as_str(), TaskStatus::Queued.as_str()],
+            TaskStatus::Error.as_str(),
             Some(step_text),
             None,
             Some(&err_msg),
             None,
         );
-        let _ = self
-            .db
-            .append_task_event(&task.id, "error", None, None, &err_msg);
-        self.on_task_terminal_state(Some(task), &task.id, "error", None, true);
+        let _ = self.db.append_task_event(
+            &task.id,
+            TaskStatus::Error.as_str(),
+            None,
+            None,
+            &err_msg,
+        );
+        self.on_task_terminal_state(Some(task), &task.id, TaskStatus::Error.as_str(), None, true);
         self.emit_tasks_changed();
     }
 
@@ -1285,8 +1287,8 @@ impl TaskService {
                 .db
                 .update_task_status_if(
                     &task_id,
-                    &["queued"],
-                    "running",
+                    &[TaskStatus::Queued.as_str()],
+                    TaskStatus::Running.as_str(),
                     Some(&step),
                     None,
                     None,
@@ -1391,10 +1393,11 @@ impl TaskService {
         }
 
         // 2. Check DAG downstream unblocking (when done) or failure notification
-        let promoted_dag_downstream = if terminal_status == "done" {
+        let terminal_enum = TaskStatus::parse(terminal_status);
+        let promoted_dag_downstream = if terminal_enum == Some(TaskStatus::Done) {
             self.promote_ready_dag_dependents(task_id) > 0
         } else {
-            if terminal_status == "error" || terminal_status == "stopped" {
+            if terminal_enum.is_some_and(TaskStatus::is_stopped_or_error) {
                 self.mark_blocked_dag_dependents();
             }
             false
@@ -1433,7 +1436,7 @@ impl TaskService {
             let Some(downstream_task) = self.db.get_task(&downstream_id).ok().flatten() else {
                 continue;
             };
-            if downstream_task.status != "queued" {
+            if !downstream_task.has_status(TaskStatus::Queued) {
                 continue;
             }
 
@@ -1484,8 +1487,8 @@ impl TaskService {
                     let step = format!("前置依赖已完成，排队等待槽位（第 {} 位）...", position);
                     let _ = self.db.update_task_status_if(
                         &downstream_id,
-                        &["queued"],
-                        "queued",
+                        &[TaskStatus::Queued.as_str()],
+                        TaskStatus::Queued.as_str(),
                         Some(&step),
                         None,
                         None,
@@ -1518,8 +1521,8 @@ impl TaskService {
             );
             let _ = self.db.update_task_status_if(
                 &downstream_id,
-                &["queued"],
-                "queued",
+                &[TaskStatus::Queued.as_str()],
+                TaskStatus::Queued.as_str(),
                 Some(&note),
                 None,
                 None,
@@ -1555,7 +1558,7 @@ impl TaskService {
             ScheduleDecision::RunNow => {
                 self.db.update_task_status(
                     task_id,
-                    "running",
+                    TaskStatus::Running.as_str(),
                     Some(running_step),
                     None,
                     None,
@@ -1590,7 +1593,7 @@ impl TaskService {
                 let step = format!("并发槽位已满，排队等待中（第 {} 位）...", position);
                 self.db.update_task_status(
                     task_id,
-                    "queued",
+                    TaskStatus::Queued.as_str(),
                     Some(&step),
                     None,
                     None,
@@ -1654,7 +1657,7 @@ impl TaskService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if prev_task.status == "archived" {
+        if prev_task.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
         }
         if reset_verify_retries {
@@ -1785,9 +1788,9 @@ impl TaskService {
                 let t_lock = self.team_lock(tid);
                 let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(Some(team)) = self.db.get_team(tid) {
-                    if team.status == "paused" || team.status == "completed" {
+                    if team.is_resumable() {
                         self.db
-                            .update_team_status_if(tid, &team.status, "active")
+                            .update_team_status_if(tid, &team.status, TeamStatus::Active.as_str())
                             .unwrap_or(false)
                     } else {
                         false
@@ -1877,7 +1880,7 @@ impl TaskService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.status == "archived" {
+        if task.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
         }
         let trimmed_msg = message.trim().to_string();
@@ -1889,7 +1892,7 @@ impl TaskService {
             return Err(anyhow!("追问内容不能为空"));
         }
 
-        if task.status != "running" && task.status != "queued" {
+        if !task.is_running_or_queued() {
             let _ = self.send_to_task(
                 task_id,
                 trimmed_msg,
@@ -2078,7 +2081,7 @@ impl TaskService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if prev.status == "archived" {
+        if prev.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档成员任务已封存，无法唤醒交接"));
         }
 
@@ -2133,7 +2136,7 @@ impl TaskService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if prev_task.status == "archived" {
+        if prev_task.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档任务已封存，请先取消归档后再续跑"));
         }
 
@@ -2230,7 +2233,7 @@ impl TaskService {
         // 2. Dynamically assemble transient CLI handoff prompt (never persisted to task_events)
         let needs_handoff_context = provider_switched
             || prev_task.agy_conversation_id.is_none()
-            || prev_task.status == "error";
+            || prev_task.has_status(TaskStatus::Error);
 
         let cli_prompt = if needs_handoff_context {
             let mut ctx_parts = vec![
@@ -2931,18 +2934,28 @@ impl TaskService {
         if !stopped {
             let updated = self.db.update_task_status_if(
                 task_id,
-                &["running", "queued", "waiting_input"],
-                "stopped",
+                TaskStatus::LIVE_STATUS_STRS,
+                TaskStatus::Stopped.as_str(),
                 Some("已手动停止"),
                 None,
                 None,
                 None,
             )?;
             if updated {
-                let _ = self
-                    .db
-                    .append_task_event(task_id, "stopped", None, None, "任务已手动停止");
-                self.on_task_terminal_state(task_before.as_ref(), task_id, "stopped", None, true);
+                let _ = self.db.append_task_event(
+                    task_id,
+                    TaskStatus::Stopped.as_str(),
+                    None,
+                    None,
+                    "任务已手动停止",
+                );
+                self.on_task_terminal_state(
+                    task_before.as_ref(),
+                    task_id,
+                    TaskStatus::Stopped.as_str(),
+                    None,
+                    true,
+                );
                 self.emit_tasks_changed();
             }
         }
@@ -2961,16 +2974,8 @@ impl TaskService {
         self.clear_queued_task_followups(task_id);
         let _ = self.db.update_task_status_if(
             task_id,
-            &[
-                "queued",
-                "running",
-                "standby",
-                "waiting_input",
-                "done",
-                "error",
-                "stopped",
-            ],
-            "archived",
+            TaskStatus::NON_ARCHIVED_STATUS_STRS,
+            TaskStatus::Archived.as_str(),
             None,
             None,
             None,
@@ -2996,14 +3001,14 @@ impl TaskService {
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false)
         {
-            "done"
+            TaskStatus::Done
         } else {
-            "stopped"
+            TaskStatus::Stopped
         };
         let _ = self.db.update_task_status_if(
             task_id,
-            &["archived"],
-            target_status,
+            &[TaskStatus::Archived.as_str()],
+            target_status.as_str(),
             None,
             None,
             None,
@@ -3126,10 +3131,7 @@ impl TaskService {
             self.db.delete_task(task_id)?;
         }
 
-        let was_active = task_before
-            .as_ref()
-            .map(|t| matches!(t.status.as_str(), "running" | "queued" | "waiting_input"))
-            .unwrap_or(false);
+        let was_active = task_before.as_ref().map(Task::is_live).unwrap_or(false);
         self.on_task_terminal_state(
             task_before.as_ref(),
             task_id,
@@ -3236,7 +3238,7 @@ async fn run_async_worktree_materialization(
                 .get_task(&owner_task_id)
                 .ok()
                 .flatten()
-                .map(|t| t.status == "archived")
+                .map(|t| t.has_status(TaskStatus::Archived))
                 .unwrap_or(true);
         if !safe_to_clean {
             return None;
@@ -3372,7 +3374,7 @@ async fn run_async_worktree_materialization(
     if let Some(warn_msg) = prepared.init_warning {
         if let Ok(ev) = db.append_task_event(
             &owner_task_id,
-            "waiting_input",
+            TaskStatus::WaitingInput.as_str(),
             None,
             None,
             &format!("Worktree 初始化脚本警告：{}", warn_msg),

@@ -4,6 +4,7 @@
 use crate::db::Database;
 use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
+use crate::models::TaskStatus;
 use crate::services::approval_service::ApprovalService;
 use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
 use crate::services::delivery_service::DeliveryRuntime;
@@ -287,7 +288,7 @@ impl WatchdogService {
         else {
             return Ok(false);
         };
-        if task.status != "running" {
+        if !task.has_status(TaskStatus::Running) {
             return Ok(false);
         }
 
@@ -295,7 +296,8 @@ impl WatchdogService {
         let mut preserved_summary = String::new();
         if let Ok(events) = self.db.list_task_events(task_id, 60) {
             for ev in events.iter().rev() {
-                if (ev.step_type.as_deref() == Some("agent_response") || ev.event_type == "done")
+                if (ev.step_type.as_deref() == Some("agent_response")
+                    || ev.event_type == TaskStatus::Done.as_str())
                     && !ev.content.trim().is_empty()
                 {
                     preserved_summary = ev.content.trim().to_string();
@@ -362,8 +364,8 @@ impl WatchdogService {
             .db
             .update_task_status_if(
                 task_id,
-                &["running", "waiting_input"],
-                "done",
+                &[TaskStatus::Running.as_str(), TaskStatus::WaitingInput.as_str()],
+                TaskStatus::Done.as_str(),
                 Some(step_text),
                 Some(&preserved_summary),
                 None,
@@ -412,7 +414,7 @@ impl WatchdogService {
         let promoted_downstream = self.task_service.on_task_terminal_state(
             updated_task.as_ref().or(Some(&task)),
             task_id,
-            "done",
+            TaskStatus::Done.as_str(),
             None,
             true,
         );
@@ -424,7 +426,7 @@ impl WatchdogService {
                 .reconcile_team_lifecycle(tid, delivery_runtime);
         } else if let Some(t) = updated_task {
             let notif = i18n::notification_text_with_detail(
-                "done",
+                TaskStatus::Done.as_str(),
                 &t.project_name,
                 &t.title,
                 Some(&event_content),
@@ -484,13 +486,13 @@ impl WatchdogService {
                         .unwrap_or_else(|e| e.into_inner());
                     let active_ids: HashSet<String> = tasks
                         .iter()
-                        .filter(|t| t.status == "running")
+                        .filter(|t| t.has_status(TaskStatus::Running))
                         .map(|t| t.id.clone())
                         .collect();
                     notified.retain(|id| active_ids.contains(id));
 
                     for t in tasks {
-                        if t.status == "running" && !notified.contains(&t.id) {
+                        if t.has_status(TaskStatus::Running) && !notified.contains(&t.id) {
                             let runtime_activity = self.workers.runtime_activity(&t.id);
                             if let Some(finding) = evaluate_task_stall(
                                 &t.latest_step_text,

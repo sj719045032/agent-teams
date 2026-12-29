@@ -7,7 +7,7 @@
 //! - `claude` native subagents: aggregates `[tool:Agent ...]` / `[tool:Task ...]` subagent delegations
 
 use crate::db::Database;
-use crate::models::{Task, TaskEvent};
+use crate::models::{Task, TaskEvent, TaskStatus};
 use crate::worker::provider::truncate_hint;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,7 @@ pub struct NativeMultiAgentSnapshot {
 }
 
 fn is_terminal_task_status(status: &str) -> bool {
-    matches!(status, "done" | "error" | "stopped" | "archived")
+    TaskStatus::parse(status).is_some_and(TaskStatus::is_terminal)
 }
 
 /// Sanitizes a conversation ID so it can never escape its brain directory.
@@ -376,6 +376,7 @@ pub(crate) fn parse_agy_swarm_dir(
 
     let mut title = fallback_title.to_string();
     let mut agents: Vec<NativeSubAgentInfo> = Vec::new();
+    let task_status_enum = TaskStatus::parse(task_status);
     let task_terminal = is_terminal_task_status(task_status);
 
     if let Ok(raw) = std::fs::read_to_string(&members_path) {
@@ -420,7 +421,7 @@ pub(crate) fn parse_agy_swarm_dir(
                     let status = if killed {
                         "stopped"
                     } else if task_terminal {
-                        if task_status == "done" || task_status == "archived" {
+                        if task_status_enum.is_some_and(TaskStatus::is_completed_or_archived) {
                             "completed"
                         } else {
                             "stopped"
@@ -638,10 +639,10 @@ pub(crate) fn parse_codex_subagents_from_events(
         return None;
     }
 
-    let task_terminal = is_terminal_task_status(&task.status);
-    let root_status = if task.status == "done" || task.status == "archived" {
+    let task_terminal = task.is_terminal();
+    let root_status = if task.is_completed_or_archived() {
         "completed"
-    } else if task.status == "running" || task.status == "queued" {
+    } else if task.is_running_or_queued() {
         "running"
     } else {
         "stopped"
@@ -666,7 +667,7 @@ pub(crate) fn parse_codex_subagents_from_events(
     for name in order {
         let raw_st = states.get(&name).map(String::as_str).unwrap_or("running");
         let final_st = if task_terminal && raw_st == "running" {
-            if task.status == "done" || task.status == "archived" {
+            if task.is_completed_or_archived() {
                 "completed"
             } else {
                 "stopped"
@@ -746,7 +747,7 @@ pub(crate) fn parse_claude_subagents_from_events(
         return None;
     }
 
-    let task_terminal = is_terminal_task_status(&task.status);
+    let task_terminal = task.is_terminal();
     let mut agents = Vec::with_capacity(order.len());
     for (idx, desc) in order.into_iter().enumerate() {
         let name = format!("subagent-{}", idx + 1);
@@ -755,7 +756,7 @@ pub(crate) fn parse_claude_subagents_from_events(
             raw_st = "completed";
         }
         let final_st = if task_terminal && raw_st == "running" {
-            if task.status == "done" || task.status == "archived" {
+            if task.is_completed_or_archived() {
                 "completed"
             } else {
                 "stopped"
@@ -792,7 +793,7 @@ pub(crate) fn parse_claude_subagents_from_events(
             "running"
         };
         let final_st = if task_terminal && raw_st == "running" {
-            if task.status == "done" || task.status == "archived" {
+            if task.is_completed_or_archived() {
                 "completed"
             } else {
                 "stopped"

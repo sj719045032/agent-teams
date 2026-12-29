@@ -3,7 +3,7 @@ use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::master::TaskStreamEvent;
 use crate::models::{
-    CreatePrResult, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
+    CreatePrResult, DiffResult, MergeResult, PushBranchResult, Task, TaskGitContext, TaskStatus,
 };
 use crate::recovery::{self, WorktreeGcReport};
 use crate::scheduler::TaskScheduler;
@@ -416,10 +416,7 @@ impl GitService {
                 other.id != task_id && git::normalize_workdir_key(&other.workdir) == target_key
             })
             .collect();
-        if peer_same_workdir
-            .iter()
-            .any(|other| matches!(other.status.as_str(), "running" | "queued" | "waiting_input"))
-        {
+        if peer_same_workdir.iter().any(Task::is_live) {
             return Err(anyhow!(
                 "仍有其他活跃任务正在共享该 Worktree，请先停止相关任务后再清理。"
             ));
@@ -449,8 +446,8 @@ impl GitService {
         }
         let _ = self.db.update_task_status_if(
             task_id,
-            &["queued", "running", "standby", "waiting_input", "done", "error", "stopped"],
-            "archived",
+            TaskStatus::NON_ARCHIVED_STATUS_STRS,
+            TaskStatus::Archived.as_str(),
             Some("已清理 Worktree 并归档"),
             None,
             None,

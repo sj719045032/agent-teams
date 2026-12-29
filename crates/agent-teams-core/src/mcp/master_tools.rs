@@ -7,7 +7,7 @@ use crate::mcp::result::ToolExecResult;
 use crate::models::{
     is_builtin_workspace_id, normalize_provider_id, AttachContinuationOutcome, BacklogPriority,
     BacklogStatus, ContinuationUpdateMode, CreateTeamInput, CreateTeamMemberInput, DeliveryAction,
-    DispatchTaskInput, WorkflowFailurePolicy, WorkflowStepKind,
+    DispatchTaskInput, Task, TaskStatus, TeamStatus, WorkflowFailurePolicy, WorkflowStepKind,
 };
 use crate::orchestrator::Orchestrator;
 use crate::services::backlog_service::{
@@ -1548,7 +1548,7 @@ pub(super) fn execute_tool_structured(
                 .list_teams(24)
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|team| include_archived || team.status != "disbanded")
+                .filter(|team| include_archived || !team.is_disbanded())
                 .filter_map(|team| {
                     let members = orch.db.list_tasks_for_team(&team.id).unwrap_or_default();
                     if let Some(pf) = project_filter {
@@ -1560,16 +1560,15 @@ pub(super) fn execute_tool_structured(
                         }
                     }
                     if let Some(st) = status_filter {
-                        let matches_status = match st {
-                            "running" => {
-                                team.status != "disbanded"
-                                    && members
-                                        .iter()
-                                        .any(|m| m.status == "running" || m.status == "queued")
+                        let matches_status = match (TaskStatus::parse(st), TeamStatus::parse(st)) {
+                            (Some(TaskStatus::Running), _) => {
+                                !team.is_disbanded()
+                                    && members.iter().any(Task::is_running_or_queued)
                             }
-                            "done" => team.status == "completed",
-                            "active" => team.status != "disbanded",
-                            other => team.status == other,
+                            (Some(TaskStatus::Done), _) => team.has_status(TeamStatus::Completed),
+                            (_, Some(TeamStatus::Active)) => !team.is_disbanded(),
+                            (_, Some(team_st)) => team.has_status(team_st),
+                            _ => team.status == st,
                         };
                         if !matches_status {
                             return None;
@@ -1797,7 +1796,7 @@ pub(super) fn execute_tool_structured(
             let tasks = orch.db.list_tasks(false)?;
             let mut archived_ids = Vec::new();
             for t in tasks {
-                if t.team_id.is_some() || t.status != "done" {
+                if t.team_id.is_some() || !t.has_status(TaskStatus::Done) {
                     continue;
                 }
                 if let Some(pf) = project_filter {
