@@ -2845,8 +2845,10 @@ mod tests {
 
     #[test]
     fn test_effective_autonomy_level_respects_project_override() {
-        let mut settings = AppSettings::default();
-        settings.default_autonomy_level = AutonomyLevel::Milestone;
+        let settings = AppSettings {
+            default_autonomy_level: AutonomyLevel::Milestone,
+            ..AppSettings::default()
+        };
 
         assert_eq!(
             effective_autonomy_level(&settings, None),
@@ -3272,7 +3274,7 @@ mod tests {
         )
         .with_project_id("proj-hf");
 
-        let plan1 = orch.resolve_callback_batch_plan(&[ev1.clone()]);
+        let plan1 = orch.resolve_callback_batch_plan(std::slice::from_ref(&ev1));
         assert_eq!(plan1.effective_autonomy, AutonomyLevel::HandsFree);
         assert_eq!(
             plan1.directive,
@@ -3298,7 +3300,7 @@ mod tests {
             "构建成功",
         )
         .with_project_id("proj-hf");
-        let plan2 = orch.resolve_callback_batch_plan(&[ev2.clone()]);
+        let plan2 = orch.resolve_callback_batch_plan(std::slice::from_ref(&ev2));
         assert_eq!(
             plan2.directive,
             CallbackDirective::AutonomousContinue {
@@ -3309,7 +3311,7 @@ mod tests {
         );
 
         // 3. Hop 3 succeeds, hop 4 trips circuit breaker
-        let plan3 = orch.resolve_callback_batch_plan(&[ev2.clone()]);
+        let plan3 = orch.resolve_callback_batch_plan(std::slice::from_ref(&ev2));
         assert_eq!(
             plan3.directive,
             CallbackDirective::AutonomousContinue {
@@ -3318,7 +3320,7 @@ mod tests {
                 autonomy: AutonomyLevel::HandsFree,
             }
         );
-        let plan4 = orch.resolve_callback_batch_plan(&[ev2.clone()]);
+        let plan4 = orch.resolve_callback_batch_plan(std::slice::from_ref(&ev2));
         assert_eq!(
             plan4.directive,
             CallbackDirective::PassiveSummaryOnly {
@@ -3335,7 +3337,7 @@ mod tests {
         assert_eq!(orch.continuation.hops_used(&session_key), 0);
 
         orch.cancel_master_turn();
-        let paused_plan = orch.resolve_callback_batch_plan(&[ev2.clone()]);
+        let paused_plan = orch.resolve_callback_batch_plan(std::slice::from_ref(&ev2));
         assert_eq!(
             paused_plan.directive,
             CallbackDirective::PassiveSummaryOnly {
@@ -3426,7 +3428,7 @@ mod tests {
         );
         let sup_ev = SystemCallbackEvent::new("t-sup", "sup-repo", "Task", "done", "ok")
             .with_project_id("proj-sup");
-        let sup_plan = orch.resolve_callback_batch_plan(&[sup_ev.clone()]);
+        let sup_plan = orch.resolve_callback_batch_plan(std::slice::from_ref(&sup_ev));
         assert_eq!(
             sup_plan.directive,
             CallbackDirective::PassiveSummaryOnly {

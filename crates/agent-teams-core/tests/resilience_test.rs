@@ -641,7 +641,7 @@ fn test_scheduler_thread_safety_under_concurrent_enqueue() {
     let snap = sched.snapshot();
     assert_eq!(snap.running_count, 4);
     assert_eq!(snap.queued_count, 12);
-    for (_, count) in &snap.per_project_running {
+    for count in snap.per_project_running.values() {
         assert!(*count <= 2);
     }
 }

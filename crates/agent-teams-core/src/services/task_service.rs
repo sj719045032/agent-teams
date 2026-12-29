@@ -3865,8 +3865,10 @@ done
         let stub = write_mock_agy_acp_script(&aux_dir, &log_file);
 
         let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
-        let mut settings = AppSettings::default();
-        settings.agy_path = stub.to_string_lossy().to_string();
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
 
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -4001,8 +4003,10 @@ done
         let stub = write_mock_agy_acp_script(&aux_dir, &aux_dir.join("cli.log"));
 
         let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
-        let mut settings = AppSettings::default();
-        settings.agy_path = stub.to_string_lossy().to_string();
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
 
         let orch = Orchestrator::new(
@@ -4115,8 +4119,10 @@ done
         let stub = write_mock_agy_acp_script(&aux_dir, &aux_dir.join("cli.log"));
 
         let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
-        let mut settings = AppSettings::default();
-        settings.agy_path = stub.to_string_lossy().to_string();
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
 
         let orch = Orchestrator::new(
@@ -4227,8 +4233,10 @@ done
         let stub = write_mock_agy_acp_script(&aux_dir, &log_file);
 
         let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
-        let mut settings = AppSettings::default();
-        settings.agy_path = stub.to_string_lossy().to_string();
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
 
         let orch = Orchestrator::new(

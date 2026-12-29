@@ -68,6 +68,5 @@ jobs:
           RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
 
-      - name: Run Clippy lints (non-blocking)
-        continue-on-error: true
+      - name: Run Clippy lints (zero warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings

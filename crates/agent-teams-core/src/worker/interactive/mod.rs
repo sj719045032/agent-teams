@@ -539,8 +539,6 @@ pub(super) async fn await_live_question(
     }
 }
 
-/// Extracts `(kind, title, detail)` from an ACP `session/request_permission` `toolCall` object.
-
 #[cfg(test)]
 mod tests {
     use super::*;
