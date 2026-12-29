@@ -24,6 +24,7 @@ import { ProviderBadge } from "./ProviderBadge";
 import { RunLocationBadge, formatCompactWorkdir } from "./RunLocationBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ConfirmPopover } from "./ConfirmPopover";
+import { ContinuationBanner } from "./ContinuationBanner";
 import { SlideDrawer } from "./SlideDrawer";
 import { AttachmentGallery, PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
@@ -555,12 +556,17 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
               )}
             </div>
 
-            {/* User Steering Input */}
+            {/* Dynamic Continuation Strip & User Steering Input */}
             {current.team.status !== "disbanded" && (
-              <form
-                onSubmit={(e) => void handleSubmit(e)}
-                className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 space-y-1.5"
-              >
+              <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 space-y-2">
+                <ContinuationBanner
+                  triggerId={`team:${current.team.id}`}
+                  targetActive={current.team.status === "active"}
+                />
+                <form
+                  onSubmit={(e) => void handleSubmit(e)}
+                  className="space-y-1.5"
+                >
                 {imageAttachments.error && (
                   <p className="text-[11.5px] text-rose-300 px-1">
                     {imageAttachments.error}
@@ -624,7 +630,8 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                     </button>
                   </div>
                 </div>
-              </form>
+                </form>
+              </div>
             )}
           </>
         )}

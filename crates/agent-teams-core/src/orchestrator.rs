@@ -20,6 +20,9 @@ use crate::models::{
 };
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
 use crate::services::approval_service::ApprovalService;
+use crate::services::backlog_service::{
+    BacklogCreateSource, BacklogService, CreateBacklogRequest, UpdateBacklogRequest,
+};
 use crate::services::callback_service::CallbackDispatchService;
 use crate::services::continuation_service::MasterContinuationEngine;
 use crate::services::delivery_service::{DeliveryRuntime, DeliveryService};
@@ -63,6 +66,7 @@ pub struct Orchestrator {
     // Independent domain services composed via explicit dependency injection
     pub recovery: StartupRecoveryService,
     pub approval_service: Arc<ApprovalService>,
+    pub backlog_service: Arc<BacklogService>,
     pub delivery_service: Arc<DeliveryService>,
     pub master_session_service: Arc<MasterSessionService>,
     pub callback_service: Arc<CallbackDispatchService>,
@@ -129,7 +133,9 @@ impl Orchestrator {
             Arc::clone(&host),
             Arc::clone(&stalled_notified),
         ));
+        let backlog_service = Arc::new(BacklogService::new(Arc::clone(&db), Arc::clone(&host)));
         let delivery_service = Arc::new(DeliveryService::new(Arc::clone(&db), Arc::clone(&host)));
+        let continuation = MasterContinuationEngine::with_db(Arc::clone(&db));
         let master_session_service =
             Arc::new(MasterSessionService::new(Arc::clone(&db), Arc::clone(&host)));
         let callback_service = Arc::new(CallbackDispatchService::new(
@@ -151,12 +157,13 @@ impl Orchestrator {
             workers,
             approvals,
             scheduler,
-            continuation: MasterContinuationEngine::new(),
+            continuation,
             provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
             host,
             runtime: runtime.clone(),
             recovery,
             approval_service,
+            backlog_service,
             delivery_service,
             master_session_service,
             callback_service,
@@ -303,6 +310,38 @@ impl Orchestrator {
         self.approval_service.cancel_for_task(task_id);
     }
 
+    // ---------- Backlog Service Facade ----------
+
+    pub fn list_backlog_items(
+        &self,
+        project_filter: Option<&str>,
+        status: Option<crate::models::BacklogStatus>,
+        include_closed: bool,
+    ) -> Result<Vec<crate::models::BacklogItem>> {
+        self.backlog_service
+            .list_items(project_filter, status, include_closed)
+    }
+
+    pub fn create_backlog_item(
+        &self,
+        req: CreateBacklogRequest,
+        source: BacklogCreateSource,
+    ) -> Result<crate::models::BacklogItem> {
+        self.backlog_service.create_item(req, source)
+    }
+
+    pub fn update_backlog_item(
+        &self,
+        item_id: &str,
+        req: UpdateBacklogRequest,
+    ) -> Result<crate::models::BacklogItem> {
+        self.backlog_service.update_item(item_id, req)
+    }
+
+    pub fn delete_backlog_item(&self, item_id: &str) -> Result<bool> {
+        self.backlog_service.delete_item(item_id)
+    }
+
     // ---------- Delivery Service Facade ----------
 
     pub async fn deliver_task(
@@ -311,18 +350,46 @@ impl Orchestrator {
         action: DeliveryAction,
         require_verification: bool,
     ) -> std::result::Result<DeliveryOutcome, String> {
-        self.delivery_service
+        let team_id = self
+            .db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.team_id);
+        let res = self
+            .delivery_service
             .deliver_task(self, task_id, action, require_verification)
-            .await
+            .await;
+        if let Ok(ref outcome) = res {
+            if outcome.merged || outcome.pr_url.is_some() {
+                self.backlog_service
+                    .complete_items_for_delivered_entity(Some(task_id), team_id.as_deref());
+            }
+        }
+        res
     }
 
     pub async fn auto_deliver_task_by_policy(
         &self,
         task_id: &str,
     ) -> std::result::Result<DeliveryOutcome, String> {
-        self.delivery_service
+        let team_id = self
+            .db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.team_id);
+        let res = self
+            .delivery_service
             .auto_deliver_task_by_policy(self, task_id)
-            .await
+            .await;
+        if let Ok(ref outcome) = res {
+            if outcome.merged || outcome.pr_url.is_some() {
+                self.backlog_service
+                    .complete_items_for_delivered_entity(Some(task_id), team_id.as_deref());
+            }
+        }
+        res
     }
 
     // ---------- Startup Recovery Service Facade ----------

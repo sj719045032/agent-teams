@@ -159,6 +159,8 @@ impl Orchestrator {
             && (res.pr_url.starts_with("https://") || res.pr_url.starts_with("http://"))
         {
             let _ = self.db.update_task_pr_url(task_id, Some(&res.pr_url));
+            self.backlog_service
+                .complete_items_for_delivered_entity(Some(task_id), task.team_id.as_deref());
         }
         let _ = self.db.append_task_event(
             task_id,
@@ -254,6 +256,10 @@ impl Orchestrator {
             return Err(anyhow!("{}", reason));
         }
         let res = git::merge_worktree(&project.path, &task.workdir, branch, &base, &task.title)?;
+        if res.success {
+            self.backlog_service
+                .complete_items_for_delivered_entity(Some(task_id), task.team_id.as_deref());
+        }
         let _ = self
             .db
             .append_task_event(task_id, "merge", None, None, &res.message);

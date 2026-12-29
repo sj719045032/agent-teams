@@ -6,8 +6,13 @@ import type {
   AppSettings,
   ApprovalDecisionAction,
   ApprovalResolvedEvent,
+  AttachContinuationResult,
   Attachment,
   AutonomyLevel,
+  BacklogItem,
+  BacklogPriority,
+  BacklogStatus,
+  ContinuationUpdateMode,
   CreatePrResult,
   DeliveryAction,
   DeliveryOutcome,
@@ -27,6 +32,7 @@ import type {
   ModelInfo,
   NativeMultiAgentSnapshot,
   PendingApproval,
+  PendingContinuation,
   Project,
   ProjectRunbook,
   ProviderBinaryStatus,
@@ -372,6 +378,67 @@ export const api = {
       "restore_past_session",
       { sessionId }
     ),
+  listBacklogItems: (projectId?: string | null, includeClosed = true) =>
+    invoke<BacklogItem[]>("list_backlog_items", {
+      projectId: projectId ?? null,
+      includeClosed,
+    }),
+  createBacklogItem: (params: {
+    projectId: string;
+    title: string;
+    description?: string | null;
+    priority?: BacklogPriority | null;
+    userCommitment?: string | null;
+  }) =>
+    invoke<BacklogItem>("create_backlog_item", {
+      projectId: params.projectId,
+      title: params.title,
+      description: params.description ?? null,
+      priority: params.priority ?? null,
+      userCommitment: params.userCommitment ?? null,
+    }),
+  updateBacklogItem: (params: {
+    itemId: string;
+    title?: string | null;
+    description?: string | null;
+    status?: BacklogStatus | null;
+    priority?: BacklogPriority | null;
+    linkedTaskId?: string | null;
+    linkedTeamId?: string | null;
+  }) =>
+    invoke<BacklogItem>("update_backlog_item", {
+      itemId: params.itemId,
+      title: params.title ?? null,
+      description: params.description ?? null,
+      status: params.status ?? null,
+      priority: params.priority ?? null,
+      linkedTaskId: params.linkedTaskId ?? null,
+      linkedTeamId: params.linkedTeamId ?? null,
+    }),
+  deleteBacklogItem: (itemId: string) =>
+    invoke<boolean>("delete_backlog_item", { itemId }),
+  listPendingContinuations: () =>
+    invoke<PendingContinuation[]>("list_pending_continuations"),
+  attachContinuationGoal: (params: {
+    targets: string[];
+    goal: string;
+    mode?: ContinuationUpdateMode | null;
+    backlogItemId?: string | null;
+  }) =>
+    invoke<AttachContinuationResult>("attach_continuation_goal", {
+      targets: params.targets,
+      goal: params.goal,
+      mode: params.mode ?? null,
+      backlogItemId: params.backlogItemId ?? null,
+    }),
+  clearContinuationGoal: (params: {
+    continuationId?: string | null;
+    target?: string | null;
+  }) =>
+    invoke<number>("clear_continuation_goal", {
+      continuationId: params.continuationId ?? null,
+      target: params.target ?? null,
+    }),
   runWorktreeGc: (dryRun = false, minAgeSecs = 3600) =>
     invoke<WorktreeGcReport>("run_worktree_gc", { dryRun, minAgeSecs }),
 
@@ -509,6 +576,14 @@ export const api = {
     listen<WorkflowRunUpdatedEvent>("workflow-run-updated", (e) =>
       cb(e.payload)
     ),
+  onBacklogUpdated: (
+    cb: (items: BacklogItem[]) => void
+  ): Promise<UnlistenFn> =>
+    listen<BacklogItem[]>("backlog-updated", (e) => cb(e.payload)),
+  onContinuationsUpdated: (
+    cb: (items: PendingContinuation[]) => void
+  ): Promise<UnlistenFn> =>
+    listen<PendingContinuation[]>("continuations-updated", (e) => cb(e.payload)),
   onUiAction: (cb: (evt: UiActionEvent) => void): Promise<UnlistenFn> =>
     listen<UiActionEvent>("ui-action", (e) => cb(e.payload)),
 };

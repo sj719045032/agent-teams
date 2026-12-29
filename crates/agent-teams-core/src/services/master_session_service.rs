@@ -289,6 +289,7 @@ impl MasterSessionService {
         orch.master_cancel_requested.store(true, Ordering::SeqCst);
         let session_key = orch.active_master_session_key();
         orch.continuation.mark_user_cancelled(&session_key);
+        orch.emit_continuations_changed();
         let pid = orch.master_acp_pid.swap(0, Ordering::SeqCst);
         if pid > 0 {
             logging::info("orchestrator", &format!("用户手动中止总控进程 (pid={})", pid));
@@ -726,6 +727,7 @@ impl MasterSessionService {
         let _guard = orch.master_lock.lock().await;
         let prev_session_key = orch.active_master_session_key();
         orch.continuation.reset_session(&prev_session_key);
+        orch.emit_continuations_changed();
         let mut settings = self.db.load_settings()?;
         let prev_conv_id = settings.master_conversation_id.clone();
         let locale = i18n::normalize_locale(&settings.language);
@@ -778,7 +780,6 @@ impl MasterSessionService {
         session_id: &str,
     ) -> Result<(crate::migrations::MasterSession, i64)> {
         let prev_session_key = orch.active_master_session_key();
-        orch.continuation.reset_session(&prev_session_key);
         let mut settings = self.db.load_settings()?;
         let prev_conv_id = settings.master_conversation_id.clone();
         let locale = i18n::normalize_locale(&settings.language);
@@ -803,6 +804,9 @@ impl MasterSessionService {
             prev_conv_id.as_deref(),
         )?;
 
+        if prev_session_key != restored.id {
+            orch.continuation.reset_session(&prev_session_key);
+        }
         settings.master_conversation_id = restored.conversation_id.clone();
         self.db.save_settings(&settings)?;
         let _ = self.db.set_setting(master::MASTER_COMPACTED_SUMMARY_KEY, "");
@@ -811,6 +815,7 @@ impl MasterSessionService {
         self.clear_context_usage();
         self.emit_settings_changed();
         self.emit_master_messages_changed();
+        orch.emit_continuations_changed();
         Ok((restored, msg_count))
     }
 

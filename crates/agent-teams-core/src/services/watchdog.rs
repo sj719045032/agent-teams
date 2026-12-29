@@ -264,6 +264,13 @@ impl Orchestrator {
             }
         }
 
+        // Hold an overlap in-flight settlement reference BEFORE detaching the worker so
+        // concurrent `attach_continuation_goal` calls never observe a race gap.
+        let _settlement_handoff_guard = task
+            .team_id
+            .is_none()
+            .then(|| self.continuation.guard_settlement_in_flight(task_id));
+
         // Detach & stop the stuck worker run BEFORE writing `done` so late WorkerEvent::Stopped
         // cannot race and overwrite `done` with `stopped`.
         self.cancel_task_approvals(task_id);

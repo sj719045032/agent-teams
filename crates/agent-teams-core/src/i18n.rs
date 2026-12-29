@@ -195,6 +195,18 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("回忆历史归档会话", "Recall archived sessions"))
     } else if lower.contains("restore_past_session") {
         Some(("恢复历史归档会话", "Restore archived session"))
+    } else if lower.contains("list_backlog_items") {
+        Some(("读取项目待办账本", "List project backlog"))
+    } else if lower.contains("create_backlog_item") {
+        Some(("写入已拍板待办项", "Add committed backlog item"))
+    } else if lower.contains("update_backlog_item") {
+        Some(("更新待办项状态", "Update backlog item"))
+    } else if lower.contains("delete_backlog_item") {
+        Some(("删除待办项", "Delete backlog item"))
+    } else if lower.contains("attach_continuation_goal") {
+        Some(("动态补挂续推目标", "Attach continuation goal"))
+    } else if lower.contains("clear_continuation_goal") {
+        Some(("取消待衔接续推目标", "Clear continuation goal"))
     } else if lower.contains("open_in_ide") {
         Some(("在 IDE 中打开目录", "Open in IDE"))
     } else if lower.contains("open_in_terminal") {

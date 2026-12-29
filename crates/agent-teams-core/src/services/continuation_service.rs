@@ -9,20 +9,27 @@
 //!   `max_auto_orchestrator_hops` and dynamic transient prompt assembly (NEVER persisted to DB
 //!   per `AGENTS.md §1.3`).
 
+use crate::db::Database;
 use crate::git;
 use crate::i18n::{normalize_locale, Locale};
 use crate::logging;
+pub use crate::models::PendingContinuation;
 use crate::models::{
-    clamp_auto_orchestrator_hops, clamp_auto_verify_retries, AppSettings, AutonomyLevel,
-    DeliveryPolicy, Project, Task, Team, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
+    clamp_auto_orchestrator_hops, clamp_auto_verify_retries, AppSettings,
+    AttachContinuationOutcome, AttachContinuationResult, AutonomyLevel, ContinuationUpdateMode,
+    DeliveryPolicy, Project, Task, TaskStatus, Team, TeamStatus, WorkflowRun, WorkflowRunStatus,
+    WorkflowStepStatus,
 };
 use crate::orchestrator::Orchestrator;
 use crate::services::report_batch::{CallbackSignal, PostTaskOutcomeSummary, SystemCallbackEvent};
 use crate::services::workflow_service::WorkflowStepOutcome;
+use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
+
+const MAX_CONTINUATION_GOAL_CHARS: usize = 1200;
 
 const GLOBAL_SESSION_KEY: &str = "__global__";
 
@@ -96,20 +103,6 @@ pub enum PassiveCallbackReason {
     HopBudgetExhausted { hops_used: u8, max_hops: u8 },
 }
 
-/// First-class lightweight continuation contract registered when Master dispatches an
-/// intermediate step (`dispatch_task` / `send_to_task` / `create_team` / `post_team_message`)
-/// as part of a multi-step user request (e.g. rebase -> merge -> cleanup -> build package).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingContinuation {
-    pub id: String,
-    pub session_id: String,
-    /// Task IDs or `"team:<team_id>"` entities whose completion triggers this continuation.
-    pub trigger_ids: Vec<String>,
-    /// Concise natural-language description of what remains after the trigger finishes.
-    pub goal: String,
-    pub created_at: i64,
-}
-
 /// Pure input context for deciding whether a Master system callback may autonomously continue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackContinuationContext {
@@ -160,14 +153,74 @@ impl CallbackDirective {
     }
 }
 
-/// First-class bounded continuation state engine tracking per-session orchestrator hop budgets,
-/// user cancellation pause fences, session-dispatched entities, and explicit continuation intents.
 #[derive(Debug, Default)]
+struct ContinuationEngineState {
+    hops_by_session: HashMap<String, u8>,
+    paused_sessions: HashSet<String>,
+    pending_continuations: HashMap<String, Vec<PendingContinuation>>,
+    dispatched_in_session: HashMap<String, HashSet<String>>,
+    /// Reference-counted entities whose settlement governance or callback delivery is in flight
+    /// (between status transition / worker release and `take_matching_continuations_and_clear_in_flight`).
+    in_flight_settlements: HashMap<String, usize>,
+}
+
+/// RAII guard holding one `in_flight_settlements` refcount across a status-transition handoff.
+pub struct SettlementInFlightGuard<'a> {
+    engine: &'a MasterContinuationEngine,
+    entity_id: String,
+}
+
+impl Drop for SettlementInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.end_settlement_in_flight(&self.entity_id);
+    }
+}
+
+fn canonical_trigger_key(triggers: &[String]) -> Vec<String> {
+    let mut sorted: Vec<String> = triggers.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    sorted
+}
+
+fn merge_continuation_goals(existing: &str, addition: &str) -> String {
+    let existing_trimmed = existing.trim();
+    let addition_trimmed = addition.trim();
+    if existing_trimmed.is_empty() {
+        return addition_trimmed.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect();
+    }
+    if addition_trimmed.is_empty() {
+        return existing_trimmed.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect();
+    }
+    // Avoid duplicating exact lines already present in the existing goal
+    let existing_lines: HashSet<&str> = existing_trimmed.lines().map(str::trim).collect();
+    let new_lines: Vec<&str> = addition_trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !existing_lines.contains(line))
+        .collect();
+    if new_lines.is_empty() {
+        return existing_trimmed.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect();
+    }
+    let combined = format!("{}\n{}", existing_trimmed, new_lines.join("\n"));
+    combined.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect()
+}
+
+/// First-class bounded continuation state engine tracking per-session orchestrator hop budgets,
+/// user cancellation pause fences, session-dispatched entities, in-flight settlement fences,
+/// and durable/dynamic continuation intents.
+#[derive(Default)]
 pub struct MasterContinuationEngine {
-    hops_by_session: RwLock<HashMap<String, u8>>,
-    paused_sessions: RwLock<HashSet<String>>,
-    pending_continuations: RwLock<HashMap<String, Vec<PendingContinuation>>>,
-    dispatched_in_session: RwLock<HashMap<String, HashSet<String>>>,
+    state: RwLock<ContinuationEngineState>,
+    db: Option<Arc<Database>>,
+}
+
+impl std::fmt::Debug for MasterContinuationEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterContinuationEngine")
+            .field("has_db", &self.db.is_some())
+            .finish()
+    }
 }
 
 impl MasterContinuationEngine {
@@ -175,25 +228,58 @@ impl MasterContinuationEngine {
         Self::default()
     }
 
+    /// Creates a DB-backed continuation engine and hydrates persisted `pending_continuations`
+    /// so dynamically attached goals survive process restarts.
+    pub fn with_db(db: Arc<Database>) -> Self {
+        let mut initial = ContinuationEngineState::default();
+        if let Ok(rows) = db.list_pending_continuations(None) {
+            for row in rows {
+                if row.trigger_ids.is_empty() || row.goal.trim().is_empty() {
+                    continue;
+                }
+                let session_key = normalize_session_key(&row.session_id).to_string();
+                let dispatched = initial
+                    .dispatched_in_session
+                    .entry(session_key.clone())
+                    .or_default();
+                for tid in &row.trigger_ids {
+                    dispatched.insert(tid.clone());
+                }
+                initial
+                    .pending_continuations
+                    .entry(session_key)
+                    .or_default()
+                    .push(row);
+            }
+        }
+        Self {
+            state: RwLock::new(initial),
+            db: Some(db),
+        }
+    }
+
     /// Resets the autonomous hop counter for `session_id` (invoked on every new user turn).
     pub fn reset_hops(&self, session_id: &str) {
         let key = normalize_session_key(session_id);
-        let mut map = self
-            .hops_by_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        map.remove(key);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.hops_by_session.remove(key);
     }
 
     /// Invoked whenever the user sends a fresh message in `session_id`: resets the autonomous
-    /// hop budget and clears any prior user-cancel pause fence.
+    /// hop budget and clears any prior user-cancel pause fence while preserving pending goals.
     pub fn on_new_user_turn(&self, session_id: &str) {
         let key = normalize_session_key(session_id);
-        self.reset_hops(key);
-        self.paused_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.hops_by_session.remove(key);
+        guard.paused_sessions.remove(key);
+    }
+
+    /// Explicitly clears any user-cancel pause fence for `session_id` (e.g. when the user
+    /// actively attaches a new continuation goal from the UI).
+    pub fn clear_user_paused(&self, session_id: &str) {
+        let key = normalize_session_key(session_id);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.paused_sessions.remove(key);
     }
 
     /// Invoked when the user explicitly cancels Master (`cancel_master_turn`): pauses autonomous
@@ -201,44 +287,93 @@ impl MasterContinuationEngine {
     /// a new message.
     pub fn mark_user_cancelled(&self, session_id: &str) {
         let key = normalize_session_key(session_id);
-        self.paused_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_string());
-        self.pending_continuations
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.paused_sessions.insert(key.to_string());
+        guard.pending_continuations.remove(key);
+        if let Some(ref db) = self.db {
+            let _ = db.delete_pending_continuations_for_session(key);
+        }
     }
 
     /// Returns `true` when autonomous continuation is paused because the user cancelled Master.
     pub fn is_paused_by_user(&self, session_id: &str) -> bool {
         let key = normalize_session_key(session_id);
-        self.paused_sessions
+        self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .paused_sessions
             .contains(key)
     }
 
-    /// Clears all in-memory continuation state for `session_id` (invoked on session reset/switch).
+    /// Clears all in-memory & persisted continuation state for `session_id` (invoked on session reset/switch).
     pub fn reset_session(&self, session_id: &str) {
         let key = normalize_session_key(session_id);
-        self.hops_by_session
-            .write()
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        guard.hops_by_session.remove(key);
+        guard.paused_sessions.remove(key);
+        guard.pending_continuations.remove(key);
+        guard.dispatched_in_session.remove(key);
+        if let Some(ref db) = self.db {
+            let _ = db.delete_pending_continuations_for_session(key);
+        }
+    }
+
+    /// Marks `entity_id` (`task_id` or `"team:<team_id>"`) as having a settlement callback in
+    /// flight so concurrent `attach_continuation_goal` calls attach safely instead of racing.
+    pub fn begin_settlement_in_flight(&self, entity_id: &str) {
+        let clean = entity_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let counter = guard
+            .in_flight_settlements
+            .entry(clean.to_string())
+            .or_insert(0);
+        *counter = counter.saturating_add(1);
+    }
+
+    /// Releases one in-flight settlement reference for `entity_id` (used when post-task
+    /// governance exits early without emitting a callback, e.g. verification self-heal retry).
+    pub fn end_settlement_in_flight(&self, entity_id: &str) {
+        let clean = entity_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(counter) = guard.in_flight_settlements.get_mut(clean) {
+            if *counter <= 1 {
+                guard.in_flight_settlements.remove(clean);
+            } else {
+                *counter -= 1;
+            }
+        }
+    }
+
+    /// Returns a scoped RAII guard holding one in-flight settlement reference for `entity_id`.
+    pub fn guard_settlement_in_flight(&self, entity_id: &str) -> SettlementInFlightGuard<'_> {
+        let clean = entity_id.trim().to_string();
+        self.begin_settlement_in_flight(&clean);
+        SettlementInFlightGuard {
+            engine: self,
+            entity_id: clean,
+        }
+    }
+
+    /// Returns `true` when `entity_id` currently has an unconsumed settlement callback in flight.
+    pub fn is_settlement_in_flight(&self, entity_id: &str) -> bool {
+        let clean = entity_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.state
+            .read()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-        self.paused_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-        self.pending_continuations
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
-        self.dispatched_in_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+            .in_flight_settlements
+            .get(clean)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     /// Records that Master dispatched or continued `entity_id` (`task_id` or `"team:<team_id>"`)
@@ -250,11 +385,11 @@ impl MasterContinuationEngine {
             return;
         }
         let key = normalize_session_key(session_id);
-        let mut map = self
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let set = guard
             .dispatched_in_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let set = map.entry(key.to_string()).or_default();
+            .entry(key.to_string())
+            .or_default();
         if set.len() >= 128 {
             set.clear();
         }
@@ -264,22 +399,24 @@ impl MasterContinuationEngine {
     /// Returns whether `entity_id` was dispatched/continued by Master during `session_id`.
     pub fn is_dispatched_in_session(&self, session_id: &str, entity_id: &str) -> bool {
         let key = normalize_session_key(session_id);
-        self.dispatched_in_session
+        self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .dispatched_in_session
             .get(key)
             .map(|set| set.contains(entity_id.trim()))
             .unwrap_or(false)
     }
 
-    /// Registers a structured continuation intent bound to `trigger_ids` in `session_id`.
-    /// Empty goals or empty trigger lists are ignored cleanly.
-    pub fn register_continuation_intent(
-        &self,
+    fn upsert_locked(
+        guard: &mut ContinuationEngineState,
+        db: Option<&Arc<Database>>,
         session_id: &str,
         trigger_ids: Vec<String>,
         goal: String,
-    ) -> Option<PendingContinuation> {
+        mode: ContinuationUpdateMode,
+        backlog_item_id: Option<String>,
+    ) -> Option<(PendingContinuation, bool)> {
         let trimmed_goal = goal.trim();
         if trimmed_goal.is_empty() {
             return None;
@@ -296,36 +433,408 @@ impl MasterContinuationEngine {
         }
 
         let key = normalize_session_key(session_id);
-        for tid in &clean_triggers {
-            self.record_session_dispatch(key, tid);
+        {
+            let dispatched = guard
+                .dispatched_in_session
+                .entry(key.to_string())
+                .or_default();
+            if dispatched.len() >= 128 {
+                dispatched.clear();
+            }
+            for tid in &clean_triggers {
+                dispatched.insert(tid.clone());
+            }
+        }
+
+        let clean_backlog = backlog_item_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_key = canonical_trigger_key(&clean_triggers);
+        let now = Utc::now().timestamp_millis();
+
+        let list = guard
+            .pending_continuations
+            .entry(key.to_string())
+            .or_default();
+
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|e| canonical_trigger_key(&e.trigger_ids) == target_key)
+        {
+            existing.goal = match mode {
+                ContinuationUpdateMode::Append => {
+                    merge_continuation_goals(&existing.goal, trimmed_goal)
+                }
+                ContinuationUpdateMode::Replace => {
+                    trimmed_goal.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect()
+                }
+            };
+            if clean_backlog.is_some() {
+                existing.backlog_item_id = clean_backlog;
+            }
+            existing.updated_at = now;
+            let updated = existing.clone();
+            if let Some(database) = db {
+                let _ = database.upsert_pending_continuation(&updated);
+            }
+            return Some((updated, true));
         }
 
         let entry = PendingContinuation {
             id: Uuid::new_v4().to_string(),
             session_id: key.to_string(),
-            trigger_ids: clean_triggers.clone(),
-            goal: trimmed_goal.chars().take(600).collect(),
-            created_at: Utc::now().timestamp_millis(),
+            trigger_ids: clean_triggers,
+            goal: trimmed_goal.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect(),
+            backlog_item_id: clean_backlog,
+            created_at: now,
+            updated_at: now,
         };
 
-        let mut map = self
-            .pending_continuations
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let list = map.entry(key.to_string()).or_default();
-        // Replace any stale plan targeting the exact same single trigger so re-dispatching
-        // `send_to_task` with a newer continuation_goal updates cleanly instead of duplicating.
-        if clean_triggers.len() == 1 {
-            let single = &clean_triggers[0];
-            list.retain(|existing| {
-                !(existing.trigger_ids.len() == 1 && existing.trigger_ids[0] == *single)
-            });
-        }
         if list.len() >= 16 {
-            list.remove(0);
+            let evicted = list.remove(0);
+            if let Some(database) = db {
+                let _ = database.delete_pending_continuation(&evicted.id);
+            }
         }
         list.push(entry.clone());
-        Some(entry)
+        if let Some(database) = db {
+            let _ = database.upsert_pending_continuation(&entry);
+        }
+        Some((entry, false))
+    }
+
+    /// Registers a structured continuation intent bound to `trigger_ids` in `session_id`
+    /// (replacing any existing plan with the exact same trigger set).
+    pub fn register_continuation_intent(
+        &self,
+        session_id: &str,
+        trigger_ids: Vec<String>,
+        goal: String,
+    ) -> Option<PendingContinuation> {
+        self.upsert_continuation_intent(
+            session_id,
+            trigger_ids,
+            goal,
+            ContinuationUpdateMode::Replace,
+            None,
+        )
+        .map(|(entry, _)| entry)
+    }
+
+    /// Dynamically attaches or updates (`Append` or `Replace`) a continuation intent for
+    /// `trigger_ids` in `session_id`, persisting through to SQLite when DB-backed.
+    pub fn upsert_continuation_intent(
+        &self,
+        session_id: &str,
+        trigger_ids: Vec<String>,
+        goal: String,
+        mode: ContinuationUpdateMode,
+        backlog_item_id: Option<String>,
+    ) -> Option<(PendingContinuation, bool)> {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        Self::upsert_locked(
+            &mut guard,
+            self.db.as_ref(),
+            session_id,
+            trigger_ids,
+            goal,
+            mode,
+            backlog_item_id,
+        )
+    }
+
+    /// Atomically classifies target entities while holding the continuation engine write lock
+    /// (serialized against `begin_settlement_in_flight` and
+    /// `release_in_flight_and_peek_ready_continuations`), then upserts the continuation for any
+    /// active/in-flight triggers (or for already-settled triggers when `wake_if_already_settled`
+    /// is true, atomically reserving their in-flight settlement refs under the same lock).
+    pub fn atomic_attach_with_live_check<F>(
+        &self,
+        session_id: &str,
+        goal: String,
+        mode: ContinuationUpdateMode,
+        backlog_item_id: Option<String>,
+        wake_if_already_settled: bool,
+        classify_targets: F,
+    ) -> Result<AttachContinuationResult>
+    where
+        F: FnOnce(&HashMap<String, usize>) -> Result<(Vec<String>, Vec<String>)>,
+    {
+        let trimmed_goal = goal.trim();
+        if trimmed_goal.is_empty() {
+            bail!("续推目标（goal）不能为空");
+        }
+
+        let key = normalize_session_key(session_id);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let (active_triggers, already_settled_triggers) =
+            classify_targets(&guard.in_flight_settlements)?;
+
+        if wake_if_already_settled {
+            guard.paused_sessions.remove(key);
+        }
+
+        if active_triggers.is_empty() {
+            if !wake_if_already_settled {
+                return Ok(AttachContinuationResult {
+                    outcome: AttachContinuationOutcome::AlreadySettled,
+                    continuation_id: None,
+                    active_triggers,
+                    already_settled_triggers,
+                    goal: trimmed_goal.chars().take(MAX_CONTINUATION_GOAL_CHARS).collect(),
+                    backlog_item_id,
+                    immediate_wakeup_dispatched: false,
+                });
+            }
+
+            let Some((entry, _)) = Self::upsert_locked(
+                &mut guard,
+                self.db.as_ref(),
+                key,
+                already_settled_triggers.clone(),
+                trimmed_goal.to_string(),
+                mode,
+                backlog_item_id,
+            ) else {
+                bail!("无法注册空的续推目标或触发器列表");
+            };
+
+            for trigger in &already_settled_triggers {
+                let counter = guard
+                    .in_flight_settlements
+                    .entry(trigger.clone())
+                    .or_insert(0);
+                *counter = counter.saturating_add(1);
+            }
+
+            return Ok(AttachContinuationResult {
+                outcome: AttachContinuationOutcome::AlreadySettled,
+                continuation_id: Some(entry.id),
+                active_triggers,
+                already_settled_triggers,
+                goal: entry.goal,
+                backlog_item_id: entry.backlog_item_id,
+                immediate_wakeup_dispatched: false,
+            });
+        }
+
+        let Some((entry, was_updated)) = Self::upsert_locked(
+            &mut guard,
+            self.db.as_ref(),
+            key,
+            active_triggers.clone(),
+            trimmed_goal.to_string(),
+            mode,
+            backlog_item_id,
+        ) else {
+            bail!("无法注册空的续推目标或触发器列表");
+        };
+
+        Ok(AttachContinuationResult {
+            outcome: if was_updated {
+                AttachContinuationOutcome::Updated
+            } else {
+                AttachContinuationOutcome::Attached
+            },
+            continuation_id: Some(entry.id),
+            active_triggers: entry.trigger_ids,
+            already_settled_triggers,
+            goal: entry.goal,
+            backlog_item_id: entry.backlog_item_id,
+            immediate_wakeup_dispatched: false,
+        })
+    }
+
+    /// Removes a pending continuation by exact ID (or >=6 char unique prefix) in `session_id`.
+    pub fn remove_continuation_by_id(&self, session_id: &str, continuation_id: &str) -> bool {
+        let needle = continuation_id.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        let key = normalize_session_key(session_id);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.pending_continuations.get_mut(key) else {
+            return false;
+        };
+        let target_idx = list
+            .iter()
+            .position(|c| c.id == needle)
+            .or_else(|| {
+                if needle.len() >= 6 {
+                    let matches: Vec<usize> = list
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.id.starts_with(needle))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if matches.len() == 1 {
+                        Some(matches[0])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            });
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        let removed = list.remove(idx);
+        if list.is_empty() {
+            guard.pending_continuations.remove(key);
+        }
+        if let Some(ref db) = self.db {
+            let _ = db.delete_pending_continuation(&removed.id);
+        }
+        true
+    }
+
+    /// Removes or detaches all pending continuations bound to `trigger_id` in `session_id`.
+    /// Returns the number of affected continuations.
+    pub fn remove_continuations_for_trigger(&self, session_id: &str, trigger_id: &str) -> usize {
+        let needle = trigger_id.trim();
+        if needle.is_empty() {
+            return 0;
+        }
+        let key = normalize_session_key(session_id);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.pending_continuations.get_mut(key) else {
+            return 0;
+        };
+
+        let mut affected = 0usize;
+        let mut remaining = Vec::with_capacity(list.len());
+        for mut entry in list.drain(..) {
+            if entry.trigger_ids.iter().any(|t| t == needle) {
+                affected += 1;
+                entry.trigger_ids.retain(|t| t != needle);
+                if entry.trigger_ids.is_empty() {
+                    if let Some(ref db) = self.db {
+                        let _ = db.delete_pending_continuation(&entry.id);
+                    }
+                } else {
+                    entry.updated_at = Utc::now().timestamp_millis();
+                    if let Some(ref db) = self.db {
+                        let _ = db.upsert_pending_continuation(&entry);
+                    }
+                    remaining.push(entry);
+                }
+            } else {
+                remaining.push(entry);
+            }
+        }
+        if remaining.is_empty() {
+            guard.pending_continuations.remove(key);
+        } else {
+            *list = remaining;
+        }
+        affected
+    }
+
+    /// Atomically releases exact `in_flight_settlements` refcounts for `(entity_id, refs)` pairs,
+    /// retires partial triggers for multi-trigger continuations that still have remaining triggers,
+    /// and returns (without deleting) any ready `PendingContinuation` entries whose triggers are
+    /// completely satisfied by `completed_trigger_ids`.
+    ///
+    /// Callers MUST invoke `consume_ready_continuations_by_id` ONLY when `CallbackDirective`
+    /// authorizes autonomous continuation — ensuring `PassiveSummaryOnly` callbacks (e.g.
+    /// `Supervised`, `HumanInterventionRequired`, `delivery_blocked` in Milestone, or
+    /// `HopBudgetExhausted`) NEVER silently destroy pending continuation goals.
+    pub fn release_in_flight_and_peek_ready_continuations(
+        &self,
+        session_id: &str,
+        completed_trigger_ids: &[String],
+        in_flight_releases: &[(String, usize)],
+    ) -> (Vec<PendingContinuation>, bool) {
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+
+        for (raw, refs) in in_flight_releases {
+            if *refs == 0 {
+                continue;
+            }
+            let clean = raw.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            if let Some(counter) = guard.in_flight_settlements.get_mut(clean) {
+                if *counter <= *refs {
+                    guard.in_flight_settlements.remove(clean);
+                } else {
+                    *counter -= *refs;
+                }
+            }
+        }
+
+        if completed_trigger_ids.is_empty() {
+            return (Vec::new(), false);
+        }
+        let settled_set: HashSet<&str> = completed_trigger_ids.iter().map(|s| s.trim()).collect();
+        let key = normalize_session_key(session_id);
+        let Some(list) = guard.pending_continuations.get_mut(key) else {
+            return (Vec::new(), false);
+        };
+
+        let mut ready = Vec::new();
+        let mut mutated_partial = false;
+        for plan in list.iter_mut() {
+            let matched = plan
+                .trigger_ids
+                .iter()
+                .any(|t| settled_set.contains(t.as_str()));
+            if !matched {
+                continue;
+            }
+            let remaining_triggers: Vec<String> = plan
+                .trigger_ids
+                .iter()
+                .filter(|t| !settled_set.contains(t.as_str()))
+                .cloned()
+                .collect();
+            if remaining_triggers.is_empty() {
+                // Ready to execute: peek only (do NOT delete until directive authorizes execution).
+                ready.push(plan.clone());
+            } else {
+                // Partial multi-trigger completion: retire the completed trigger(s) while keeping
+                // the continuation alive for the remaining active trigger(s).
+                plan.trigger_ids = remaining_triggers;
+                plan.updated_at = Utc::now().timestamp_millis();
+                if let Some(ref db) = self.db {
+                    let _ = db.upsert_pending_continuation(plan);
+                }
+                mutated_partial = true;
+            }
+        }
+        (ready, mutated_partial)
+    }
+
+    /// Deletes the specific ready `PendingContinuation` entries (by ID) from `session_id`
+    /// after autonomous continuation has been authorized.
+    pub fn consume_ready_continuations_by_id(&self, session_id: &str, ids: &[String]) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        let id_set: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        let key = normalize_session_key(session_id);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let Some(list) = guard.pending_continuations.get_mut(key) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        list.retain(|entry| {
+            if id_set.contains(entry.id.as_str()) {
+                if let Some(ref db) = self.db {
+                    let _ = db.delete_pending_continuation(&entry.id);
+                }
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if list.is_empty() {
+            guard.pending_continuations.remove(key);
+        }
+        removed
     }
 
     /// Consumes and returns any `PendingContinuation` entries in `session_id` whose triggers have
@@ -335,53 +844,23 @@ impl MasterContinuationEngine {
         session_id: &str,
         settled_ids: &[String],
     ) -> Vec<PendingContinuation> {
-        if settled_ids.is_empty() {
-            return Vec::new();
-        }
-        let settled_set: HashSet<&str> = settled_ids.iter().map(|s| s.trim()).collect();
-        let key = normalize_session_key(session_id);
-        let mut map = self
-            .pending_continuations
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(list) = map.get_mut(key) else {
-            return Vec::new();
-        };
-
-        let mut ready = Vec::new();
-        let mut remaining = Vec::with_capacity(list.len());
-        for mut plan in list.drain(..) {
-            let matched = plan
-                .trigger_ids
-                .iter()
-                .any(|t| settled_set.contains(t.as_str()));
-            if !matched {
-                remaining.push(plan);
-                continue;
-            }
-            plan.trigger_ids
-                .retain(|t| !settled_set.contains(t.as_str()));
-            if plan.trigger_ids.is_empty() {
-                ready.push(plan);
-            } else {
-                remaining.push(plan);
-            }
-        }
-        if remaining.is_empty() {
-            map.remove(key);
-        } else {
-            *list = remaining;
+        let (ready, _) =
+            self.release_in_flight_and_peek_ready_continuations(session_id, settled_ids, &[]);
+        if !ready.is_empty() {
+            let ids: Vec<String> = ready.iter().map(|c| c.id.clone()).collect();
+            self.consume_ready_continuations_by_id(session_id, &ids);
         }
         ready
     }
 
     /// Returns a snapshot of currently pending continuation intents for `session_id`
-    /// (for `<LIVE_WORKSPACE_STATE>` injection).
+    /// (for `<LIVE_WORKSPACE_STATE>` injection and frontend UI).
     pub fn peek_pending_continuations(&self, session_id: &str) -> Vec<PendingContinuation> {
         let key = normalize_session_key(session_id);
-        self.pending_continuations
+        self.state
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .pending_continuations
             .get(key)
             .cloned()
             .unwrap_or_default()
@@ -390,11 +869,13 @@ impl MasterContinuationEngine {
     /// Returns the number of autonomous hops consumed so far for `session_id`.
     pub fn hops_used(&self, session_id: &str) -> u8 {
         let key = normalize_session_key(session_id);
-        let map = self
-            .hops_by_session
+        self.state
             .read()
-            .unwrap_or_else(|e| e.into_inner());
-        map.get(key).copied().unwrap_or(0)
+            .unwrap_or_else(|e| e.into_inner())
+            .hops_by_session
+            .get(key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Atomically attempts to consume one autonomous continuation hop against `max_hops`.
@@ -403,16 +884,13 @@ impl MasterContinuationEngine {
     /// - Returns `Err(current)` without incrementing when the circuit breaker is reached.
     pub fn try_consume_hop(&self, session_id: &str, max_hops: u8) -> Result<u8, u8> {
         let key = normalize_session_key(session_id);
-        let mut map = self
-            .hops_by_session
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        let current = map.get(key).copied().unwrap_or(0);
+        let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+        let current = guard.hops_by_session.get(key).copied().unwrap_or(0);
         if current >= max_hops {
             return Err(current);
         }
         let next = current.saturating_add(1);
-        map.insert(key.to_string(), next);
+        guard.hops_by_session.insert(key.to_string(), next);
         Ok(next)
     }
 
@@ -1053,11 +1531,36 @@ impl Orchestrator {
         }
         let effective_autonomy = effective_batch_autonomy_level(&settings, &projects);
 
-        // 2. Consume matching explicit `PendingContinuation` intents for settled entities
-        let settled_ids: Vec<String> = batch.iter().map(|e| e.task_id.clone()).collect();
-        let matched_continuations = self
+        // 2. Atomically release ONLY exact `in_flight_settlement_refs` carried by events in this
+        //    batch, shrink any partial multi-trigger plans, and PEEK ready continuations without
+        //    deleting them yet (ready continuations are consumed ONLY if `directive.is_autonomous()`).
+        //    `delivery_blocked` counts as a continuation-triggering settlement ONLY in HandsFree
+        //    mode (in Milestone/Supervised it requires human intervention and must not consume).
+        let in_flight_releases: Vec<(String, usize)> = batch
+            .iter()
+            .filter(|e| e.in_flight_settlement_refs > 0)
+            .map(|e| (e.task_id.clone(), e.in_flight_settlement_refs))
+            .collect();
+        let completed_trigger_ids: Vec<String> = batch
+            .iter()
+            .filter(|e| match e.kind.as_str() {
+                "done" | "delivered" | "team_completed" => true,
+                "delivery_blocked" => effective_autonomy == AutonomyLevel::HandsFree,
+                _ => false,
+            })
+            .map(|e| e.task_id.clone())
+            .collect();
+        let (matched_continuations, mutated_partial) = self
             .continuation
-            .take_matching_continuations(&session_id, &settled_ids);
+            .release_in_flight_and_peek_ready_continuations(
+                &session_id,
+                &completed_trigger_ids,
+                &in_flight_releases,
+            );
+        let ready_continuation_ids: Vec<String> = matched_continuations
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
         let continuation_goals: Vec<String> = matched_continuations
             .into_iter()
             .map(|c| c.goal)
@@ -1157,6 +1660,21 @@ impl Orchestrator {
             },
         );
 
+        // Consume ready continuations ONLY when autonomous execution is actually authorized;
+        // on PassiveSummaryOnly (e.g. Supervised, HumanInterventionRequired from another task in
+        // the same batch, Milestone delivery_blocked, or HopBudgetExhausted), preserve them so
+        // committed follow-up intents are NEVER silently dropped.
+        let consumed_ready = if directive.is_autonomous() && !ready_continuation_ids.is_empty() {
+            self.continuation
+                .consume_ready_continuations_by_id(&session_id, &ready_continuation_ids)
+                > 0
+        } else {
+            false
+        };
+        if mutated_partial || consumed_ready {
+            self.emit_continuations_changed();
+        }
+
         // 5. Assemble transient events summary & post-task receipt notes
         let mut events_summary = String::new();
         let mut post_task_notes: Vec<String> = Vec::new();
@@ -1207,6 +1725,7 @@ impl Orchestrator {
         base_detail: String,
         has_auto_promoted_downstream: bool,
     ) {
+        self.continuation.begin_settlement_in_flight(&task.id);
         let orch = Arc::clone(self);
         self.runtime.spawn(async move {
             orch.run_post_task_governance_and_notify(
@@ -1300,6 +1819,7 @@ impl Orchestrator {
                         })
                         .unwrap_or(false);
                     if !still_done {
+                        self.continuation.end_settlement_in_flight(&task.id);
                         return;
                     }
                     ctx.fresh_receipt = Some(PostTaskReceiptSnapshot {
@@ -1316,7 +1836,9 @@ impl Orchestrator {
                         ..Default::default()
                     };
                     let detail = format!("{}\n\n[验证门禁执行异常]\n{}", base_detail, err_msg);
-                    let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                    let entity_id = task.id.clone();
+                    self.send_in_flight_callback(
+                        &entity_id,
                         SystemCallbackEvent::new(
                             task.id,
                             task.project_name,
@@ -1328,7 +1850,7 @@ impl Orchestrator {
                         .with_workflow(task.workflow_run_id, task.workflow_step_id)
                         .with_auto_promoted_downstream(has_auto_promoted_downstream)
                         .with_post_task_outcome(outcome),
-                    ));
+                    );
                     return;
                 }
             }
@@ -1336,7 +1858,9 @@ impl Orchestrator {
 
         match directive {
             PostTaskDirective::PassiveReport => {
-                let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                let entity_id = task.id.clone();
+                self.send_in_flight_callback(
+                    &entity_id,
                     SystemCallbackEvent::new(
                         task.id,
                         task.project_name,
@@ -1347,7 +1871,7 @@ impl Orchestrator {
                     .with_project_id(task.project_id)
                     .with_workflow(task.workflow_run_id, task.workflow_step_id)
                     .with_auto_promoted_downstream(has_auto_promoted_downstream),
-                ));
+                );
             }
             PostTaskDirective::RetryVerificationFailure {
                 attempt,
@@ -1376,7 +1900,9 @@ impl Orchestrator {
                         "{}\n\n[验证门禁未通过（自动自愈派发失败）]\n{}",
                         base_detail, failure_tail
                     );
-                    let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                    let entity_id = task.id.clone();
+                    self.send_in_flight_callback(
+                        &entity_id,
                         SystemCallbackEvent::new(
                             task.id,
                             task.project_name,
@@ -1387,7 +1913,9 @@ impl Orchestrator {
                         .with_project_id(task.project_id)
                         .with_workflow(task.workflow_run_id, task.workflow_step_id)
                         .with_post_task_outcome(outcome),
-                    ));
+                    );
+                } else {
+                    self.continuation.end_settlement_in_flight(&task.id);
                 }
             }
             PostTaskDirective::PauseVerificationExhausted { failure_tail } => {
@@ -1414,7 +1942,9 @@ impl Orchestrator {
                     base_detail,
                     failure_tail.chars().take(1200).collect::<String>()
                 );
-                let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                let entity_id = task.id.clone();
+                self.send_in_flight_callback(
+                    &entity_id,
                     SystemCallbackEvent::new(
                         task.id,
                         task.project_name,
@@ -1425,7 +1955,7 @@ impl Orchestrator {
                     .with_project_id(task.project_id)
                     .with_workflow(task.workflow_run_id, task.workflow_step_id)
                     .with_post_task_outcome(outcome),
-                ));
+                );
             }
             PostTaskDirective::AutoDeliverByPolicy => {
                 match self.auto_deliver_task_by_policy(&task.id).await {
@@ -1451,7 +1981,9 @@ impl Orchestrator {
                             ..Default::default()
                         };
                         let detail = format!("{}\n\n[自动交付结果]\n{}", base_detail, summary);
-                        let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                        let entity_id = task.id.clone();
+                        self.send_in_flight_callback(
+                            &entity_id,
                             SystemCallbackEvent::new(
                                 task.id,
                                 task.project_name,
@@ -1463,7 +1995,7 @@ impl Orchestrator {
                             .with_workflow(task.workflow_run_id, task.workflow_step_id)
                             .with_auto_promoted_downstream(has_auto_promoted_downstream)
                             .with_post_task_outcome(outcome),
-                        ));
+                        );
                     }
                     Ok(deliv) => {
                         let outcome = PostTaskOutcomeSummary {
@@ -1480,7 +2012,9 @@ impl Orchestrator {
                             }
                             None => base_detail,
                         };
-                        let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                        let entity_id = task.id.clone();
+                        self.send_in_flight_callback(
+                            &entity_id,
                             SystemCallbackEvent::new(
                                 task.id,
                                 task.project_name,
@@ -1492,7 +2026,7 @@ impl Orchestrator {
                             .with_workflow(task.workflow_run_id, task.workflow_step_id)
                             .with_auto_promoted_downstream(has_auto_promoted_downstream)
                             .with_post_task_outcome(outcome),
-                        ));
+                        );
                     }
                     Err(err_msg) => {
                         let outcome = PostTaskOutcomeSummary {
@@ -1508,7 +2042,9 @@ impl Orchestrator {
                             "{}\n\n[自动交付受阻（Worktree 已保留，可能需要先 rebase/解决冲突）]\n{}",
                             base_detail, err_msg
                         );
-                        let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                        let entity_id = task.id.clone();
+                        self.send_in_flight_callback(
+                            &entity_id,
                             SystemCallbackEvent::new(
                                 task.id,
                                 task.project_name,
@@ -1519,7 +2055,7 @@ impl Orchestrator {
                             .with_project_id(task.project_id)
                             .with_workflow(task.workflow_run_id, task.workflow_step_id)
                             .with_post_task_outcome(outcome),
-                        ));
+                        );
                     }
                 }
             }
@@ -1541,7 +2077,9 @@ impl Orchestrator {
                     verification_passed: receipt_id.as_ref().map(|_| true),
                     ..Default::default()
                 };
-                let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                let entity_id = task.id.clone();
+                self.send_in_flight_callback(
+                    &entity_id,
                     SystemCallbackEvent::new(
                         task.id,
                         task.project_name,
@@ -1553,11 +2091,13 @@ impl Orchestrator {
                     .with_workflow(task.workflow_run_id, task.workflow_step_id)
                     .with_auto_promoted_downstream(has_auto_promoted_downstream)
                     .with_post_task_outcome(outcome),
-                ));
+                );
             }
             PostTaskDirective::RunVerification => {
                 // Unreachable after verification branch above, fall back cleanly to done callback
-                let _ = self.system_callback_tx.send(CallbackSignal::Event(
+                let entity_id = task.id.clone();
+                self.send_in_flight_callback(
+                    &entity_id,
                     SystemCallbackEvent::new(
                         task.id,
                         task.project_name,
@@ -1568,7 +2108,7 @@ impl Orchestrator {
                     .with_project_id(task.project_id)
                     .with_workflow(task.workflow_run_id, task.workflow_step_id)
                     .with_auto_promoted_downstream(has_auto_promoted_downstream),
-                ));
+                );
             }
         }
     }
@@ -1582,6 +2122,8 @@ impl Orchestrator {
         members: Vec<Task>,
         base_detail: String,
     ) {
+        self.continuation
+            .begin_settlement_in_flight(&format!("team:{}", team.id));
         let orch = Arc::clone(self);
         self.runtime.spawn(async move {
             orch.run_team_post_completion_governance_and_notify(team, members, base_detail)
@@ -1665,6 +2207,19 @@ impl Orchestrator {
             if directive == PostTaskDirective::RunVerification {
                 match self.run_task_verification(&member.id).await {
                     Ok(receipt) => {
+                        // Abort silently if user/Master reactivated or disbanded the team while verification ran.
+                        let still_completed = self
+                            .db
+                            .get_team(&team.id)
+                            .ok()
+                            .flatten()
+                            .map(|cur| cur.status == TeamStatus::Completed.as_str())
+                            .unwrap_or(false);
+                        if !still_completed {
+                            self.continuation
+                                .end_settlement_in_flight(&format!("team:{}", team.id));
+                            return;
+                        }
                         ctx.fresh_receipt = Some(PostTaskReceiptSnapshot {
                             receipt_id: receipt.id,
                             passed: receipt.passed,
@@ -1715,6 +2270,8 @@ impl Orchestrator {
                             .is_ok()
                         {
                             // Wait for the retry cycle to settle before reporting team completion
+                            self.continuation
+                                .end_settlement_in_flight(&format!("team:{}", team.id));
                             return;
                         }
                     }
@@ -1809,8 +2366,9 @@ impl Orchestrator {
             delivery_blocked_reason: (!blocked_notes.is_empty()).then(|| blocked_notes.join("；")),
         };
 
+        let team_entity_id = format!("team:{}", team.id);
         let mut ev = SystemCallbackEvent::new(
-            format!("team:{}", team.id),
+            team_entity_id.clone(),
             "协作小队",
             team.title,
             cb_kind,
@@ -1824,7 +2382,315 @@ impl Orchestrator {
         if let Some((wf_run, wf_step)) = linked_wf {
             ev = ev.with_workflow(wf_run, wf_step);
         }
-        let _ = self.system_callback_tx.send(CallbackSignal::Event(ev));
+        self.send_in_flight_callback(&team_entity_id, ev);
+    }
+}
+
+/// Resolves a raw continuation target string (`task_id`, >=6-char task prefix, `"team:<id>"`,
+/// or bare `team_id` / prefix) to its canonical trigger key (`"<task_id>"` or `"team:<team_id>"`).
+/// Rejects team-member task IDs because member completions never emit standalone Master callbacks
+/// (callers must target `"team:<team_id>"` instead).
+pub fn resolve_continuation_trigger(db: &Database, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("续推目标载体 ID 不能为空");
+    }
+
+    let validate_standalone_task = |task: &Task| -> Result<String> {
+        if let Some(ref tid) = task.team_id {
+            if !tid.trim().is_empty() {
+                bail!(
+                    "任务《{}》属于协作小队（team:{}），小队成员单独结束不会触发独立总控回调；请改用小队触发器 team:{} 挂载续推目标。",
+                    task.title,
+                    tid,
+                    tid
+                );
+            }
+        }
+        Ok(task.id.clone())
+    };
+
+    if let Some(team_raw) = trimmed.strip_prefix("team:") {
+        let tid = team_raw.trim();
+        if tid.is_empty() {
+            bail!("无效的小队触发器: {}", trimmed);
+        }
+        if let Some(team) = db.get_team(tid)? {
+            return Ok(format!("team:{}", team.id));
+        }
+        if tid.len() >= 6 {
+            let teams = db.list_teams(200)?;
+            let matches: Vec<String> = teams
+                .into_iter()
+                .filter(|t| t.id.starts_with(tid))
+                .map(|t| t.id)
+                .collect();
+            if matches.len() == 1 {
+                return Ok(format!("team:{}", matches[0]));
+            }
+            if matches.len() > 1 {
+                bail!("小队前缀「{}」匹配到多个小队，请提供更长前缀", tid);
+            }
+        }
+        bail!("找不到小队「{}」", tid);
+    }
+
+    // 1. Exact task ID match (must be a standalone task, never a team member)
+    if let Some(task) = db.get_task(trimmed)? {
+        return validate_standalone_task(&task);
+    }
+    // 2. Exact team ID match (caller omitted "team:" prefix)
+    if let Some(team) = db.get_team(trimmed)? {
+        return Ok(format!("team:{}", team.id));
+    }
+    // 3. Unique >=6-char prefix across tasks, then teams
+    if trimmed.len() >= 6 {
+        let tasks = db.list_tasks(true)?;
+        let task_matches: Vec<Task> = tasks
+            .into_iter()
+            .filter(|t| t.id.starts_with(trimmed))
+            .collect();
+        if task_matches.len() == 1 {
+            return validate_standalone_task(&task_matches[0]);
+        }
+        if task_matches.len() > 1 {
+            bail!("任务前缀「{}」匹配到多个任务，请提供更长前缀", trimmed);
+        }
+
+        let teams = db.list_teams(200)?;
+        let team_matches: Vec<String> = teams
+            .into_iter()
+            .filter(|t| t.id.starts_with(trimmed))
+            .map(|t| t.id)
+            .collect();
+        if team_matches.len() == 1 {
+            return Ok(format!("team:{}", team_matches[0]));
+        }
+        if team_matches.len() > 1 {
+            bail!("小队前缀「{}」匹配到多个小队，请提供更长前缀", trimmed);
+        }
+    }
+
+    Err(anyhow!("找不到任务或小队「{}」", trimmed))
+}
+
+/// Classifies canonical trigger IDs against live DB state, running worker handles, and
+/// `in_flight_settlements` (called while holding `MasterContinuationEngine`'s write lock).
+fn classify_continuation_targets(
+    db: &Database,
+    workers: &crate::worker::WorkerPool,
+    in_flight_settlements: &HashMap<String, usize>,
+    resolved_triggers: &[String],
+) -> Result<(Vec<String>, Vec<String>)> {
+    let mut active_triggers: Vec<String> = Vec::new();
+    let mut already_settled_triggers: Vec<String> = Vec::new();
+
+    for trigger in resolved_triggers {
+        let is_in_flight = in_flight_settlements.get(trigger).copied().unwrap_or(0) > 0;
+        if let Some(team_id) = trigger.strip_prefix("team:") {
+            let team = db
+                .get_team(team_id)?
+                .ok_or_else(|| anyhow!("找不到小队「{}」", team_id))?;
+            let status = TeamStatus::from_str_opt(&team.status).unwrap_or(TeamStatus::Paused);
+            match status {
+                TeamStatus::Active => active_triggers.push(trigger.clone()),
+                TeamStatus::Completed => {
+                    if is_in_flight {
+                        active_triggers.push(trigger.clone());
+                    } else {
+                        already_settled_triggers.push(trigger.clone());
+                    }
+                }
+                TeamStatus::Paused | TeamStatus::Disbanded => {
+                    bail!(
+                        "小队「{}」当前处于 {} 状态，无法挂载自动续推目标；请先唤醒或新建小队。",
+                        team.title,
+                        team.status
+                    );
+                }
+            }
+        } else {
+            let task = db
+                .get_task(trigger)?
+                .ok_or_else(|| anyhow!("找不到任务「{}」", trigger))?;
+            let status = TaskStatus::from_str_opt(&task.status).unwrap_or(TaskStatus::Stopped);
+            let has_live_worker = workers.runtime_activity(&task.id).is_some();
+            match status {
+                TaskStatus::Queued
+                | TaskStatus::Running
+                | TaskStatus::WaitingInput
+                | TaskStatus::Standby => active_triggers.push(trigger.clone()),
+                TaskStatus::Done | TaskStatus::Archived => {
+                    if has_live_worker || is_in_flight {
+                        active_triggers.push(trigger.clone());
+                    } else {
+                        already_settled_triggers.push(trigger.clone());
+                    }
+                }
+                TaskStatus::Error | TaskStatus::Stopped => {
+                    if has_live_worker {
+                        active_triggers.push(trigger.clone());
+                    } else {
+                        bail!(
+                            "任务《{}》当前处于 {} 状态，无法挂载自动续推目标；请先续跑或修复该任务。",
+                            task.title,
+                            task.status
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((active_triggers, already_settled_triggers))
+}
+
+impl Orchestrator {
+    /// Emits a settlement callback event that transfers ownership of 1 `in_flight_settlements`
+    /// reference to the callback channel; rolls back the reference immediately if send fails.
+    fn send_in_flight_callback(&self, entity_id: &str, event: SystemCallbackEvent) -> bool {
+        if self
+            .system_callback_tx
+            .send(CallbackSignal::Event(event.with_in_flight_settlement_refs(1)))
+            .is_err()
+        {
+            self.continuation.end_settlement_in_flight(entity_id);
+            false
+        } else {
+            true
+        }
+    }
+
+    pub fn list_pending_continuations(&self) -> Vec<PendingContinuation> {
+        let session_key = self.active_master_session_key();
+        self.continuation.peek_pending_continuations(&session_key)
+    }
+
+    pub fn emit_continuations_changed(&self) {
+        let list = self.list_pending_continuations();
+        self.emit_event("continuations-updated", list);
+    }
+
+    /// Dynamically attaches or updates (`Append` / `Replace`) a continuation goal on one or more
+    /// running / settling tasks or teams with strict race-condition elimination:
+    /// - Targets still running, queued, standby, waiting_input, or holding an in-flight
+    ///   settlement callback are registered atomically under the continuation lock.
+    /// - Targets that already finished cleanly are classified as `already_settled`:
+    ///   - In Master MCP calls (`wake_if_already_settled = false`), returns `AlreadySettled` so
+    ///     Master can immediately continue in the current turn with zero lost wakeup.
+    ///   - In direct User UI calls (`wake_if_already_settled = true`), registers the goal and
+    ///     enqueues a synthetic completion callback so Master immediately wakes up and executes it.
+    pub fn attach_continuation_goal(
+        &self,
+        raw_targets: Vec<String>,
+        goal: String,
+        mode: ContinuationUpdateMode,
+        backlog_item_id: Option<String>,
+        wake_if_already_settled: bool,
+    ) -> Result<AttachContinuationResult> {
+        if raw_targets.is_empty() {
+            bail!("请至少指定一个任务或小队作为续推触发目标");
+        }
+        let mut resolved_targets: Vec<String> = Vec::new();
+        for raw in raw_targets {
+            let canonical = resolve_continuation_trigger(&self.db, &raw)?;
+            if !resolved_targets.iter().any(|existing| existing == &canonical) {
+                resolved_targets.push(canonical);
+            }
+        }
+
+        let resolved_backlog_id = match backlog_item_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_bl) => Some(self.backlog_service.resolve_item_id(raw_bl)?),
+            None => None,
+        };
+
+        let session_key = self.active_master_session_key();
+        let mut result = self.continuation.atomic_attach_with_live_check(
+            &session_key,
+            goal.clone(),
+            mode,
+            resolved_backlog_id.clone(),
+            wake_if_already_settled,
+            |in_flight| {
+                classify_continuation_targets(&self.db, &self.workers, in_flight, &resolved_targets)
+            },
+        )?;
+
+        if result.outcome == AttachContinuationOutcome::AlreadySettled && wake_if_already_settled {
+            // `atomic_attach_with_live_check` already atomically persisted the continuation and
+            // reserved 1 `in_flight_settlements` ref per settled trigger under its write lock.
+            // Now send each synthetic completion callback (rolling back any ref whose entity
+            // vanished or whose channel send failed so refcounts can never leak).
+            let mut dispatched_any = false;
+            for trigger in &result.already_settled_triggers {
+                let maybe_ev = if let Some(team_id) = trigger.strip_prefix("team:") {
+                    self.db.get_team(team_id).ok().flatten().map(|team| {
+                        SystemCallbackEvent::new(
+                            trigger.clone(),
+                            "协作小队",
+                            team.title,
+                            "team_completed",
+                            format!("小队已收敛，触发用户动态补挂续推目标：{}", result.goal),
+                        )
+                        .with_team_id(team.id)
+                    })
+                } else {
+                    self.db.get_task(trigger).ok().flatten().map(|task| {
+                        SystemCallbackEvent::new(
+                            task.id,
+                            task.project_name,
+                            task.title,
+                            "done",
+                            format!("任务已完成，触发用户动态补挂续推目标：{}", result.goal),
+                        )
+                        .with_project_id(task.project_id)
+                        .with_workflow(task.workflow_run_id, task.workflow_step_id)
+                    })
+                };
+
+                match maybe_ev {
+                    Some(ev) => {
+                        if self.send_in_flight_callback(trigger, ev) {
+                            dispatched_any = true;
+                        }
+                    }
+                    None => {
+                        self.continuation.end_settlement_in_flight(trigger);
+                    }
+                }
+            }
+            result.immediate_wakeup_dispatched = dispatched_any;
+        }
+
+        self.emit_continuations_changed();
+        Ok(result)
+    }
+
+    /// Cancels/clears pending continuation(s) by continuation ID or target trigger ID.
+    pub fn clear_continuation_goal(
+        &self,
+        continuation_id: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<usize> {
+        let session_key = self.active_master_session_key();
+        let removed = if let Some(cid) = continuation_id.map(str::trim).filter(|s| !s.is_empty()) {
+            usize::from(self.continuation.remove_continuation_by_id(&session_key, cid))
+        } else if let Some(raw_target) = target.map(str::trim).filter(|s| !s.is_empty()) {
+            let canonical = resolve_continuation_trigger(&self.db, raw_target)
+                .unwrap_or_else(|_| raw_target.to_string());
+            self.continuation
+                .remove_continuations_for_trigger(&session_key, &canonical)
+        } else {
+            bail!("请提供 continuation_id 或 target（任务/小队 ID）以取消待衔接目标");
+        };
+        if removed > 0 {
+            self.emit_continuations_changed();
+        }
+        Ok(removed)
     }
 }
 
@@ -2696,5 +3562,548 @@ mod tests {
         let _ = std::fs::remove_dir_all(db.worktrees_root());
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&db_dir);
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_continuation_append_replace_clear_and_db_persistence_across_restart() {
+        let (dir, db, orch) = setup_continuation_test_orch();
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-dyn".into(),
+            name: "dyn-repo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-dyn-run".into(),
+            project_id: "proj-dyn".into(),
+            project_name: "dyn-repo".into(),
+            title: "Running Feature".into(),
+            prompt: "implement".into(),
+            status: TaskStatus::Running.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "coding".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // 1. Attach initial goal while task is running
+        let first = orch
+            .attach_continuation_goal(
+                vec!["task-dyn-run".into()],
+                "验证并合入主分支".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(first.outcome, AttachContinuationOutcome::Attached);
+        assert_eq!(first.active_triggers, vec!["task-dyn-run".to_string()]);
+        assert_eq!(first.goal, "验证并合入主分支");
+        let cid = first.continuation_id.clone().unwrap();
+
+        // 2. Append a second goal dynamically mid-flight (merges cleanly without overwriting)
+        let appended = orch
+            .attach_continuation_goal(
+                vec!["task-dyn-run".into()],
+                "接着推进下一项待办".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(appended.outcome, AttachContinuationOutcome::Updated);
+        assert_eq!(appended.continuation_id.as_deref(), Some(cid.as_str()));
+        assert!(appended.goal.contains("验证并合入主分支"));
+        assert!(appended.goal.contains("接着推进下一项待办"));
+
+        // 3. Simulate restart: a fresh DB-backed engine hydrates the persisted continuation!
+        let restarted = MasterContinuationEngine::with_db(Arc::clone(&db));
+        let session_key = orch.active_master_session_key();
+        let hydrated = restarted.peek_pending_continuations(&session_key);
+        assert_eq!(hydrated.len(), 1);
+        assert_eq!(hydrated[0].id, cid);
+        assert_eq!(hydrated[0].goal, appended.goal);
+
+        // 4. Replace mode overwrites cleanly
+        let replaced = orch
+            .attach_continuation_goal(
+                vec!["task-dyn-run".into()],
+                "改为推送分支并提 Draft PR".into(),
+                ContinuationUpdateMode::Replace,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(replaced.outcome, AttachContinuationOutcome::Updated);
+        assert_eq!(replaced.goal, "改为推送分支并提 Draft PR");
+
+        // 5. Clear removes from both memory and SQLite
+        let removed = orch.clear_continuation_goal(Some(&cid), None).unwrap();
+        assert_eq!(removed, 1);
+        assert!(orch.list_pending_continuations().is_empty());
+        assert!(db.list_pending_continuations(None).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_continuation_race_free_in_flight_vs_already_settled_and_multi_trigger() {
+        let (dir, db, orch) = setup_continuation_test_orch();
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-race".into(),
+            name: "race-repo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: now,
+        })
+        .unwrap();
+
+        let seed_task = |id: &str, status: TaskStatus| {
+            db.insert_task(&Task {
+                id: id.into(),
+                project_id: "proj-race".into(),
+                project_name: "race-repo".into(),
+                title: format!("Task {}", id),
+                prompt: "work".into(),
+                status: status.as_str().into(),
+                mode: "auto".into(),
+                model: String::new(),
+                provider: "agy".into(),
+                isolation_type: "direct".into(),
+                workdir: dir.to_string_lossy().to_string(),
+                branch_name: None,
+                base_branch: None,
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: String::new(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: None,
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 0,
+                diff_additions: 0,
+                diff_deletions: 0,
+                team_id: None,
+                member_name: String::new(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        };
+
+        seed_task("task-inflight-1", TaskStatus::Done);
+        seed_task("task-settled-2", TaskStatus::Done);
+        seed_task("task-running-3", TaskStatus::Running);
+        seed_task("task-errored-4", TaskStatus::Error);
+
+        // 1. Race window: task-inflight-1 is already `done` in DB, BUT its settlement callback is
+        //    still in flight (governance or 1200ms coalescing). Attaching MUST succeed and be
+        //    consumed when `resolve_callback_batch_plan` runs!
+        orch.continuation.begin_settlement_in_flight("task-inflight-1");
+        let attached_inflight = orch
+            .attach_continuation_goal(
+                vec!["task-inflight-1".into()],
+                "合并并通知我".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(attached_inflight.outcome, AttachContinuationOutcome::Attached);
+        assert_eq!(attached_inflight.active_triggers, vec!["task-inflight-1"]);
+
+        // Regression test (P1-1A): a non-settlement `stalled` callback (0 in-flight refs)
+        // MUST NOT prematurely decrement an active in-flight settlement refcount!
+        let stalled_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-inflight-1",
+            "race-repo",
+            "Task task-inflight-1",
+            "stalled",
+            "stalled earlier",
+        )
+        .with_project_id("proj-race")]);
+        assert!(!stalled_plan.directive.is_autonomous());
+        assert!(
+            orch.continuation.is_settlement_in_flight("task-inflight-1"),
+            "stalled event with 0 refs must NOT decrement active in-flight settlement ref"
+        );
+
+        let plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-inflight-1",
+            "race-repo",
+            "Task task-inflight-1",
+            "done",
+            "finished",
+        )
+        .with_project_id("proj-race")
+        .with_in_flight_settlement_refs(1)]);
+        assert!(plan.directive.is_autonomous());
+        assert_eq!(plan.continuation_goals, vec!["合并并通知我"]);
+        assert!(!orch.continuation.is_settlement_in_flight("task-inflight-1"));
+
+        // 2. Post-settlement (no in-flight callback): Master MCP call MUST get AlreadySettled
+        //    instead of silently registering an orphaned continuation.
+        let already = orch
+            .attach_continuation_goal(
+                vec!["task-settled-2".into()],
+                "立刻打包验证".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(already.outcome, AttachContinuationOutcome::AlreadySettled);
+        assert!(already.active_triggers.is_empty());
+        assert_eq!(already.already_settled_triggers, vec!["task-settled-2"]);
+        assert!(!already.immediate_wakeup_dispatched);
+        assert!(orch.list_pending_continuations().is_empty());
+
+        // 3. Partial multi-trigger: task-settled-2 already done + task-running-3 still running ->
+        //    attaches ONLY to task-running-3 and records task-settled-2 in already_settled_triggers.
+        let partial = orch
+            .attach_continuation_goal(
+                vec!["task-settled-2".into(), "task-running-3".into()],
+                "两边都完成后一起做回归".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(partial.outcome, AttachContinuationOutcome::Attached);
+        assert_eq!(partial.active_triggers, vec!["task-running-3"]);
+        assert_eq!(partial.already_settled_triggers, vec!["task-settled-2"]);
+
+        // 4. Transient `waiting_input` / `stalled` / `verification_failed` callbacks MUST NOT
+        //    destroy the pending continuation on task-running-3!
+        for transient_kind in ["waiting_input", "stalled", "verification_failed"] {
+            let transient_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+                "task-running-3",
+                "race-repo",
+                "Task task-running-3",
+                transient_kind,
+                "needs attention",
+            )
+            .with_project_id("proj-race")]);
+            assert!(!transient_plan.directive.is_autonomous());
+            assert!(
+                !orch.list_pending_continuations().is_empty(),
+                "{} callback must NOT drop pending continuation",
+                transient_kind
+            );
+        }
+
+        // When task-running-3 finally completes (`done`), the preserved continuation fires!
+        let final_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-running-3",
+            "race-repo",
+            "Task task-running-3",
+            "done",
+            "all green",
+        )
+        .with_project_id("proj-race")]);
+        assert!(final_plan.directive.is_autonomous());
+        assert_eq!(final_plan.continuation_goals, vec!["两边都完成后一起做回归"]);
+        assert!(orch.list_pending_continuations().is_empty());
+
+        // 5. Dead/errored task is rejected cleanly
+        let err = orch.attach_continuation_goal(
+            vec!["task-errored-4".into()],
+            "继续".into(),
+            ContinuationUpdateMode::Append,
+            None,
+            false,
+        );
+        assert!(err.is_err());
+
+        // 6. UI attach (`wake_if_already_settled = true`) on an already-settled task dispatches wakeup
+        let ui_wake = orch
+            .attach_continuation_goal(
+                vec!["task-settled-2".into()],
+                "立即执行收尾".into(),
+                ContinuationUpdateMode::Replace,
+                None,
+                true,
+            )
+            .unwrap();
+        assert_eq!(ui_wake.outcome, AttachContinuationOutcome::AlreadySettled);
+        assert!(ui_wake.immediate_wakeup_dispatched);
+        assert!(ui_wake.continuation_id.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_review_regressions_coalesced_refs_team_member_rejection_and_passive_preservation() {
+        let (dir, db, orch) = setup_continuation_test_orch();
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-reg".into(),
+            name: "reg-repo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: now,
+        })
+        .unwrap();
+
+        let seed_task = |id: &str, status: TaskStatus, team_id: Option<&str>| {
+            db.insert_task(&Task {
+                id: id.into(),
+                project_id: "proj-reg".into(),
+                project_name: "reg-repo".into(),
+                title: format!("Task {}", id),
+                prompt: "work".into(),
+                status: status.as_str().into(),
+                mode: "auto".into(),
+                model: String::new(),
+                provider: "agy".into(),
+                isolation_type: "direct".into(),
+                workdir: dir.to_string_lossy().to_string(),
+                branch_name: None,
+                base_branch: None,
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: String::new(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: None,
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 0,
+                diff_additions: 0,
+                diff_deletions: 0,
+                team_id: team_id.map(str::to_string),
+                member_name: team_id.map(|_| "coder".to_string()).unwrap_or_default(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        };
+
+        // 1. P1-1B: Coalescing 2 settlement events for the same task accumulates refs (1+1=2)
+        //    so resolving the single coalesced batch drains in_flight_settlements cleanly to 0.
+        seed_task("task-dup-ref", TaskStatus::Done, None);
+        orch.continuation.begin_settlement_in_flight("task-dup-ref");
+        orch.continuation.begin_settlement_in_flight("task-dup-ref");
+        let coalesced = orch.callback_service.coalesce_ready_batch(
+            vec![
+                SystemCallbackEvent::new("task-dup-ref", "reg-repo", "T", "done", "first")
+                    .with_project_id("proj-reg")
+                    .with_in_flight_settlement_refs(1),
+                SystemCallbackEvent::new("task-dup-ref", "reg-repo", "T", "done", "second")
+                    .with_project_id("proj-reg")
+                    .with_in_flight_settlement_refs(1),
+            ],
+            false,
+        );
+        assert_eq!(coalesced.len(), 1);
+        assert_eq!(coalesced[0].in_flight_settlement_refs, 2);
+        let _ = orch.resolve_callback_batch_plan(&coalesced);
+        assert!(
+            !orch.continuation.is_settlement_in_flight("task-dup-ref"),
+            "coalesced duplicate settlement events must drain refcount to 0 without leaking"
+        );
+
+        // 2. P1-2: Attaching to a team member's task_id MUST be rejected with guidance to use team:<id>
+        db.insert_team(&Team {
+            id: "team-reg-1".into(),
+            title: "写审小队".into(),
+            goal: "review".into(),
+            status: TeamStatus::Active.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        seed_task("task-team-member-1", TaskStatus::Running, Some("team-reg-1"));
+        let member_err = orch
+            .attach_continuation_goal(
+                vec!["task-team-member-1".into()],
+                "合入主分支".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            member_err.to_string().contains("team:team-reg-1"),
+            "expected guidance to use team:team-reg-1, got: {}",
+            member_err
+        );
+
+        // Attaching directly to team:team-reg-1 succeeds cleanly
+        let team_attach = orch
+            .attach_continuation_goal(
+                vec!["team:team-reg-1".into()],
+                "小队完成后合入主分支".into(),
+                ContinuationUpdateMode::Append,
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(team_attach.outcome, AttachContinuationOutcome::Attached);
+        assert_eq!(team_attach.active_triggers, vec!["team:team-reg-1"]);
+        let _ = orch.clear_continuation_goal(None, Some("team:team-reg-1"));
+
+        // 3. P1-3: `delivery_blocked` in Milestone mode AND mixed batch `[T1(done), T2(error)]`
+        //    MUST NOT silently destroy the pending continuation!
+        seed_task("task-ms-block", TaskStatus::Running, None);
+        seed_task("task-ms-err", TaskStatus::Running, None);
+        orch.attach_continuation_goal(
+            vec!["task-ms-block".into()],
+            "冲突解决后打包发布".into(),
+            ContinuationUpdateMode::Append,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let blocked_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-ms-block",
+            "reg-repo",
+            "Task task-ms-block",
+            "delivery_blocked",
+            "merge conflict",
+        )
+        .with_project_id("proj-reg")]);
+        assert!(!blocked_plan.directive.is_autonomous());
+        assert_eq!(
+            orch.list_pending_continuations().len(),
+            1,
+            "Milestone delivery_blocked must preserve pending continuation"
+        );
+
+        // Mixed batch: task-ms-block finishes `done`, sibling task-ms-err hits `error` ->
+        // PassiveSummaryOnly(HumanInterventionRequired), continuation MUST remain preserved!
+        let mixed_err_plan = orch.resolve_callback_batch_plan(&[
+            SystemCallbackEvent::new("task-ms-block", "reg-repo", "T1", "done", "ok")
+                .with_project_id("proj-reg"),
+            SystemCallbackEvent::new("task-ms-err", "reg-repo", "T2", "error", "boom")
+                .with_project_id("proj-reg"),
+        ]);
+        assert_eq!(
+            mixed_err_plan.directive,
+            CallbackDirective::PassiveSummaryOnly {
+                reason: PassiveCallbackReason::HumanInterventionRequired
+            }
+        );
+        assert_eq!(
+            orch.list_pending_continuations().len(),
+            1,
+            "PassiveSummaryOnly mixed batch must NOT silently destroy pending continuation"
+        );
+
+        // Once authorized (`done` alone in Milestone), it consumes cleanly
+        let auth_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-ms-block",
+            "reg-repo",
+            "T1",
+            "done",
+            "ok",
+        )
+        .with_project_id("proj-reg")]);
+        assert!(auth_plan.directive.is_autonomous());
+        assert_eq!(auth_plan.continuation_goals, vec!["冲突解决后打包发布"]);
+        assert!(orch.list_pending_continuations().is_empty());
+
+        // 4. Multi-trigger partial completion shrinks `[t-a, t-b] -> [t-b]` even on passive turn,
+        //    then fires cleanly when `t-b` finishes!
+        seed_task("task-mt-a", TaskStatus::Running, None);
+        seed_task("task-mt-b", TaskStatus::Running, None);
+        orch.attach_continuation_goal(
+            vec!["task-mt-a".into(), "task-mt-b".into()],
+            "两者全部完成后执行全量回归".into(),
+            ContinuationUpdateMode::Append,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let partial_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-mt-a",
+            "reg-repo",
+            "TA",
+            "done",
+            "a done",
+        )
+        .with_project_id("proj-reg")]);
+        assert!(!partial_plan.directive.is_autonomous());
+        let remaining = orch.list_pending_continuations();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].trigger_ids, vec!["task-mt-b"]);
+
+        let final_mt_plan = orch.resolve_callback_batch_plan(&[SystemCallbackEvent::new(
+            "task-mt-b",
+            "reg-repo",
+            "TB",
+            "done",
+            "b done",
+        )
+        .with_project_id("proj-reg")]);
+        assert!(final_mt_plan.directive.is_autonomous());
+        assert_eq!(final_mt_plan.continuation_goals, vec!["两者全部完成后执行全量回归"]);
+        assert!(orch.list_pending_continuations().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

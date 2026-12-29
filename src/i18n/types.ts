@@ -564,6 +564,55 @@ export interface TranslationDict {
       openLinkedTask: string;
       openLinkedTeam: string;
     };
+    backlog: {
+      title: string;
+      empty: string;
+      showClosed: string;
+      hideClosed: string;
+      addBtn: string;
+      addPlaceholder: string;
+      projectPlaceholder: string;
+      saveBtn: string;
+      cancelBtn: string;
+      statusPending: string;
+      statusInProgress: string;
+      statusBlocked: string;
+      statusDone: string;
+      statusCancelled: string;
+      priorityP0: string;
+      priorityP1: string;
+      priorityP2: string;
+      commitmentPrefix: string;
+      advanceWithMaster: string;
+      markDone: string;
+      markBlocked: string;
+      reopen: string;
+      markCancelled: string;
+      openLinkedTask: string;
+      openLinkedTeam: string;
+      createdToast: string;
+      updatedToast: string;
+      deletedToast: string;
+      masterAdvancePrompt: string;
+    };
+  };
+
+  continuation: {
+    headerActive: string;
+    headerEmpty: string;
+    addBtn: string;
+    editBtn: string;
+    clearBtn: string;
+    appendMode: string;
+    replaceMode: string;
+    inputPlaceholder: string;
+    saveBtn: string;
+    cancelBtn: string;
+    multiTriggerBadge: string;
+    attachedToast: string;
+    updatedToast: string;
+    triggeredNowToast: string;
+    clearedToast: string;
   };
 
   settings: {

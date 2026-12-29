@@ -5,10 +5,14 @@
 use crate::i18n;
 use crate::mcp::result::ToolExecResult;
 use crate::models::{
-    is_builtin_workspace_id, normalize_provider_id, CreateTeamInput, CreateTeamMemberInput,
-    DeliveryAction, DispatchTaskInput, WorkflowFailurePolicy, WorkflowStepKind,
+    is_builtin_workspace_id, normalize_provider_id, AttachContinuationOutcome, BacklogPriority,
+    BacklogStatus, ContinuationUpdateMode, CreateTeamInput, CreateTeamMemberInput, DeliveryAction,
+    DispatchTaskInput, WorkflowFailurePolicy, WorkflowStepKind,
 };
 use crate::orchestrator::Orchestrator;
+use crate::services::backlog_service::{
+    BacklogCreateSource, CreateBacklogRequest, UpdateBacklogRequest,
+};
 use crate::services::task_service::TaskDispatchOptions;
 use crate::services::workflow_service::{WorkflowStepOutcome, WorkflowStepSpec};
 use serde_json::{json, Value};
@@ -124,6 +128,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
                     "goal": { "type": "string", "description": "小队共同目标与验收标准" },
                     "max_handoff_rounds": { "type": "integer", "description": "最大自动互唤轮次上限（默认 8，范围 1~30）" },
                     "continuation_goal": { "type": "string", "description": "可选：小队收敛后仍需总控自动衔接的后续目标（例如合并、清理并构建新包）" },
+                    "backlog_item_id": { "type": "string", "description": "可选：关联的项目待办项 ID（创建小队后自动标记该待办进入 in_progress 并绑定小队）" },
                     "members": {
                         "type": "array",
                         "description": "小队成员列表（1~8 人，按顺序创建，后排成员可用 share_workdir_with 引用前排成员的 Worktree）",
@@ -268,6 +273,100 @@ fn workflow_and_delivery_tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["merge_and_cleanup", "create_draft_pr", "create_ready_pr"] }
                 },
                 "required": ["task_id", "action"]
+            }
+        }),
+    ]
+}
+
+fn backlog_and_continuation_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "list_backlog_items",
+            "description": "查询项目级待办账本（Project Backlog），支持按项目或状态过滤。默认返回未关闭项（pending/in_progress/blocked）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "可选：项目 ID 或名称" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "blocked", "done", "cancelled"], "description": "可选：按状态过滤" },
+                    "include_closed": { "type": "boolean", "description": "是否包含 done / cancelled 历史项，默认 false" }
+                }
+            }
+        }),
+        json!({
+            "name": "create_backlog_item",
+            "description": "向项目级待办账本写入一条【用户明确拍板确认】的待办项（防噪音守卫：严禁写入 AI 自行猜测或未经用户确认的建议；必须提供 user_commitment 拍板依据）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "所属项目 ID 或名称" },
+                    "title": { "type": "string", "description": "简短明确的待办标题（2~140字）" },
+                    "description": { "type": "string", "description": "可选：验收标准或上下文说明" },
+                    "priority": { "type": "string", "enum": ["p0", "p1", "p2"], "description": "优先级（默认 p1）" },
+                    "user_commitment": { "type": "string", "description": "必填（防噪音守卫，>=4字）：记录用户明确拍板的原话摘要或决策依据" },
+                    "sort_order": { "type": "integer", "description": "可选：同优先级排序权重（默认 0）" }
+                },
+                "required": ["project", "title", "user_commitment"]
+            }
+        }),
+        json!({
+            "name": "update_backlog_item",
+            "description": "更新项目待办项的状态（pending/in_progress/blocked/done/cancelled）、优先级、描述或关联的任务/小队/工作流。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string", "description": "待办项 ID（或 >=6 位唯一前缀）" },
+                    "title": { "type": "string" },
+                    "description": { "type": "string" },
+                    "status": { "type": "string", "enum": ["pending", "in_progress", "blocked", "done", "cancelled"] },
+                    "priority": { "type": "string", "enum": ["p0", "p1", "p2"] },
+                    "linked_task_id": { "type": "string", "description": "可选：关联任务 ID（传空字符串可解除）" },
+                    "linked_team_id": { "type": "string", "description": "可选：关联小队 ID（传空字符串可解除）" },
+                    "linked_workflow_run_id": { "type": "string", "description": "可选：关联工作流 ID（传空字符串可解除）" },
+                    "sort_order": { "type": "integer" }
+                },
+                "required": ["item_id"]
+            }
+        }),
+        json!({
+            "name": "delete_backlog_item",
+            "description": "永久删除一条项目待办项（仅在用户明确要求删除/误录清理时使用；正常作废优先将状态改为 cancelled）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "item_id": { "type": "string", "description": "待办项 ID（或 >=6 位唯一前缀）" }
+                },
+                "required": ["item_id"]
+            }
+        }),
+        json!({
+            "name": "attach_continuation_goal",
+            "description": "在任务或协作小队运行中动态补挂、追加（append）或替换（replace）后续续推目标（continuation_goal）。支持多目标联合触发，且内置无竞态检测：若目标已提前完成，会明确返回 already_settled 提示总控立即在当前轮次衔接执行，绝不遗漏。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "targets": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "目标触发器列表（支持任务 ID/前缀、\"team:<team_id>\" 或小队 ID/前缀）；也可单独传 task_id 或 team_id"
+                    },
+                    "task_id": { "type": "string", "description": "可选便捷参数：单个运行中任务 ID（或 >=6 位前缀）" },
+                    "team_id": { "type": "string", "description": "可选便捷参数：单个运行中协作小队 ID（或 >=6 位前缀）" },
+                    "goal": { "type": "string", "description": "目标完成后需要总控自动衔接执行的清晰后续目标" },
+                    "mode": { "type": "string", "enum": ["append", "replace"], "description": "若该目标已有续推计划：append 追加合并（默认），replace 覆盖替换" },
+                    "backlog_item_id": { "type": "string", "description": "可选：关联的下一条项目待办项 ID，便于衔接推进防断档" }
+                },
+                "required": ["goal"]
+            }
+        }),
+        json!({
+            "name": "clear_continuation_goal",
+            "description": "取消/清空已挂载的待衔接续推目标（可按 continuation_id 或按目标任务/小队 ID 清除）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "continuation_id": { "type": "string", "description": "可选：续推计划 ID（或 >=6 位前缀）" },
+                    "target": { "type": "string", "description": "可选：目标任务 ID 或 team:<team_id> / 小队 ID" }
+                }
             }
         }),
     ]
@@ -424,6 +523,10 @@ pub(crate) fn tool_definitions() -> Value {
                     "continuation_goal": {
                         "type": "string",
                         "description": "可选：本任务完成后仍需总控自动衔接的后续目标（多步复合指令时填写）"
+                    },
+                    "backlog_item_id": {
+                        "type": "string",
+                        "description": "可选：关联的项目待办项 ID（派发后自动标记该待办进入 in_progress 并绑定任务）"
                     }
                 },
                 "required": ["title", "prompt"]
@@ -613,6 +716,7 @@ pub(crate) fn tool_definitions() -> Value {
     };
     tools.extend(team_master_tool_definitions());
     tools.extend(workflow_and_delivery_tool_definitions());
+    tools.extend(backlog_and_continuation_tool_definitions());
     Value::Array(tools)
 }
 
@@ -1122,6 +1226,15 @@ pub(super) fn execute_tool_structured(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let backlog_item_id = match args
+                .get("backlog_item_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_bl) => Some(orch.backlog_service.resolve_item_id(raw_bl)?),
+                None => None,
+            };
 
             let task = orch.dispatch_task_with_options(
                 DispatchTaskInput {
@@ -1150,6 +1263,20 @@ pub(super) fn execute_tool_structured(
                 },
             )?;
             let task_id = task.id.clone();
+            let linked_backlog_item_id = if let Some(ref bl_id) = backlog_item_id {
+                Some(
+                    orch.backlog_service
+                        .link_execution_and_start(
+                            bl_id,
+                            Some(&task_id),
+                            None,
+                            task.workflow_run_id.as_deref(),
+                        )?
+                        .id,
+                )
+            } else {
+                None
+            };
             if let Some(goal) = continuation_goal {
                 let session_key = orch.active_master_session_key();
                 orch.continuation.register_continuation_intent(
@@ -1157,6 +1284,7 @@ pub(super) fn execute_tool_structured(
                     vec![task_id.clone()],
                     goal,
                 );
+                orch.emit_continuations_changed();
             }
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
@@ -1167,7 +1295,8 @@ pub(super) fn execute_tool_structured(
                 "isolation_type": task.isolation_type,
                 "branch_name": task.branch_name,
                 "workdir": task.workdir,
-                "mode": task.mode
+                "mode": task.mode,
+                "linked_backlog_item_id": linked_backlog_item_id
             }))?)
             .with_dispatched_task(task_id))
         }
@@ -1258,6 +1387,15 @@ pub(super) fn execute_tool_structured(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let backlog_item_id = match args
+                .get("backlog_item_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_bl) => Some(orch.backlog_service.resolve_item_id(raw_bl)?),
+                None => None,
+            };
             let detail = orch.create_team(CreateTeamInput {
                 title,
                 goal,
@@ -1265,6 +1403,15 @@ pub(super) fn execute_tool_structured(
                 members,
             })?;
             let team_entity_id = format!("team:{}", detail.team.id);
+            let linked_backlog_item_id = if let Some(ref bl_id) = backlog_item_id {
+                Some(
+                    orch.backlog_service
+                        .link_execution_and_start(bl_id, None, Some(&detail.team.id), None)?
+                        .id,
+                )
+            } else {
+                None
+            };
             if let Some(goal_text) = continuation_goal {
                 let session_key = orch.active_master_session_key();
                 orch.continuation.register_continuation_intent(
@@ -1272,12 +1419,14 @@ pub(super) fn execute_tool_structured(
                     vec![team_entity_id.clone()],
                     goal_text,
                 );
+                orch.emit_continuations_changed();
             }
             let res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "team_id": detail.team.id,
                 "title": detail.team.title,
                 "status": detail.team.status,
                 "max_handoff_rounds": detail.team.max_handoff_rounds,
+                "linked_backlog_item_id": linked_backlog_item_id,
                 "members": detail.members.iter().map(|m| json!({
                     "task_id": m.id,
                     "member_name": m.member_name,
@@ -1333,6 +1482,7 @@ pub(super) fn execute_tool_structured(
                     vec![team_entity_id.clone()],
                     goal_text,
                 );
+                orch.emit_continuations_changed();
             }
             let res = ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?);
             if !msg.mentions.is_empty() {
@@ -1558,6 +1708,7 @@ pub(super) fn execute_tool_structured(
                     vec![dispatched_id.clone()],
                     goal_text,
                 );
+                orch.emit_continuations_changed();
             }
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
@@ -1868,6 +2019,240 @@ pub(super) fn execute_tool_structured(
                 .advance_workflow_step(run_id, step_index, outcome)
                 .map_err(|e| anyhow::anyhow!(e))?;
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&updated)?))
+        }
+        "list_backlog_items" => {
+            let project_filter = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status_filter = match args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    BacklogStatus::from_str_opt(raw)
+                        .ok_or_else(|| anyhow::anyhow!("不支持的待办状态: {}", raw))?,
+                ),
+                None => None,
+            };
+            let include_closed = args
+                .get("include_closed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let items = orch.list_backlog_items(project_filter, status_filter, include_closed)?;
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&items)?))
+        }
+        "create_backlog_item" => {
+            let project = args
+                .get("project")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 project"))?
+                .to_string();
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 title"))?
+                .to_string();
+            let description = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let priority = match args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => BacklogPriority::from_str_opt(raw)
+                    .ok_or_else(|| anyhow::anyhow!("不支持的优先级: {}", raw))?,
+                None => BacklogPriority::P1,
+            };
+            let user_commitment = args
+                .get("user_commitment")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let sort_order = args
+                .get("sort_order")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let item = orch.create_backlog_item(
+                CreateBacklogRequest {
+                    project,
+                    title,
+                    description,
+                    priority,
+                    user_commitment,
+                    sort_order,
+                },
+                BacklogCreateSource::MasterMcp,
+            )?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&item)?))
+        }
+        "update_backlog_item" => {
+            let item_id = args
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 item_id"))?;
+            let status = match args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    BacklogStatus::from_str_opt(raw)
+                        .ok_or_else(|| anyhow::anyhow!("不支持的待办状态: {}", raw))?,
+                ),
+                None => None,
+            };
+            let priority = match args
+                .get("priority")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => Some(
+                    BacklogPriority::from_str_opt(raw)
+                        .ok_or_else(|| anyhow::anyhow!("不支持的优先级: {}", raw))?,
+                ),
+                None => None,
+            };
+            let parse_opt_link = |key: &str| -> Option<Option<String>> {
+                args.get(key).map(|v| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            };
+            let updated = orch.update_backlog_item(
+                item_id,
+                UpdateBacklogRequest {
+                    title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                    description: args
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    status,
+                    priority,
+                    user_commitment: None,
+                    linked_task_id: parse_opt_link("linked_task_id"),
+                    linked_team_id: parse_opt_link("linked_team_id"),
+                    linked_workflow_run_id: parse_opt_link("linked_workflow_run_id"),
+                    sort_order: args.get("sort_order").and_then(|v| v.as_i64()),
+                },
+            )?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&updated)?))
+        }
+        "delete_backlog_item" => {
+            let item_id = args
+                .get("item_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 item_id"))?;
+            let deleted = orch.delete_backlog_item(item_id)?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(
+                &json!({ "deleted": deleted, "item_id": item_id }),
+            )?))
+        }
+        "attach_continuation_goal" => {
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("缺少 goal"))?
+                .to_string();
+            let mut targets: Vec<String> = args
+                .get("targets")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(tid) = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                targets.push(tid.to_string());
+            }
+            if let Some(team_id) = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if team_id.starts_with("team:") {
+                    targets.push(team_id.to_string());
+                } else {
+                    targets.push(format!("team:{}", team_id));
+                }
+            }
+            let mode = match args
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => ContinuationUpdateMode::from_str_opt(raw)
+                    .ok_or_else(|| anyhow::anyhow!("不支持的 mode: {}（请用 append 或 replace）", raw))?,
+                None => ContinuationUpdateMode::Append,
+            };
+            let backlog_item_id = args
+                .get("backlog_item_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let res = orch.attach_continuation_goal(
+                targets,
+                goal,
+                mode,
+                backlog_item_id,
+                false,
+            )?;
+            let guidance = match res.outcome {
+                AttachContinuationOutcome::AlreadySettled => {
+                    "目标任务/小队已完成，无需等待回调，请现在直接在本轮衔接执行后续目标。"
+                }
+                AttachContinuationOutcome::Updated => "已安全更新运行中目标的后续续推计划。",
+                AttachContinuationOutcome::Attached => "已安全挂载后续续推目标，目标收敛后将自动触发衔接。",
+            };
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(
+                &json!({
+                    "outcome": res.outcome,
+                    "already_settled": res.outcome == AttachContinuationOutcome::AlreadySettled,
+                    "continuation_id": res.continuation_id,
+                    "active_triggers": res.active_triggers,
+                    "already_settled_triggers": res.already_settled_triggers,
+                    "goal": res.goal,
+                    "backlog_item_id": res.backlog_item_id,
+                    "message": guidance
+                }),
+            )?))
+        }
+        "clear_continuation_goal" => {
+            let continuation_id = args.get("continuation_id").and_then(|v| v.as_str());
+            let target = args
+                .get("target")
+                .or_else(|| args.get("task_id"))
+                .or_else(|| args.get("team_id"))
+                .and_then(|v| v.as_str());
+            let removed = orch.clear_continuation_goal(continuation_id, target)?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(
+                &json!({ "removed": removed }),
+            )?))
         }
         other => Err(anyhow::anyhow!("未知工具: {}", other)),
     }
@@ -2838,6 +3223,198 @@ mod tests {
         .await
         .unwrap_err();
         assert!(deliv_err.to_string().contains("verify_command"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_master_mcp_backlog_anti_noise_crud_and_dynamic_continuation_tools() {
+        use crate::db::Database;
+        use crate::host::NoopHostBridge;
+        use crate::models::{DeliveryPolicy, Project, Task, TaskStatus};
+        use chrono::Utc;
+        use uuid::Uuid;
+
+        let defs = tool_definitions();
+        let arr = defs.as_array().unwrap();
+        for expected in [
+            "list_backlog_items",
+            "create_backlog_item",
+            "update_backlog_item",
+            "delete_backlog_item",
+            "attach_continuation_goal",
+            "clear_continuation_goal",
+        ] {
+            assert!(
+                arr.iter().any(|t| t["name"] == expected),
+                "missing expected MCP tool: {}",
+                expected
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("baton-mcp-bl-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-bl-mcp".into(),
+            name: "baton-demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // 1. Anti-noise: create_backlog_item without user_commitment MUST fail
+        let no_commit_err = execute_tool(
+            &orch,
+            "create_backlog_item",
+            &json!({
+                "project": "baton-demo",
+                "title": "未确认的想法",
+                "user_commitment": ""
+            }),
+        )
+        .unwrap_err();
+        assert!(no_commit_err.to_string().contains("user_commitment"));
+
+        // 2. Valid create_backlog_item succeeds and appears in list_backlog_items (query, no auto-card)
+        let created_raw = execute_tool(
+            &orch,
+            "create_backlog_item",
+            &json!({
+                "project": "baton-demo",
+                "title": "落地 Backlog 账本",
+                "priority": "p0",
+                "user_commitment": "用户拍板：本周优先完成防断档能力"
+            }),
+        )
+        .unwrap();
+        let created: Value = serde_json::from_str(&created_raw).unwrap();
+        let item_id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["status"], "pending");
+        assert_eq!(created["priority"], "p0");
+
+        let listed_res = execute_tool_structured(
+            &orch,
+            "list_backlog_items",
+            &json!({ "project": "baton-demo" }),
+        )
+        .unwrap();
+        assert!(listed_res.effective_ui_cards().is_empty());
+        let listed: Vec<Value> = serde_json::from_str(&listed_res.text).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["id"], item_id);
+
+        // 3. update_backlog_item transitions status cleanly
+        let updated_raw = execute_tool(
+            &orch,
+            "update_backlog_item",
+            &json!({
+                "item_id": &item_id[..8],
+                "status": "in_progress"
+            }),
+        )
+        .unwrap();
+        let updated: Value = serde_json::from_str(&updated_raw).unwrap();
+        assert_eq!(updated["status"], "in_progress");
+
+        // 4. Dynamic continuation MCP tools on running & already-settled tasks
+        db.insert_task(&Task {
+            id: "task-mcp-running-1".into(),
+            project_id: "proj-bl-mcp".into(),
+            project_name: "baton-demo".into(),
+            title: "Active Worker".into(),
+            prompt: "code".into(),
+            status: TaskStatus::Running.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "working".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let attach_raw = execute_tool(
+            &orch,
+            "attach_continuation_goal",
+            &json!({
+                "task_id": "task-mcp-running-1",
+                "goal": "完成后自动验证并合并",
+                "backlog_item_id": item_id
+            }),
+        )
+        .unwrap();
+        let attach_val: Value = serde_json::from_str(&attach_raw).unwrap();
+        assert_eq!(attach_val["outcome"], "attached");
+        assert_eq!(attach_val["already_settled"], false);
+        assert_eq!(attach_val["backlog_item_id"], item_id);
+
+        let clear_raw = execute_tool(
+            &orch,
+            "clear_continuation_goal",
+            &json!({ "target": "task-mcp-running-1" }),
+        )
+        .unwrap();
+        let clear_val: Value = serde_json::from_str(&clear_raw).unwrap();
+        assert_eq!(clear_val["removed"], 1);
+
+        // 5. Invalid backlog_item_id on dispatch_task fails upfront instead of silently ignoring
+        let bad_bl_dispatch = execute_tool(
+            &orch,
+            "dispatch_task",
+            &json!({
+                "project": "baton-demo",
+                "title": "Bad backlog link",
+                "prompt": "noop",
+                "backlog_item_id": "nonexistent-backlog-id"
+            }),
+        );
+        assert!(bad_bl_dispatch.is_err());
+
+        // 6. delete_backlog_item deletes cleanly
+        let del_raw = execute_tool(
+            &orch,
+            "delete_backlog_item",
+            &json!({ "item_id": item_id }),
+        )
+        .unwrap();
+        let del_val: Value = serde_json::from_str(&del_raw).unwrap();
+        assert_eq!(del_val["deleted"], true);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

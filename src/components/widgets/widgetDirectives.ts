@@ -9,6 +9,7 @@ export const REGISTERED_WIDGET_TYPES = new Set([
   "sessions",
   "workflows",
   "workflow",
+  "backlog",
 ]);
 
 export function isRegisteredWidgetType(type: string): boolean {
@@ -32,6 +33,7 @@ export const WIDGET_LIFECYCLE_BY_TYPE: Record<string, WidgetLifecycle> = {
   sessions: "snapshot",
   workflows: "live-singleton",
   workflow: "live-singleton",
+  backlog: "live-singleton",
 };
 
 export function getWidgetLifecycle(type: string): WidgetLifecycle {

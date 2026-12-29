@@ -6,6 +6,7 @@ import { ProjectsWidget } from "./ProjectsWidget";
 import { ReposWidget } from "./ReposWidget";
 import { SessionsWidget } from "./SessionsWidget";
 import { WorkflowWidget } from "./WorkflowWidget";
+import { BacklogWidget } from "./BacklogWidget";
 import { WidgetPersistKeyProvider } from "./CollapsibleWidgetShell";
 import {
   getWidgetLifecycle,
@@ -31,7 +32,8 @@ interface WidgetRegistration {
     | "widgets.projects.title"
     | "widgets.repos.title"
     | "widgets.sessions.title"
-    | "widgets.workflow.title";
+    | "widgets.workflow.title"
+    | "widgets.backlog.title";
 }
 
 /**
@@ -71,6 +73,11 @@ const WIDGET_REGISTRY: Record<string, WidgetRegistration> = {
     component: WorkflowWidget,
     lifecycle: getWidgetLifecycle("workflow"),
     titleKey: "widgets.workflow.title",
+  },
+  backlog: {
+    component: BacklogWidget,
+    lifecycle: getWidgetLifecycle("backlog"),
+    titleKey: "widgets.backlog.title",
   },
 };
 

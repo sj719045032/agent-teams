@@ -1081,6 +1081,7 @@ impl Orchestrator {
             None,
         }
 
+        let mut _team_settlement_guard = None;
         let post_action: TeamPostAction = {
             let t_lock = self.team_lock(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1282,6 +1283,13 @@ impl Orchestrator {
                 } else {
                     "paused"
                 };
+
+                if is_fully_completed {
+                    _team_settlement_guard = Some(
+                        self.continuation
+                            .guard_settlement_in_flight(&format!("team:{}", team_id)),
+                    );
+                }
 
                 // Atomic CAS (`WHERE status = 'active'`) guarantees at-most-once phase convergence & callback.
                 if !self

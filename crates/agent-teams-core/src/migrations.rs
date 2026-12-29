@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 15;
+pub const LATEST_SCHEMA_VERSION: u32 = 16;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -184,6 +184,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 15,
         name: "consolidate_permission_modes_to_auto_turbo",
         up: migrate_v15_consolidate_permission_modes,
+    },
+    Migration {
+        version: 16,
+        name: "project_backlog_and_pending_continuations",
+        up: migrate_v16_project_backlog_and_pending_continuations,
     },
 ];
 
@@ -899,6 +904,51 @@ fn migrate_v15_consolidate_permission_modes(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v16_project_backlog_and_pending_continuations(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS project_backlog_items (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'pending',
+            priority TEXT NOT NULL DEFAULT 'p1',
+            user_commitment TEXT NOT NULL DEFAULT '',
+            linked_task_id TEXT,
+            linked_team_id TEXT,
+            linked_workflow_run_id TEXT,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            completed_at INTEGER,
+            FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_backlog_project_status
+            ON project_backlog_items(project_id, status, priority, sort_order, created_at);
+        CREATE INDEX IF NOT EXISTS idx_backlog_linked_task
+            ON project_backlog_items(linked_task_id);
+        CREATE INDEX IF NOT EXISTS idx_backlog_linked_team
+            ON project_backlog_items(linked_team_id);
+
+        CREATE TABLE IF NOT EXISTS pending_continuations (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            trigger_ids_json TEXT NOT NULL DEFAULT '[]',
+            goal TEXT NOT NULL,
+            backlog_item_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pending_continuations_session
+            ON pending_continuations(session_id, created_at ASC);
+        ",
+    )?;
+    Ok(())
+}
+
 // ---------- Master Sessions CRUD & Compaction ----------
 
 pub fn create_master_session(
@@ -1350,7 +1400,7 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 13);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![14, 15]);
+        assert_eq!(report.applied_versions, vec![14, 15, 16]);
 
         // Verify all v14 columns on projects & tasks
         for col in ["verify_command", "delivery_policy", "autonomy_override"] {
@@ -1441,8 +1491,8 @@ mod tests {
 
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 14);
-        assert_eq!(report.to_version, 15);
-        assert_eq!(report.applied_versions, vec![15]);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![15, 16]);
 
         let default_mode: String = conn
             .query_row(
@@ -1474,5 +1524,64 @@ mod tests {
         assert_eq!(t1_mode, "auto");
         assert_eq!(t2_mode, "auto");
         assert_eq!(t3_mode, "turbo");
+    }
+
+    #[test]
+    fn test_v16_project_backlog_and_pending_continuations_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v15: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 15)
+            .collect();
+        run_migration_list(&conn, &up_to_v15).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 15);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 15);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![16]);
+
+        assert!(table_exists(&conn, "project_backlog_items").unwrap());
+        assert!(table_exists(&conn, "pending_continuations").unwrap());
+        for col in [
+            "id",
+            "project_id",
+            "title",
+            "description",
+            "status",
+            "priority",
+            "user_commitment",
+            "linked_task_id",
+            "linked_team_id",
+            "linked_workflow_run_id",
+            "sort_order",
+            "created_at",
+            "updated_at",
+            "completed_at",
+        ] {
+            assert!(
+                column_exists(&conn, "project_backlog_items", col).unwrap(),
+                "expected project_backlog_items.{col}"
+            );
+        }
+        for col in [
+            "id",
+            "session_id",
+            "trigger_ids_json",
+            "goal",
+            "backlog_item_id",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(
+                column_exists(&conn, "pending_continuations", col).unwrap(),
+                "expected pending_continuations.{col}"
+            );
+        }
+
+        // Re-running is idempotent
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
     }
 }
