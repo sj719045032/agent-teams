@@ -3,6 +3,15 @@ import { Play, Users } from "lucide-react";
 import type { TeamDetail } from "../types";
 import { useI18n } from "../i18n";
 import { isTeamRunning, useAppStore } from "../store/appStore";
+import {
+  isTaskLive,
+  isTaskResumableMember,
+  isTaskStoppedOrError,
+  isTeamCompleted,
+  isTeamDisbanded,
+  isTeamNotDisbanded,
+  isTeamPaused,
+} from "../utils/status";
 import { ProviderBadge } from "./ProviderBadge";
 import {
   TeamRunLocationBadges,
@@ -48,49 +57,40 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
       );
     };
     const running = isTeamRunning(detail);
-    const hasResumableMember = members.some(
-      (m) => m.status === "stopped" || m.status === "error" || m.status === "standby"
-    );
+    const hasResumableMember = members.some(isTaskResumableMember);
     const canResume =
-      team.status !== "disbanded" &&
+      isTeamNotDisbanded(team) &&
       !running &&
       hasResumableMember &&
-      (team.status === "paused" ||
-        members.some((m) => m.status === "stopped" || m.status === "error"));
+      (isTeamPaused(team) || members.some(isTaskStoppedOrError));
 
-    const statusMeta =
-      team.status === "paused"
-        ? {
-            dot: "bg-amber-400",
-            label: t("team.statusPaused"),
-            badge: "bg-amber-500/15 text-amber-200 border-amber-400/30",
-          }
-        : team.status === "completed"
-        ? {
-            dot: "bg-sky-400",
-            label: t("team.statusCompleted"),
-            badge: "bg-sky-500/15 text-sky-200 border-sky-400/30",
-          }
-        : team.status === "disbanded"
-        ? {
-            dot: "bg-slate-600",
-            label: t("team.statusDisbanded"),
-            badge: "bg-slate-500/15 text-slate-400 border-line",
-          }
-        : {
-            dot: running ? "bg-violet-400 status-pulse" : "bg-emerald-400",
-            label: t("team.statusActive"),
-            badge: "bg-emerald-500/15 text-emerald-200 border-emerald-400/30",
-          };
+    const statusMeta = isTeamPaused(team)
+      ? {
+          dot: "bg-amber-400",
+          label: t("team.statusPaused"),
+          badge: "bg-amber-500/15 text-amber-200 border-amber-400/30",
+        }
+      : isTeamCompleted(team)
+      ? {
+          dot: "bg-sky-400",
+          label: t("team.statusCompleted"),
+          badge: "bg-sky-500/15 text-sky-200 border-sky-400/30",
+        }
+      : isTeamDisbanded(team)
+      ? {
+          dot: "bg-slate-600",
+          label: t("team.statusDisbanded"),
+          badge: "bg-slate-500/15 text-slate-400 border-line",
+        }
+      : {
+          dot: running ? "bg-violet-400 status-pulse" : "bg-emerald-400",
+          label: t("team.statusActive"),
+          badge: "bg-emerald-500/15 text-emerald-200 border-emerald-400/30",
+        };
 
-    const activeMember = members.find(
-      (m) =>
-        m.status === "running" ||
-        m.status === "queued" ||
-        m.status === "waiting_input"
-    );
+    const activeMember = members.find(isTaskLive);
     const pausedMember = !activeMember
-      ? members.find((m) => m.status === "stopped" || m.status === "error")
+      ? members.find(isTaskStoppedOrError)
       : undefined;
     const statusLineMember = activeMember ?? pausedMember;
 
@@ -99,7 +99,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
         <div
           onClick={() => onOpenTeamBoard(team.id)}
           className={`group rounded-xl border px-3 py-2 transition-colors cursor-pointer ${
-            team.status === "paused"
+            isTeamPaused(team)
               ? "border-amber-400/30 bg-amber-500/[0.05] hover:border-amber-400/50"
               : running
               ? "border-violet-400/35 bg-violet-500/[0.06] hover:border-violet-400/55"
@@ -162,7 +162,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 {t("team.openBoard")}
               </button>
-              {team.status !== "disbanded" && onDisbandTeam && (
+              {isTeamNotDisbanded(team) && onDisbandTeam && (
                 <ConfirmPopover
                   title={t("team.disbandConfirmTitle")}
                   description={t("team.disbandConfirmDesc")}
@@ -261,7 +261,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 <span>{t("team.resume")}</span>
               </button>
             )}
-            {team.status !== "disbanded" && onDisbandTeam && (
+            {isTeamNotDisbanded(team) && onDisbandTeam && (
               <ConfirmPopover
                 title={t("team.disbandConfirmTitle")}
                 description={t("team.disbandConfirmDesc")}

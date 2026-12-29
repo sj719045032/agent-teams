@@ -3,14 +3,39 @@ import { getVersion } from "@tauri-apps/api/app";
 import { check, type DownloadEvent, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
 
+export const AppUpdateStatus = {
+  Idle: "idle",
+  Checking: "checking",
+  UpToDate: "up_to_date",
+  Available: "available",
+  Downloading: "downloading",
+  Ready: "ready",
+  Error: "error",
+} as const;
+
 export type AppUpdateStatus =
-  | "idle"
-  | "checking"
-  | "up_to_date"
-  | "available"
-  | "downloading"
-  | "ready"
-  | "error";
+  (typeof AppUpdateStatus)[keyof typeof AppUpdateStatus];
+
+export function isUpdateBusy(status: AppUpdateStatus): boolean {
+  return (
+    status === AppUpdateStatus.Checking ||
+    status === AppUpdateStatus.Downloading
+  );
+}
+
+export function isUpdateActionable(status: AppUpdateStatus): boolean {
+  return (
+    status === AppUpdateStatus.Available || status === AppUpdateStatus.Ready
+  );
+}
+
+export function isUpdateBadgeVisible(status: AppUpdateStatus): boolean {
+  return (
+    status === AppUpdateStatus.Available ||
+    status === AppUpdateStatus.Downloading ||
+    status === AppUpdateStatus.Ready
+  );
+}
 
 export interface AppUpdateState {
   status: AppUpdateStatus;
@@ -64,7 +89,7 @@ const DEFAULT_ADAPTER: UpdaterAdapter = {
 
 export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
   let state: AppUpdateState = {
-    status: "idle",
+    status: AppUpdateStatus.Idle,
     currentVersion: "0.1.0",
     latestVersion: null,
     releaseNotes: "",
@@ -99,27 +124,27 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
 
   const checkForUpdates = async (options?: { silent?: boolean }) => {
     const silent = Boolean(options?.silent);
-    if (state.status === "checking" || state.status === "downloading") {
+    if (isUpdateBusy(state.status)) {
       return;
     }
 
     if (!adapter.isTauri()) {
       if (!silent) {
         setState({
-          status: "error",
+          status: AppUpdateStatus.Error,
           error: "Updater is only available inside the desktop app.",
         });
       }
       return;
     }
 
-    setState({ status: "checking", error: null });
+    setState({ status: AppUpdateStatus.Checking, error: null });
     try {
       const update = await adapter.check();
       if (update) {
         pendingUpdate = update;
         setState({
-          status: "available",
+          status: AppUpdateStatus.Available,
           latestVersion: update.version,
           releaseNotes: (update.body ?? "").trim(),
           downloadedBytes: 0,
@@ -129,7 +154,7 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
       } else {
         pendingUpdate = null;
         setState({
-          status: "up_to_date",
+          status: AppUpdateStatus.UpToDate,
           latestVersion: null,
           releaseNotes: "",
           downloadedBytes: 0,
@@ -139,10 +164,10 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
       }
     } catch (e) {
       if (silent) {
-        setState({ status: "idle", error: null });
+        setState({ status: AppUpdateStatus.Idle, error: null });
       } else {
         setState({
-          status: "error",
+          status: AppUpdateStatus.Error,
           error: e instanceof Error ? e.message : String(e),
         });
       }
@@ -150,9 +175,9 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
   };
 
   const downloadAndInstall = async () => {
-    if (!pendingUpdate || state.status === "downloading") return;
+    if (!pendingUpdate || state.status === AppUpdateStatus.Downloading) return;
     setState({
-      status: "downloading",
+      status: AppUpdateStatus.Downloading,
       downloadedBytes: 0,
       totalBytes: null,
       error: null,
@@ -175,10 +200,10 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
           });
         }
       });
-      setState({ status: "ready", error: null });
+      setState({ status: AppUpdateStatus.Ready, error: null });
     } catch (e) {
       setState({
-        status: "error",
+        status: AppUpdateStatus.Error,
         error: e instanceof Error ? e.message : String(e),
       });
     }
@@ -189,7 +214,7 @@ export function createAppUpdater(adapter: UpdaterAdapter = DEFAULT_ADAPTER) {
       await adapter.relaunch();
     } catch (e) {
       setState({
-        status: "error",
+        status: AppUpdateStatus.Error,
         error: e instanceof Error ? e.message : String(e),
       });
     }

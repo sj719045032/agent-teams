@@ -14,7 +14,6 @@ import {
 } from "lucide-react";
 import type {
   WorkflowRun,
-  WorkflowRunStatus,
   WorkflowStep,
   WorkflowStepKind,
 } from "../../types";
@@ -24,6 +23,13 @@ import {
   selectWorkflowRuns,
   useAppStore,
 } from "../../store/appStore";
+import {
+  WorkflowRunStatus,
+  WorkflowStepStatus,
+  isWorkflowRunActive,
+  isWorkflowRunPaused,
+  isWorkflowRunTerminal,
+} from "../../utils/status";
 import { useI18n } from "../../i18n";
 import { getAutonomyLevelLabelKey } from "../settings/AutonomySettingsSection";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
@@ -31,36 +37,36 @@ import type { WidgetRenderer } from "./widgetTypes";
 
 function getRunStatusStyle(status: WorkflowRunStatus): string {
   switch (status) {
-    case "running":
-    case "verifying":
-    case "delivering":
+    case WorkflowRunStatus.Running:
+    case WorkflowRunStatus.Verifying:
+    case WorkflowRunStatus.Delivering:
       return "bg-sky-500/15 text-sky-200 border-sky-400/30";
-    case "awaiting_gate":
+    case WorkflowRunStatus.AwaitingGate:
       return "bg-amber-500/18 text-amber-200 border-amber-400/35";
-    case "paused":
+    case WorkflowRunStatus.Paused:
       return "bg-amber-500/12 text-amber-300 border-amber-400/25";
-    case "completed":
+    case WorkflowRunStatus.Completed:
       return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
-    case "cancelled":
+    case WorkflowRunStatus.Cancelled:
       return "bg-tint text-slate-400 border-line-subtle";
   }
 }
 
 function getRunStatusKey(status: WorkflowRunStatus) {
   switch (status) {
-    case "running":
+    case WorkflowRunStatus.Running:
       return "widgets.workflow.statusRunning" as const;
-    case "verifying":
+    case WorkflowRunStatus.Verifying:
       return "widgets.workflow.statusVerifying" as const;
-    case "awaiting_gate":
+    case WorkflowRunStatus.AwaitingGate:
       return "widgets.workflow.statusAwaitingGate" as const;
-    case "delivering":
+    case WorkflowRunStatus.Delivering:
       return "widgets.workflow.statusDelivering" as const;
-    case "paused":
+    case WorkflowRunStatus.Paused:
       return "widgets.workflow.statusPaused" as const;
-    case "completed":
+    case WorkflowRunStatus.Completed:
       return "widgets.workflow.statusCompleted" as const;
-    case "cancelled":
+    case WorkflowRunStatus.Cancelled:
       return "widgets.workflow.statusCancelled" as const;
   }
 }
@@ -84,33 +90,33 @@ function getStepKindKey(kind: WorkflowStepKind) {
 
 function getStepChipStyle(step: WorkflowStep): string {
   switch (step.status) {
-    case "passed":
+    case WorkflowStepStatus.Passed:
       return "bg-emerald-500/14 text-emerald-200 border-emerald-400/30";
-    case "running":
+    case WorkflowStepStatus.Running:
       return "bg-sky-500/16 text-sky-100 border-sky-400/40";
-    case "awaiting_gate":
+    case WorkflowStepStatus.AwaitingGate:
       return "bg-amber-500/18 text-amber-100 border-amber-400/40";
-    case "failed":
+    case WorkflowStepStatus.Failed:
       return "bg-rose-500/15 text-rose-200 border-rose-400/35";
-    case "skipped":
-    case "cancelled":
+    case WorkflowStepStatus.Skipped:
+    case WorkflowStepStatus.Cancelled:
       return "bg-tint-subtle text-slate-500 border-line-subtle line-through";
     default:
       return "bg-tint-subtle text-slate-400 border-line-subtle";
   }
 }
 
-const StepStatusIcon: React.FC<{ status: WorkflowStep["status"] }> = ({
+const StepStatusIcon: React.FC<{ status: WorkflowStepStatus }> = ({
   status,
 }) => {
   switch (status) {
-    case "passed":
+    case WorkflowStepStatus.Passed:
       return <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />;
-    case "running":
+    case WorkflowStepStatus.Running:
       return <Loader2 className="w-3 h-3 text-sky-400 animate-spin shrink-0" />;
-    case "awaiting_gate":
+    case WorkflowStepStatus.AwaitingGate:
       return <ShieldAlert className="w-3 h-3 text-amber-400 shrink-0" />;
-    case "failed":
+    case WorkflowStepStatus.Failed:
       return <XCircle className="w-3 h-3 text-rose-400 shrink-0" />;
     default:
       return <Circle className="w-3 h-3 text-slate-500 shrink-0" />;
@@ -188,13 +194,9 @@ export const WorkflowWidget: WidgetRenderer = ({ card, ctx }) => {
         ) : (
           visibleRuns.map((run) => {
             const busy = busyRunId === run.id;
-            const isTerminal =
-              run.status === "completed" || run.status === "cancelled";
-            const canPause =
-              run.status === "running" ||
-              run.status === "verifying" ||
-              run.status === "delivering";
-            const canResume = run.status === "paused";
+            const isTerminal = isWorkflowRunTerminal(run);
+            const canPause = isWorkflowRunActive(run);
+            const canResume = isWorkflowRunPaused(run);
             const sortedSteps = [...run.steps].sort(
               (a, b) => a.stepIndex - b.stepIndex
             );

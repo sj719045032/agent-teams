@@ -35,6 +35,17 @@ import {
   isTeamRunning,
   resolveMessageEntities,
 } from "../store/appStore";
+import {
+  isMasterTraceStepDone,
+  isMasterTraceStepError,
+  isMasterTraceStepRunning,
+  isTaskError,
+  isTaskRunning,
+  isTaskWaitingInput,
+  isTeamCompleted,
+  isTeamDisbanded,
+  isTeamPaused,
+} from "../utils/status";
 import { MarkdownBlock, type MarkdownInlineMentionConfig } from "./MarkdownBlock";
 import { CollapsibleMarkdown } from "./CollapsibleMarkdown";
 import { CopyButton } from "./CopyButton";
@@ -796,16 +807,15 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                       0
                     );
                     const hasTeamDiff = totalAdd > 0 || totalDel > 0;
-                    const dotColor =
-                      detail.team.status === "paused"
-                        ? "bg-amber-400"
-                        : detail.team.status === "disbanded"
-                        ? "bg-slate-500"
-                        : running
-                        ? "bg-violet-400 status-pulse"
-                        : detail.team.status === "completed"
-                        ? "bg-sky-400"
-                        : "bg-emerald-400";
+                    const dotColor = isTeamPaused(detail)
+                      ? "bg-amber-400"
+                      : isTeamDisbanded(detail)
+                      ? "bg-slate-500"
+                      : running
+                      ? "bg-violet-400 status-pulse"
+                      : isTeamCompleted(detail)
+                      ? "bg-sky-400"
+                      : "bg-emerald-400";
                     return (
                       <div
                         key={detail.team.id}
@@ -839,7 +849,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                             <span className="text-rose-400">-{totalDel}</span>
                           </button>
                         )}
-                        {detail.team.status === "paused" &&
+                        {isTeamPaused(detail) &&
                           widgetContext.onResumeTeam && (
                             <button
                               type="button"
@@ -867,14 +877,13 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                       task.diffFilesCount > 0 ||
                       task.diffAdditions > 0 ||
                       task.diffDeletions > 0;
-                    const dotColor =
-                      task.status === "error"
-                        ? "bg-rose-400"
-                        : task.status === "waiting_input"
-                        ? "bg-amber-400"
-                        : task.status === "running" || task.status === "queued"
-                        ? "bg-sky-400"
-                        : "bg-emerald-400";
+                    const dotColor = isTaskError(task)
+                      ? "bg-rose-400"
+                      : isTaskWaitingInput(task)
+                      ? "bg-amber-400"
+                      : isTaskRunning(task)
+                      ? "bg-sky-400"
+                      : "bg-emerald-400";
                     return (
                       <div
                         key={task.id}
@@ -921,7 +930,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                             <ExternalLink className="w-2.5 h-2.5 opacity-80" />
                           </button>
                         )}
-                        {task.status === "waiting_input" && (
+                        {isTaskWaitingInput(task) && (
                           <button
                             type="button"
                             onClick={() => onQuickApprove(task.id)}
@@ -931,7 +940,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                             <span>{t("common.actions.quickApprove")}</span>
                           </button>
                         )}
-                        {task.status === "error" && (
+                        {isTaskError(task) && (
                           <button
                             type="button"
                             onClick={() => onResumeTask(task)}
@@ -1142,20 +1151,20 @@ export const MasterLiveSection = React.memo<{
                 {i > 0 && <span className="text-slate-600">→</span>}
                 <span
                   className={`inline-flex items-center gap-1 ${
-                    step.status === "error"
+                    isMasterTraceStepError(step)
                       ? "text-rose-300"
-                      : step.status === "running"
+                      : isMasterTraceStepRunning(step)
                       ? "text-indigo-200 font-medium"
                       : "text-emerald-300/90"
                   }`}
                 >
-                  {step.status === "running" && (
+                  {isMasterTraceStepRunning(step) && (
                     <Loader2 className="w-3 h-3 animate-spin text-indigo-300" />
                   )}
-                  {step.status === "done" && (
+                  {isMasterTraceStepDone(step) && (
                     <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                   )}
-                  {step.status === "error" && (
+                  {isMasterTraceStepError(step) && (
                     <XCircle className="w-3 h-3 text-rose-400" />
                   )}
                   <span>{step.title}</span>

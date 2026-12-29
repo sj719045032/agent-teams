@@ -11,7 +11,7 @@ import {
   Sparkles,
   XCircle,
 } from "lucide-react";
-import type { BacklogItem, BacklogPriority, BacklogStatus } from "../../types";
+import type { BacklogItem, BacklogPriority } from "../../types";
 import { api } from "../../lib/api";
 import {
   appStoreActions,
@@ -20,19 +20,20 @@ import {
   selectBacklogItems,
   useAppStore,
 } from "../../store/appStore";
+import { BacklogStatus, isBacklogStatusCancelled } from "../../utils/status";
 import { useI18n } from "../../i18n";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
 
 function getStatusStyle(status: BacklogStatus): string {
   switch (status) {
-    case "in_progress":
+    case BacklogStatus.InProgress:
       return "bg-sky-500/15 text-sky-200 border-sky-400/30";
-    case "blocked":
+    case BacklogStatus.Blocked:
       return "bg-amber-500/16 text-amber-200 border-amber-400/35";
-    case "done":
+    case BacklogStatus.Done:
       return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
-    case "cancelled":
+    case BacklogStatus.Cancelled:
       return "bg-tint text-slate-500 border-line-subtle";
     default:
       return "bg-indigo-500/12 text-indigo-200 border-indigo-400/25";
@@ -41,13 +42,13 @@ function getStatusStyle(status: BacklogStatus): string {
 
 function getStatusKey(status: BacklogStatus) {
   switch (status) {
-    case "in_progress":
+    case BacklogStatus.InProgress:
       return "widgets.backlog.statusInProgress" as const;
-    case "blocked":
+    case BacklogStatus.Blocked:
       return "widgets.backlog.statusBlocked" as const;
-    case "done":
+    case BacklogStatus.Done:
       return "widgets.backlog.statusDone" as const;
-    case "cancelled":
+    case BacklogStatus.Cancelled:
       return "widgets.backlog.statusCancelled" as const;
     default:
       return "widgets.backlog.statusPending" as const;
@@ -78,13 +79,13 @@ function getPriorityKey(priority: BacklogPriority) {
 
 const StatusIcon: React.FC<{ status: BacklogStatus }> = ({ status }) => {
   switch (status) {
-    case "done":
+    case BacklogStatus.Done:
       return <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />;
-    case "in_progress":
+    case BacklogStatus.InProgress:
       return <Play className="w-3 h-3 text-sky-400 fill-current shrink-0" />;
-    case "blocked":
+    case BacklogStatus.Blocked:
       return <AlertTriangle className="w-3 h-3 text-amber-400 shrink-0" />;
-    case "cancelled":
+    case BacklogStatus.Cancelled:
       return <XCircle className="w-3 h-3 text-slate-500 shrink-0" />;
     default:
       return <Circle className="w-3 h-3 text-indigo-300 shrink-0" />;
@@ -309,7 +310,7 @@ export const BacklogWidget: WidgetRenderer = ({ card, ctx }) => {
                     </span>
                     <span
                       className={`text-[12.5px] font-medium truncate ${
-                        item.status === "cancelled"
+                        isBacklogStatusCancelled(item)
                           ? "text-slate-500 line-through"
                           : "text-slate-100"
                       }`}
@@ -362,7 +363,9 @@ export const BacklogWidget: WidgetRenderer = ({ card, ctx }) => {
                         <button
                           type="button"
                           disabled={busy}
-                          onClick={() => void handleTransition(item, "done")}
+                          onClick={() =>
+                            void handleTransition(item, BacklogStatus.Done)
+                          }
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-emerald-200 bg-emerald-500/12 hover:bg-emerald-500/22 border border-emerald-400/25 disabled:opacity-45 cursor-pointer"
                         >
                           <CheckCircle2 className="w-3 h-3" />
@@ -374,7 +377,9 @@ export const BacklogWidget: WidgetRenderer = ({ card, ctx }) => {
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() => void handleTransition(item, "pending")}
+                        onClick={() =>
+                          void handleTransition(item, BacklogStatus.Pending)
+                        }
                         className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-300 bg-tint hover:bg-tint-strong border border-line-subtle disabled:opacity-45 cursor-pointer"
                       >
                         <RotateCcw className="w-3 h-3" />

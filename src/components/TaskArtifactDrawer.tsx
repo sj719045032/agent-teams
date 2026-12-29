@@ -51,6 +51,7 @@ import type {
   TaskGitContext,
 } from "../types";
 import { api } from "../lib/api";
+import { getTaskStatusFlags, isTaskLive } from "../utils/status";
 import {
   appStoreActions,
   formatTaskProjectLabel,
@@ -246,13 +247,15 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       ? s.teams.find((tm) => tm.team.id === task.teamId)?.members
       : undefined
   );
-  const isRunning = task.status === "running" || task.status === "queued";
-  const isStandby = task.status === "standby";
-  const isWaiting = task.status === "waiting_input";
-  const isError = task.status === "error";
-  const isDone = task.status === "done";
-  const isStopped = task.status === "stopped";
-  const isArchived = task.status === "archived";
+  const {
+    isRunning,
+    isStandby,
+    isWaiting,
+    isError,
+    isDone,
+    isStopped,
+    isArchived,
+  } = getTaskStatusFlags(task);
   const hasDiff =
     task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
 
@@ -1571,11 +1574,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             {!task.teamId && (
               <ContinuationBanner
                 triggerId={task.id}
-                targetActive={
-                  isRunning ||
-                  task.status === "queued" ||
-                  task.status === "waiting_input"
-                }
+                targetActive={isTaskLive(task)}
               />
             )}
             {queuedFollowups.length > 0 && (

@@ -104,7 +104,10 @@ function makeMessage(id: string, content: string): MasterMessage {
   };
 }
 
-function makeTeam(id: string, status = "active"): TeamDetail {
+function makeTeam(
+  id: string,
+  status: TeamDetail["team"]["status"] = "active"
+): TeamDetail {
   return {
     team: {
       id,

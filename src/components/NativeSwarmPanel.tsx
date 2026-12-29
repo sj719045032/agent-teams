@@ -16,10 +16,10 @@ import type {
   NativeMultiAgentEngine,
   NativeMultiAgentSnapshot,
   NativeSubAgentRole,
-  NativeSubAgentStatus,
   NativeSubAgentStep,
 } from "../types";
 import { useI18n } from "../i18n";
+import { NativeSubAgentStatus } from "../utils/status";
 import { MarkdownBlock } from "./MarkdownBlock";
 
 interface NativeSwarmPanelProps {
@@ -139,19 +139,19 @@ function getStatusMeta(
   t: ReturnType<typeof useI18n>["t"]
 ): { dotClass: string; textClass: string; label: string } {
   switch (status) {
-    case "running":
+    case NativeSubAgentStatus.Running:
       return {
         dotClass: "bg-sky-400 status-pulse",
         textClass: "text-sky-300",
         label: t("artifactDrawer.swarm.statusRunning"),
       };
-    case "waiting":
+    case NativeSubAgentStatus.Waiting:
       return {
         dotClass: "bg-amber-400",
         textClass: "text-amber-300",
         label: t("artifactDrawer.swarm.statusWaiting"),
       };
-    case "completed":
+    case NativeSubAgentStatus.Completed:
       return {
         dotClass: "bg-emerald-400",
         textClass: "text-emerald-300",

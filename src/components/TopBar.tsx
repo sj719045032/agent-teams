@@ -36,6 +36,16 @@ import type { Project, Task, TeamDetail } from "../types";
 import { api } from "../lib/api";
 import { formatDuration } from "../lib/format";
 import { filterProjects } from "../utils/projectFilter";
+import {
+  getTaskSortRank,
+  getTaskStatusFlags,
+  getTeamSortRank,
+  isTaskActiveExecution,
+  isTaskArchived,
+  isTaskDone,
+  isTaskUnarchived,
+  isTeamPaused,
+} from "../utils/status";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import { ONBOARDING_TARGETS } from "./onboarding";
@@ -179,15 +189,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       [tasks]
     );
     const activeTasks = useMemo(
-      () => standaloneTasks.filter((t) => t.status !== "archived"),
+      () => standaloneTasks.filter(isTaskUnarchived),
       [standaloneTasks]
     );
     const archivedTasks = useMemo(
-      () => standaloneTasks.filter((t) => t.status === "archived"),
+      () => standaloneTasks.filter(isTaskArchived),
       [standaloneTasks]
     );
     const doneTasks = useMemo(
-      () => activeTasks.filter((t) => t.status === "done"),
+      () => activeTasks.filter(isTaskDone),
       [activeTasks]
     );
 
@@ -204,18 +214,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               t.workdir.toLowerCase().includes(q)
           )
         : base;
-      const rank = (s: string) =>
-        s === "waiting_input"
-          ? 0
-          : s === "error"
-          ? 1
-          : s === "running" || s === "queued"
-          ? 2
-          : s === "stopped"
-          ? 3
-          : 4;
       return [...filtered].sort((a, b) => {
-        const d = rank(a.status) - rank(b.status);
+        const d = getTaskSortRank(a) - getTaskSortRank(b);
         return d !== 0 ? d : b.lastActivityAt - a.lastActivityAt;
       });
     }, [activeTasks, archivedTasks, taskFilter, taskSearch]);
@@ -236,21 +236,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               )
           )
         : base;
-      const rank = (item: TeamDetail) => {
-        if (item.team.status === "paused") return 0;
-        if (
-          item.members.some(
-            (m) => m.status === "running" || m.status === "queued"
-          )
-        ) {
-          return 1;
-        }
-        if (item.team.status === "active") return 2;
-        if (item.team.status === "completed") return 3;
-        return 4;
-      };
       return [...filtered].sort((a, b) => {
-        const d = rank(a) - rank(b);
+        const d = getTeamSortRank(a) - getTeamSortRank(b);
         return d !== 0 ? d : b.team.updatedAt - a.team.updatedAt;
       });
     }, [activeTeams, disbandedTeams, teamFilter, teamSearch]);
@@ -263,7 +250,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     const activeCountByProject = useMemo(() => {
       const m = new Map<string, number>();
       for (const t of activeTasks) {
-        if (t.status === "running" || t.status === "waiting_input") {
+        if (isTaskActiveExecution(t)) {
           m.set(t.projectId, (m.get(t.projectId) ?? 0) + 1);
         }
       }
@@ -426,14 +413,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         </div>
                       ) : (
                         visibleTasks.map((task) => {
-                          const isRun =
-                            task.status === "running" ||
-                            task.status === "queued";
-                          const isWait = task.status === "waiting_input";
-                          const isErr = task.status === "error";
-                          const isDone = task.status === "done";
-                          const isStop = task.status === "stopped";
-                          const isArch = task.status === "archived";
+                          const {
+                            isRunning: isRun,
+                            isWaiting: isWait,
+                            isError: isErr,
+                            isDone,
+                            isStopped: isStop,
+                            isArchived: isArch,
+                          } = getTaskStatusFlags(task);
                           const hasDiff =
                             task.diffFilesCount > 0 ||
                             task.diffAdditions > 0 ||
@@ -662,9 +649,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               {/* Capsule 1.5: Symmetric Team Collaboration Popover (mirrors Tasks Popover) */}
               {!compact && teams.length > 0 && onOpenTeamBoard && (() => {
                 const hasRunning = activeTeams.some(isTeamRunning);
-                const hasPaused = activeTeams.some(
-                  (x) => x.team.status === "paused"
-                );
+                const hasPaused = activeTeams.some(isTeamPaused);
                 return (
                   <div className="relative">
                     <button

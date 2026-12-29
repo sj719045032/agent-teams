@@ -26,6 +26,7 @@ import {
   selectStandaloneTasks,
   useAppStore,
 } from "../store/appStore";
+import { isTaskUnarchived } from "../utils/status";
 import { useI18n } from "../i18n";
 import { ONBOARDING_TARGETS } from "./onboarding";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
@@ -201,7 +202,7 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     } = useStickyAutoScroll();
 
     const activeTasks = useMemo(
-      () => selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
+      () => selectStandaloneTasks(tasks).filter(isTaskUnarchived),
       [tasks]
     );
     const taskMap = useMemo(() => {

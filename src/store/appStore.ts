@@ -21,6 +21,18 @@ import type {
   VerificationReceipt,
   WorkflowRun,
 } from "../types";
+import {
+  TaskStatus,
+  getTeamSortRank,
+  isBacklogStatusOpen,
+  isTaskNeedsAttention,
+  isTaskRunning,
+  isTeamCompleted,
+  isTeamDisbanded,
+  isTeamNotDisbanded,
+  isTeamPaused,
+  isWorkflowRunTerminal,
+} from "../utils/status";
 
 export type ToastType = "info" | "success" | "error";
 
@@ -867,8 +879,8 @@ export function selectStandaloneTaskCounts(tasks: Task[]): {
   let attentionCount = 0;
   for (const t of tasks) {
     if (t.teamId) continue;
-    if (t.status === "running" || t.status === "queued") runningCount++;
-    else if (t.status === "waiting_input" || t.status === "error") attentionCount++;
+    if (isTaskRunning(t)) runningCount++;
+    else if (isTaskNeedsAttention(t)) attentionCount++;
   }
   return { runningCount, attentionCount };
 }
@@ -885,7 +897,7 @@ export function selectWorkflowRuns(
 
 export function selectActiveWorkflowRuns(runs: WorkflowRun[]): WorkflowRun[] {
   return runs
-    .filter((r) => r.status !== "completed" && r.status !== "cancelled")
+    .filter((r) => !isWorkflowRunTerminal(r))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
@@ -903,11 +915,7 @@ const BACKLOG_PRIORITY_RANK: Record<string, number> = {
 };
 
 export function isBacklogItemOpen(item: Pick<BacklogItem, "status">): boolean {
-  return (
-    item.status === "pending" ||
-    item.status === "in_progress" ||
-    item.status === "blocked"
-  );
+  return isBacklogStatusOpen(item);
 }
 
 export function selectBacklogItems(
@@ -966,18 +974,16 @@ export function selectLatestVerification(
 }
 
 export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {
-  return teams.filter((t) => t.team.status !== "disbanded");
+  return teams.filter(isTeamNotDisbanded);
 }
 
 export function selectDisbandedTeams(teams: TeamDetail[]): TeamDetail[] {
-  return teams.filter((t) => t.team.status === "disbanded");
+  return teams.filter(isTeamDisbanded);
 }
 
 export function isTeamRunning(detail: TeamDetail): boolean {
-  if (detail.team.status === "disbanded") return false;
-  return detail.members.some(
-    (m) => m.status === "running" || m.status === "queued"
-  );
+  if (isTeamDisbanded(detail)) return false;
+  return detail.members.some(isTaskRunning);
 }
 
 export function teamMatchesFilter(
@@ -995,12 +1001,12 @@ export function teamMatchesFilter(
   }
 
   if (filter === "all") return true;
-  if (filter === "active") return detail.team.status !== "disbanded";
-  if (filter === "running") return isTeamRunning(detail);
-  if (filter === "done") return detail.team.status === "completed";
-  if (filter === "error" || filter === "waiting_input") {
+  if (filter === "active") return isTeamNotDisbanded(detail);
+  if (filter === TaskStatus.Running) return isTeamRunning(detail);
+  if (filter === TaskStatus.Done) return isTeamCompleted(detail);
+  if (filter === TaskStatus.Error || filter === TaskStatus.WaitingInput) {
     return (
-      detail.team.status === "paused" ||
+      isTeamPaused(detail) ||
       detail.members.some((m) => m.status === filter)
     );
   }
@@ -1012,18 +1018,10 @@ export function selectFilteredTeams(
   filter: string,
   projectFilter?: string | null
 ): TeamDetail[] {
-  const rank = (d: TeamDetail) => {
-    if (d.team.status === "paused") return 0;
-    if (isTeamRunning(d)) return 1;
-    if (d.team.status === "active") return 2;
-    if (d.team.status === "completed") return 3;
-    return 4;
-  };
-
   return teams
     .filter((d) => teamMatchesFilter(d, filter, projectFilter))
     .sort((a, b) => {
-      const r = rank(a) - rank(b);
+      const r = getTeamSortRank(a) - getTeamSortRank(b);
       return r !== 0 ? r : b.team.updatedAt - a.team.updatedAt;
     });
 }
@@ -1083,9 +1081,9 @@ export function resolveMessageEntities(
   // When a single message references both active/live teams and disbanded teams
   // (e.g. a historical turn that disbanded an old team and created a replacement),
   // surface only the live teams so disbanded remnants do not clutter the reply.
-  const hasLiveTeam = teams.some((d) => d.team.status !== "disbanded");
+  const hasLiveTeam = teams.some(isTeamNotDisbanded);
   const effectiveTeams = hasLiveTeam
-    ? teams.filter((d) => d.team.status !== "disbanded")
+    ? teams.filter(isTeamNotDisbanded)
     : teams;
 
   return { teams: effectiveTeams, tasks };
