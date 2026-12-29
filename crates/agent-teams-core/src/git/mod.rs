@@ -1,0 +1,419 @@
+//! Git repository helpers, worktree lifecycle management, diffs, remote auth, and PR flows.
+
+mod diff;
+mod naming;
+mod pr;
+mod remote;
+mod worktree;
+
+pub use diff::{get_diff, truncate_utf8_safely};
+pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
+pub use pr::{
+    execute_pr_push_and_create, execute_worktree_branch_update_push, prepare_worktree_branch_update,
+    prepare_worktree_for_pr, push_branch_and_create_pr, push_worktree_branch_update,
+    PreparedPrPush, PreparedWorktreeUpdate,
+};
+pub use remote::{
+    build_web_pr_url, execute_current_branch_push, inspect_git_context,
+    prepare_current_branch_push, push_current_branch, PreparedBranchPush,
+};
+pub use worktree::{
+    cleanup_worktree, create_worktree_dir, merge_worktree, normalize_workdir_key,
+    plan_workdir_with_prompt, plan_workdir_with_prompt_in_root, prepare_workdir,
+    prepare_workdir_in_root, prepare_workdir_with_prompt, prune_worktrees,
+    repair_missing_worktree, run_worktree_init_script, worktree_has_unmerged_changes,
+    PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
+};
+
+use anyhow::{Context, Result};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub(super) const LOCAL_GIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const GH_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const GH_CLI_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Executes a child command with bounded wall-clock timeout and concurrent stdout/stderr draining
+/// so stuck network/credential prompts can never hang a thread or deadlock pipe buffers.
+pub(crate) fn run_cmd_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr_pipe {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    crate::worker::kill_process_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("{} 执行超时（超过 {} 秒）", label, timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+pub(super) fn git_cmd(dir: &str, args: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
+        .with_context(|| format!("Failed to execute git {:?} in {}", args, dir))?;
+    Ok(out)
+}
+
+pub fn is_git_repo(path: &str) -> bool {
+    git_cmd(path, &["rev-parse", "--is-inside-work-tree"])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn branch_exists(project_path: &str, branch_name: &str) -> bool {
+    let trimmed = branch_name.trim();
+    if trimmed.is_empty() || !is_git_repo(project_path) {
+        return false;
+    }
+    let ref_name = format!("refs/heads/{}", trimmed);
+    git_cmd(project_path, &["rev-parse", "--verify", &ref_name])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub fn current_branch(path: &str) -> Option<String> {
+    let out = git_cmd(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if s.is_empty() || s == "HEAD" {
+        None
+    } else {
+        Some(s)
+    }
+}
+
+pub fn is_dirty(path: &str) -> bool {
+    git_cmd(path, &["status", "--porcelain"])
+        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// Returns the full 40-character `HEAD` commit SHA for a git working directory.
+pub fn head_commit_sha(workdir: &Path) -> Result<String, String> {
+    if !workdir.exists() {
+        return Err(format!("工作目录不存在: {}", workdir.display()));
+    }
+    let dir = workdir.to_string_lossy();
+    let out = git_cmd(&dir, &["rev-parse", "HEAD"])
+        .map_err(|e| format!("获取 HEAD commit SHA 失败: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "获取 HEAD commit SHA 失败: {}",
+            if stderr.is_empty() {
+                format!("exit {:?}", out.status.code())
+            } else {
+                stderr
+            }
+        ));
+    }
+    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if sha.is_empty() {
+        return Err("获取到的 HEAD commit SHA 为空".to_string());
+    }
+    Ok(sha)
+}
+
+/// Computes a deterministic Git tree hash representing the exact on-disk working tree state
+/// (HEAD + staged + unstaged + untracked non-ignored files) WITHOUT mutating the worktree's
+/// real `.git/index`, working files, or stash stack.
+pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
+    if !workdir.exists() {
+        return Err(format!("工作目录不存在: {}", workdir.display()));
+    }
+    let dir_str = workdir.to_string_lossy().to_string();
+    if !is_git_repo(&dir_str) {
+        return Err(format!("目标目录不是 Git 仓库: {}", workdir.display()));
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!("baton-tree-hash-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir)
+        .map_err(|e| format!("创建临时索引目录失败: {}", e))?;
+    let _guard = TempDirGuard(tmp_dir.clone());
+    // Intentionally leave `index` non-existent before git creates it (0-byte file causes git error).
+    let tmp_index = tmp_dir.join("index");
+
+    let run_with_tmp_index = |args: &[&str]| -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(&dir_str)
+            .args(args)
+            .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_INDEX_FILE", &tmp_index);
+        run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
+            .map_err(|e| format!("执行 git {:?} 失败: {}", args, e))
+    };
+
+    // Seed temporary index from HEAD if present so deletions and mode bits are tracked cleanly.
+    let has_head = git_cmd(&dir_str, &["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if has_head {
+        let read_out = run_with_tmp_index(&["read-tree", "HEAD"])?;
+        if !read_out.status.success() {
+            let stderr = String::from_utf8_lossy(&read_out.stderr).trim().to_string();
+            return Err(format!("初始化临时索引失败 (read-tree HEAD): {}", stderr));
+        }
+    }
+
+    // Stage all current working tree files (modified, deleted, untracked non-ignored) into temp index.
+    let add_out = run_with_tmp_index(&["add", "-A"])?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr).trim().to_string();
+        return Err(format!("快照工作区文件失败 (git add -A): {}", stderr));
+    }
+
+    // Materialize deterministic tree object hash from temp index.
+    let tree_out = run_with_tmp_index(&["write-tree"])?;
+    if !tree_out.status.success() {
+        let stderr = String::from_utf8_lossy(&tree_out.stderr).trim().to_string();
+        return Err(format!("计算工作区树哈希失败 (git write-tree): {}", stderr));
+    }
+
+    let hash = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if hash.is_empty() {
+        return Err("计算得到的工作区树哈希为空".to_string());
+    }
+    Ok(hash)
+}
+
+/// Detects the repository's real default base branch without hardcoded `"main"` assumptions:
+/// 1. `git symbolic-ref --short refs/remotes/origin/HEAD` (stripping `origin/`)
+/// 2. Currently checked-out branch (`current_branch`)
+/// 3. Existing local `main`, then local `master`
+/// 4. Fallback `"main"`
+pub fn detect_default_base_branch(repo_dir: &str) -> String {
+    if Path::new(repo_dir).exists() && is_git_repo(repo_dir) {
+        if let Ok(out) = git_cmd(repo_dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
+                if !stripped.is_empty() && stripped != "HEAD" {
+                    return stripped.to_string();
+                }
+            }
+        }
+        if let Some(cur) = current_branch(repo_dir) {
+            if !cur.is_empty() {
+                return cur;
+            }
+        }
+        for candidate in ["main", "master"] {
+            let ref_name = format!("refs/heads/{}", candidate);
+            if git_cmd(repo_dir, &["rev-parse", "--verify", &ref_name])
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return candidate.to_string();
+            }
+        }
+    }
+    "main".to_string()
+}
+
+#[cfg(test)]
+pub(super) fn init_temp_repo(prefix: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.to_string_lossy().to_string();
+    assert!(git_cmd(&d, &["init", "-b", "main"]).unwrap().status.success());
+    assert!(git_cmd(&d, &["config", "user.email", "test@local"]).unwrap().status.success());
+    assert!(git_cmd(&d, &["config", "user.name", "Test"]).unwrap().status.success());
+    std::fs::write(dir.join("hello.txt"), "line1\n").unwrap();
+    assert!(git_cmd(&d, &["add", "-A"]).unwrap().status.success());
+    assert!(git_cmd(&d, &["commit", "-m", "init"]).unwrap().status.success());
+    dir
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_cmd_with_timeout_kills_hanging_process() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 10"]);
+        let err = run_cmd_with_timeout(cmd, Duration::from_millis(120), "test-sleep").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_run_cmd_with_timeout_kills_process_group_including_grandchild() {
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        // Grandchild inherits stdout/stderr pipes; killing only the parent shell would hang join()
+        cmd.args(["-c", "sleep 30 & wait"]);
+        let err =
+            run_cmd_with_timeout(cmd, Duration::from_millis(150), "test-pgroup-sleep").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "process group kill must not hang waiting on grandchild pipe handles"
+        );
+    }
+
+    #[test]
+    fn test_head_commit_sha_and_compute_worktree_tree_hash_non_mutating() {
+        let repo = init_temp_repo("agent-teams-tree-hash");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Add a .gitignore rule so we can confirm ignored files do not alter tree hash
+        fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", ".gitignore"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "add gitignore"]).unwrap().status.success());
+
+        // 1. head_commit_sha returns exact 40-char hex SHA matching git rev-parse HEAD
+        let sha = head_commit_sha(&repo).unwrap();
+        assert_eq!(sha.len(), 40);
+        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+        let expected_sha = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["rev-parse", "HEAD"]).unwrap().stdout,
+        )
+        .trim()
+        .to_string();
+        assert_eq!(sha, expected_sha);
+
+        // Non-existent dir returns clean Err
+        assert!(head_commit_sha(&repo.join("does-not-exist")).is_err());
+        assert!(compute_worktree_tree_hash(&repo.join("does-not-exist")).is_err());
+
+        // 2. Clean repo: deterministic tree hash across repeated calls
+        let hash_clean_1 = compute_worktree_tree_hash(&repo).unwrap();
+        let hash_clean_2 = compute_worktree_tree_hash(&repo).unwrap();
+        assert_eq!(hash_clean_1.len(), 40);
+        assert_eq!(hash_clean_1, hash_clean_2);
+        assert!(!is_dirty(&repo_str));
+
+        // 3. Ignored file does NOT change tree hash
+        fs::write(repo.join("ignored.log"), "ephemeral build noise\n").unwrap();
+        assert_eq!(compute_worktree_tree_hash(&repo).unwrap(), hash_clean_1);
+
+        // 4. Editing a tracked file changes tree hash; restoring reverts to exact original hash
+        let original_hello = fs::read_to_string(repo.join("hello.txt")).unwrap();
+        fs::write(repo.join("hello.txt"), format!("{}edited\n", original_hello)).unwrap();
+        let hash_edited = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_edited, hash_clean_1);
+        fs::write(repo.join("hello.txt"), &original_hello).unwrap();
+        assert_eq!(compute_worktree_tree_hash(&repo).unwrap(), hash_clean_1);
+
+        // 5. Adding an untracked non-ignored file changes tree hash; removing restores it
+        fs::write(repo.join("untracked.rs"), "fn main() {}\n").unwrap();
+        let hash_untracked = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_untracked, hash_clean_1);
+
+        // 6. Real .git/index and `git status --porcelain` MUST NOT be mutated even with
+        //    simultaneous staged, unstaged, and untracked files!
+        fs::write(repo.join("staged.txt"), "staged v1\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "staged.txt"]).unwrap().status.success());
+        fs::write(repo.join("hello.txt"), format!("{}unstaged\n", original_hello)).unwrap();
+
+        let status_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["status", "--porcelain"]).unwrap().stdout,
+        )
+        .to_string();
+        let cached_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["diff", "--cached"]).unwrap().stdout,
+        )
+        .to_string();
+        let stash_before = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["stash", "list"]).unwrap().stdout,
+        )
+        .to_string();
+
+        let hash_mixed = compute_worktree_tree_hash(&repo).unwrap();
+        assert_ne!(hash_mixed, hash_untracked);
+
+        let status_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["status", "--porcelain"]).unwrap().stdout,
+        )
+        .to_string();
+        let cached_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["diff", "--cached"]).unwrap().stdout,
+        )
+        .to_string();
+        let stash_after = String::from_utf8_lossy(
+            &git_cmd(&repo_str, &["stash", "list"]).unwrap().stdout,
+        )
+        .to_string();
+
+        assert_eq!(status_before, status_after, "git status must be completely untouched");
+        assert_eq!(cached_before, cached_after, "real .git/index must be completely untouched");
+        assert_eq!(stash_before, stash_after, "git stash list must be completely untouched");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+}

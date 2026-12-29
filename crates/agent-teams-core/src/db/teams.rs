@@ -1,0 +1,431 @@
+//! Team lifecycle and team collaboration board message persistence on `Database`.
+
+use super::Database;
+use crate::models::{Attachment, Team, TeamMessage};
+use anyhow::Result;
+use chrono::Utc;
+use rusqlite::{params, OptionalExtension};
+
+impl Database {
+    fn map_team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Team> {
+        Ok(Team {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            goal: row.get(2)?,
+            status: row.get(3)?,
+            max_handoff_rounds: row.get(4)?,
+            handoff_rounds_used: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
+    pub fn insert_team(&self, team: &Team) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "INSERT INTO teams (id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                team.id,
+                team.title,
+                team.goal,
+                team.status,
+                team.max_handoff_rounds,
+                team.handoff_rounds_used,
+                team.created_at,
+                team.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_team(&self, team_id: &str) -> Result<Option<Team>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+             FROM teams WHERE id = ?1",
+        )?;
+        Ok(stmt
+            .query_row(params![team_id], Self::map_team_row)
+            .optional()?)
+    }
+
+    pub fn list_teams(&self, limit: i64) -> Result<Vec<Team>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+             FROM teams ORDER BY updated_at DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.max(1)], Self::map_team_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn update_team_status(&self, team_id: &str, status: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now, team_id],
+        )?;
+        Ok(())
+    }
+
+    /// Compare-and-swap team status transition; returns `true` only if the row was in `expected_status`.
+    pub fn update_team_status_if(
+        &self,
+        team_id: &str,
+        expected_status: &str,
+        new_status: &str,
+    ) -> Result<bool> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE teams SET status = ?1, updated_at = ?2 WHERE id = ?3 AND status = ?4",
+            params![new_status, now, team_id, expected_status],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_team(&self, team_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute("DELETE FROM team_messages WHERE team_id = ?1", params![team_id])?;
+        conn.execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
+        Ok(())
+    }
+
+    /// Atomically increments `handoff_rounds_used` only while the team is `active`
+    /// and strictly below `max_handoff_rounds`. Returns `Ok(Some((used, max)))` if incremented,
+    /// or `Ok(None)` if the fuse was already reached or the team is no longer active.
+    pub fn try_increment_team_handoff_rounds(&self, team_id: &str) -> Result<Option<(i64, i64)>> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE teams
+             SET handoff_rounds_used = handoff_rounds_used + 1, updated_at = ?1
+             WHERE id = ?2 AND status = 'active' AND handoff_rounds_used < max_handoff_rounds",
+            params![now, team_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let pair: (i64, i64) = conn.query_row(
+            "SELECT handoff_rounds_used, max_handoff_rounds FROM teams WHERE id = ?1",
+            params![team_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(Some(pair))
+    }
+
+    pub fn increment_team_handoff_rounds(&self, team_id: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET handoff_rounds_used = handoff_rounds_used + 1, updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        let used: i64 = conn.query_row(
+            "SELECT handoff_rounds_used FROM teams WHERE id = ?1",
+            params![team_id],
+            |r| r.get(0),
+        )?;
+        Ok(used)
+    }
+
+    pub fn reset_team_handoff_rounds(&self, team_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams SET handoff_rounds_used = 0, status = 'active', updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_team_message(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        mentions: &[String],
+        content: &str,
+        artifact_summary: &str,
+    ) -> Result<TeamMessage> {
+        self.append_team_message_with_attachments(
+            team_id,
+            sender_task_id,
+            sender_name,
+            mentions,
+            content,
+            artifact_summary,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_team_message_with_attachments(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        mentions: &[String],
+        content: &str,
+        artifact_summary: &str,
+        attachments: &[Attachment],
+    ) -> Result<TeamMessage> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let mentions_json = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string());
+        let attachments_json = serde_json::to_string(attachments)?;
+        conn.execute(
+            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                team_id,
+                sender_task_id,
+                sender_name,
+                mentions_json,
+                content,
+                artifact_summary,
+                attachments_json,
+                now,
+            ],
+        )?;
+        let seq = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE teams SET updated_at = ?1 WHERE id = ?2",
+            params![now, team_id],
+        )?;
+        Ok(TeamMessage {
+            seq,
+            team_id: team_id.to_string(),
+            sender_task_id: sender_task_id.map(str::to_string),
+            sender_name: sender_name.to_string(),
+            mentions: mentions.to_vec(),
+            content: content.to_string(),
+            artifact_summary: artifact_summary.to_string(),
+            attachments: attachments.to_vec(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_team_messages(
+        &self,
+        team_id: &str,
+        since_seq: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<TeamMessage>> {
+        let conn = self.lock_conn();
+        let lim = limit.clamp(1, 500);
+        let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<TeamMessage> {
+            let m_raw: String = row.get(4)?;
+            let mentions: Vec<String> = serde_json::from_str(&m_raw).unwrap_or_default();
+            let att_raw: String = row.get(7).unwrap_or_else(|_| "[]".to_string());
+            let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
+            Ok(TeamMessage {
+                seq: row.get(0)?,
+                team_id: row.get(1)?,
+                sender_task_id: row.get(2)?,
+                sender_name: row.get(3)?,
+                mentions,
+                content: row.get(5)?,
+                artifact_summary: row.get(6)?,
+                attachments,
+                created_at: row.get(8)?,
+            })
+        };
+
+        if let Some(after) = since_seq {
+            let mut stmt = conn.prepare(
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                 FROM team_messages
+                 WHERE team_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![team_id, after, lim], map_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                 FROM (
+                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                     FROM team_messages
+                     WHERE team_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT ?2
+                 ) ORDER BY seq ASC",
+            )?;
+            let rows = stmt.query_map(params![team_id, lim], map_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AppSettings, DeliveryPolicy, MasterMessage, Project, Task};
+
+    #[test]
+    fn test_waiting_input_recovery_and_running_count_and_team_cas_and_settings_tx() {
+        let dir =
+            std::env::temp_dir().join(format!("agent-teams-audit-db-{}", uuid::Uuid::new_v4()));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let proj = Project {
+            id: "p1".to_string(),
+            name: "demo".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        let team = Team {
+            id: "team-1".to_string(),
+            title: "Audit Team".to_string(),
+            goal: "Verify CAS".to_string(),
+            status: "active".to_string(),
+            max_handoff_rounds: 2,
+            handoff_rounds_used: 0,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_team(&team).unwrap();
+
+        // P1-5: atomic handoff_rounds CAS respects max_handoff_rounds
+        assert_eq!(
+            db.try_increment_team_handoff_rounds("team-1").unwrap(),
+            Some((1, 2))
+        );
+        assert_eq!(
+            db.try_increment_team_handoff_rounds("team-1").unwrap(),
+            Some((2, 2))
+        );
+        assert_eq!(
+            db.try_increment_team_handoff_rounds("team-1").unwrap(),
+            None
+        );
+
+        // P1-6: waiting_input counts as active running task for project isolation
+        let task = Task {
+            id: "t-wait".to_string(),
+            project_id: "p1".to_string(),
+            project_name: "demo".to_string(),
+            title: "Waiting task".to_string(),
+            prompt: "check".to_string(),
+            status: "waiting_input".to_string(),
+            mode: "accept-edits".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "waiting approval".to_string(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: Some("approval".to_string()),
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-1".to_string()),
+            member_name: "coder".to_string(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&task).unwrap();
+        assert_eq!(db.count_running_tasks_for_project("p1").unwrap(), 1);
+
+        // P1-3: crash recovery recovers waiting_input task -> stopped and converges active team -> paused
+        let report = db
+            .reconcile_interrupted_tasks(&std::collections::HashSet::new())
+            .unwrap();
+        assert_eq!(report.recovered_task_ids, vec!["t-wait".to_string()]);
+        assert_eq!(report.recovered_paused_team_ids, vec!["team-1".to_string()]);
+        assert_eq!(db.get_task("t-wait").unwrap().unwrap().status, "stopped");
+        assert_eq!(db.get_team("team-1").unwrap().unwrap().status, "paused");
+
+        // P1-5: update_team_status_if CAS rejects mismatched expected_status
+        assert!(!db.update_team_status_if("team-1", "active", "completed").unwrap());
+        assert!(db.update_team_status_if("team-1", "paused", "active").unwrap());
+
+        // P1-7: save_settings + load_settings atomic roundtrip
+        let settings = AppSettings {
+            master_provider: "claude".to_string(),
+            default_worker_mode: "auto".to_string(),
+            max_concurrent_workers_auto: false,
+            max_concurrent_workers: 6,
+            language: "en-US".to_string(),
+            ..AppSettings::default()
+        };
+        db.save_settings(&settings).unwrap();
+        let loaded = db.load_settings().unwrap();
+        assert_eq!(loaded.master_provider, "claude");
+        assert_eq!(loaded.default_worker_mode, "auto");
+        assert!(!loaded.max_concurrent_workers_auto);
+        assert_eq!(loaded.max_concurrent_workers, 6);
+        assert_eq!(loaded.language, "en-US");
+
+        // P2-7: master_messages deterministic rowid ordering on identical created_at + atomic upsert
+        let m1 = MasterMessage {
+            id: "m1".to_string(),
+            role: "system_event".to_string(),
+            content: "first".to_string(),
+            related_task_ids: vec!["t-wait".to_string()],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            quoted_message_id: None,
+            created_at: 5000,
+        };
+        let m2 = MasterMessage {
+            id: "m2".to_string(),
+            role: "system_event".to_string(),
+            content: "updated".to_string(),
+            related_task_ids: vec!["t-wait".to_string()],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            quoted_message_id: None,
+            created_at: 5000,
+        };
+        let m3 = MasterMessage {
+            id: "m3".to_string(),
+            role: "user".to_string(),
+            content: "hello".to_string(),
+            related_task_ids: vec![],
+            attachments: vec![],
+            ui_cards: vec![],
+            next_actions: vec![],
+            quoted_message_id: None,
+            created_at: 5000,
+        };
+        assert!(!db.upsert_or_append_system_event(&m1).unwrap());
+        assert!(db.upsert_or_append_system_event(&m2).unwrap());
+        db.append_master_message(&m3).unwrap();
+        let msgs = db.list_master_messages(10).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(msgs[0].content, "updated");
+        assert_eq!(msgs[1].id, "m3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
