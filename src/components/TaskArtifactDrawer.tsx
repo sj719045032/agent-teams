@@ -13,6 +13,7 @@ import {
   FileDiff,
   FilePenLine,
   FileText,
+  FolderOpen,
   GitBranch,
   GitMerge,
   GitPullRequest,
@@ -79,6 +80,7 @@ import {
   getProviderActiveButtonStyle,
   normalizeProviderId,
 } from "./ProviderBadge";
+import { RunLocationBadge, formatCompactWorkdir } from "./RunLocationBadge";
 
 const EMPTY_QUEUED_FOLLOWUPS: QueuedTaskFollowup[] = [];
 
@@ -255,6 +257,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 }) => {
   const { t } = useI18n();
   const defaultWorkerMode = useAppStore((s) => s.settings.defaultWorkerMode);
+  const teamPeerTasks = useAppStore((s) =>
+    task.teamId
+      ? s.teams.find((tm) => tm.team.id === task.teamId)?.members
+      : undefined
+  );
   const isPlanMode = (task.mode || "").trim().toLowerCase() === "plan";
   const targetWritableMode = useMemo(
     () => resolveWritableUpgradeMode(defaultWorkerMode),
@@ -1040,9 +1047,10 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           </div>
         </div>
 
-        {/* Row 2: Engine / Team / Branch Meta (Left) + Task & Git Actions (Right) */}
-        <div className="px-4 py-2 border-b border-line-subtle bg-panel flex items-center justify-between gap-2 flex-wrap shrink-0">
-          <div className="flex items-center gap-2 min-w-0 flex-wrap">
+        {/* Row 2: Engine / Team / Run Location Meta (Left) + Task & Git Actions (Right) */}
+        <div className="px-4 py-2 border-b border-line-subtle bg-panel space-y-1.5 shrink-0">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-2 min-w-0 flex-wrap">
             {(isError || isStopped) && onChangeTaskProvider ? (
               <div
                 title={t("artifactDrawer.switchCliTitle")}
@@ -1115,12 +1123,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </button>
             )}
 
-            {task.isolationType === "worktree" && task.branchName && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 text-[10.5px] font-mono shrink-0">
-                <GitBranch className="w-3 h-3" />
-                <span className="max-w-[200px] truncate">{task.branchName}</span>
-              </span>
-            )}
+            <RunLocationBadge
+              task={task}
+              peerTasks={teamPeerTasks}
+              branchMaxWidthClass="max-w-[200px]"
+            />
 
             <VerificationReceiptBadge taskId={task.id} compact />
           </div>
@@ -1386,6 +1393,25 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               </div>
             )}
           </div>
+          </div>
+          {task.workdir && (
+            <div
+              data-testid="drawer-header-workdir"
+              className="flex items-center gap-1.5 min-w-0 text-[11px] text-slate-400"
+            >
+              <FolderOpen className="w-3 h-3 text-slate-500 shrink-0" />
+              <span
+                className="font-mono truncate min-w-0"
+                title={task.workdir}
+              >
+                {formatCompactWorkdir(task.workdir)}
+              </span>
+              <CopyButton
+                text={task.workdir}
+                title={t("artifactDrawer.copyWorkdir")}
+              />
+            </div>
+          )}
         </div>
 
         {/* Clean Tab Bar */}

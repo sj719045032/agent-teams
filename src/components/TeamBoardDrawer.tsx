@@ -21,6 +21,7 @@ import {
 import type { TeamDetail } from "../types";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { RunLocationBadge, formatCompactWorkdir } from "./RunLocationBadge";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { SlideDrawer } from "./SlideDrawer";
@@ -328,7 +329,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 </span>
                 <span>{t("team.mentionHint")}</span>
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
                 {current.members.map((m) => {
                   const isRunning =
                     m.status === "running" || m.status === "queued";
@@ -342,66 +343,99 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   return (
                     <div
                       key={m.id}
-                      className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg bg-tint-subtle border border-line text-[11.5px]"
+                      data-testid="team-member-row"
+                      className="rounded-lg bg-tint-subtle border border-line px-2.5 py-1.5 text-[11.5px]"
                     >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                          isRunning
-                            ? "bg-sky-400 status-pulse"
-                            : isWaiting
-                            ? "bg-amber-400"
-                            : isError
-                            ? "bg-rose-400"
-                            : m.status === "standby"
-                            ? "bg-violet-400"
-                            : m.status === "done"
-                            ? "bg-emerald-400"
-                            : "bg-slate-500"
-                        }`}
-                      />
-                      <span className="font-mono text-indigo-200 font-medium">
-                        @{roleName}
-                      </span>
-                      <ProviderBadge provider={m.provider} />
-                      <span
-                        className={`text-[10.5px] ${
-                          isWorkspaceTask(m) ? "text-teal-300/90" : "text-slate-400"
-                        }`}
-                      >
-                        {formatTaskProjectLabel(m, t("common.generalWorkspace"))}
-                      </span>
-                      {m.mode === "plan" && (
-                        <span className="px-1 py-0.2 rounded bg-violet-500/15 text-violet-300 text-[10px]">
-                          plan
-                        </span>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              isRunning
+                                ? "bg-sky-400 status-pulse"
+                                : isWaiting
+                                ? "bg-amber-400"
+                                : isError
+                                ? "bg-rose-400"
+                                : m.status === "standby"
+                                ? "bg-violet-400"
+                                : m.status === "done"
+                                ? "bg-emerald-400"
+                                : "bg-slate-500"
+                            }`}
+                          />
+                          <span className="font-mono text-indigo-200 font-medium shrink-0">
+                            @{roleName}
+                          </span>
+                          <ProviderBadge provider={m.provider} />
+                          <span
+                            className={`text-[10.5px] shrink-0 ${
+                              isWorkspaceTask(m)
+                                ? "text-teal-300/90"
+                                : "text-slate-400"
+                            }`}
+                          >
+                            {formatTaskProjectLabel(
+                              m,
+                              t("common.generalWorkspace")
+                            )}
+                          </span>
+                          <RunLocationBadge
+                            task={m}
+                            peerTasks={current.members}
+                            compact
+                            branchMaxWidthClass="max-w-[160px]"
+                          />
+                          {m.mode === "plan" && (
+                            <span className="px-1 py-0.2 rounded bg-violet-500/15 text-violet-300 text-[10px] shrink-0">
+                              plan
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-1 shrink-0">
+                          {hasDiff && (
+                            <button
+                              type="button"
+                              onClick={() => onInspectTask(m.id, "diff")}
+                              className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10px] font-mono text-indigo-200 cursor-pointer"
+                            >
+                              <FileDiff className="w-2.5 h-2.5" />+
+                              {m.diffAdditions}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => insertMention(roleName)}
+                            title={`@${roleName}`}
+                            className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
+                          >
+                            <AtSign className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onInspectTask(
+                                m.id,
+                                isRunning ? "timeline" : "summary"
+                              )
+                            }
+                            title={m.title}
+                            className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+                          >
+                            <Eye className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                      {m.workdir && (
+                        <div className="mt-0.5 pl-3 flex items-center min-w-0 text-[10.5px] text-slate-500">
+                          <span
+                            className="font-mono truncate"
+                            title={m.workdir}
+                          >
+                            {formatCompactWorkdir(m.workdir)}
+                          </span>
+                        </div>
                       )}
-                      {hasDiff && (
-                        <button
-                          type="button"
-                          onClick={() => onInspectTask(m.id, "diff")}
-                          className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10px] font-mono text-indigo-200 cursor-pointer"
-                        >
-                          <FileDiff className="w-2.5 h-2.5" />+{m.diffAdditions}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => insertMention(roleName)}
-                        title={`@${roleName}`}
-                        className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
-                      >
-                        <AtSign className="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onInspectTask(m.id, isRunning ? "timeline" : "summary")
-                        }
-                        title={m.title}
-                        className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-                      >
-                        <Eye className="w-3 h-3" />
-                      </button>
                     </div>
                   );
                 })}
