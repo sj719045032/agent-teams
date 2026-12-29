@@ -7,8 +7,9 @@ use agent_teams_core::migrations::{
     all_migrations, assign_unscoped_messages_to_session, build_compaction_prompt, column_exists,
     create_master_session, current_schema_version, delete_master_session, ensure_column,
     get_master_session, list_audit_logs, list_master_sessions, record_audit_log,
-    record_telemetry_run, run_migration_list, run_migrations, summarize_telemetry, table_exists,
-    update_master_session, Migration, SessionMessage, TelemetryRun, LATEST_SCHEMA_VERSION,
+    record_mcp_tool_call, record_telemetry_run, run_migration_list, run_migrations,
+    summarize_telemetry, table_exists, update_master_session, McpToolCallTelemetry, Migration,
+    SessionMessage, TelemetryRun, TelemetryRunKind, LATEST_SCHEMA_VERSION,
 };
 use rusqlite::{params, Connection};
 use serde_json::json;
@@ -641,6 +642,7 @@ fn test_audit_logs_and_telemetry_summary() {
             total_tokens: 1500,
             duration_ms: 4000,
             created_at: 1000,
+            ..Default::default()
         },
         TelemetryRun {
             id: "run-2".to_string(),
@@ -654,6 +656,7 @@ fn test_audit_logs_and_telemetry_summary() {
             total_tokens: 0, // should auto-sum to 3000
             duration_ms: 6000,
             created_at: 2000,
+            ..Default::default()
         },
         TelemetryRun {
             id: "run-3".to_string(),
@@ -667,6 +670,7 @@ fn test_audit_logs_and_telemetry_summary() {
             total_tokens: 500,
             duration_ms: 2000,
             created_at: 3000,
+            ..Default::default()
         },
     ];
     for r in &runs {
@@ -977,6 +981,7 @@ fn test_export_diagnostic_bundle_creates_sanitized_md_and_json() {
             total_tokens: 1200,
             duration_ms: 3500,
             created_at: 200,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1165,4 +1170,242 @@ fn test_v13_migration_preserves_custom_concurrency_and_upgrades_legacy_default_4
         )
         .unwrap();
     assert_eq!(preserved, "12");
+}
+
+#[test]
+fn test_observability_phase1_worker_master_mcp_telemetry_and_diagnostics_export() {
+    let conn = Connection::open_in_memory().unwrap();
+    run_migrations(&conn).unwrap();
+
+    // Seed worker runs (duration, stalls, auto_settled, retries, error)
+    let runs = [
+        TelemetryRun {
+            id: "w-1".to_string(),
+            run_kind: TelemetryRunKind::Worker,
+            task_id: Some("t-1".to_string()),
+            project_id: Some("p-1".to_string()),
+            provider: "agy".to_string(),
+            model: "gemini-4".to_string(),
+            status: "done".to_string(),
+            input_tokens: 500,
+            output_tokens: 500,
+            total_tokens: 1000,
+            duration_ms: 12_000,
+            stall_count: 1,
+            retry_count: 0,
+            auto_settled: true,
+            created_at: 1000,
+        },
+        TelemetryRun {
+            id: "w-2".to_string(),
+            run_kind: TelemetryRunKind::Worker,
+            task_id: Some("t-2".to_string()),
+            project_id: Some("p-1".to_string()),
+            provider: "claude".to_string(),
+            model: "claude-sonnet".to_string(),
+            status: "error".to_string(),
+            input_tokens: 200,
+            output_tokens: 100,
+            total_tokens: 300,
+            duration_ms: 30_000,
+            stall_count: 2,
+            retry_count: 1,
+            auto_settled: false,
+            created_at: 2000,
+        },
+        TelemetryRun {
+            id: "w-3".to_string(),
+            run_kind: TelemetryRunKind::Worker,
+            task_id: Some("t-2".to_string()),
+            project_id: Some("p-1".to_string()),
+            provider: "claude".to_string(),
+            model: "claude-sonnet".to_string(),
+            status: "done".to_string(),
+            input_tokens: 300,
+            output_tokens: 200,
+            total_tokens: 500,
+            duration_ms: 18_000,
+            stall_count: 0,
+            retry_count: 1,
+            auto_settled: false,
+            created_at: 3000,
+        },
+        // Seed master orchestrator turns
+        TelemetryRun {
+            id: "m-1".to_string(),
+            run_kind: TelemetryRunKind::Master,
+            task_id: None,
+            project_id: None,
+            provider: "agy".to_string(),
+            model: "gemini-4".to_string(),
+            status: "done".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 800,
+            duration_ms: 2_500,
+            stall_count: 0,
+            retry_count: 1,
+            auto_settled: false,
+            created_at: 1500,
+        },
+        TelemetryRun {
+            id: "m-2".to_string(),
+            run_kind: TelemetryRunKind::Master,
+            task_id: None,
+            project_id: None,
+            provider: "agy".to_string(),
+            model: "gemini-4".to_string(),
+            status: "error".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            total_tokens: 0,
+            duration_ms: 7_500,
+            stall_count: 0,
+            retry_count: 0,
+            auto_settled: false,
+            created_at: 2500,
+        },
+    ];
+    for r in &runs {
+        record_telemetry_run(&conn, r).unwrap();
+    }
+
+    // Seed MCP tool calls across master & team planes
+    let tool_calls = [
+        McpToolCallTelemetry {
+            id: "mc-1".to_string(),
+            plane: "master".to_string(),
+            tool_name: "dispatch_task".to_string(),
+            task_id: None,
+            team_id: None,
+            ok: true,
+            error_kind: String::new(),
+            duration_ms: 10,
+            created_at: 1000,
+        },
+        McpToolCallTelemetry {
+            id: "mc-2".to_string(),
+            plane: "master".to_string(),
+            tool_name: "dispatch_task".to_string(),
+            task_id: None,
+            team_id: None,
+            ok: false,
+            error_kind: "control_plane".to_string(),
+            duration_ms: 4,
+            created_at: 2000,
+        },
+        McpToolCallTelemetry {
+            id: "mc-3".to_string(),
+            plane: "team".to_string(),
+            tool_name: "team_post".to_string(),
+            task_id: Some("t-1".to_string()),
+            team_id: Some("team-1".to_string()),
+            ok: false,
+            error_kind: "validation".to_string(),
+            duration_ms: 6,
+            created_at: 3000,
+        },
+        McpToolCallTelemetry {
+            id: "mc-4".to_string(),
+            plane: "team".to_string(),
+            tool_name: "team_post".to_string(),
+            task_id: Some("t-1".to_string()),
+            team_id: Some("team-1".to_string()),
+            ok: true,
+            error_kind: String::new(),
+            duration_ms: 20,
+            created_at: 3500,
+        },
+    ];
+    for c in &tool_calls {
+        record_mcp_tool_call(&conn, c).unwrap();
+    }
+
+    let summary = summarize_telemetry(&conn, None).unwrap();
+    assert_eq!(summary.total_runs, 5);
+
+    // Worker stats
+    assert_eq!(summary.worker.total_runs, 3);
+    assert_eq!(summary.worker.success_runs, 2);
+    assert_eq!(summary.worker.error_runs, 1);
+    assert!((summary.worker.failure_rate - (1.0 / 3.0)).abs() < 1e-6);
+    assert_eq!(summary.worker.total_duration_ms, 60_000);
+    assert_eq!(summary.worker.avg_duration_ms, 20_000);
+    assert_eq!(summary.worker.max_duration_ms, 30_000);
+    assert_eq!(summary.worker.total_stalls, 3);
+    assert_eq!(summary.worker.stalled_runs, 2);
+    assert_eq!(summary.worker.auto_settled_runs, 1);
+    assert_eq!(summary.worker.total_retries, 2);
+    assert_eq!(summary.worker.retried_runs, 2);
+
+    // Master stats
+    assert_eq!(summary.master.total_turns, 2);
+    assert_eq!(summary.master.success_turns, 1);
+    assert_eq!(summary.master.error_turns, 1);
+    assert!((summary.master.failure_rate - 0.5).abs() < 1e-6);
+    assert_eq!(summary.master.total_tokens, 800);
+    assert_eq!(summary.master.avg_duration_ms, 5_000);
+    assert_eq!(summary.master.max_duration_ms, 7_500);
+    assert_eq!(summary.master.total_retries, 1);
+
+    // MCP tool call stats
+    assert_eq!(summary.mcp_tools.total_calls, 4);
+    assert_eq!(summary.mcp_tools.success_calls, 2);
+    assert_eq!(summary.mcp_tools.error_calls, 2);
+    assert_eq!(summary.mcp_tools.validation_error_calls, 2);
+    assert!((summary.mcp_tools.failure_rate - 0.5).abs() < 1e-6);
+    assert_eq!(summary.mcp_tools.avg_duration_ms, 10);
+    assert_eq!(summary.mcp_tools.max_duration_ms, 20);
+    assert_eq!(summary.mcp_tools.by_tool.len(), 2);
+
+    // Time window filter applies consistently across all dimensions
+    let recent = summarize_telemetry(&conn, Some(2500)).unwrap();
+    assert_eq!(recent.worker.total_runs, 1);
+    assert_eq!(recent.master.total_turns, 1);
+    assert_eq!(recent.master.error_turns, 1);
+    assert_eq!(recent.mcp_tools.total_calls, 2);
+
+    // Verify diagnostic bundle + Markdown report include all Phase 1 dimensions & redact MCP URLs
+    let bundle = collect_diagnostic_bundle(&conn, None, &json!({})).unwrap();
+    assert_eq!(bundle.telemetry.worker.total_stalls, 3);
+    assert_eq!(bundle.telemetry.master.total_turns, 2);
+    assert_eq!(bundle.telemetry.mcp_tools.total_calls, 4);
+    let md = render_diagnostic_markdown(&bundle);
+    assert!(md.contains("### Worker Execution Metrics"));
+    assert!(md.contains("### Master Orchestrator Metrics"));
+    assert!(md.contains("### MCP Tool Call Metrics"));
+    assert!(md.contains("`dispatch_task`"));
+    assert!(md.contains("`team_post`"));
+
+    // Verify MCP tokenized URL redaction in sanitize_sensitive_text (including trailing slash,
+    // truncated hex team tokens, and preserving Bearer UUID team routes untouched)
+    let team_hex_tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let mcp_raw = format!(
+        "master=http://127.0.0.1:45678/mcp/0123456789abcdef0123456789abcdef \
+         master_slash=http://127.0.0.1:45678/mcp/abcdef0123456789abcdef0123456789/ \
+         team=http://127.0.0.1:45678/mcp/team/fedcba9876543210fedcba9876543210/team-1/task-2 \
+         team_trunc_2seg=http://127.0.0.1:45678/mcp/team/{team_hex_tok}/team-1 \
+         team_trunc_1seg=http://127.0.0.1:45678/mcp/team/{team_hex_tok} \
+         bearer_uuid=http://127.0.0.1:45678/mcp/team/51e4688c-8142-45b5-aeb6-511de0d25246/task-2"
+    );
+    let mcp_sanitized = sanitize_sensitive_text(&mcp_raw);
+    for secret in [
+        "0123456789abcdef",
+        "abcdef0123456789",
+        "fedcba9876543210",
+        team_hex_tok,
+    ] {
+        assert!(
+            !mcp_sanitized.contains(secret),
+            "MCP token '{secret}' leaked into sanitized output: {mcp_sanitized}"
+        );
+    }
+    assert!(mcp_sanitized.contains("master=http://127.0.0.1:45678/mcp/[REDACTED] "));
+    assert!(mcp_sanitized.contains("master_slash=http://127.0.0.1:45678/mcp/[REDACTED]/ "));
+    assert!(mcp_sanitized.contains("team=http://127.0.0.1:45678/mcp/team/[REDACTED]/team-1/task-2"));
+    assert!(mcp_sanitized.contains("team_trunc_2seg=http://127.0.0.1:45678/mcp/team/[REDACTED]/team-1"));
+    assert!(mcp_sanitized.contains("team_trunc_1seg=http://127.0.0.1:45678/mcp/team/[REDACTED] "));
+    assert!(mcp_sanitized.contains(
+        "bearer_uuid=http://127.0.0.1:45678/mcp/team/51e4688c-8142-45b5-aeb6-511de0d25246/task-2"
+    ));
 }

@@ -5,7 +5,7 @@ use super::{QueuedLaunchSpec, TaskService};
 use crate::dag::{self, TaskDag, UpstreamTaskResult};
 use crate::git;
 use crate::logging;
-use crate::migrations::TelemetryRun;
+use crate::migrations::{TelemetryRun, TelemetryRunKind};
 use crate::models::{Task, TaskStatus};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use anyhow::{anyhow, Result};
@@ -101,6 +101,16 @@ impl TaskService {
         err: &anyhow::Error,
     ) {
         let err_msg = err.to_string();
+        logging::warn_fields(
+            "scheduler",
+            "worker_launch_rollback",
+            &[
+                ("task_id", &task.id),
+                ("project_id", &task.project_id),
+                ("provider", &task.provider),
+                ("error", &err_msg),
+            ],
+        );
         self.detach_and_stop_task_worker(&task.id);
         let _ = self.db.update_task_status_if(
             &task.id,
@@ -191,6 +201,15 @@ impl TaskService {
                 .append_task_event(&task_id, "scheduled", None, Some("scheduler"), &step);
 
             let refreshed = self.db.get_task(&task_id).ok().flatten().unwrap_or(task);
+            logging::info_fields(
+                "scheduler",
+                "promoted_task_launching",
+                &[
+                    ("task_id", &refreshed.id),
+                    ("project_id", &refreshed.project_id),
+                    ("provider", &refreshed.provider),
+                ],
+            );
             self.emit_tasks_changed();
 
             if let Err(e) = self.spawn_worker_run(
@@ -214,20 +233,19 @@ impl TaskService {
         record_telemetry: bool,
     ) -> bool {
         let now = Utc::now().timestamp_millis();
-        let started_at = self
-            .task_started_at
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        let run_metrics = self.take_task_run_metrics(task_id).unwrap_or_default();
 
         // 1. Record telemetry run
         if record_telemetry {
             if let Some(task) = task_opt {
-                let duration_ms = started_at
+                let duration_ms = run_metrics
+                    .started_at
                     .map(|s| (now - s).max(0))
                     .unwrap_or_else(|| (now - task.created_at).max(0));
+                let tok = total_tokens.unwrap_or(task.total_tokens);
                 let run = TelemetryRun {
                     id: Uuid::new_v4().to_string(),
+                    run_kind: TelemetryRunKind::Worker,
                     task_id: Some(task.id.clone()),
                     project_id: Some(task.project_id.clone()),
                     provider: task.provider.clone(),
@@ -235,10 +253,38 @@ impl TaskService {
                     status: terminal_status.to_string(),
                     input_tokens: 0,
                     output_tokens: 0,
-                    total_tokens: total_tokens.unwrap_or(task.total_tokens),
+                    total_tokens: tok,
                     duration_ms,
+                    stall_count: run_metrics.stall_count,
+                    retry_count: run_metrics.retry_count,
+                    auto_settled: run_metrics.auto_settled,
                     created_at: now,
                 };
+                let dur_str = duration_ms.to_string();
+                let tok_str = tok.to_string();
+                let stall_str = run_metrics.stall_count.to_string();
+                let retry_str = run_metrics.retry_count.to_string();
+                let settled_str = if run_metrics.auto_settled {
+                    "true"
+                } else {
+                    "false"
+                };
+                let fields = [
+                    ("task_id", task.id.as_str()),
+                    ("project_id", task.project_id.as_str()),
+                    ("provider", task.provider.as_str()),
+                    ("status", terminal_status),
+                    ("duration_ms", dur_str.as_str()),
+                    ("tokens", tok_str.as_str()),
+                    ("stalls", stall_str.as_str()),
+                    ("retries", retry_str.as_str()),
+                    ("auto_settled", settled_str),
+                ];
+                if TaskStatus::parse(terminal_status) == Some(TaskStatus::Error) {
+                    logging::warn_fields("worker", "run_finished", &fields);
+                } else {
+                    logging::info_fields("worker", "run_finished", &fields);
+                }
                 if let Err(e) = self.db.record_telemetry_run(&run) {
                     logging::warn("telemetry", &format!("记录遥测运行失败: {}", e));
                 }
@@ -333,10 +379,30 @@ impl TaskService {
                 TaskPriority::Normal,
             ) {
                 ScheduleDecision::RunNow => {
+                    logging::info_fields(
+                        "scheduler",
+                        "dag_dependent_promoted",
+                        &[
+                            ("upstream_task_id", completed_task_id),
+                            ("downstream_task_id", &downstream_id),
+                            ("decision", "run_now"),
+                        ],
+                    );
                     self.launch_promoted_task(&downstream_id);
                     promoted_count += 1;
                 }
                 ScheduleDecision::Queued { position } => {
+                    let pos_str = position.to_string();
+                    logging::info_fields(
+                        "scheduler",
+                        "dag_dependent_promoted",
+                        &[
+                            ("upstream_task_id", completed_task_id),
+                            ("downstream_task_id", &downstream_id),
+                            ("decision", "queued"),
+                            ("position", &pos_str),
+                        ],
+                    );
                     let step = format!("前置依赖已完成，排队等待槽位（第 {} 位）...", position);
                     let _ = self.db.update_task_status_if(
                         &downstream_id,
@@ -364,13 +430,22 @@ impl TaskService {
         };
         let blocked = dag.blocked_downstream_tasks(&status_map);
         for (downstream_id, failed_ids) in blocked {
+            let blockers = failed_ids
+                .iter()
+                .map(|id| id.chars().take(8).collect::<String>())
+                .collect::<Vec<_>>()
+                .join(", ");
+            logging::warn_fields(
+                "scheduler",
+                "dag_dependent_blocked",
+                &[
+                    ("downstream_task_id", &downstream_id),
+                    ("failed_upstreams", &blockers),
+                ],
+            );
             let note = format!(
                 "前置依赖任务异常阻塞（{}），修复/重跑前置任务后可继续",
-                failed_ids
-                    .iter()
-                    .map(|id| id.chars().take(8).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                blockers
             );
             let _ = self.db.update_task_status_if(
                 &downstream_id,

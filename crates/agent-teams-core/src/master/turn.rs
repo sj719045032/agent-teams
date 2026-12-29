@@ -11,10 +11,93 @@ use super::workspace::{build_live_state_prefix, prepare_master_workspace};
 use super::{MASTER_COMPACTED_SUMMARY_KEY, MASTER_SESSION_BINDING_KEY};
 use crate::attachments;
 use crate::i18n;
-use crate::models::{normalize_provider_id, Attachment};
+use crate::logging;
+use crate::migrations::{TelemetryRun, TelemetryRunKind};
+use crate::models::{normalize_provider_id, Attachment, TaskStatus};
 use crate::orchestrator::Orchestrator;
 use anyhow::{anyhow, Result};
+use chrono::Utc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
+use uuid::Uuid;
+
+#[allow(clippy::too_many_arguments)]
+fn record_master_turn_telemetry(
+    orch: &Orchestrator,
+    provider: &str,
+    model: &str,
+    is_system_callback: bool,
+    status: TaskStatus,
+    used_tokens: i64,
+    duration_ms: i64,
+    retry_count: i64,
+    err_detail: Option<&str>,
+) {
+    let kind_label = if is_system_callback {
+        "system_callback"
+    } else {
+        "user_turn"
+    };
+    let dur_str = duration_ms.to_string();
+    let tok_str = used_tokens.to_string();
+    let retry_str = retry_count.to_string();
+
+    if status == TaskStatus::Error {
+        let preview: String = err_detail
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        logging::warn_fields(
+            "master",
+            "turn_failed",
+            &[
+                ("provider", provider),
+                ("model", model),
+                ("trigger", kind_label),
+                ("duration_ms", &dur_str),
+                ("retries", &retry_str),
+                ("error", &preview),
+            ],
+        );
+    } else {
+        logging::info_fields(
+            "master",
+            "turn_completed",
+            &[
+                ("provider", provider),
+                ("model", model),
+                ("trigger", kind_label),
+                ("status", status.as_str()),
+                ("tokens", &tok_str),
+                ("duration_ms", &dur_str),
+                ("retries", &retry_str),
+            ],
+        );
+    }
+
+    let run = TelemetryRun {
+        id: Uuid::new_v4().to_string(),
+        run_kind: TelemetryRunKind::Master,
+        task_id: None,
+        project_id: None,
+        provider: provider.to_string(),
+        model: model.to_string(),
+        status: status.as_str().to_string(),
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: used_tokens.max(0),
+        duration_ms: duration_ms.max(0),
+        stall_count: 0,
+        retry_count: retry_count.max(0),
+        auto_settled: false,
+        created_at: Utc::now().timestamp_millis(),
+    };
+    if let Err(e) = orch.db.record_telemetry_run(&run) {
+        logging::warn("telemetry", &format!("记录总控回合遥测失败: {}", e));
+    }
+}
 
 pub async fn prewarm_master(orch: &Orchestrator) -> Result<()> {
     let mcp_url = orch.get_mcp_url();
@@ -114,6 +197,7 @@ pub async fn run_master_turn(
     is_system_callback: bool,
     skill_playbook: Option<&crate::skills::ResolvedSkillPlaybook>,
 ) -> Result<String> {
+    let turn_started = Instant::now();
     let mcp_url = orch.get_mcp_url();
     if mcp_url.is_empty() {
         return Err(anyhow!("内置 MCP Server 尚未就绪"));
@@ -235,8 +319,50 @@ pub async fn run_master_turn(
             had_compacted,
         )
         .await;
-        let succeeded = res.is_ok() && !orch.master_cancel_requested.load(Ordering::SeqCst);
+        let cancelled = orch.master_cancel_requested.load(Ordering::SeqCst);
+        let succeeded = res.is_ok() && !cancelled;
         finalize_compacted_summary_after_turn(&orch.db, had_compacted, succeeded);
+        let duration_ms = turn_started.elapsed().as_millis() as i64;
+        if !orch.shutting_down.load(Ordering::SeqCst) {
+            match &res {
+                Ok(outcome) => {
+                    let status = if cancelled {
+                        TaskStatus::Stopped
+                    } else {
+                        TaskStatus::Done
+                    };
+                    record_master_turn_telemetry(
+                        orch,
+                        &master_provider_id,
+                        &settings.master_model,
+                        is_system_callback,
+                        status,
+                        outcome.used_tokens.unwrap_or(0),
+                        duration_ms,
+                        0,
+                        None,
+                    );
+                }
+                Err(e) => {
+                    let status = if cancelled {
+                        TaskStatus::Stopped
+                    } else {
+                        TaskStatus::Error
+                    };
+                    record_master_turn_telemetry(
+                        orch,
+                        &master_provider_id,
+                        &settings.master_model,
+                        is_system_callback,
+                        status,
+                        0,
+                        duration_ms,
+                        0,
+                        Some(&e.to_string()),
+                    );
+                }
+            }
+        }
         return res.map(|outcome| {
             if succeeded {
                 orch.record_master_turn_usage(outcome.used_tokens, outcome.context_window);
@@ -247,7 +373,19 @@ pub async fn run_master_turn(
 
     // Attempt 1 on warm persistent ACP process (`agy`); only auto-retry once if NO tool_call occurred (idempotency!)
     for attempt in 0..2 {
+        let retry_count = attempt as i64;
         if orch.master_cancel_requested.load(Ordering::SeqCst) {
+            record_master_turn_telemetry(
+                orch,
+                &master_provider_id,
+                &settings.master_model,
+                is_system_callback,
+                TaskStatus::Stopped,
+                0,
+                turn_started.elapsed().as_millis() as i64,
+                retry_count,
+                None,
+            );
             let loc = i18n::normalize_locale(&settings.language);
             return Ok(match loc {
                 i18n::Locale::EnUs => "Cancelled this Master turn.".to_string(),
@@ -260,14 +398,33 @@ pub async fn run_master_turn(
             let fresh_settings = orch.db.load_settings().unwrap_or_default();
             let saved_sid = reconcile_master_session_mcp_binding(orch, &ws, &mcp_url);
             let agy_bin = orch.resolve_agy_binary_path(&fresh_settings);
-            let client = PersistentMasterAcp::spawn(
+            let client = match PersistentMasterAcp::spawn(
                 &agy_bin,
                 ws.clone(),
                 mcp_url.clone(),
                 &fresh_settings.master_model,
                 saved_sid.as_deref(),
             )
-            .await?;
+            .await
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    if !orch.shutting_down.load(Ordering::SeqCst) {
+                        record_master_turn_telemetry(
+                            orch,
+                            &master_provider_id,
+                            &fresh_settings.master_model,
+                            is_system_callback,
+                            TaskStatus::Error,
+                            0,
+                            turn_started.elapsed().as_millis() as i64,
+                            retry_count,
+                            Some(&e.to_string()),
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             orch.master_acp_pid.store(client.pid(), Ordering::SeqCst);
             let _ = orch
                 .db
@@ -283,6 +440,17 @@ pub async fn run_master_turn(
                 Ok(outcome) => {
                     finalize_compacted_summary_after_turn(&orch.db, had_compacted, true);
                     orch.record_master_turn_usage(outcome.used_tokens, outcome.context_window);
+                    record_master_turn_telemetry(
+                        orch,
+                        &master_provider_id,
+                        &settings.master_model,
+                        is_system_callback,
+                        TaskStatus::Done,
+                        outcome.used_tokens.unwrap_or(0),
+                        turn_started.elapsed().as_millis() as i64,
+                        retry_count,
+                        None,
+                    );
                     return Ok(outcome.text);
                 }
                 Err(pe) => {
@@ -293,6 +461,17 @@ pub async fn run_master_turn(
                         return Err(anyhow!("应用正在关闭，已中止本轮总控请求"));
                     }
                     if pe.cancelled || orch.master_cancel_requested.load(Ordering::SeqCst) {
+                        record_master_turn_telemetry(
+                            orch,
+                            &master_provider_id,
+                            &settings.master_model,
+                            is_system_callback,
+                            TaskStatus::Stopped,
+                            0,
+                            turn_started.elapsed().as_millis() as i64,
+                            retry_count,
+                            None,
+                        );
                         let loc = i18n::normalize_locale(&settings.language);
                         let msg = if pe.saw_tool_call {
                             match loc {
@@ -308,12 +487,36 @@ pub async fn run_master_turn(
                         return Ok(msg);
                     }
                     if pe.saw_tool_call {
+                        let err_msg = pe.err.to_string();
+                        record_master_turn_telemetry(
+                            orch,
+                            &master_provider_id,
+                            &settings.master_model,
+                            is_system_callback,
+                            TaskStatus::Error,
+                            0,
+                            turn_started.elapsed().as_millis() as i64,
+                            retry_count,
+                            Some(&err_msg),
+                        );
                         return Err(anyhow!(
                             "{}（注意：中断前已触发工具调用，为避免重复派发未自动重试，请查看右侧任务看板确认状态）",
                             pe.err
                         ));
                     }
                     if attempt == 1 {
+                        let err_msg = pe.err.to_string();
+                        record_master_turn_telemetry(
+                            orch,
+                            &master_provider_id,
+                            &settings.master_model,
+                            is_system_callback,
+                            TaskStatus::Error,
+                            0,
+                            turn_started.elapsed().as_millis() as i64,
+                            retry_count,
+                            Some(&err_msg),
+                        );
                         return Err(pe.err);
                     }
                 }
@@ -321,5 +524,16 @@ pub async fn run_master_turn(
         }
     }
 
+    record_master_turn_telemetry(
+        orch,
+        &master_provider_id,
+        &settings.master_model,
+        is_system_callback,
+        TaskStatus::Error,
+        0,
+        turn_started.elapsed().as_millis() as i64,
+        1,
+        Some("总控未能完成响应"),
+    );
     Err(anyhow!("总控未能完成响应"))
 }

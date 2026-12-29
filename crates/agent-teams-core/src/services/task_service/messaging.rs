@@ -39,7 +39,12 @@ impl TaskService {
         task_id: &str,
         message: String,
     ) -> Result<Task> {
-        self.send_to_task_inner(task_id, message, None, None, None, false, vec![], false)
+        self.mark_task_next_run_retry(task_id);
+        let res = self.send_to_task_inner(task_id, message, None, None, None, false, vec![], false);
+        if res.is_err() {
+            self.clear_task_run_metrics(task_id);
+        }
+        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -306,6 +311,8 @@ impl TaskService {
             return Err(anyhow!("归档任务已封存，请先取消归档后再续跑"));
         }
         let prev_task = self.ensure_worktree_for_cleaned_task(&prev_task)?;
+        let is_retry_resume =
+            prev_task.has_status(TaskStatus::Error) || prev_task.has_status(TaskStatus::Stopped);
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
@@ -410,7 +417,10 @@ impl TaskService {
         } else {
             "正在恢复任务执行...".to_string()
         };
-        self.schedule_and_launch_task_run(
+        if is_retry_resume {
+            self.mark_task_next_run_retry(task_id);
+        }
+        let res = self.schedule_and_launch_task_run(
             task_id,
             &step,
             "续跑启动子 Agent 失败",
@@ -420,7 +430,11 @@ impl TaskService {
                 attachment_paths: vec![],
                 native_team: false,
             },
-        )
+        );
+        if res.is_err() && is_retry_resume {
+            self.clear_task_run_metrics(task_id);
+        }
+        res
     }
 }
 

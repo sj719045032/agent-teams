@@ -8,11 +8,13 @@
 use crate::db::Database;
 use crate::git;
 use crate::host::{emit_serialized, HostBridge};
+use crate::logging;
 use crate::models::{
     CreatePrResult, DeliveryAction, DeliveryOutcome, DeliveryPolicy, MergeResult, Project,
     TaskStatus, TeamStatus, VerificationReceipt,
 };
 use std::sync::Arc;
+use std::time::Instant;
 
 /// Thin runtime operations injected into [`DeliveryService`] for git worktree, PR,
 /// verification gate, archive, and team-disband side effects.
@@ -87,10 +89,31 @@ impl DeliveryService {
                 DeliveryAction::MergeAndCleanup | DeliveryAction::CreateReadyPr
             );
 
+        logging::info_fields(
+            "delivery",
+            "deliver_start",
+            &[
+                ("task_id", task_id),
+                ("project_id", &project.id),
+                ("action", action.as_str()),
+                ("must_verify", if must_verify { "true" } else { "false" }),
+            ],
+        );
+
         let receipt_id = if must_verify {
             match runtime.enforce_verification_gate(task_id, &project) {
                 Ok(receipt) => Some(receipt.id),
                 Err(reason) => {
+                    logging::warn_fields(
+                        "delivery",
+                        "deliver_gate_rejected",
+                        &[
+                            ("task_id", task_id),
+                            ("project_id", &project.id),
+                            ("action", action.as_str()),
+                            ("reason", &reason),
+                        ],
+                    );
                     let _ = self.db.record_audit_log(
                         Some(task_id),
                         "task_delivery",
@@ -125,9 +148,21 @@ impl DeliveryService {
         team_id: Option<&str>,
         receipt_id: Option<String>,
     ) -> Result<DeliveryOutcome, String> {
+        let started = Instant::now();
         let action = DeliveryAction::MergeAndCleanup;
         let merge_res = runtime.merge_task_worktree(task_id).map_err(|e| {
             let msg = e.to_string();
+            let dur_str = started.elapsed().as_millis().to_string();
+            logging::warn_fields(
+                "delivery",
+                "merge_failed",
+                &[
+                    ("task_id", task_id),
+                    ("action", action.as_str()),
+                    ("duration_ms", &dur_str),
+                    ("reason", &msg),
+                ],
+            );
             let _ = self.db.record_audit_log(
                 Some(task_id),
                 "task_delivery",
@@ -148,6 +183,19 @@ impl DeliveryService {
                     merge_res.conflicted_files.join(", ")
                 )
             };
+            let dur_str = started.elapsed().as_millis().to_string();
+            let conflicts_str = merge_res.conflicted_files.len().to_string();
+            logging::warn_fields(
+                "delivery",
+                "merge_failed",
+                &[
+                    ("task_id", task_id),
+                    ("action", action.as_str()),
+                    ("conflicts", &conflicts_str),
+                    ("duration_ms", &dur_str),
+                    ("reason", &detail),
+                ],
+            );
             if let Ok(ev) = self.db.append_task_event(
                 task_id,
                 "delivery",
@@ -170,6 +218,17 @@ impl DeliveryService {
         // Clean merge succeeded -> remove worktree + delete feature branch + archive task.
         let cleanup_msg = runtime.cleanup_task_worktree(task_id, true).map_err(|e| {
             let msg = format!("合并已成功，但清理 Worktree 失败: {}", e);
+            let dur_str = started.elapsed().as_millis().to_string();
+            logging::error_fields(
+                "delivery",
+                "cleanup_failed",
+                &[
+                    ("task_id", task_id),
+                    ("action", action.as_str()),
+                    ("duration_ms", &dur_str),
+                    ("reason", &msg),
+                ],
+            );
             let _ = self.db.record_audit_log(
                 Some(task_id),
                 "task_delivery",
@@ -251,6 +310,21 @@ impl DeliveryService {
                 receipt_id, team_disbanded, archived
             ),
         );
+        let dur_str = started.elapsed().as_millis().to_string();
+        logging::info_fields(
+            "delivery",
+            "merge_and_cleanup_completed",
+            &[
+                ("task_id", task_id),
+                ("archived", if archived { "true" } else { "false" }),
+                (
+                    "team_disbanded",
+                    if team_disbanded { "true" } else { "false" },
+                ),
+                ("receipt_id", receipt_id.as_deref().unwrap_or("")),
+                ("duration_ms", &dur_str),
+            ],
+        );
         self.emit_tasks_changed();
 
         Ok(DeliveryOutcome {
@@ -272,9 +346,22 @@ impl DeliveryService {
         action: DeliveryAction,
         receipt_id: Option<String>,
     ) -> Result<DeliveryOutcome, String> {
+        let started = Instant::now();
         let draft = matches!(action, DeliveryAction::CreateDraftPr);
         let pr_res = runtime.create_task_pr(task_id, draft).map_err(|e| {
             let msg = e.to_string();
+            let dur_str = started.elapsed().as_millis().to_string();
+            logging::warn_fields(
+                "delivery",
+                "pr_create_failed",
+                &[
+                    ("task_id", task_id),
+                    ("action", action.as_str()),
+                    ("draft", if draft { "true" } else { "false" }),
+                    ("duration_ms", &dur_str),
+                    ("reason", &msg),
+                ],
+            );
             let _ = self.db.record_audit_log(
                 Some(task_id),
                 "task_delivery",
@@ -322,6 +409,18 @@ impl DeliveryService {
             },
             &format!("receipt={:?} pr_url={:?}", receipt_id, pr_url),
         );
+        let dur_str = started.elapsed().as_millis().to_string();
+        logging::info_fields(
+            "delivery",
+            "pr_created",
+            &[
+                ("task_id", task_id),
+                ("action", action.as_str()),
+                ("draft", if draft { "true" } else { "false" }),
+                ("receipt_id", receipt_id.as_deref().unwrap_or("")),
+                ("duration_ms", &dur_str),
+            ],
+        );
         self.emit_tasks_changed();
 
         Ok(DeliveryOutcome {
@@ -356,6 +455,17 @@ impl DeliveryService {
             .ok_or_else(|| format!("找不到所属项目: {}", task.project_id))?;
 
         let downgrade = |action: DeliveryAction, reason: String| -> DeliveryOutcome {
+            logging::warn_fields(
+                "delivery",
+                "auto_deliver_downgraded",
+                &[
+                    ("task_id", task_id),
+                    ("project_id", &project.id),
+                    ("policy", project.delivery_policy.as_str()),
+                    ("action", action.as_str()),
+                    ("reason", &reason),
+                ],
+            );
             if let Ok(ev) = self.db.append_task_event(
                 task_id,
                 "delivery",
@@ -386,6 +496,15 @@ impl DeliveryService {
 
         match project.delivery_policy {
             DeliveryPolicy::KeepWorktreeForReview => {
+                logging::debug_fields(
+                    "delivery",
+                    "auto_deliver_noop",
+                    &[
+                        ("task_id", task_id),
+                        ("project_id", &project.id),
+                        ("policy", project.delivery_policy.as_str()),
+                    ],
+                );
                 let receipt_id = runtime
                     .check_verification_freshness(task_id)
                     .ok()
