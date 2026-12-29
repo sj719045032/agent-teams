@@ -265,6 +265,7 @@ export interface TranslationDict {
       compactionExpand: string;
       compactionCollapse: string;
       reportTeam: string;
+      reportTask: string;
       reportError: string;
       reportAttention: string;
       reportDone: string;

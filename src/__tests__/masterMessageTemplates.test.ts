@@ -6,10 +6,13 @@ import {
 } from "../components/composer/mentionHelpers";
 import { isRegisteredWidgetType } from "../components/widgets/widgetDirectives";
 import {
+  classifySystemReportSource,
   classifySystemReportTone,
   parseCompactionDividerContent,
   resolveMasterMessageTemplate,
+  resolveSystemReportHeaderKey,
 } from "../components/masterMessageTemplates";
+import { createTranslator } from "../i18n/core";
 import { resolveComposerNextActions } from "../components/masterChatUtils";
 import type { MasterMessage, Project, Task, TeamDetail } from "../types";
 
@@ -174,6 +177,154 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
     expect(classifySystemReportTone("任务正在等待权限审批", [], [])).toBe("attention");
     expect(classifySystemReportTone("协作小队已完成本轮收敛", [], [])).toBe("team");
     expect(classifySystemReportTone("后台任务已完成全部检查", [], [])).toBe("done");
+  });
+
+  it("distinguishes standalone task callbacks from collaboration team callbacks and resolves localized sender labels", () => {
+    const tZh = createTranslator("zh-CN");
+    const tEn = createTranslator("en-US");
+
+    // 1. Live standalone task in progress (e.g. autonomous hop or retried) whose prose mentions "协作小队" / "team"
+    const runningSolo = makeTask({
+      id: "t-solo-run",
+      title: "修复协作小队汇报文案",
+      status: "running",
+    });
+    const soloProgressTpl = resolveMasterMessageTemplate({
+      msg: {
+        role: "system_event",
+        content: "已更新 agent-team 前端协作小队汇报逻辑，正在继续运行下一阶段验证。",
+        relatedTaskIds: [runningSolo.id],
+      },
+      relatedTeams: [],
+      relatedTasks: [runningSolo],
+    });
+    expect(soloProgressTpl.kind).toBe("system_report");
+    expect(soloProgressTpl.reportSource).toBe("task");
+    expect(soloProgressTpl.reportTone).toBe("info");
+    const soloProgressKey = resolveSystemReportHeaderKey(
+      soloProgressTpl.reportTone!,
+      soloProgressTpl.reportSource
+    );
+    expect(tZh(soloProgressKey)).toBe("任务进度汇报");
+    expect(tEn(soloProgressKey)).toBe("Task Progress Report");
+
+    // 2. Archived standalone task (e.g. HandsFree auto-merged & archived) must NEVER fall through to text regex ("team" or "error")
+    const archivedSolo = makeTask({
+      id: "t-solo-archived",
+      title: "修复 team 报错提示",
+      status: "archived",
+    });
+    const archivedSoloTpl = resolveMasterMessageTemplate({
+      msg: {
+        role: "system_event",
+        content: "已修复协作小队报错并自动合入主分支。",
+        relatedTaskIds: [archivedSolo.id],
+      },
+      relatedTeams: [],
+      relatedTasks: [archivedSolo],
+    });
+    expect(archivedSoloTpl.reportSource).toBe("task");
+    expect(archivedSoloTpl.reportTone).toBe("done");
+    expect(
+      tZh(
+        resolveSystemReportHeaderKey(
+          archivedSoloTpl.reportTone!,
+          archivedSoloTpl.reportSource
+        )
+      )
+    ).toBe("后台任务完成");
+
+    // 3. Deleted standalone task (structural non-team relatedTaskIds) mentioning "team" / "小队" stays task report
+    const deletedSoloTpl = resolveMasterMessageTemplate({
+      msg: {
+        role: "system_event",
+        content: "已处理前端协作小队汇报文案，继续推进后续检查。",
+        relatedTaskIds: ["deleted-task-uuid-1"],
+      },
+      relatedTeams: [],
+      relatedTasks: [],
+    });
+    expect(deletedSoloTpl.reportSource).toBe("task");
+    expect(deletedSoloTpl.reportTone).toBe("info");
+    expect(
+      tZh(
+        resolveSystemReportHeaderKey(
+          deletedSoloTpl.reportTone!,
+          deletedSoloTpl.reportSource
+        )
+      )
+    ).toBe("任务进度汇报");
+    expect(
+      tEn(
+        resolveSystemReportHeaderKey(
+          deletedSoloTpl.reportTone!,
+          deletedSoloTpl.reportSource
+        )
+      )
+    ).toBe("Task Progress Report");
+
+    // 4. Live collaboration team callback resolves to team report
+    const liveTeamTpl = resolveMasterMessageTemplate({
+      msg: {
+        role: "system_event",
+        content: "跨仓写审小队本轮协作已收敛。",
+        relatedTaskIds: ["team:team-1"],
+      },
+      relatedTeams: TEAMS,
+      relatedTasks: [],
+    });
+    expect(liveTeamTpl.reportSource).toBe("team");
+    expect(liveTeamTpl.reportTone).toBe("team");
+    const liveTeamKey = resolveSystemReportHeaderKey(
+      liveTeamTpl.reportTone!,
+      liveTeamTpl.reportSource
+    );
+    expect(tZh(liveTeamKey)).toBe("协作小队汇报");
+    expect(tEn(liveTeamKey)).toBe("Team Report");
+
+    // 5. Deleted collaboration team preserves team source structurally via `team:` prefix
+    const deletedTeamTpl = resolveMasterMessageTemplate({
+      msg: {
+        role: "system_event",
+        content: "本轮结果已汇总完毕。",
+        relatedTaskIds: ["team:deleted-team-9"],
+      },
+      relatedTeams: [],
+      relatedTasks: [],
+    });
+    expect(deletedTeamTpl.reportSource).toBe("team");
+    expect(deletedTeamTpl.reportTone).toBe("team");
+    expect(
+      tZh(
+        resolveSystemReportHeaderKey(
+          deletedTeamTpl.reportTone!,
+          deletedTeamTpl.reportSource
+        )
+      )
+    ).toBe("协作小队汇报");
+
+    // 6. Historical entity-less messages only classify as team when text is an actual team report subject
+    expect(
+      classifySystemReportSource("已修复前端协作小队汇报文案", [], [], [])
+    ).toBe("task");
+    expect(
+      classifySystemReportSource("Fixed team report sender label", [], [], [])
+    ).toBe("task");
+    expect(
+      classifySystemReportSource("• [协作小队] 《写审队》(done)：全部完成", [], [], [])
+    ).toBe("team");
+    expect(
+      classifySystemReportSource('Collaboration team "API Audit" completed', [], [], [])
+    ).toBe("team");
+
+    // 7. Streaming system_event role label uses neutral task progress report copy
+    expect(tZh("masterChat.roleSystem")).toBe("任务进度汇报");
+    expect(tEn("masterChat.roleSystem")).toBe("Task Progress Report");
+
+    // 8. Defensive guard: even if tone="team" is passed with source="task", never emit team header
+    expect(resolveSystemReportHeaderKey("team", "task")).toBe(
+      "masterChat.templates.reportTask"
+    );
   });
 
   it("classifies assistant error, cancelled, dispatch, card, and legacy unregistered card messages", () => {

@@ -228,7 +228,7 @@ export const enUS = {
     starterOverviewPrompt:
       "[/status] Summarize all active tasks, teams, and pending approvals",
     roleMaster: "Master Orchestrator",
-    roleSystem: "Background Task Report",
+    roleSystem: "Task Progress Report",
     roleUser: "Me",
     quoteReply: "Quote",
     quoteReplyTitle: "Quote this message to continue (select text first to quote only that snippet)",
@@ -263,6 +263,7 @@ export const enUS = {
       compactionExpand: "View summary",
       compactionCollapse: "Hide summary",
       reportTeam: "Team Report",
+      reportTask: "Task Progress Report",
       reportError: "Task Error",
       reportAttention: "Action Needed",
       reportDone: "Task Completed",
