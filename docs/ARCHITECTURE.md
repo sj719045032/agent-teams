@@ -97,20 +97,20 @@ flowchart TB
 ```
 
 ### 三平面权限红线
-1. **控制面（User UI Only）**：权限模式（`Plan < AcceptEdits < Auto < Turbo`）、全局上限、审批放行/拒绝、选项回答**仅由用户在 UI 操作**。
-2. **编排面（Master MCP `/mcp/{token}`）**：总控只能表达业务意图（`read_only`、`native_team`、`create_team`），**禁止传 `mode`、禁止提权、禁止代点审批**。
+1. **控制面（User UI Only）**：权限模式（`Auto < Turbo`）、全局上限、审批放行/拒绝、选项回答**仅由用户在 UI 操作**。
+2. **编排面（Master MCP `/mcp/{token}`）**：总控只能表达业务意图（`native_team`、`create_team`），**禁止传 `mode`、禁止提权、禁止代点审批**。
 3. **协作面（Worker Team MCP `/mcp/team/{token}/{team_id}/{task_id}`）**：物理隔离在 `mcp/team_tools.rs`，仅暴露 `team_roster`、`team_read`、`team_post`，完全不暴露项目管理或派单工具。
 
 ### 工具信任分级矩阵（`ToolTrustTier`）
 
-| 信任分级 | 典型工具 | `plan` | `accept-edits` | `auto` | `turbo` |
-|---|---|---|---|---|---|
-| `InternalSafe` | 平台内置小队留言板（`team_roster` / `team_read` / `team_post`） | 自动放行 | 自动放行 | 自动放行 | 自动放行 |
-| `ReadOnly` | 本地读文件/搜索（`Read` / `Grep` / `Glob` / `view_file`） | 自动放行 | 自动放行 | 自动放行 | 自动放行 |
-| `WorkspaceWrite` | 工作区内代码编辑（`Edit` / `Write` / `replace_file_content`） | 拦截/审批 | 自动放行 | 自动放行 | 自动放行 |
-| `ExternalTool` | 一切第三方外部 MCP 工具 | 弹窗审批 | 弹窗审批 | 自动放行 | 自动放行 |
-| `ShellExec` | 终端命令（`Bash` / `run_command`） | 弹窗审批 | 弹窗审批 | 自动放行（受危令护栏约束） | 自动放行 |
-| `InteractiveQuestion` | 交互多选提问（`ask_question` / `AskUserQuestion`） | **始终弹窗** | **始终弹窗** | **始终弹窗** | **始终弹窗** |
+| 信任分级 | 典型工具 | `auto`（受控） | `turbo`（全放行） |
+|---|---|---|---|
+| `InternalSafe` | 平台内置小队留言板（`team_roster` / `team_read` / `team_post`） | 自动放行 | 自动放行 |
+| `ReadOnly` | 本地读文件/搜索（`Read` / `Grep` / `Glob` / `view_file`） | 自动放行 | 自动放行 |
+| `WorkspaceWrite` | 工作区内代码编辑（工作区内 CLI 自动放行；越界回调时审批） | 越界回调弹窗审批 | 自动放行 |
+| `ExternalTool` | 一切第三方外部 MCP 工具 | 回调弹窗审批 | 自动放行 |
+| `ShellExec` | 终端命令（`Bash` / `run_command`；先经 `guardrails.rs` 危令护栏） | 危令拦截 / 升级弹窗审批 | 自动放行 |
+| `InteractiveQuestion` | 交互多选提问（`ask_question` / `AskUserQuestion`） | **始终弹窗** | **始终弹窗** |
 
 ---
 
@@ -152,7 +152,7 @@ erDiagram
         string member_name "小队内唯一别名"
         string status "queued | standby | running | waiting_input | done | error | stopped | archived"
         string provider "agy | claude | codex"
-        string mode "plan | accept-edits | auto | turbo"
+        string mode "auto | turbo"
         int last_read_team_seq
     }
 

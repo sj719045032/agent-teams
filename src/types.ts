@@ -1,4 +1,4 @@
-export type WorkerMode = "turbo" | "auto" | "accept-edits" | "plan" | string;
+export type WorkerMode = "turbo" | "auto" | string;
 
 export type AgentCliProviderId = "agy" | "codex" | "claude" | string;
 
@@ -433,8 +433,6 @@ export type ApprovalDecisionAction =
   | "allow_once"
   | "allow_task"
   | "answer"
-  | "upgrade_in_place"
-  | "upgrade_worktree"
   | "approve"
   | "edit"
   | "cancel"
@@ -466,7 +464,6 @@ export interface PendingApproval {
   taskTitle: string;
   provider: AgentCliProviderId;
   taskMode?: string;
-  targetMode?: string;
   toolName: string;
   kind:
     | "command"
@@ -474,13 +471,11 @@ export interface PendingApproval {
     | "permissions"
     | "tool"
     | "question"
-    | "elevation"
     | "workflow_gate"
     | string;
   interactionType?:
     | "approval"
     | "question"
-    | "elevation"
     | "workflow_gate"
     | string;
   workflowRunId?: string | null;

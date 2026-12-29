@@ -195,22 +195,15 @@ impl AgentCliProvider for AgyProvider {
 
     fn map_permission_mode(&self, mode: &str, skip_permissions: bool) -> PermissionModeMapping {
         let normalized = normalize_worker_mode(mode);
-        let (cli_mode, auto_skip, desc) = match normalized {
+        let (auto_skip, desc) = match normalized {
             "turbo" => (
-                "auto",
                 true,
                 "Full autonomous mode (--mode auto --dangerously-skip-permissions)",
             ),
-            "accept-edits" => (
-                "accept-edits",
-                false,
-                "Auto-accept file edits (--mode accept-edits)",
-            ),
-            "plan" => ("plan", false, "Read-only planning mode (--mode plan)"),
-            _ => ("auto", false, "Standard autonomous mode (--mode auto)"),
+            _ => (false, "Supervised auto mode (--mode auto)"),
         };
 
-        let mut cli_args = vec!["--mode".to_string(), cli_mode.to_string()];
+        let mut cli_args = vec!["--mode".to_string(), "auto".to_string()];
         if skip_permissions || auto_skip {
             cli_args.push("--dangerously-skip-permissions".to_string());
         }
@@ -487,22 +480,23 @@ mod tests {
         assert!(!auto.auto_skip_permissions);
         assert_eq!(auto.cli_args, vec!["--mode", "auto"]);
 
-        let accept_edits = provider.map_permission_mode("accept-edits", false);
-        assert_eq!(accept_edits.normalized_mode, "accept-edits");
-        assert!(!accept_edits.auto_skip_permissions);
-        assert_eq!(accept_edits.cli_args, vec!["--mode", "accept-edits"]);
+        // Legacy mode strings downgrade cleanly to auto
+        let legacy_accept = provider.map_permission_mode("accept-edits", false);
+        assert_eq!(legacy_accept.normalized_mode, "auto");
+        assert!(!legacy_accept.auto_skip_permissions);
+        assert_eq!(legacy_accept.cli_args, vec!["--mode", "auto"]);
 
-        let plan = provider.map_permission_mode("plan", false);
-        assert_eq!(plan.normalized_mode, "plan");
-        assert!(!plan.auto_skip_permissions);
-        assert_eq!(plan.cli_args, vec!["--mode", "plan"]);
+        let legacy_plan = provider.map_permission_mode("plan", false);
+        assert_eq!(legacy_plan.normalized_mode, "auto");
+        assert!(!legacy_plan.auto_skip_permissions);
+        assert_eq!(legacy_plan.cli_args, vec!["--mode", "auto"]);
 
-        // Explicit skip_permissions upgrades non-turbo modes too
-        let plan_skip = provider.map_permission_mode("plan", true);
-        assert!(plan_skip.auto_skip_permissions);
+        // Explicit skip_permissions upgrades auto too
+        let auto_skip = provider.map_permission_mode("auto", true);
+        assert!(auto_skip.auto_skip_permissions);
         assert_eq!(
-            plan_skip.cli_args,
-            vec!["--mode", "plan", "--dangerously-skip-permissions"]
+            auto_skip.cli_args,
+            vec!["--mode", "auto", "--dangerously-skip-permissions"]
         );
     }
 

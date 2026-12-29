@@ -160,25 +160,6 @@ fn send_to_task(
 }
 
 #[tauri::command]
-fn promote_task_to_worktree(
-    state: State<'_, AppState>,
-    task_id: String,
-    instruction: Option<String>,
-    override_mode: Option<String>,
-    attachment_ids: Option<Vec<String>>,
-) -> Result<Task, String> {
-    state
-        .orch
-        .promote_task_to_worktree(
-            &task_id,
-            instruction,
-            override_mode,
-            attachment_ids.unwrap_or_default(),
-        )
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn list_queued_task_followups(
     state: State<'_, AppState>,
     task_id: String,
@@ -1303,7 +1284,6 @@ pub fn run() {
             get_task_events,
             dispatch_task,
             send_to_task,
-            promote_task_to_worktree,
             list_queued_task_followups,
             queue_task_followup,
             cancel_queued_task_followup,

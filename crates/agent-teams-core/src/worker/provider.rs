@@ -100,7 +100,7 @@ pub struct ProviderRunRequest {
     pub run_id: u64,
     pub workdir: String,
     pub prompt: String,
-    /// One of: `turbo` | `auto` | `accept-edits` | `plan`
+    /// One of: `auto` | `turbo`
     pub mode: String,
     pub model: String,
     pub session_id: Option<String>,
@@ -239,13 +239,10 @@ pub trait AgentCliProvider: Send + Sync {
     fn parse_stream_line(&self, line: &str) -> Vec<NormalizedStreamEvent>;
 }
 
-/// Normalizes a user-facing Agent Teams permission mode into the canonical 4-tier set.
+/// Normalizes a user-facing Agent Teams permission mode into the canonical 2-tier set (`auto` | `turbo`).
 pub fn normalize_worker_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
-        "turbo" => "turbo",
-        "auto" => "auto",
-        "accept-edits" | "accept_edits" | "acceptedits" => "accept-edits",
-        "plan" => "plan",
+        "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => "turbo",
         _ => "auto",
     }
 }
@@ -459,9 +456,9 @@ mod tests {
     fn test_normalize_worker_mode_and_truncate_utf8() {
         assert_eq!(normalize_worker_mode("turbo"), "turbo");
         assert_eq!(normalize_worker_mode("AUTO"), "auto");
-        assert_eq!(normalize_worker_mode("accept_edits"), "accept-edits");
-        assert_eq!(normalize_worker_mode("acceptEdits"), "accept-edits");
-        assert_eq!(normalize_worker_mode("plan"), "plan");
+        assert_eq!(normalize_worker_mode("accept_edits"), "auto");
+        assert_eq!(normalize_worker_mode("acceptEdits"), "auto");
+        assert_eq!(normalize_worker_mode("plan"), "auto");
         assert_eq!(normalize_worker_mode("unknown"), "auto");
 
         assert_eq!(

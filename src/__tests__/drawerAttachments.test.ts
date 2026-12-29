@@ -31,7 +31,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     title: overrides.title ?? "Fix header spacing",
     prompt: overrides.prompt ?? "Inspect layout screenshot",
     status: overrides.status ?? "done",
-    mode: overrides.mode ?? "accept-edits",
+    mode: overrides.mode ?? "auto",
     model: overrides.model ?? "",
     provider: overrides.provider ?? "agy",
     isolationType: overrides.isolationType ?? "worktree",

@@ -380,8 +380,7 @@ impl Orchestrator {
                     .provider
                     .as_deref()
                     .unwrap_or("default");
-                let ro = if m.read_only { " · 只读" } else { "" };
-                format!("@{} ({}{})", name, prov, ro)
+                format!("@{} ({})", name, prov)
             })
             .collect();
         let _ = self.db.append_team_message(
@@ -419,11 +418,6 @@ impl Orchestrator {
                 }
             }
 
-            let mode = if member.read_only {
-                Some("plan".to_string())
-            } else {
-                None
-            };
             let task_title = member
                 .title
                 .as_deref()
@@ -437,7 +431,7 @@ impl Orchestrator {
                 title: task_title,
                 prompt: member.prompt,
                 isolation: member.isolation,
-                mode,
+                mode: None,
                 model: member.model,
                 provider: member.provider,
                 attachment_ids: vec![],
@@ -1725,17 +1719,17 @@ mod tests {
         };
         db.insert_team(&team).unwrap();
 
-        let mk_member = |id: &str, name: &str, status: &str| Task {
+        let mk_member = |id: &str, name: &str, status: &str, iso: &str| Task {
             id: id.into(),
             project_id: "p1".into(),
             project_name: "demo".into(),
             title: "核查脚本".into(),
             prompt: "check".into(),
             status: status.into(),
-            mode: "plan".into(),
+            mode: "auto".into(),
             model: String::new(),
             provider: "test-noop".into(),
-            isolation_type: "direct".into(),
+            isolation_type: iso.into(),
             workdir: "/tmp".into(),
             branch_name: None,
             base_branch: None,
@@ -1743,7 +1737,7 @@ mod tests {
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),
-            final_summary: Some("ok".into()),
+            final_summary: None,
             error_message: None,
             waiting_reason: None,
             total_tokens: 0,
@@ -1760,8 +1754,8 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
-        db.insert_task(&mk_member("m1", "reader-agy", "done")).unwrap();
-        db.insert_task(&mk_member("m2", "reviewer-claude", "standby")).unwrap();
+        db.insert_task(&mk_member("m1", "reader-agy", "done", "direct")).unwrap();
+        db.insert_task(&mk_member("m2", "reviewer-claude", "standby", "shared")).unwrap();
 
         // Un-woken `standby` member means handoff did not close the loop -> `paused`
         orch.reconcile_team_lifecycle("team-lifecycle-1");
@@ -2337,7 +2331,6 @@ done
                         prompt: "write feature".into(),
                         provider: Some("agy".into()),
                         model: None,
-                        read_only: false,
                         isolation: Some("worktree".into()),
                         share_workdir_with: None,
                         native_team: false,
@@ -2351,7 +2344,6 @@ done
                         prompt: "inspect live worktree".into(),
                         provider: Some("agy".into()),
                         model: None,
-                        read_only: true,
                         isolation: None,
                         share_workdir_with: Some("dev".into()),
                         native_team: false,
@@ -2365,7 +2357,6 @@ done
                         prompt: "review code".into(),
                         provider: Some("agy".into()),
                         model: None,
-                        read_only: true,
                         isolation: None,
                         share_workdir_with: Some("dev".into()),
                         native_team: false,
@@ -2706,7 +2697,6 @@ done
                     provider: Some("agy".to_string()),
                     model: None,
                     isolation: Some("direct".to_string()),
-                    read_only: false,
                     native_team: false,
                     share_workdir_with: None,
                     depends_on_members: vec![],
@@ -2720,7 +2710,6 @@ done
                     provider: Some("agy".to_string()),
                     model: None,
                     isolation: Some("direct".to_string()),
-                    read_only: true,
                     native_team: false,
                     share_workdir_with: None,
                     depends_on_members: vec![],
@@ -2746,7 +2735,6 @@ done
                     provider: Some("agy".to_string()),
                     model: None,
                     isolation: Some("direct".to_string()),
-                    read_only: false,
                     native_team: false,
                     share_workdir_with: None,
                     depends_on_members: vec![],

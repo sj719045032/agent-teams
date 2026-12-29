@@ -538,19 +538,19 @@ mod tests {
         let events = db.list_task_events("task-gitsvc-wt", 20).unwrap();
         assert!(events.iter().any(|e| e.event_type == "push"));
 
-        // Read-only plan task sharing a dirty main working tree must NOT inherit its diff stats
+        // Shared team reviewer inspecting a dirty working tree must NOT duplicate the owner's diff stats
         std::fs::write(Path::new(&repo_str).join("README.md"), "dirty in main\n").unwrap();
         db.insert_task(&Task {
-            id: "task-gitsvc-plan".into(),
+            id: "task-gitsvc-shared-reviewer".into(),
             project_id: "proj-gitsvc".into(),
             project_name: "gitsvc-demo".into(),
-            title: "Read-only triage".into(),
-            prompt: "analyze".into(),
+            title: "Code review".into(),
+            prompt: "review without editing files".into(),
             status: "done".into(),
-            mode: "plan".into(),
+            mode: "auto".into(),
             model: String::new(),
             provider: "agy".into(),
-            isolation_type: "direct".into(),
+            isolation_type: "shared".into(),
             workdir: repo_str.clone(),
             branch_name: Some("master".into()),
             base_branch: Some("master".into()),
@@ -565,8 +565,8 @@ mod tests {
             diff_files_count: 3,
             diff_additions: 810,
             diff_deletions: 75,
-            team_id: None,
-            member_name: String::new(),
+            team_id: Some("team-review-1".into()),
+            member_name: "reviewer".into(),
             verify_retries_used: 0,
             inherit_workdir_from: None,
             workflow_run_id: None,
@@ -576,14 +576,14 @@ mod tests {
             updated_at: now,
         })
         .unwrap();
-        let plan_diff = orch.get_task_diff("task-gitsvc-plan").unwrap();
-        assert!(plan_diff.files.is_empty());
-        assert_eq!(plan_diff.total_additions, 0);
-        assert_eq!(plan_diff.total_deletions, 0);
-        let refreshed_plan = db.get_task("task-gitsvc-plan").unwrap().unwrap();
-        assert_eq!(refreshed_plan.diff_files_count, 0);
-        assert_eq!(refreshed_plan.diff_additions, 0);
-        assert_eq!(refreshed_plan.diff_deletions, 0);
+        let reviewer_diff = orch.get_task_diff("task-gitsvc-shared-reviewer").unwrap();
+        assert!(reviewer_diff.files.is_empty());
+        assert_eq!(reviewer_diff.total_additions, 0);
+        assert_eq!(reviewer_diff.total_deletions, 0);
+        let refreshed_reviewer = db.get_task("task-gitsvc-shared-reviewer").unwrap().unwrap();
+        assert_eq!(refreshed_reviewer.diff_files_count, 0);
+        assert_eq!(refreshed_reviewer.diff_additions, 0);
+        assert_eq!(refreshed_reviewer.diff_deletions, 0);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = std::fs::remove_dir_all(&repo_dir);

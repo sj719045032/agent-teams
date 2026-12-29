@@ -1,11 +1,9 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  ArrowRight,
   Check,
   ChevronLeft,
   ChevronRight,
   FilePenLine,
-  GitBranch,
   HelpCircle,
   KeyRound,
   Loader2,
@@ -103,8 +101,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
     );
     const isQuestion =
       current?.interactionType === "question" && questions.length > 0;
-    const isElevation =
-      current?.interactionType === "elevation" || current?.kind === "elevation";
     const isWorkflowGate =
       current?.interactionType === "workflow_gate" ||
       current?.kind === "workflow_gate";
@@ -203,12 +199,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
           icon: <ShieldAlert className="w-3 h-3 text-violet-300" />,
         };
       }
-      if (isElevation) {
-        return {
-          label: t("approval.kindElevation"),
-          icon: <FilePenLine className="w-3 h-3 text-emerald-300" />,
-        };
-      }
       if (isQuestion || current.kind === "question") {
         return {
           label: t("approval.kindQuestion"),
@@ -244,47 +234,21 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
     const modeBadge = (() => {
       const m = (current.taskMode || "").trim().toLowerCase();
       if (!m) return null;
-      if (m === "plan") {
+      if (m === "turbo") {
         return {
-          label: t("approval.modePlan"),
-          title: t("approval.modePlanHint"),
+          label: t("approval.modeTurbo"),
           className:
-            "bg-sky-500/15 text-sky-200 border-sky-400/30",
-        };
-      }
-      if (m === "accept-edits") {
-        return {
-          label: t("approval.modeAcceptEdits"),
-          title: undefined,
-          className:
-            "bg-amber-500/12 text-amber-200/90 border-amber-400/25",
+            "bg-violet-500/15 text-violet-200/90 border-violet-400/25",
         };
       }
       if (m === "auto") {
         return {
           label: t("approval.modeAuto"),
-          title: undefined,
           className:
             "bg-indigo-500/12 text-indigo-200/90 border-indigo-400/25",
         };
       }
-      if (m === "turbo") {
-        return {
-          label: t("approval.modeTurbo"),
-          title: undefined,
-          className:
-            "bg-violet-500/15 text-violet-200/90 border-violet-400/25",
-        };
-      }
       return null;
-    })();
-
-    const targetModeLabel = (() => {
-      const m = (current.targetMode || "").trim().toLowerCase();
-      if (m === "turbo") return t("approval.modeTurbo");
-      if (m === "auto") return t("approval.modeAuto");
-      if (m === "accept-edits") return t("approval.modeAcceptEdits");
-      return m || t("approval.modeAcceptEdits");
     })();
 
     return (
@@ -294,8 +258,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
             className={`rounded-xl border shadow-[0_10px_30px_rgba(0,0,0,0.45)] overflow-hidden ${
               isWorkflowGate
                 ? "border-violet-400/45 bg-elevated"
-                : isElevation
-                ? "border-emerald-400/40 bg-elevated"
                 : isQuestion
                 ? "border-indigo-400/40 bg-elevated"
                 : "border-amber-400/35 bg-elevated"
@@ -306,8 +268,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
               className={`px-3 py-2 border-b flex items-center justify-between gap-2 flex-wrap ${
                 isWorkflowGate
                   ? "border-violet-400/20 bg-violet-500/[0.11]"
-                  : isElevation
-                  ? "border-emerald-400/18 bg-emerald-500/[0.09]"
                   : isQuestion
                   ? "border-indigo-400/15 bg-indigo-500/[0.1]"
                   : "border-amber-400/15 bg-amber-500/[0.08]"
@@ -316,8 +276,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
               <div className="flex items-center gap-2 min-w-0 flex-1">
                 {isWorkflowGate ? (
                   <ShieldAlert className="w-4 h-4 text-violet-300 shrink-0" />
-                ) : isElevation ? (
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
                 ) : isQuestion ? (
                   <HelpCircle className="w-4 h-4 text-indigo-400 shrink-0" />
                 ) : (
@@ -327,8 +285,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   className={`text-[12px] font-semibold shrink-0 ${
                     isWorkflowGate
                       ? "text-violet-200"
-                      : isElevation
-                      ? "text-emerald-200"
                       : isQuestion
                       ? "text-indigo-200"
                       : "text-amber-200"
@@ -336,8 +292,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                 >
                   {isWorkflowGate
                     ? t("approval.workflowGateBannerTitle")
-                    : isElevation
-                    ? t("approval.elevationBannerTitle")
                     : isQuestion
                     ? t("approval.questionBannerTitle")
                     : t("approval.bannerTitle")}
@@ -346,9 +300,7 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                 {total > 1 && (
                   <div
                     className={`inline-flex items-center rounded-full border shrink-0 overflow-hidden ${
-                      isElevation
-                        ? "bg-emerald-500/15 border-emerald-400/30 text-emerald-100"
-                        : isQuestion
+                      isQuestion
                         ? "bg-indigo-500/15 border-indigo-400/30 text-indigo-100"
                         : "bg-amber-500/15 border-amber-400/30 text-amber-100"
                     }`}
@@ -379,28 +331,16 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   {current.projectName}
                 </span>
                 <ProviderBadge provider={current.provider} />
-                {isElevation ? (
-                  <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10.5px] font-medium border bg-emerald-500/15 text-emerald-200 border-emerald-400/30 shrink-0">
-                    <span className="text-sky-200">{t("approval.modePlan")}</span>
-                    <ArrowRight className="w-2.5 h-2.5 text-emerald-300" />
-                    <span>{targetModeLabel}</span>
+                {modeBadge && !isQuestion && (
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10.5px] font-medium border shrink-0 ${modeBadge.className}`}
+                  >
+                    {modeBadge.label}
                   </span>
-                ) : (
-                  modeBadge &&
-                  !isQuestion && (
-                    <span
-                      title={modeBadge.title}
-                      className={`px-1.5 py-0.2 rounded text-[10.5px] font-medium border shrink-0 ${modeBadge.className}`}
-                    >
-                      {modeBadge.label}
-                    </span>
-                  )
                 )}
                 <button
                   type="button"
-                  onClick={() =>
-                    onInspectTask(current.taskId, isElevation ? "summary" : "timeline")
-                  }
+                  onClick={() => onInspectTask(current.taskId, "timeline")}
                   title={t("approval.inspectTask")}
                   className="text-[12px] text-slate-200 hover:text-indigo-200 hover:underline truncate text-left cursor-pointer"
                 >
@@ -413,14 +353,11 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   {kindMeta.icon}
                   <span>{kindMeta.label}</span>
                 </span>
-                {current.toolName &&
-                  !isQuestion &&
-                  !isElevation &&
-                  !isWorkflowGate && (
-                    <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-400">
-                      {current.toolName}
-                    </span>
-                  )}
+                {current.toolName && !isQuestion && !isWorkflowGate && (
+                  <span className="px-1.5 py-0.5 rounded bg-tint font-mono text-[10.5px] text-slate-400">
+                    {current.toolName}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -432,9 +369,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   const itemIsQ =
                     item.interactionType === "question" &&
                     (item.questions?.length ?? 0) > 0;
-                  const itemIsElev =
-                    item.interactionType === "elevation" ||
-                    item.kind === "elevation";
                   return (
                     <button
                       key={item.approvalId}
@@ -443,17 +377,13 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                       title={`${item.projectName} · ${resolveApprovalTaskTitle(item)} — ${item.title}`}
                       className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] border shrink-0 max-w-[200px] transition-colors cursor-pointer ${
                         selected
-                          ? itemIsElev
-                            ? "bg-emerald-500/22 border-emerald-400/50 text-emerald-100 font-medium"
-                            : itemIsQ
+                          ? itemIsQ
                             ? "bg-indigo-500/25 border-indigo-400/50 text-indigo-100 font-medium"
                             : "bg-amber-500/22 border-amber-400/50 text-amber-100 font-medium"
                           : "bg-tint-subtle hover:bg-tint border-line-subtle text-slate-400 hover:text-slate-200"
                       }`}
                     >
-                      {itemIsElev ? (
-                        <ShieldCheck className="w-3 h-3 text-emerald-400 shrink-0" />
-                      ) : itemIsQ ? (
+                      {itemIsQ ? (
                         <HelpCircle className="w-3 h-3 text-indigo-400 shrink-0" />
                       ) : (
                         <ShieldAlert className="w-3 h-3 text-amber-400 shrink-0" />
@@ -478,59 +408,6 @@ export const ApprovalBanner: React.FC<ApprovalBannerProps> = React.memo(
                   handleAction(decision, undefined, overrides)
                 }
               />
-            ) : isElevation ? (
-              <div className="px-3 py-2.5 flex flex-col gap-2.5">
-                {detailText && (
-                  <div className="rounded-lg bg-canvas border border-line px-3 py-2 space-y-1">
-                    <div className="text-[10.5px] font-medium text-emerald-300/85">
-                      {t("approval.elevationInstructionLabel")}
-                    </div>
-                    <div className="max-h-28 overflow-y-auto select-text">
-                      <MarkdownBlock
-                        content={detailText}
-                        density="compact"
-                        preserveLineBreaks
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex items-center justify-end gap-2 flex-wrap">
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleAction("deny")}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-rose-200 bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/30 transition-colors cursor-pointer disabled:opacity-45"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                    <span>{t("approval.deny")}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleAction("upgrade_worktree")}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-violet-100 bg-violet-500/20 hover:bg-violet-500/32 border border-violet-400/35 transition-colors cursor-pointer disabled:opacity-45"
-                  >
-                    <GitBranch className="w-3.5 h-3.5" />
-                    <span>{t("approval.allowWorktree")}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={isBusy}
-                    onClick={() => void handleAction("upgrade_in_place")}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold text-emerald-100 bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/45 transition-colors cursor-pointer disabled:opacity-45"
-                  >
-                    {isBusy ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Check className="w-3.5 h-3.5" />
-                    )}
-                    <span>{t("approval.allowInPlace")}</span>
-                  </button>
-                </div>
-              </div>
             ) : isQuestion ? (
               <div className="px-3 py-2.5 flex flex-col gap-3">
                 <div className="max-h-64 overflow-y-auto space-y-3 pr-0.5">

@@ -371,21 +371,6 @@ export interface TranslationDict {
     imageOnlyFallback: string;
     switchCliTitle: string;
     handoffContinue: string;
-    planUpgrade: {
-      modePlan: string;
-      modeWritable: string;
-      modeWorktree: string;
-      planHint: string;
-      inPlaceHint: string;
-      worktreeHint: string;
-      inPlacePlaceholder: string;
-      worktreePlaceholder: string;
-      sendInPlace: string;
-      sendWorktree: string;
-      defaultInPlacePrompt: string;
-      defaultWorktreePrompt: string;
-      worktreePromotedToast: string;
-    };
     changes: {
       filesCount: string;
       notGitRepo: string;
@@ -625,16 +610,10 @@ export interface TranslationDict {
       label: string;
       turbo: string;
       auto: string;
-      acceptEdits: string;
-      plan: string;
       turboShort: string;
       turboDesc: string;
       autoShort: string;
       autoDesc: string;
-      acceptEditsShort: string;
-      acceptEditsDesc: string;
-      planShort: string;
-      planDesc: string;
     };
     models: {
       sectionTitle: string;
@@ -793,10 +772,10 @@ export interface TranslationDict {
       cliMissingHint: string;
       openSettingsBtn: string;
       modeAutoDesc: string;
-      modeAcceptEditsDesc: string;
+      modeTurboDesc: string;
       modeOtherDesc: string;
       modeAutoBtn: string;
-      modeAcceptEditsBtn: string;
+      modeTurboBtn: string;
       step3Title: string;
       step3ActionHint: string;
       step3DescWithProject: string;
@@ -849,7 +828,6 @@ export interface TranslationDict {
   approval: {
     bannerTitle: string;
     questionBannerTitle: string;
-    elevationBannerTitle: string;
     queueCount: string;
     prevItem: string;
     nextItem: string;
@@ -859,27 +837,18 @@ export interface TranslationDict {
     kindPermissions: string;
     kindTool: string;
     kindQuestion: string;
-    kindElevation: string;
-    elevationInstructionLabel: string;
-    modePlan: string;
-    modePlanHint: string;
-    modeAcceptEdits: string;
     modeAuto: string;
     modeTurbo: string;
     multiSelectHint: string;
     otherPlaceholder: string;
     allowOnce: string;
     allowTask: string;
-    allowInPlace: string;
-    allowWorktree: string;
     submitAnswer: string;
     cancelQuestion: string;
     deny: string;
     toastAllowedOnce: string;
     toastAllowedTask: string;
     toastAnswered: string;
-    toastUpgradedInPlace: string;
-    toastUpgradedWorktree: string;
     toastDenied: string;
     workflowGateBannerTitle: string;
     kindWorkflowGate: string;

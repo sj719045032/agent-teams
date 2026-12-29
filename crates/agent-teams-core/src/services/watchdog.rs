@@ -301,11 +301,7 @@ impl Orchestrator {
             truncate_hint(title.trim(), 120)
         };
 
-        let step_text = if task.mode == "plan" {
-            "已完成（已自动收口阻塞后台命令）"
-        } else {
-            "已完成，待验收（已自动收口阻塞后台命令）"
-        };
+        let step_text = "已完成，待验收（已自动收口阻塞后台命令）";
         let status_updated = self
             .db
             .update_task_status_if(

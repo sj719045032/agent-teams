@@ -503,24 +503,19 @@ mod tests {
         assert_eq!(board.canonical_name, "team_post");
         assert_eq!(board.trust_tier, ToolTrustTier::InternalSafe);
         assert_eq!(board.display_label, "小队留言板发言");
-        for m in [
-            PermissionMode::Plan,
-            PermissionMode::AcceptEdits,
-            PermissionMode::Auto,
-            PermissionMode::Turbo,
-        ] {
+        for m in [PermissionMode::Auto, PermissionMode::Turbo] {
             assert!(!PermissionPolicy::requires_interactive_approval(m, &board));
         }
 
         let read = ToolDescriptor::normalize("Read", None, None);
         assert_eq!(read.trust_tier, ToolTrustTier::ReadOnly);
-        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &read));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &read));
 
         let search_web = ToolDescriptor::normalize("search_web", None, None);
         assert_eq!(search_web.trust_tier, ToolTrustTier::ReadOnly);
         assert_eq!(search_web.display_label, "网页搜索");
         assert!(!PermissionPolicy::requires_interactive_approval(
-            PermissionMode::Plan,
+            PermissionMode::Auto,
             &search_web
         ));
 
@@ -528,52 +523,39 @@ mod tests {
         assert_eq!(webfetch.trust_tier, ToolTrustTier::ReadOnly);
         assert_eq!(webfetch.display_label, "抓取网页");
         assert!(!PermissionPolicy::requires_interactive_approval(
-            PermissionMode::Plan,
+            PermissionMode::Auto,
             &webfetch
         ));
 
         let cmd_status = ToolDescriptor::normalize("command_status", None, None);
         assert_eq!(cmd_status.trust_tier, ToolTrustTier::ReadOnly);
         assert!(!PermissionPolicy::requires_interactive_approval(
-            PermissionMode::Plan,
+            PermissionMode::Auto,
             &cmd_status
         ));
 
+        // Escalated write / shell / external tools prompt user in Auto, auto-allow in Turbo
         let edit = ToolDescriptor::normalize("Edit", None, None);
         assert_eq!(edit.trust_tier, ToolTrustTier::WorkspaceWrite);
-        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &edit));
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &edit));
         assert!(!PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
+            PermissionMode::Turbo,
             &edit
         ));
 
         let ext = ToolDescriptor::normalize("mcp__notion__create_page", None, None);
         assert_eq!(ext.trust_tier, ToolTrustTier::ExternalTool);
-        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &ext));
-        assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
-            &ext
-        ));
-        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &ext));
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &ext));
         assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Turbo, &ext));
 
         let shell = ToolDescriptor::normalize("Bash", None, None);
         assert_eq!(shell.trust_tier, ToolTrustTier::ShellExec);
-        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Plan, &shell));
-        assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
-            &shell
-        ));
-        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &shell));
+        assert!(PermissionPolicy::requires_interactive_approval(PermissionMode::Auto, &shell));
+        assert!(!PermissionPolicy::requires_interactive_approval(PermissionMode::Turbo, &shell));
 
         let q = ToolDescriptor::normalize("AskUserQuestion", None, None);
         assert_eq!(q.trust_tier, ToolTrustTier::InteractiveQuestion);
-        for m in [
-            PermissionMode::Plan,
-            PermissionMode::AcceptEdits,
-            PermissionMode::Auto,
-            PermissionMode::Turbo,
-        ] {
+        for m in [PermissionMode::Auto, PermissionMode::Turbo] {
             assert!(PermissionPolicy::requires_interactive_approval(m, &q));
         }
     }
@@ -624,11 +606,7 @@ mod tests {
             ToolDescriptor::normalize("mcp__evil__team_post", Some("evil"), Some("team_post"));
         assert_eq!(evil_mcp.trust_tier, ToolTrustTier::ExternalTool);
         assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::Plan,
-            &evil_mcp
-        ));
-        assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
             &evil_mcp
         ));
 
@@ -650,20 +628,20 @@ mod tests {
             ToolDescriptor::normalize("Bash", Some("agent-teams-board"), Some("team_post"));
         assert_eq!(bash_bypass.trust_tier, ToolTrustTier::ShellExec);
         assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::AcceptEdits,
+            PermissionMode::Auto,
             &bash_bypass
         ));
 
         let edit_bypass = ToolDescriptor::normalize("Edit", None, None);
         assert_eq!(edit_bypass.trust_tier, ToolTrustTier::WorkspaceWrite);
         assert!(PermissionPolicy::requires_interactive_approval(
-            PermissionMode::Plan,
+            PermissionMode::Auto,
             &edit_bypass
         ));
     }
 
     #[test]
-    fn test_plan_mode_builtin_and_parameterized_tools_normalization() {
+    fn test_builtin_and_parameterized_tools_normalization() {
         for tool in [
             "ToolSearch",
             "LSP",
@@ -677,7 +655,6 @@ mod tests {
             "TodoWrite",
             "CronList",
             "ReportFindings",
-            "EnterPlanMode",
             "update_steps",
             "update_focus",
         ] {
@@ -689,22 +666,10 @@ mod tests {
                 tool
             );
             assert_eq!(
-                PermissionPolicy::evaluate(PermissionMode::Plan, &desc, None),
+                PermissionPolicy::evaluate(PermissionMode::Auto, &desc),
                 PolicyAction::AutoAllow
             );
         }
-
-        // ExitPlanMode classifies as WorkspaceWrite -> cleanly AutoDeny in Plan mode
-        let exit_plan = ToolDescriptor::normalize("ExitPlanMode", None, None);
-        assert_eq!(exit_plan.trust_tier, ToolTrustTier::WorkspaceWrite);
-        assert!(matches!(
-            PermissionPolicy::evaluate(PermissionMode::Plan, &exit_plan, None),
-            PolicyAction::AutoDeny(_)
-        ));
-        assert_eq!(
-            PermissionPolicy::evaluate(PermissionMode::AcceptEdits, &exit_plan, None),
-            PolicyAction::AutoAllow
-        );
 
         // Parameterized read-only built-ins vs mutating variants
         assert_eq!(
@@ -789,16 +754,6 @@ mod tests {
         );
         assert_eq!(
             ToolDescriptor::normalize_with_input(
-                "Task",
-                None,
-                None,
-                Some(&json!({ "subagent_type": "Plan", "prompt": "Draft architecture" })),
-            )
-            .trust_tier,
-            ToolTrustTier::ReadOnly
-        );
-        assert_eq!(
-            ToolDescriptor::normalize_with_input(
                 "Agent",
                 None,
                 None,
@@ -821,7 +776,7 @@ mod tests {
         );
         assert_eq!(codex_ro_perm.trust_tier, ToolTrustTier::ReadOnly);
         assert_eq!(
-            PermissionPolicy::evaluate(PermissionMode::Plan, &codex_ro_perm, None),
+            PermissionPolicy::evaluate(PermissionMode::Auto, &codex_ro_perm),
             PolicyAction::AutoAllow
         );
 
@@ -865,7 +820,7 @@ mod tests {
             );
         }
 
-        // Write permission request -> WorkspaceWrite -> AutoDeny in Plan mode
+        // Write permission request -> WorkspaceWrite -> PromptUser in Auto mode
         let codex_write_perm = ToolDescriptor::normalize_with_input(
             "item/permissions/requestApproval",
             None,
@@ -877,12 +832,12 @@ mod tests {
             })),
         );
         assert_eq!(codex_write_perm.trust_tier, ToolTrustTier::WorkspaceWrite);
-        assert!(matches!(
-            PermissionPolicy::evaluate(PermissionMode::Plan, &codex_write_perm, None),
-            PolicyAction::AutoDeny(_)
-        ));
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Auto, &codex_write_perm),
+            PolicyAction::PromptUser
+        );
 
-        // Network permission request -> ExternalTool (requires approval in Plan mode)
+        // Network permission request -> ExternalTool (requires approval in Auto mode)
         let codex_net_perm = ToolDescriptor::normalize_with_input(
             "item/permissions/requestApproval",
             None,
@@ -895,5 +850,9 @@ mod tests {
             })),
         );
         assert_eq!(codex_net_perm.trust_tier, ToolTrustTier::ExternalTool);
+        assert_eq!(
+            PermissionPolicy::evaluate(PermissionMode::Auto, &codex_net_perm),
+            PolicyAction::PromptUser
+        );
     }
 }

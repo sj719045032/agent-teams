@@ -419,61 +419,18 @@ impl AgentCliProvider for CodexProvider {
             };
         }
 
-        match normalized {
-            "auto" => PermissionModeMapping {
-                normalized_mode: "auto".to_string(),
-                cli_args: vec![
-                    "-c".to_string(),
-                    r#"approval_policy="never""#.to_string(),
-                    "-c".to_string(),
-                    r#"sandbox_mode="workspace-write""#.to_string(),
-                ],
-                auto_skip_permissions: false,
-                description:
-                    "Workspace-sandboxed auto mode (-c approval_policy=\"never\" -c sandbox_mode=\"workspace-write\")"
-                        .to_string(),
-            },
-            "accept-edits" => PermissionModeMapping {
-                normalized_mode: "accept-edits".to_string(),
-                cli_args: vec![
-                    "-c".to_string(),
-                    r#"approval_policy="on-request""#.to_string(),
-                    "--approvals-reviewer".to_string(),
-                    "auto-review".to_string(),
-                    "-c".to_string(),
-                    r#"sandbox_mode="workspace-write""#.to_string(),
-                ],
-                auto_skip_permissions: false,
-                description:
-                    "Workspace write with non-interactive auto-review approvals (-c approval_policy=\"on-request\" --approvals-reviewer auto-review -c sandbox_mode=\"workspace-write\")"
-                        .to_string(),
-            },
-            "plan" => PermissionModeMapping {
-                normalized_mode: "plan".to_string(),
-                cli_args: vec![
-                    "-c".to_string(),
-                    r#"approval_policy="never""#.to_string(),
-                    "-c".to_string(),
-                    r#"sandbox_mode="read-only""#.to_string(),
-                ],
-                auto_skip_permissions: false,
-                description:
-                    "Read-only planning sandbox (-c approval_policy=\"never\" -c sandbox_mode=\"read-only\")"
-                        .to_string(),
-            },
-            _ => PermissionModeMapping {
-                normalized_mode: "auto".to_string(),
-                cli_args: vec![
-                    "-c".to_string(),
-                    r#"approval_policy="never""#.to_string(),
-                    "-c".to_string(),
-                    r#"sandbox_mode="workspace-write""#.to_string(),
-                ],
-                auto_skip_permissions: false,
-                description:
-                    "Workspace-sandboxed auto mode (-c approval_policy=\"never\" -c sandbox_mode=\"workspace-write\")"
-                        .to_string(),
-            },
+        PermissionModeMapping {
+            normalized_mode: "auto".to_string(),
+            cli_args: vec![
+                "-c".to_string(),
+                r#"approval_policy="never""#.to_string(),
+                "-c".to_string(),
+                r#"sandbox_mode="workspace-write""#.to_string(),
+            ],
+            auto_skip_permissions: false,
+            description:
+                "Workspace-sandboxed auto mode (-c approval_policy=\"never\" -c sandbox_mode=\"workspace-write\")"
+                    .to_string(),
         }
     }
 
@@ -766,29 +723,13 @@ mod tests {
             ]
         );
 
-        let accept = provider.map_permission_mode("accept-edits", false);
-        assert_eq!(
-            accept.cli_args,
-            vec![
-                "-c",
-                r#"approval_policy="on-request""#,
-                "--approvals-reviewer",
-                "auto-review",
-                "-c",
-                r#"sandbox_mode="workspace-write""#,
-            ]
-        );
+        let legacy_accept = provider.map_permission_mode("accept-edits", false);
+        assert_eq!(legacy_accept.normalized_mode, "auto");
+        assert_eq!(legacy_accept.cli_args, auto.cli_args);
 
-        let plan = provider.map_permission_mode("plan", false);
-        assert_eq!(
-            plan.cli_args,
-            vec![
-                "-c",
-                r#"approval_policy="never""#,
-                "-c",
-                r#"sandbox_mode="read-only""#,
-            ]
-        );
+        let legacy_plan = provider.map_permission_mode("plan", false);
+        assert_eq!(legacy_plan.normalized_mode, "auto");
+        assert_eq!(legacy_plan.cli_args, auto.cli_args);
     }
 
     #[test]

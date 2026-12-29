@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Check, Compass, Cpu, FileEdit, RefreshCw, Shield, Zap } from "lucide-react";
+import { Check, Cpu, RefreshCw, Shield, Zap } from "lucide-react";
 import type { AppSettings, ModelInfo, ProviderBinaryStatus } from "../../types";
 import { useI18n } from "../../i18n";
 import { normalizeProviderId } from "../../providers";
@@ -47,20 +47,6 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
         title: t("settings.workerMode.autoShort"),
         desc: t("settings.workerMode.autoDesc"),
         icon: Shield,
-        accent: "indigo" as const,
-      },
-      {
-        value: "accept-edits",
-        title: t("settings.workerMode.acceptEditsShort"),
-        desc: t("settings.workerMode.acceptEditsDesc"),
-        icon: FileEdit,
-        accent: "indigo" as const,
-      },
-      {
-        value: "plan",
-        title: t("settings.workerMode.planShort"),
-        desc: t("settings.workerMode.planDesc"),
-        icon: Compass,
         accent: "indigo" as const,
       },
     ],
@@ -148,7 +134,7 @@ export const EnginesModelsTab: React.FC<EnginesModelsTabProps> = ({
           <Zap className="w-3.5 h-3.5 text-amber-400" />
           <span>{t("settings.workerMode.label")}</span>
         </div>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           {modeCards.map((opt) => {
             const Icon = opt.icon;
             const active = form.defaultWorkerMode === opt.value;

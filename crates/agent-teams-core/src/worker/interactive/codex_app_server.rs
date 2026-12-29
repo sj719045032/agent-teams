@@ -291,10 +291,7 @@ pub(crate) fn build_codex_approval_response(
 ) -> Value {
     if method == "item/permissions/requestApproval" {
         let result = match decision {
-            ApprovalDecision::AllowOnce
-            | ApprovalDecision::UpgradeInPlace
-            | ApprovalDecision::UpgradeWorktree
-            | ApprovalDecision::Answer { .. } => json!({
+            ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => json!({
                 "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
                 "scope": "turn"
             }),
@@ -314,10 +311,7 @@ pub(crate) fn build_codex_approval_response(
     }
 
     let decision_str = match decision {
-        ApprovalDecision::AllowOnce
-        | ApprovalDecision::UpgradeInPlace
-        | ApprovalDecision::UpgradeWorktree
-        | ApprovalDecision::Answer { .. } => "accept",
+        ApprovalDecision::AllowOnce | ApprovalDecision::Answer { .. } => "accept",
         ApprovalDecision::AllowTask => "acceptForSession",
         ApprovalDecision::Deny { .. } => "decline",
     };
@@ -408,8 +402,6 @@ pub(crate) fn build_codex_mcp_elicitation_response(
     match decision {
         ApprovalDecision::AllowOnce
         | ApprovalDecision::AllowTask
-        | ApprovalDecision::UpgradeInPlace
-        | ApprovalDecision::UpgradeWorktree
         | ApprovalDecision::Answer { .. } => json!({
             "jsonrpc": "2.0",
             "id": rpc_id,

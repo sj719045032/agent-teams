@@ -34,8 +34,6 @@ type SettingsTab = "engines" | "preferences" | "skills" | "diagnostics";
 const MODE_SHORT_LABEL_KEY = {
   turbo: "settings.workerMode.turboShort",
   auto: "settings.workerMode.autoShort",
-  "accept-edits": "settings.workerMode.acceptEditsShort",
-  plan: "settings.workerMode.planShort",
 } as const;
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({

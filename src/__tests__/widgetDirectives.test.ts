@@ -151,7 +151,7 @@ describe("humanizeActionPrompt", () => {
           title: "盘点 package.json 脚本",
           prompt: "",
           status: "done",
-          mode: "plan",
+          mode: "auto",
           model: "",
           provider: "codex",
           isolationType: "worktree",

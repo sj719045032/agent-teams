@@ -87,25 +87,24 @@ Baton 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台�
 - **看门狗、桌面通知与自动恢复**：后台静默超时看门狗（默认 8 分钟，Swarm 等待态放宽 3 倍）主动告警，配合带系统提示音的原生桌面通知与 Dock 提醒；应用重启后自动巡检中断任务/小队并支持一键或自动恢复。
 
 ### 6. Plan 只读提权 & PR-Centric 一键交付
-- **只读任务平滑转可写**：只读调研任务（`plan` 模式）查出根因后，无需重开上下文——可通过总控或任务抽屉底栏一键选择「原地执行」或「升级独立 Worktree 执行」（经用户显式确认，绝不静默提权）。
 - **轻量改动巡检与按需预览**：`TaskChangesPanel` 明确标注相对基准分支（自动探测 `main`/`master`/默认远端分支）、改动文件清单、增删行统计与可选原始补丁折叠；点击任意文件滑出只读 `FilePreviewDrawer`，重度审阅一键跳外部 IDE（默认 `code`，支持 `cursor`、`open -a Cursor` 等，带防 Shell 注入校验）。
 - **一键推分支提 PR & 持续推送更新**：针对 Worktree 特性分支支持自定义标题、目标基准分支与 Draft PR；建完 PR 后继续在同一会话微调改动时，支持一键「推送更新到当前分支」并直达已创建的 PR 页面。同时支持本地安全合并 Worktree 回基准分支与一键清理。
 
 ### 7. 权限模式、工具信任分级与三平面安全隔离
-采用统一的 4 档权限模型（`plan < accept-edits < auto < turbo`）与 6 级工具信任分级（`ToolDescriptor` 归一化 + `PermissionPolicy` 单一裁决入口），内置 fail-closed 只读 Shell 分类器（在 `plan`/`accept-edits` 下安全自动放行 `git diff/log/show`、`rg`、`ls`、`cat` 等严格只读探测命令，杜绝高频误弹窗）；触发拦截或提问时通过实时审批/选项卡片支持「允许本次 / 本任务放行 / 拒绝」及结构化选项回复：
+采用极简统一的 **2 档权限模型（`auto < turbo`）** 与 6 级工具信任分级（`ToolDescriptor` 归一化 + `PermissionPolicy` 单一裁决入口）：`auto` 受控模式下工作区内读写与常规命令由各 CLI 引擎自动放行，越界/高危操作升级回调至 Baton 经 `guardrails.rs` 危令护栏拦截或实时弹窗审批；`turbo` 全放行模式跳过常规权限弹窗。触发审批或提问时通过实时卡片支持「允许本次 / 本任务放行 / 拒绝」及结构化选项回复：
 
-| 工具信任分级 | 典型工具 | `plan` | `accept-edits` | `auto` | `turbo` |
-|---|---|---|---|---|---|
-| `InternalSafe` | 仅平台内置小队留言板（`agent-teams-board`） | 自动放行 | 自动放行 | 自动放行 | 自动放行 |
-| `ReadOnly` | 本地读取/搜索与严格只读探测命令 | 自动放行 | 自动放行 | 自动放行 | 自动放行 |
-| `WorkspaceWrite` | 工作区内编辑（`Edit` / `Write` / `replace_file_content`） | 自动拦截（可显式提权） | 自动放行 | 自动放行 | 自动放行 |
-| `ExternalTool` | 一切第三方外部 MCP 工具 | 弹窗审批 | 弹窗审批 | 自动放行 | 自动放行 |
-| `ShellExec` | 非常规/可写终端命令（`Bash` / `run_command`） | 弹窗审批 | 弹窗审批 | 自动放行（受护栏约束） | 自动放行 |
-| `InteractiveQuestion` | 交互多选提问（`ask_question` / `AskUserQuestion`） | **始终弹窗** | **始终弹窗** | **始终弹窗** | **始终弹窗** |
+| 工具信任分级 | 典型工具 | `auto`（受控） | `turbo`（全放行） |
+|---|---|---|---|
+| `InternalSafe` | 仅平台内置小队留言板（`agent-teams-board`） | 自动放行 | 自动放行 |
+| `ReadOnly` | 本地读取/搜索与只读探测工具 | 自动放行 | 自动放行 |
+| `WorkspaceWrite` | 工作区内编辑（工作区内 CLI 自动放行；越界回调时审批） | 越界回调弹窗审批 | 自动放行 |
+| `ExternalTool` | 一切第三方外部 MCP 工具 | 回调弹窗审批 | 自动放行 |
+| `ShellExec` | 终端命令（`Bash` / `run_command`；先过 `guardrails.rs` 危令护栏） | 危令拦截 / 升级弹窗审批 | 自动放行 |
+| `InteractiveQuestion` | 交互多选提问（`ask_question` / `AskUserQuestion`） | **始终弹窗** | **始终弹窗** |
 
 **三安全平面物理隔离**（内嵌 `axum` Streamable HTTP MCP 服务，监听 `127.0.0.1:<随机端口>`，配备 Loopback `Host` / `Origin` 防护中间件防御 DNS Rebinding 与 CSRF）：
-1. **控制面（User UI Only）**：权限模式、全局上限、外部 IDE 命令（`ide_command`）与审批/提权/提问裁决**严格仅由用户在界面控制**。
-2. **编排面（`/mcp/{token}`）**：使用独立随机密钥鉴权，向总控暴露结构化编排工具（项目管理、仓库扫描、任务派发/续跑/提权申请/DAG、协作小队、Worktree 合并与清理、非权限类偏好设置、模型/遥测/诊断及 IDE/终端联动），严禁传 `mode`、提权或代点审批。
+1. **控制面（User UI Only）**：权限模式、全局上限、外部 IDE 命令（`ide_command`）与审批/提问裁决**严格仅由用户在界面控制**。
+2. **编排面（`/mcp/{token}`）**：使用独立随机密钥鉴权，向总控暴露结构化编排工具（项目管理、仓库扫描、任务派发/续跑/DAG、协作小队、Worktree 合并与清理、非权限类偏好设置、模型/遥测/诊断及 IDE/终端联动），严禁传 `mode`、提权或代点审批。
 3. **协作面（`/mcp/team/{token}/{team_id}/{task_id}`）**：物理隔离在独立模块，仅挂载给小队 Worker，只暴露 `team_roster`、`team_read`、`team_post` **3** 个受限工具；采用按 `(team_signing_secret, team_id, task_id)` 派生的 **per-worker HMAC-SHA256 令牌**与常量时间校验。
 
 ### 8. 本地数据、遥测与脱敏诊断

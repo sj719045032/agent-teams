@@ -25,22 +25,21 @@
 - 跨引擎接力上下文、团队前言等业务提示词拼装必须留在后端服务层，禁止放在 React 组件里硬拼。
 
 ### 1.4 控制面、编排面与协作面物理隔离（Security & Privilege Planes）
-- **控制面（User UI Only）**：权限模式（`Plan < AcceptEdits < Auto < Turbo`）、全局默认安全上限、审批决定（允许/拒绝/选项提交）**仅由用户在 UI 控制**。
-- **编排面（Master MCP `/mcp/{token}`）**：总控只能表达业务意图（如 `read_only: true`、`native_team: true`、`create_team`），**不能传 `mode`、不能提权、不能修改全局权限策略、不能代点审批**。
+- **控制面（User UI Only）**：权限模式（`Auto < Turbo`）、全局默认安全上限、审批决定（允许/拒绝/选项提交）**仅由用户在 UI 控制**。
+- **编排面（Master MCP `/mcp/{token}`）**：总控只能表达业务意图（如 `native_team: true`、`create_team`），**不能传 `mode`、不能提权、不能修改全局权限策略、不能代点审批**。
 - **协作面（Worker Team MCP `/mcp/team/{token}/{team_id}/{task_id}`）**：Worker 仅挂载独立受限协作端点（`team_roster`、`team_read`、`team_post`），绝对不能暴露任何控制面或项目管理工具。
 
 ### 1.5 策略与工具归一化单一真相源（Centralized Policy & Normalization）
 - 所有 CLI 引擎（`agy`、`claude`、`codex`）的原始工具调用必须先通过统一的 **`ToolDescriptor` 归一化器**映射到规范名、严格信任分级（`InternalSafe | ReadOnly | WorkspaceWrite | ExternalTool | ShellExec | InteractiveQuestion`）和可读中文标签：
   - `InternalSafe`（仅平台内置 `agent-teams-board`）与 `ReadOnly` 全模式自动放行；
-  - `WorkspaceWrite` 在 `plan` 下拦截/审批，`accept-edits` 及以上放行；
-  - `ExternalTool`（一切第三方外部 MCP）与 `ShellExec` 在 `plan / accept-edits` 下弹窗审批，`auto / turbo` 放行；
+  - `WorkspaceWrite`、`ExternalTool`（第三方外部 MCP）与 `ShellExec` 在 `auto` 模式下若由底层 CLI 升级回调至 Baton 则弹窗审批（其中 `ShellExec` 先经 `guardrails.rs` 危令护栏拦截/强制审批），`turbo` 模式下由 CLI 直接放行；
   - `InteractiveQuestion`（`ask_question` / `AskUserQuestion`）无论任何模式都必须弹窗给用户选择。
 - 审批是否自动放行**必须由 `PermissionPolicy` 单一入口判定**，禁止在各个 CLI Runner 或前端时间线里各自写一套 `.contains("team_post")` 字符串特判。
 
 ### 1.6 前端单一状态源与 Selector 分层（Single Source of Truth）
 - 跨组件共享的领域状态（`projects`、`tasks`、`teams`、`pendingApprovals`、`masterMessages`、`settings`、`health`）统一收口到 `src/store/appStore.ts`（React 19 `useSyncExternalStore` + `shallowEqual`）。
 - **独立任务 vs 小队成员**等派生视图必须通过 `appStore` 导出的标准 Selector（如 `selectStandaloneTasks`、`selectActiveTeams`）统一消费，禁止在 `TopBar`、`App`、`WidgetRegistry` 等组件中各自零散写 `tasks.filter(t => !t.teamId)`。
-- 面向用户的文案、快捷模板和总控回复**必须使用自然语言**，禁止向终端用户暴露内部 MCP 工具名或 JSON 字段名（如 `create_team`、`native_team: true`、`read_only`）。
+- 面向用户的文案、快捷模板和总控回复**必须使用自然语言**，禁止向终端用户暴露内部 MCP 工具名或 JSON 字段名（如 `create_team`、`native_team: true`）。
 
 ### 1.7 CLI 底层协议实机验证原则（Probe First, Never Guess）
 - 涉及 `agy`、`claude`、`codex` CLI 参数、JSON-RPC / stream-json 报文格式、MCP 挂载方式或权限/提问协议时，**必须先对本机真实 CLI 二进制做只读探针实测验证**，严禁凭主观推测写协议解析逻辑。

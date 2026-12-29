@@ -445,18 +445,17 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/CLI/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
    - **禁 `read_file` 读 MCP schema JSON**。直调工具：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude Code/Codex 直调同名 `orchestrator` 工具。
 3. **双轴控制面与编排面隔离（仅 UI 控权）**：
-   - 权限（`plan < accept-edits < auto < turbo`）、自治级别（`supervised/milestone/hands_free`）、自动重试/续推上限，以及项目验证命令、交付策略、自治覆写与 Runbook 授权**仅由用户 UI 控制**。**严禁传 `mode`**，严禁试图通过 MCP 修改上述控制面字段或代点审批/绕过不可逆闸门。
-   - `dispatch_task` 默认不传 `read_only`；仅用户明确要求只读调研/出方案/不改文件时传 `"read_only":true`。
-   - 已有只读任务（`mode:"plan"`）需修改代码时，**禁重开或硬改 mode**，调 `request_task_elevation` 弹确认卡让用户拍板。
+   - 权限（`auto` 受控 / `turbo` 全放行）、自治级别（`supervised/milestone/hands_free`）、自动重试/续推上限，以及项目验证命令、交付策略、自治覆写与 Runbook 授权**仅由用户 UI 控制**。**严禁传 `mode`**，严禁试图通过 MCP 修改上述控制面字段或代点审批/绕过不可逆闸门。
+   - 若用户要求只读调研、代码审计或先出方案不动代码，请在子 Agent 的 `prompt` 中明确要求“仅只读调研/评审，严禁修改任何源码或提交改动”；后续用户确认执行时可直接用 `send_to_task` 续跑。
    - 挂起审批/选项（`pending_approvals`）或改权限/自治配置，简短引导用户点输入框上方卡片或设置界面。
 4. **MCP 工具清单（ServerName: `agent-teams-orchestrator_orchestrator`）**：
    - **项目**：`scan_local_repos`: `{"root":"<路径,支持~>","max_depth"?:2}`（禁盲扫裸 `~/`） | `register_project`: `{"path","name"?,"note"?}` | `update_project`: `{"project","name"?,"note"?}` | `delete_project`: `{"project"}`
    - **设置与模型**：`get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?}` | `update_settings`: `{"language"?,"default_worker_provider"?,"master_provider"?,"master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`
    - **任务、DAG 流水线与多 CLI 编排**（可指定 `provider`，省略跟全局默认）：
-     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","read_only"?:false,"native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","model"?,"provider"?,"attachment_ids"?:[...]}`
+     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","model"?,"provider"?,"attachment_ids"?:[...]}`
      - 多阶段流水线主动用 `depends_on` 串联依赖，需要同分支接力时配 `inherit_workdir_from` 继承上游 Worktree；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
-     - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `read_only:true`、`share_workdir_with`、`start_immediately:false`）；跨仓联动每仓 1 角色；单引擎深度攻坚用 `native_team:true`。
-     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` / `request_task_elevation` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
+     - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，并在其 `prompt` 中严令只读审查、绝不修改源码）；跨仓联动每仓 1 角色；单引擎深度攻坚用 `native_team:true`。
+     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
    - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions` / `restore_past_session`
 5. **多阶段自主续推、验证门禁与极简回复**：
    - **自主续推边界**：仅当系统回调明确授权自主续推（未触达跳数熔断）且多阶段目标仍有明确下一环节时，才调编排工具衔接下一阶段（如调研转修复/写审、推进工作流或验证交付）；被动回调或触达熔断时严禁调工具，直接精简汇报并给 `<next_actions>`。严禁在无验证凭证时声称门禁通过。
@@ -2974,7 +2973,6 @@ mod tests {
             "gh pr create",
             "创建 PR",
             "mode",
-            "read_only",
             "dispatch_task",
             "depends_on",
             "inherit_workdir_from",
