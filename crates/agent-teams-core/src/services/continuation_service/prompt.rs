@@ -116,7 +116,7 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::ZhCn,
         ) => format!(
-            "[系统事件自动回调 · 已达自动续推熔断上限 ({}/{}) — 请直接向用户做极简汇报（无需调用任何工具）：用 2~3 句说清当前阶段成果、已自动暂停后续推进的原因及建议下一步（不要贴冗长日志墙，严禁附带 <ui_cards>，严禁暴露内部工具名或 JSON 字段名）；末尾附 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步动作]\n\n",
+            "[系统回调 · 自动续推已达熔断上限 ({}/{}) — 无需调用任何工具：2~3 句说明阶段成果、暂停原因与建议下一步（禁 <ui_cards>、禁暴露内部工具/字段名），末尾附 <next_actions>]\n\n",
             hops_used, max_hops
         ),
         (
@@ -129,24 +129,24 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::EnUs,
         ) => format!(
-            "[System Event Callback · Autonomous hop circuit breaker reached ({}/{}) — Report concisely to the user (no tool calls): in 2–3 sentences summarize progress so far, note that autonomous advancement paused at the hop limit, and recommend next steps (no log walls, no <ui_cards>, never expose internal MCP tool or JSON field names); append <next_actions>[...]</next_actions> with 2–3 one-click follow-up actions]\n\n",
+            "[System Callback · Autonomous hop limit reached ({}/{}) — no tool calls: in 2–3 sentences summarize progress, pause reason, and next steps (no <ui_cards>, no internal tool/field names); append <next_actions>]\n\n",
             hops_used, max_hops
         ),
         (CallbackDirective::PassiveSummaryOnly { .. }, Locale::ZhCn) if is_multi_batch => {
             String::from(
-                "[同批后台任务全部完成汇总 — 请直接向用户做极简合并汇报（无需调用任何工具）：用 1 句总览 + 每个任务 1 行精炼结论（≤40字/条，不要贴大段原始命令输出或冗余代码框，严禁附带 <ui_cards>，严禁暴露内部工具名或 JSON 字段名）；末尾附 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步动作]\n\n",
+                "[同批后台任务完成汇总 — 无需调用任何工具：1 句总览 + 每任务 1 行精炼结论（≤40字/条，禁长日志与 <ui_cards>、禁暴露内部工具/字段名），末尾附 <next_actions>]\n\n",
             )
         }
         (CallbackDirective::PassiveSummaryOnly { .. }, Locale::EnUs) if is_multi_batch => {
             String::from(
-                "[Batch Task Completion Summary — Report concisely to the user (no tool calls): 1 summary sentence + 1 crisp line per task (no log walls, no <ui_cards>, never expose internal MCP tool or JSON field names); append <next_actions>[...]</next_actions> with 2–3 one-click follow-up actions]\n\n",
+                "[Batch Task Summary — no tool calls: 1 summary sentence + 1 crisp line per task (no log walls, no <ui_cards>, no internal tool/field names); append <next_actions>]\n\n",
             )
         }
         (CallbackDirective::PassiveSummaryOnly { .. }, Locale::ZhCn) => String::from(
-            "[系统事件自动回调 — 请直接向用户做极简汇报（无需调用任何工具）：用 2~3 句说清结果或报错原因及建议下一步（不要贴冗长日志墙，严禁附带 <ui_cards>，严禁暴露内部工具名或 JSON 字段名）；末尾附 <next_actions>[...]</next_actions> 给出 2~3 个一键下一步动作]\n\n",
+            "[系统回调 — 无需调用任何工具：2~3 句说明结果/报错与建议下一步（禁长日志与 <ui_cards>、禁暴露内部工具/字段名），末尾附 <next_actions>]\n\n",
         ),
         (CallbackDirective::PassiveSummaryOnly { .. }, Locale::EnUs) => String::from(
-            "[System Event Callback — Report concisely to the user (no tool calls): in 2–3 sentences explain the outcome or failure cause and suggested next step (no log walls, no <ui_cards>, never expose internal MCP tool or JSON field names); append <next_actions>[...]</next_actions> with 2–3 one-click follow-up actions]\n\n",
+            "[System Callback — no tool calls: in 2–3 sentences explain outcome/error and next step (no log walls, no <ui_cards>, no internal tool/field names); append <next_actions>]\n\n",
         ),
         (
             CallbackDirective::AutonomousContinue {
@@ -156,10 +156,9 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::ZhCn,
         ) => format!(
-            "[系统事件自动回调 · 全自动续推已授权（HandsFree · 第 {}/{} 跳）— 请结合用户原始诉求、[待衔接目标]、[活跃工作流]与[后置验证与交付回执]立即决定下一步：\n\
-             - 若用户已明确交代的后续环节尚未完成（例如子 Agent 完成 rebase/修复后还需合并分支、清理工作区、验证交付或派发构建新包，或推进工作流下一步），请直接调用编排工具立即衔接推进；切勿重复执行回执中已由系统自动完成的合并/清理；若还要等待新派发子任务完成后再衔接，请继续填写 `continuation_goal`；并用 1~2 句自然语言简报已衔接动作（禁附 <ui_cards>）；\n\
-             - 若用户全部目标已完全达成、或遇到需要用户拍板的真实歧义/不可逆发版风险，请勿强行调用工具，直接用 2~3 句自然语言总结最终成果并附 <next_actions>[...]</next_actions>；\n\
-             - 严禁向用户暴露内部工具名或 JSON 字段名，也禁止尝试修改控制面权限、自治级别或绕过不可逆闸门。]\n\n",
+            "[系统回调 · HandsFree 全自动续推已授权（第 {}/{} 跳）— 结合原始诉求、[待衔接目标]、[活跃工作流]与[回执]决策：\n\
+             - 仍有未完成步骤时立即调编排工具衔接（勿重复回执中已完成的合并/清理；需等新任务时续填 `continuation_goal`），1~2 句自然语言简报（禁 <ui_cards>）；\n\
+             - 目标已达成或遇歧义/不可逆风险时勿强行调工具，2~3 句总结并附 <next_actions>；严禁修改控制面配置或绕过不可逆闸门。]\n\n",
             hop_number, max_hops
         ),
         (
@@ -170,10 +169,9 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::EnUs,
         ) => format!(
-            "[System Event Callback · HandsFree autonomous continuation authorized (hop {}/{}) — Inspect the user's goal, pending continuation goal, active workflow, and post-task receipt to act now:\n\
-             - If remaining steps requested by the user are still pending (e.g., after rebase/fix finishes, merge the branch, clean up the worktree, deliver, dispatch a follow-up build task, or advance the workflow), invoke the orchestration tools immediately; do NOT repeat merge/cleanup already completed in the post-task receipt; include `continuation_goal` if another stage awaits the newly dispatched work; report the handoff in 1–2 natural sentences (no <ui_cards>);\n\
-             - If the user's goal is already fully satisfied, or blocked on genuine ambiguity / an irreversible release gate, do NOT force tool calls—summarize concisely in 2–3 sentences with <next_actions>[...]</next_actions>;\n\
-             - Never expose internal MCP tool or JSON field names to the user, and never attempt to modify control-plane permissions/autonomy or bypass irreversible gates.]\n\n",
+            "[System Callback · HandsFree autonomous continuation (hop {}/{}) — Act based on user goal, pending continuation, active workflow, and receipt:\n\
+             - If steps remain, invoke orchestration tools now (do NOT repeat completed merge/cleanup; keep `continuation_goal` if waiting on new work) and report in 1–2 sentences (no <ui_cards>);\n\
+             - If complete or blocked by ambiguity/irreversible risk, skip tools and summarize in 2–3 sentences with <next_actions>; never alter control-plane settings or bypass irreversible gates.]\n\n",
             hop_number, max_hops
         ),
         (
@@ -184,10 +182,9 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::ZhCn,
         ) => format!(
-            "[系统事件自动回调 · 里程碑自主续推已授权（Milestone · 第 {}/{} 跳）— 根据刚完成的阶段结果、[待衔接目标]与活跃工作流判断是否推进下一中间阶段：\n\
-             - 若多阶段目标仍有明确的中间环节（如调研后派发修复/实现、组建写审小队、解决前置阻塞或推进非闸门工作流步骤），请直接调用编排工具推进，并用 1~2 句自然语言简报已衔接的下一步（禁附 <ui_cards>）；\n\
-             - 若已到达最终交付/合入里程碑确认点（且非用户本轮明确要求立即执行的中间排障收尾）、目标已完成、或遇到真实歧义/不可逆风险，请勿强行派发，直接用 2~3 句总结并附 <next_actions>[...]</next_actions>；\n\
-             - 严禁向用户暴露内部工具名或 JSON 字段名，也禁止尝试修改控制面权限或自治配置。]\n\n",
+            "[系统回调 · Milestone 自主续推已授权（第 {}/{} 跳）— 结合阶段结果、[待衔接目标]与工作流决策：\n\
+             - 仍有明确中间阶段（非终局交付/闸门）时调编排工具推进，1~2 句简报（禁 <ui_cards>）；\n\
+             - 已达终局交付确认点、目标完成或遇歧义/不可逆风险时停下，2~3 句总结并附 <next_actions>；严禁修改控制面配置或绕过不可逆闸门。]\n\n",
             hop_number, max_hops
         ),
         (
@@ -198,10 +195,9 @@ pub fn build_callback_prompt_with_context(
             },
             Locale::EnUs,
         ) => format!(
-            "[System Event Callback · Milestone autonomous continuation authorized (hop {}/{}) — Inspect the completed stage, pending continuation goal, and active workflow context:\n\
-             - If the multi-stage goal clearly requires another intermediate stage (e.g., dispatch implementation/fix after research, start a coder-reviewer team, or advance a non-gate workflow step), invoke the orchestration tools now and report the handoff in 1–2 natural sentences (no <ui_cards>);\n\
-             - If you have reached a final delivery/merge milestone gate, the goal is complete, or there is genuine ambiguity/irreversible risk, do not force extra dispatches—summarize concisely in 2–3 sentences with <next_actions>[...]</next_actions>;\n\
-             - Never expose internal MCP tool or JSON field names to the user, and never attempt to modify control-plane permissions or autonomy settings.]\n\n",
+            "[System Callback · Milestone autonomous continuation (hop {}/{}) — Decide from stage result, pending continuation, and workflow:\n\
+             - If a clear intermediate stage remains (non-gate, non-final delivery), invoke orchestration tools now and report in 1–2 sentences (no <ui_cards>);\n\
+             - At final delivery gate, completion, or ambiguity/irreversible risk, stop and summarize in 2–3 sentences with <next_actions>; never alter control-plane settings or bypass irreversible gates.]\n\n",
             hop_number, max_hops
         ),
     };

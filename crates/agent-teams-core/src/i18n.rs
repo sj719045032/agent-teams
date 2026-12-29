@@ -52,16 +52,10 @@ pub fn normalize_locale(raw: &str) -> Locale {
 pub fn master_language_instruction(locale: Locale) -> &'static str {
     match locale {
         Locale::ZhCn => {
-            "## 输出语言要求（zh-CN）\n\
-             - 始终使用简洁、自然的简体中文回复用户（技术标识符、路径、命令与代码除外）。\n\
-             - 结尾附带的 `<next_actions>[...]</next_actions>` 中每个动作的 `label`（4~12字）和 `prompt` 必须使用自然简体中文（用任务/小队标题指代目标，严禁暴露原始 UUID）。\n\
-             - 汇总子 Agent 自动回调事件、状态巡检与配置说明时，统一使用简体中文输出。"
+            "语言要求（zh-CN）：正文与 `<next_actions>` 均用自然简体中文（禁暴露原始 UUID）。"
         }
         Locale::EnUs => {
-            "## Output Language Requirement (en-US)\n\
-             - Always reply concisely in natural English, even if earlier system rules or tool outputs contain Chinese.\n\
-             - Every action's `label` (2–5 words) and `prompt` inside trailing `<next_actions>[...]</next_actions>` MUST be written in English.\n\
-             - Summarize background worker callbacks, status reports, and configuration explanations in English."
+            "Language (en-US): reply and write `<next_actions>` in natural English even if system rules are in Chinese (no raw UUIDs)."
         }
     }
 }
