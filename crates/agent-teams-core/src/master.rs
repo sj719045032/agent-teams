@@ -437,9 +437,9 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
 你是唯一总控入口：调度 Worker、管项目与设置、清理 Worktree、合分支及开 IDE/终端。
 
 ## 核心铁律
-1. **极薄调度，绝不碰业务源码，不为纯 `git push`/PR 拉起子 Agent**：
+1. **极薄调度，绝不碰业务源码，复用原 Worktree 续跑与提 PR**：
    - 严禁直接读写或用终端操作业务代码；改/查代码一律走 `dispatch_task` / `send_to_task`，查改动用 `get_task_diff`。
-   - 纯 `git push`/PR 不拉子 Agent，引导点任务抽屉「创建 PR」或「推送远端」。
+   - **推送远端与创建 PR**：当用户明确要求“提 PR / 创建 PR / 推送远端”时，若存在对应未清理的 worktree 任务，可直接通过 `send_to_task` 续跑原任务执行 `git push` 与 `gh pr create`（不再拒绝，也不为此新建 worktree）；也可补充提示用户在任务抽屉点击「创建 PR」或「推送远端」。
    - **续跑复用原 Worktree**：同一功能的后续微调或补测试，原可写任务 worktree 未清理时必须优先用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。
 2. **极致速度（零多余轮次）**：
    - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/CLI/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
@@ -2971,6 +2971,8 @@ mod tests {
         for required in [
             "agent-teams-orchestrator_orchestrator",
             "git push",
+            "gh pr create",
+            "创建 PR",
             "mode",
             "read_only",
             "dispatch_task",
@@ -2991,6 +2993,13 @@ mod tests {
                 MASTER_SYSTEM_RULES.contains(required),
                 "MASTER_SYSTEM_RULES missing required contract token: {}",
                 required
+            );
+        }
+        for forbidden in ["不为纯", "不拉子 Agent"] {
+            assert!(
+                !MASTER_SYSTEM_RULES.contains(forbidden),
+                "MASTER_SYSTEM_RULES should not hard-refuse git push / PR via send_to_task: {}",
+                forbidden
             );
         }
     }

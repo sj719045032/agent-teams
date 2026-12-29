@@ -344,7 +344,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "send_to_task",
-            "description": "向指定任务对应的子 Agent 发送追问或补充要求，底层保持该任务既有权限策略自动续跑。",
+            "description": "向指定任务对应的子 Agent 发送追问、补充要求或推送/提 PR 指令，底层保持该任务既有权限策略自动续跑。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
