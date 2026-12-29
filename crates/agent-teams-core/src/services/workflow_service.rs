@@ -26,7 +26,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -280,8 +279,7 @@ async fn run_shell_command_captured(
 ) -> Result<ShellStepExecResult, String> {
     let start = Instant::now();
     let output = tokio::task::spawn_blocking(move || {
-        let mut cmd = Command::new("sh");
-        cmd.arg("-lc").arg(&command).current_dir(&workdir);
+        let cmd = crate::shell_env::build_std_shell_command(&command, &workdir);
         git::run_cmd_with_timeout(cmd, timeout, &label)
     })
     .await

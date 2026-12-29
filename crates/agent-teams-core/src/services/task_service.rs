@@ -236,6 +236,7 @@ fn local_git_branch_exists(repo_dir: &str, branch_name: &str) -> bool {
     cmd.arg("-C")
         .arg(repo_dir)
         .args(["rev-parse", "--verify", &ref_name])
+        .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
         .env("GIT_TERMINAL_PROMPT", "0");
     git::run_cmd_with_timeout(cmd, Duration::from_secs(10), "git rev-parse branch")
         .map(|o| o.status.success())
@@ -282,6 +283,7 @@ fn create_worktree_from_upstream_branch(
             &plan.workdir,
             upstream_branch,
         ])
+        .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
         .env("GIT_TERMINAL_PROMPT", "0");
     let out = git::run_cmd_with_timeout(cmd, Duration::from_secs(30), "git worktree add from upstream")?;
     if !out.status.success() {

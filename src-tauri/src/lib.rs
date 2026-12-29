@@ -1223,6 +1223,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
+            agent_teams_core::shell_env::warm_up_in_background();
             let handle = app.handle().clone();
             let handle_for_notif = handle.clone();
             if let Err(e) = app.notification().on_action(move |_action| {
