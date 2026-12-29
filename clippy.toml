@@ -1,0 +1,6 @@
+# Workspace-wide Clippy static guardrails for Agent Teams.
+# Thresholds cap current maximums to prevent further bloat while allowing incremental refactoring.
+too-many-arguments-threshold = 10
+cognitive-complexity-threshold = 30
+too-many-lines-threshold = 200
+type-complexity-threshold = 300
