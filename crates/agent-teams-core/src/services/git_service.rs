@@ -374,7 +374,18 @@ impl Orchestrator {
     pub fn run_worktree_gc(&self, dry_run: bool, min_age_secs: u64) -> Result<WorktreeGcReport> {
         let root = self.worktrees_root();
         let active_workdirs = self.db.list_active_workdirs()?;
-        recovery::scan_and_gc_orphan_worktrees(root, &active_workdirs, dry_run, min_age_secs)
+        let report =
+            recovery::scan_and_gc_orphan_worktrees(root, &active_workdirs, dry_run, min_age_secs)?;
+        if !dry_run && !report.removed_paths.is_empty() {
+            if let Ok(projects) = self.db.list_projects() {
+                for proj in projects {
+                    if !proj.is_builtin_workspace() {
+                        let _ = git::prune_worktrees(&proj.path);
+                    }
+                }
+            }
+        }
+        Ok(report)
     }
 }
 

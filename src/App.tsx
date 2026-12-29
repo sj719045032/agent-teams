@@ -204,7 +204,8 @@ function AppWorkspace({
     api
       .onStartupRecoveryAutoResumed((res) => {
         if (!active) return;
-        const count = res.resumedTasks + res.resumedTeams;
+        const count =
+          res.resumedTasks + res.resumedTeams + (res.resumedWorkflows ?? 0);
         if (count > 0) {
           appStoreActions.pushToast({
             type: "success",
@@ -230,14 +231,20 @@ function AppWorkspace({
     try {
       const res = await api.resumeInterruptedWork();
       setStartupRecovery(null);
-      const count = res.resumedTasks + res.resumedTeams;
+      const count =
+        res.resumedTasks + res.resumedTeams + (res.resumedWorkflows ?? 0);
       if (count > 0) {
-        const [refreshedTeams, refreshedTasks] = await Promise.all([
-          api.listTeams(),
-          api.listTasks(true),
-        ]);
+        const [refreshedTeams, refreshedTasks, refreshedWorkflows] =
+          await Promise.all([
+            api.listTeams(),
+            api.listTasks(true),
+            api.listWorkflowRuns(null).catch(() => null),
+          ]);
         appStoreActions.setTeams(refreshedTeams);
         appStoreActions.setTasks(refreshedTasks);
+        if (refreshedWorkflows) {
+          appStoreActions.setWorkflowRuns(refreshedWorkflows);
+        }
         showToast(
           "success",
           tRef.current("common.recovery.resumedToast", { count })
@@ -1098,27 +1105,58 @@ function AppWorkspace({
         onPromptMaster={handlePromptMaster}
       />
 
-      {/* Startup Interrupted Work Recovery Banner (Standalone Tasks & Teams) */}
+      {/* Startup Interrupted Work Recovery Banner (Standalone Tasks, Teams & Workflows) */}
       {startupRecovery &&
         (startupRecovery.standaloneTaskIds.length > 0 ||
-          startupRecovery.teamIds.length > 0) && (
+          startupRecovery.teamIds.length > 0 ||
+          (startupRecovery.workflowRunIds?.length ?? 0) > 0) && (
           <div className="px-4 py-2 bg-emerald-500/10 border-b border-emerald-400/25 flex items-center justify-between gap-3 text-[12px] text-emerald-100 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <RotateCw className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span className="truncate">
-                {startupRecovery.standaloneTaskIds.length > 0 &&
-                startupRecovery.teamIds.length > 0
-                  ? t("common.recovery.bannerTasksAndTeams", {
-                      tasks: startupRecovery.standaloneTaskIds.length,
-                      teams: startupRecovery.teamIds.length,
-                    })
-                  : startupRecovery.standaloneTaskIds.length > 0
-                  ? t("common.recovery.bannerTasksOnly", {
-                      tasks: startupRecovery.standaloneTaskIds.length,
-                    })
-                  : t("common.recovery.bannerTeamsOnly", {
-                      teams: startupRecovery.teamIds.length,
-                    })}
+                {(() => {
+                  const taskCount = startupRecovery.standaloneTaskIds.length;
+                  const teamCount = startupRecovery.teamIds.length;
+                  const wfCount = startupRecovery.workflowRunIds?.length ?? 0;
+                  if (wfCount === 0) {
+                    if (taskCount > 0 && teamCount > 0) {
+                      return t("common.recovery.bannerTasksAndTeams", {
+                        tasks: taskCount,
+                        teams: teamCount,
+                      });
+                    }
+                    if (taskCount > 0) {
+                      return t("common.recovery.bannerTasksOnly", {
+                        tasks: taskCount,
+                      });
+                    }
+                    return t("common.recovery.bannerTeamsOnly", {
+                      teams: teamCount,
+                    });
+                  }
+                  if (taskCount === 0 && teamCount === 0) {
+                    return t("common.recovery.bannerWorkflowsOnly", {
+                      workflows: wfCount,
+                    });
+                  }
+                  const parts: string[] = [];
+                  if (taskCount > 0) {
+                    parts.push(
+                      t("common.recovery.summaryTasks", { count: taskCount })
+                    );
+                  }
+                  if (teamCount > 0) {
+                    parts.push(
+                      t("common.recovery.summaryTeams", { count: teamCount })
+                    );
+                  }
+                  parts.push(
+                    t("common.recovery.summaryWorkflows", { count: wfCount })
+                  );
+                  return t("common.recovery.bannerMixedSummary", {
+                    summary: parts.join(" · "),
+                  });
+                })()}
               </span>
             </div>
             <div className="flex items-center gap-2 shrink-0">

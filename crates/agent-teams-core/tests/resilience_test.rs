@@ -1018,3 +1018,843 @@ fn test_reconcile_interrupted_tasks_converges_stale_active_teams() {
     drop(db);
     let _ = std::fs::remove_file(&db_path);
 }
+
+// ============================================================================
+// 5. Production Startup Lifecycle Recovery Integration Tests (Tasks, Worktrees & Workflows)
+// ============================================================================
+
+fn init_temp_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("create temp git repo dir");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "recovery-test@local"]);
+    run_git(&["config", "user.name", "Recovery Test"]);
+    fs::write(dir.join("README.md"), "# recovery fixture\n").expect("write README");
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "initial commit"]);
+}
+
+fn make_test_task(
+    id: &str,
+    project_id: &str,
+    project_name: &str,
+    status: agent_teams_core::models::TaskStatus,
+    isolation_type: &str,
+    workdir: &str,
+    branch_name: Option<&str>,
+    now: i64,
+) -> agent_teams_core::models::Task {
+    agent_teams_core::models::Task {
+        id: id.to_string(),
+        project_id: project_id.to_string(),
+        project_name: project_name.to_string(),
+        title: format!("Task {}", id),
+        prompt: "Complete assigned goal".to_string(),
+        status: status.as_str().to_string(),
+        mode: "auto".to_string(),
+        model: String::new(),
+        provider: "agy".to_string(),
+        isolation_type: isolation_type.to_string(),
+        workdir: workdir.to_string(),
+        branch_name: branch_name.map(str::to_string),
+        base_branch: Some("main".to_string()),
+        pr_url: None,
+        agy_conversation_id: None,
+        latest_step_text: "working...".to_string(),
+        latest_step_kind: agent_teams_core::models::default_step_kind(),
+        final_summary: None,
+        error_message: None,
+        waiting_reason: None,
+        total_tokens: 0,
+        diff_files_count: 0,
+        diff_additions: 0,
+        diff_deletions: 0,
+        team_id: None,
+        member_name: String::new(),
+        verify_retries_used: 0,
+        inherit_workdir_from: None,
+        workflow_run_id: None,
+        workflow_step_id: None,
+        last_activity_at: now,
+        created_at: now,
+        updated_at: now,
+    }
+}
+
+#[tokio::test]
+async fn test_production_startup_recovers_interrupted_workflows_tasks_and_rehydrates_gates_idempotently()
+{
+    use agent_teams_core::db::Database;
+    use agent_teams_core::host::NoopHostBridge;
+    use agent_teams_core::models::{
+        AutonomyLevel, DeliveryPolicy, Project, TaskStatus, WorkflowFailurePolicy, WorkflowRun,
+        WorkflowRunStatus, WorkflowStep, WorkflowStepKind, WorkflowStepStatus,
+    };
+    use agent_teams_core::orchestrator::Orchestrator;
+
+    let guard = TempDirGuard::new("startup-wf-recovery");
+    let repo_dir = guard.path().join("repo");
+    init_temp_git_repo(&repo_dir);
+    let repo_str = repo_dir.to_string_lossy().to_string();
+    let db_path = guard.path().join("data.db");
+    let now = chrono::Utc::now().timestamp_millis();
+
+    // Seed pre-crash database state directly (simulating a process that crashed mid-flight)
+    {
+        let db = Database::open(db_path.clone()).unwrap();
+        db.upsert_project(&Project {
+            id: "proj-rec".to_string(),
+            name: "RecoveryRepo".to_string(),
+            path: repo_str.clone(),
+            description: "recovery integration repo".to_string(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        db.insert_task(&make_test_task(
+            "t-running",
+            "proj-rec",
+            "RecoveryRepo",
+            TaskStatus::Running,
+            "direct",
+            &repo_str,
+            None,
+            now,
+        ))
+        .unwrap();
+        db.insert_task(&make_test_task(
+            "t-done",
+            "proj-rec",
+            "RecoveryRepo",
+            TaskStatus::Done,
+            "direct",
+            &repo_str,
+            None,
+            now + 1,
+        ))
+        .unwrap();
+        db.insert_task(&make_test_task(
+            "t-archived",
+            "proj-rec",
+            "RecoveryRepo",
+            TaskStatus::Archived,
+            "direct",
+            &repo_str,
+            None,
+            now + 2,
+        ))
+        .unwrap();
+
+        let mk_step = |run_id: &str,
+                       idx: i64,
+                       name: &str,
+                       kind: WorkflowStepKind,
+                       status: WorkflowStepStatus,
+                       irreversible: bool,
+                       linked_task: Option<&str>| WorkflowStep {
+            id: format!("{}-s{}", run_id, idx),
+            workflow_run_id: run_id.to_string(),
+            step_index: idx,
+            name: name.to_string(),
+            kind,
+            status,
+            linked_task_id: linked_task.map(str::to_string),
+            linked_team_id: None,
+            verification_receipt_id: None,
+            on_failure: WorkflowFailurePolicy::Pause,
+            retries_used: 0,
+            max_retries: 2,
+            command: irreversible.then(|| "echo release".to_string()),
+            irreversible,
+            summary: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. Active reversible workflow in Delivering at step 2 -> should converge to Paused
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-deliver".to_string(),
+            project_id: "proj-rec".to_string(),
+            session_id: Some("s1".to_string()),
+            goal: "Ship feature".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Delivering,
+            current_step_index: 2,
+            max_hops: 5,
+            hops_used: 1,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: now,
+            updated_at: now,
+            steps: vec![
+                mk_step(
+                    "wf-deliver",
+                    0,
+                    "Implement",
+                    WorkflowStepKind::Implement,
+                    WorkflowStepStatus::Passed,
+                    false,
+                    None,
+                ),
+                mk_step(
+                    "wf-deliver",
+                    1,
+                    "Verify",
+                    WorkflowStepKind::VerifyGate,
+                    WorkflowStepStatus::Passed,
+                    false,
+                    None,
+                ),
+                mk_step(
+                    "wf-deliver",
+                    2,
+                    "Deliver",
+                    WorkflowStepKind::Deliver,
+                    WorkflowStepStatus::Running,
+                    false,
+                    Some("t-running"),
+                ),
+            ],
+        })
+        .unwrap();
+
+        // 2. Active workflow interrupted right on an irreversible ReleaseCheckpoint -> AwaitingGate + card
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-gate-active".to_string(),
+            project_id: "proj-rec".to_string(),
+            session_id: Some("s1".to_string()),
+            goal: "Publish release".to_string(),
+            autonomy_level: AutonomyLevel::HandsFree,
+            status: WorkflowRunStatus::Delivering,
+            current_step_index: 1,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "hands_free".to_string(),
+            runbook_id: None,
+            created_at: now + 1,
+            updated_at: now + 1,
+            steps: vec![
+                mk_step(
+                    "wf-gate-active",
+                    0,
+                    "Prepare",
+                    WorkflowStepKind::VerifyGate,
+                    WorkflowStepStatus::Passed,
+                    false,
+                    None,
+                ),
+                mk_step(
+                    "wf-gate-active",
+                    1,
+                    "Release",
+                    WorkflowStepKind::ReleaseCheckpoint,
+                    WorkflowStepStatus::Running,
+                    true,
+                    None,
+                ),
+            ],
+        })
+        .unwrap();
+
+        // 3. Workflow ALREADY in AwaitingGate before crash -> must re-hydrate lost ApprovalBroker card
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-already-gate".to_string(),
+            project_id: "proj-rec".to_string(),
+            session_id: Some("s1".to_string()),
+            goal: "Existing release gate".to_string(),
+            autonomy_level: AutonomyLevel::HandsFree,
+            status: WorkflowRunStatus::AwaitingGate,
+            current_step_index: 0,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "hands_free".to_string(),
+            runbook_id: None,
+            created_at: now + 2,
+            updated_at: now + 2,
+            steps: vec![mk_step(
+                "wf-already-gate",
+                0,
+                "Approve Deploy",
+                WorkflowStepKind::ReleaseCheckpoint,
+                WorkflowStepStatus::AwaitingGate,
+                true,
+                None,
+            )],
+        })
+        .unwrap();
+
+        // 4. Terminal workflows -> MUST remain untouched
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-completed".to_string(),
+            project_id: "proj-rec".to_string(),
+            session_id: None,
+            goal: "Already done".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Completed,
+            current_step_index: 0,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: now + 3,
+            updated_at: now + 3,
+            steps: vec![mk_step(
+                "wf-completed",
+                0,
+                "Done step",
+                WorkflowStepKind::Implement,
+                WorkflowStepStatus::Passed,
+                false,
+                None,
+            )],
+        })
+        .unwrap();
+    }
+
+    // Production startup: Orchestrator::new automatically runs full startup recovery!
+    let db = Arc::new(Database::open(db_path.clone()).unwrap());
+    let orch = Orchestrator::new(
+        Arc::clone(&db),
+        Arc::new(NoopHostBridge),
+        tokio::runtime::Handle::current(),
+    );
+
+    // 1. Completed & archived tasks MUST remain completely untouched
+    assert_eq!(db.get_task("t-done").unwrap().unwrap().status, "done");
+    assert_eq!(
+        db.get_task("t-archived").unwrap().unwrap().status,
+        "archived"
+    );
+    assert!(orch.get_task_events("t-done").unwrap().is_empty());
+    assert!(orch.get_task_events("t-archived").unwrap().is_empty());
+
+    // 2. Running task converged to stopped
+    assert_eq!(db.get_task("t-running").unwrap().unwrap().status, "stopped");
+
+    // 3. Workflows converged accurately without losing passed steps
+    let wf_deliver = db.get_workflow_run("wf-deliver").unwrap().unwrap();
+    assert_eq!(wf_deliver.status, WorkflowRunStatus::Paused);
+    assert_eq!(wf_deliver.steps[0].status, WorkflowStepStatus::Passed);
+    assert_eq!(wf_deliver.steps[1].status, WorkflowStepStatus::Passed);
+    assert_eq!(wf_deliver.steps[2].status, WorkflowStepStatus::Pending);
+
+    let wf_gate = db.get_workflow_run("wf-gate-active").unwrap().unwrap();
+    assert_eq!(wf_gate.status, WorkflowRunStatus::AwaitingGate);
+    assert_eq!(wf_gate.steps[1].status, WorkflowStepStatus::AwaitingGate);
+
+    let wf_already_gate = db.get_workflow_run("wf-already-gate").unwrap().unwrap();
+    assert_eq!(wf_already_gate.status, WorkflowRunStatus::AwaitingGate);
+
+    let wf_completed = db.get_workflow_run("wf-completed").unwrap().unwrap();
+    assert_eq!(wf_completed.status, WorkflowRunStatus::Completed);
+
+    // 4. Both AwaitingGate workflows have live approval cards hydrated in ApprovalBroker
+    let pending_gates = orch.list_pending_approvals();
+    assert_eq!(pending_gates.len(), 2);
+    let gate_wf_ids: HashSet<String> = pending_gates
+        .iter()
+        .filter_map(|a| a.workflow_run_id.clone())
+        .collect();
+    assert!(gate_wf_ids.contains("wf-gate-active"));
+    assert!(gate_wf_ids.contains("wf-already-gate"));
+
+    // 5. Pending StartupRecoveryState includes resumable tasks & paused workflows (NOT gated/completed)
+    let recovery_state = orch.get_startup_recovery().expect("recovery state present");
+    assert_eq!(recovery_state.standalone_task_ids, vec!["t-running"]);
+    assert_eq!(recovery_state.workflow_run_ids, vec!["wf-deliver"]);
+    assert!(!recovery_state
+        .workflow_run_ids
+        .contains(&"wf-gate-active".to_string()));
+    assert!(!recovery_state
+        .workflow_run_ids
+        .contains(&"wf-completed".to_string()));
+
+    // 6. Re-running startup recovery & workflow recovery is strictly idempotent
+    let second_report = orch.run_startup_recovery().unwrap();
+    assert!(second_report.task_report.recovered_task_ids.is_empty());
+    assert!(second_report.recovered_workflow_ids.is_empty());
+    assert!(second_report.awaiting_gate_workflow_ids.is_empty());
+    assert_eq!(orch.list_pending_approvals().len(), 2);
+    assert!(orch.recover_interrupted_workflows().unwrap().is_empty());
+
+    orch.shutdown_all();
+}
+
+#[tokio::test]
+async fn test_startup_recovery_worktree_consistency_repair_and_corrupted_dir_protection() {
+    use agent_teams_core::db::Database;
+    use agent_teams_core::git;
+    use agent_teams_core::host::NoopHostBridge;
+    use agent_teams_core::models::{DeliveryPolicy, Project, TaskStatus};
+    use agent_teams_core::orchestrator::Orchestrator;
+
+    let guard = TempDirGuard::new("startup-wt-repair");
+    let repo_dir = guard.path().join("repo");
+    init_temp_git_repo(&repo_dir);
+    let repo_str = repo_dir.to_string_lossy().to_string();
+    let db_path = guard.path().join("data.db");
+    let now = chrono::Utc::now().timestamp_millis();
+
+    let (reattach_dir, reattach_branch, uncreated_dir, corrupted_dir, done_missing_dir) = {
+        let db = Database::open(db_path.clone()).unwrap();
+        let wt_root = db.worktrees_root().to_path_buf();
+        db.upsert_project(&Project {
+            id: "proj-wt".to_string(),
+            name: "WtRepo".to_string(),
+            path: repo_str.clone(),
+            description: "worktree recovery test".to_string(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // Case A: Real worktree with committed work whose directory vanished before restart
+        let prep = git::prepare_workdir_in_root(
+            &repo_str,
+            "WtRepo",
+            "t-reattach-1111",
+            "fix auth",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let prep_path = PathBuf::from(&prep.workdir);
+        fs::write(prep_path.join("committed_work.txt"), "keep-me\n").unwrap();
+        let run_git_wt = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&prep_path)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git_wt(&["add", "-A"]);
+        run_git_wt(&["commit", "-m", "checkpoint commit before crash"]);
+        // Simulate worktree directory vanishing while branch & commit remain in repo
+        fs::remove_dir_all(&prep_path).unwrap();
+        assert!(!prep_path.exists());
+
+        db.insert_task(&make_test_task(
+            "t-reattach",
+            "proj-wt",
+            "WtRepo",
+            TaskStatus::Running,
+            "worktree",
+            &prep.workdir,
+            prep.branch_name.as_deref(),
+            now,
+        ))
+        .unwrap();
+
+        // Case B: Queued worktree task crashed during async materialization (neither dir nor branch exists)
+        let uncreated_path = wt_root.join("wtrepo").join("uncreated1");
+        let uncreated_str = uncreated_path.to_string_lossy().to_string();
+        db.insert_task(&make_test_task(
+            "t-uncreated",
+            "proj-wt",
+            "WtRepo",
+            TaskStatus::Queued,
+            "worktree",
+            &uncreated_str,
+            Some("feat/async-crash-uncreated"),
+            now + 1,
+        ))
+        .unwrap();
+
+        // Case C: Non-empty corrupted workdir without `.git` -> MUST preserve files & block auto-resume
+        let corrupted_path = wt_root.join("wtrepo").join("corrupted1");
+        fs::create_dir_all(&corrupted_path).unwrap();
+        fs::write(corrupted_path.join("unsaved_user_file.txt"), "precious data").unwrap();
+        let corrupted_str = corrupted_path.to_string_lossy().to_string();
+        db.insert_task(&make_test_task(
+            "t-corrupted",
+            "proj-wt",
+            "WtRepo",
+            TaskStatus::Running,
+            "worktree",
+            &corrupted_str,
+            Some("feat/corrupted-branch"),
+            now + 2,
+        ))
+        .unwrap();
+
+        // Case D: Completed (`done`) task with missing worktree -> MUST NEVER be touched or recreated
+        let done_missing_path = wt_root.join("wtrepo").join("done-missing");
+        let done_missing_str = done_missing_path.to_string_lossy().to_string();
+        db.insert_task(&make_test_task(
+            "t-done-missing",
+            "proj-wt",
+            "WtRepo",
+            TaskStatus::Done,
+            "worktree",
+            &done_missing_str,
+            Some("feat/done-old"),
+            now + 3,
+        ))
+        .unwrap();
+
+        (
+            prep_path,
+            prep.branch_name.unwrap(),
+            uncreated_path,
+            corrupted_path,
+            done_missing_path,
+        )
+    };
+
+    let db = Arc::new(Database::open(db_path).unwrap());
+    let orch = Orchestrator::new(
+        Arc::clone(&db),
+        Arc::new(NoopHostBridge),
+        tokio::runtime::Handle::current(),
+    );
+
+    let report = orch
+        .last_startup_recovery_report()
+        .expect("startup recovery report recorded");
+
+    // Case A: Reattached onto existing branch with prior committed work intact!
+    assert!(reattach_dir.join(".git").exists());
+    assert!(git::is_git_repo(&reattach_dir.to_string_lossy()));
+    assert_eq!(
+        git::current_branch(&reattach_dir.to_string_lossy()).as_deref(),
+        Some(reattach_branch.as_str())
+    );
+    assert_eq!(
+        fs::read_to_string(reattach_dir.join("committed_work.txt")).unwrap(),
+        "keep-me\n"
+    );
+    assert!(report
+        .repaired_worktree_task_ids
+        .contains(&"t-reattach".to_string()));
+
+    // Case B: Freshly materialized on planned branch from HEAD!
+    assert!(uncreated_dir.join(".git").exists());
+    assert_eq!(
+        git::current_branch(&uncreated_dir.to_string_lossy()).as_deref(),
+        Some("feat/async-crash-uncreated")
+    );
+    assert!(report
+        .repaired_worktree_task_ids
+        .contains(&"t-uncreated".to_string()));
+
+    // Case C: Non-empty corrupted dir preserved untouched & excluded from auto-resume!
+    assert_eq!(
+        fs::read_to_string(corrupted_dir.join("unsaved_user_file.txt")).unwrap(),
+        "precious data"
+    );
+    assert!(report
+        .blocked_worktree_task_ids
+        .contains(&"t-corrupted".to_string()));
+
+    let pending = orch.get_startup_recovery().expect("pending recovery state");
+    assert!(pending.standalone_task_ids.contains(&"t-reattach".to_string()));
+    assert!(pending.standalone_task_ids.contains(&"t-uncreated".to_string()));
+    assert!(!pending.standalone_task_ids.contains(&"t-corrupted".to_string()));
+
+    // Case D: Done task was NEVER mutated or recreated
+    assert_eq!(
+        db.get_task("t-done-missing").unwrap().unwrap().status,
+        "done"
+    );
+    assert!(!done_missing_dir.exists());
+    assert!(!report
+        .repaired_worktree_task_ids
+        .contains(&"t-done-missing".to_string()));
+    assert!(!report
+        .blocked_worktree_task_ids
+        .contains(&"t-done-missing".to_string()));
+
+    orch.shutdown_all();
+}
+
+#[tokio::test]
+async fn test_auto_resume_interrupted_workflows_never_redispatches_done_archived_or_bypasses_gates() {
+    use agent_teams_core::db::Database;
+    use agent_teams_core::host::NoopHostBridge;
+    use agent_teams_core::models::{
+        AutonomyLevel, DeliveryPolicy, Project, TaskStatus, WorkflowFailurePolicy, WorkflowRun,
+        WorkflowRunStatus, WorkflowStep, WorkflowStepKind, WorkflowStepStatus,
+    };
+    use agent_teams_core::orchestrator::Orchestrator;
+
+    let guard = TempDirGuard::new("startup-auto-resume");
+    let repo_dir = guard.path().join("repo");
+    init_temp_git_repo(&repo_dir);
+    let repo_str = repo_dir.to_string_lossy().to_string();
+    let db_path = guard.path().join("data.db");
+    let now = chrono::Utc::now().timestamp_millis();
+
+    {
+        let db = Database::open(db_path.clone()).unwrap();
+        let mut settings = db.load_settings().unwrap();
+        settings.auto_resume_interrupted = true;
+        db.save_settings(&settings).unwrap();
+
+        db.upsert_project(&Project {
+            id: "proj-ar".to_string(),
+            name: "AutoResumeRepo".to_string(),
+            path: repo_str.clone(),
+            description: "auto resume safety test".to_string(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // Linked tasks that are ALREADY done / archived — MUST NEVER be re-dispatched!
+        db.insert_task(&make_test_task(
+            "t-done-linked",
+            "proj-ar",
+            "AutoResumeRepo",
+            TaskStatus::Done,
+            "direct",
+            &repo_str,
+            None,
+            now,
+        ))
+        .unwrap();
+        db.insert_task(&make_test_task(
+            "t-arch-linked",
+            "proj-ar",
+            "AutoResumeRepo",
+            TaskStatus::Archived,
+            "direct",
+            &repo_str,
+            None,
+            now + 1,
+        ))
+        .unwrap();
+
+        let mk_step = |run_id: &str,
+                       idx: i64,
+                       kind: WorkflowStepKind,
+                       status: WorkflowStepStatus,
+                       irreversible: bool,
+                       linked_task: Option<&str>| WorkflowStep {
+            id: format!("{}-s{}", run_id, idx),
+            workflow_run_id: run_id.to_string(),
+            step_index: idx,
+            name: format!("Step {}", idx),
+            kind,
+            status,
+            linked_task_id: linked_task.map(str::to_string),
+            linked_team_id: None,
+            verification_receipt_id: None,
+            on_failure: WorkflowFailurePolicy::Pause,
+            retries_used: 0,
+            max_retries: 2,
+            command: irreversible.then(|| "echo deploy".to_string()),
+            irreversible,
+            summary: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Workflow 1: interrupted Running workflow pointing to an already-done task
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-with-done-task".to_string(),
+            project_id: "proj-ar".to_string(),
+            session_id: None,
+            goal: "Verify after done task".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Running,
+            current_step_index: 0,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: now,
+            updated_at: now,
+            steps: vec![mk_step(
+                "wf-with-done-task",
+                0,
+                WorkflowStepKind::Implement,
+                WorkflowStepStatus::Running,
+                false,
+                Some("t-done-linked"),
+            )],
+        })
+        .unwrap();
+
+        // Workflow 2: interrupted Running workflow pointing to an archived task
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-with-archived-task".to_string(),
+            project_id: "proj-ar".to_string(),
+            session_id: None,
+            goal: "Workflow with archived task".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Verifying,
+            current_step_index: 0,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: now + 1,
+            updated_at: now + 1,
+            steps: vec![mk_step(
+                "wf-with-archived-task",
+                0,
+                WorkflowStepKind::VerifyGate,
+                WorkflowStepStatus::Running,
+                false,
+                Some("t-arch-linked"),
+            )],
+        })
+        .unwrap();
+
+        // Workflow 3: interrupted irreversible gate -> MUST NEVER auto-resume past gate!
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-irreversible".to_string(),
+            project_id: "proj-ar".to_string(),
+            session_id: None,
+            goal: "Deploy production".to_string(),
+            autonomy_level: AutonomyLevel::HandsFree,
+            status: WorkflowRunStatus::Delivering,
+            current_step_index: 0,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "hands_free".to_string(),
+            runbook_id: None,
+            created_at: now + 2,
+            updated_at: now + 2,
+            steps: vec![mk_step(
+                "wf-irreversible",
+                0,
+                WorkflowStepKind::ReleaseCheckpoint,
+                WorkflowStepStatus::Running,
+                true,
+                None,
+            )],
+        })
+        .unwrap();
+
+        // Workflow 4: active with out-of-bounds current_step_index where all steps already Passed
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-all-passed-stale".to_string(),
+            project_id: "proj-ar".to_string(),
+            session_id: None,
+            goal: "Finished right before crash".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Delivering,
+            current_step_index: 1,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: now + 3,
+            updated_at: now + 3,
+            steps: vec![mk_step(
+                "wf-all-passed-stale",
+                0,
+                WorkflowStepKind::Implement,
+                WorkflowStepStatus::Passed,
+                false,
+                None,
+            )],
+        })
+        .unwrap();
+    }
+
+    let db = Arc::new(Database::open(db_path).unwrap());
+    let orch = Orchestrator::new(
+        Arc::clone(&db),
+        Arc::new(NoopHostBridge),
+        tokio::runtime::Handle::current(),
+    );
+
+    // Workflow 4 automatically converged to Completed on startup!
+    assert_eq!(
+        db.get_workflow_run("wf-all-passed-stale")
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Completed
+    );
+
+    // Trigger post-MCP auto-resume hook (exact production call from src-tauri/src/lib.rs)
+    orch.maybe_auto_resume_interrupted();
+
+    // Workflows 1 & 2 resumed cleanly, WITHOUT re-dispatching done/archived linked tasks!
+    assert_eq!(
+        db.get_workflow_run("wf-with-done-task")
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Running
+    );
+    assert_eq!(
+        db.get_workflow_run("wf-with-archived-task")
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowRunStatus::Verifying
+    );
+    assert_eq!(
+        db.get_task("t-done-linked").unwrap().unwrap().status,
+        "done"
+    );
+    assert_eq!(
+        db.get_task("t-arch-linked").unwrap().unwrap().status,
+        "archived"
+    );
+    assert!(orch.get_task_events("t-done-linked").unwrap().is_empty());
+    assert!(orch.get_task_events("t-arch-linked").unwrap().is_empty());
+
+    // Irreversible gate workflow stayed strictly AwaitingGate with its gate card intact!
+    assert_eq!(
+        db.get_workflow_run("wf-irreversible")
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowRunStatus::AwaitingGate
+    );
+    assert_eq!(orch.list_pending_approvals().len(), 1);
+    assert_eq!(
+        orch.list_pending_approvals()[0].workflow_run_id.as_deref(),
+        Some("wf-irreversible")
+    );
+
+    // Subsequent call to resume_interrupted_work is strictly idempotent (zero resumed)
+    let second = orch.resume_interrupted_work().unwrap();
+    assert_eq!(second.resumed_tasks, 0);
+    assert_eq!(second.resumed_teams, 0);
+    assert_eq!(second.resumed_workflows, 0);
+    assert_eq!(second.failed, 0);
+
+    orch.shutdown_all();
+}

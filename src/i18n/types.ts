@@ -126,6 +126,11 @@ export interface TranslationDict {
       bannerTasksAndTeams: string;
       bannerTasksOnly: string;
       bannerTeamsOnly: string;
+      bannerWorkflowsOnly: string;
+      bannerMixedSummary: string;
+      summaryTasks: string;
+      summaryTeams: string;
+      summaryWorkflows: string;
       resumeAllBtn: string;
       resumingBtn: string;
       dismissBtn: string;

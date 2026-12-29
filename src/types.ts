@@ -766,10 +766,15 @@ export interface ScaffoldSkillResult {
 export interface StartupRecoveryState {
   standaloneTaskIds: string[];
   teamIds: string[];
+  workflowRunIds?: string[];
+  awaitingGateWorkflowIds?: string[];
+  repairedWorktreeTaskIds?: string[];
+  blockedWorktreeTaskIds?: string[];
 }
 
 export interface ResumeInterruptedResult {
   resumedTasks: number;
   resumedTeams: number;
+  resumedWorkflows?: number;
   failed: number;
 }

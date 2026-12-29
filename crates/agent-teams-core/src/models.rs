@@ -331,6 +331,14 @@ impl WorkflowRunStatus {
         }
     }
 
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Verifying | Self::Delivering)
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled)
+    }
+
     pub fn from_str_lossy(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "verifying" => Self::Verifying,
@@ -638,6 +646,94 @@ pub struct Project {
 impl Project {
     pub fn is_builtin_workspace(&self) -> bool {
         self.kind == PROJECT_KIND_WORKSPACE || self.id == BUILTIN_WORKSPACE_PROJECT_ID
+    }
+}
+
+/// First-class lifecycle status for a `Task` (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    Standby,
+    WaitingInput,
+    Done,
+    Error,
+    Stopped,
+    Archived,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Standby => "standby",
+            Self::WaitingInput => "waiting_input",
+            Self::Done => "done",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+            Self::Archived => "archived",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "queued" => Some(Self::Queued),
+            "running" => Some(Self::Running),
+            "standby" => Some(Self::Standby),
+            "waiting_input" => Some(Self::WaitingInput),
+            "done" => Some(Self::Done),
+            "error" => Some(Self::Error),
+            "stopped" => Some(Self::Stopped),
+            "archived" => Some(Self::Archived),
+            _ => None,
+        }
+    }
+
+    /// True when the task expects a live worker or in-memory scheduler entry.
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::WaitingInput)
+    }
+
+    /// True when the task has completed or been archived and must never be re-dispatched by recovery.
+    pub fn is_completed_or_archived(self) -> bool {
+        matches!(self, Self::Done | Self::Archived)
+    }
+}
+
+/// First-class lifecycle status for a `Team` (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamStatus {
+    Active,
+    Paused,
+    Completed,
+    Disbanded,
+}
+
+impl TeamStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Disbanded => "disbanded",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "active" => Some(Self::Active),
+            "paused" => Some(Self::Paused),
+            "completed" => Some(Self::Completed),
+            "disbanded" => Some(Self::Disbanded),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Disbanded)
     }
 }
 
