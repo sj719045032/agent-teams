@@ -12,8 +12,10 @@ import {
 import type { TelemetrySummary } from "../../types";
 import { useI18n } from "../../i18n";
 import {
+  AppUpdateStatus,
   appUpdater,
   computeDownloadPercent,
+  isUpdateBusy,
   useAppUpdater,
 } from "../../lib/appUpdater";
 import {
@@ -84,30 +86,30 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
               </span>
             </div>
             <p className="text-[11.5px] text-slate-400 mt-0.5">
-              {updater.status === "checking"
+              {updater.status === AppUpdateStatus.Checking
                 ? t("updater.statusChecking")
-                : updater.status === "up_to_date"
+                : updater.status === AppUpdateStatus.UpToDate
                 ? t("updater.statusUpToDate")
-                : updater.status === "available"
+                : updater.status === AppUpdateStatus.Available
                 ? t("updater.statusAvailable", {
                     version: updater.latestVersion ?? "",
                   })
-                : updater.status === "downloading"
+                : updater.status === AppUpdateStatus.Downloading
                 ? downloadPct !== null
                   ? t("updater.badgeDownloadingPct", { pct: downloadPct })
                   : t("updater.badgeDownloading")
-                : updater.status === "ready"
+                : updater.status === AppUpdateStatus.Ready
                 ? t("updater.statusReady", {
                     version: updater.latestVersion ?? "",
                   })
-                : updater.status === "error"
+                : updater.status === AppUpdateStatus.Error
                 ? t("updater.statusError", { error: updater.error ?? "" })
                 : t("updater.sectionDesc")}
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {updater.status === "available" ? (
+            {updater.status === AppUpdateStatus.Available ? (
               <button
                 type="button"
                 onClick={() => void appUpdater.downloadAndInstall()}
@@ -116,7 +118,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                 <Download className="w-3.5 h-3.5" />
                 {t("updater.downloadBtn")}
               </button>
-            ) : updater.status === "ready" ? (
+            ) : updater.status === AppUpdateStatus.Ready ? (
               <button
                 type="button"
                 onClick={() => void appUpdater.relaunchApp()}
@@ -130,15 +132,11 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
             ) : (
               <button
                 type="button"
-                disabled={
-                  updater.status === "checking" ||
-                  updater.status === "downloading"
-                }
+                disabled={isUpdateBusy(updater.status)}
                 onClick={() => void appUpdater.checkForUpdates({ silent: false })}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 cursor-pointer disabled:opacity-40 transition-colors"
               >
-                {updater.status === "checking" ||
-                updater.status === "downloading" ? (
+                {isUpdateBusy(updater.status) ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <RefreshCw className="w-3.5 h-3.5" />
@@ -149,7 +147,7 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
           </div>
         </div>
 
-        {updater.status === "ready" && activeWorkCount > 0 && (
+        {updater.status === AppUpdateStatus.Ready && activeWorkCount > 0 && (
           <div className="rounded-lg bg-amber-500/[0.08] border border-amber-400/25 px-3 py-1.5 flex items-center gap-2 text-[11.5px] text-amber-200">
             <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>

@@ -8,9 +8,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  AppUpdateStatus,
   appUpdater,
   computeDownloadPercent,
   formatByteSize,
+  isUpdateBadgeVisible,
   useAppUpdater,
 } from "../lib/appUpdater";
 import {
@@ -61,11 +63,7 @@ export const UpdateBadge: React.FC = React.memo(() => {
     };
   }, [open]);
 
-  if (
-    updater.status !== "available" &&
-    updater.status !== "downloading" &&
-    updater.status !== "ready"
-  ) {
+  if (!isUpdateBadgeVisible(updater.status)) {
     return null;
   }
 
@@ -73,8 +71,8 @@ export const UpdateBadge: React.FC = React.memo(() => {
     updater.downloadedBytes,
     updater.totalBytes
   );
-  const isReady = updater.status === "ready";
-  const isDownloading = updater.status === "downloading";
+  const isReady = updater.status === AppUpdateStatus.Ready;
+  const isDownloading = updater.status === AppUpdateStatus.Downloading;
 
   return (
     <div ref={rootRef} className="relative">
@@ -181,7 +179,7 @@ export const UpdateBadge: React.FC = React.memo(() => {
               {t("updater.laterBtn")}
             </button>
 
-            {updater.status === "available" && (
+            {updater.status === AppUpdateStatus.Available && (
               <button
                 type="button"
                 onClick={() => void appUpdater.downloadAndInstall()}

@@ -1,6 +1,12 @@
 import React from "react";
 import { useI18n } from "../../i18n";
 import { formatTaskProjectLabel } from "../../store/appStore";
+import {
+  isTaskError,
+  isTaskRunning,
+  isTaskStopped,
+  isTaskWaitingInput,
+} from "../../utils/status";
 import { MENTION_VISUAL_CONFIG } from "./MentionChip";
 import type {
   MentionEntityKind,
@@ -133,16 +139,15 @@ export const MentionPalette: React.FC<MentionPaletteProps> = React.memo(
                 );
               }
 
-              const statusDot =
-                entry.task.status === "running" || entry.task.status === "queued"
-                  ? "bg-sky-400"
-                  : entry.task.status === "waiting_input"
-                  ? "bg-amber-400"
-                  : entry.task.status === "error"
-                  ? "bg-rose-400"
-                  : entry.task.status === "stopped"
-                  ? "bg-slate-400"
-                  : "bg-teal-400";
+              const statusDot = isTaskRunning(entry.task)
+                ? "bg-sky-400"
+                : isTaskWaitingInput(entry.task)
+                ? "bg-amber-400"
+                : isTaskError(entry.task)
+                ? "bg-rose-400"
+                : isTaskStopped(entry.task)
+                ? "bg-slate-400"
+                : "bg-teal-400";
 
               return (
                 <button

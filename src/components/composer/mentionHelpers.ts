@@ -1,6 +1,11 @@
 import type { Locale } from "../../i18n";
 import { selectActiveTeams, selectStandaloneTasks } from "../../store/appStore";
 import type { Project, Task, TeamDetail } from "../../types";
+import {
+  getTaskSortRank,
+  getTeamSortRank,
+  isTaskUnarchived,
+} from "../../utils/status";
 import { parseLeadingSkillTag } from "./skillHelpers";
 
 export type MentionEntityKind = "project" | "team" | "task";
@@ -203,36 +208,6 @@ export function stripMentionTrigger(
   return prefix.replace(/[ \t]+$/, " ");
 }
 
-function teamSortRank(detail: TeamDetail): number {
-  if (detail.team.status === "paused") return 0;
-  if (
-    detail.members.some((m) => m.status === "running" || m.status === "queued")
-  ) {
-    return 1;
-  }
-  if (detail.team.status === "active") return 2;
-  if (detail.team.status === "completed") return 3;
-  return 4;
-}
-
-function taskSortRank(task: Task): number {
-  switch (task.status) {
-    case "waiting_input":
-      return 0;
-    case "error":
-      return 1;
-    case "running":
-    case "queued":
-      return 2;
-    case "stopped":
-      return 3;
-    case "done":
-      return 4;
-    default:
-      return 5;
-  }
-}
-
 export type MentionCategoryFilter = "all" | MentionEntityKind;
 
 export interface BuildMentionPaletteOptions {
@@ -312,7 +287,7 @@ export function buildMentionPaletteGroups({
   }
 
   const activeTeams = [...selectActiveTeams(teams)].sort((a, b) => {
-    const rankDiff = teamSortRank(a) - teamSortRank(b);
+    const rankDiff = getTeamSortRank(a) - getTeamSortRank(b);
     return rankDiff !== 0 ? rankDiff : b.team.updatedAt - a.team.updatedAt;
   });
   const allMatchingTeams: MentionPaletteEntry[] = [];
@@ -341,9 +316,9 @@ export function buildMentionPaletteGroups({
   }
 
   const standaloneActiveTasks = [
-    ...selectStandaloneTasks(tasks).filter((t) => t.status !== "archived"),
+    ...selectStandaloneTasks(tasks).filter(isTaskUnarchived),
   ].sort((a, b) => {
-    const rankDiff = taskSortRank(a) - taskSortRank(b);
+    const rankDiff = getTaskSortRank(a) - getTaskSortRank(b);
     return rankDiff !== 0 ? rankDiff : b.lastActivityAt - a.lastActivityAt;
   });
   const allMatchingTasks: MentionPaletteEntry[] = [];

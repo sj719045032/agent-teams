@@ -20,6 +20,7 @@ import type { Attachment, Task, TaskEvent } from "../types";
 import { formatClock, formatDuration } from "../lib/format";
 import { useI18n } from "../i18n";
 import { useAppStore } from "../store/appStore";
+import { isTaskRunning } from "../utils/status";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CollapsibleMarkdown } from "./CollapsibleMarkdown";
 import { CopyButton } from "./CopyButton";
@@ -35,7 +36,13 @@ interface AgentTimelineProps {
 }
 
 export type ToolSeverity = "normal" | "warn" | "error";
-export type ToolStatus = "running" | "completed" | "warn" | "error";
+export const ToolStatus = {
+  Running: "running",
+  Completed: "completed",
+  Warn: "warn",
+  Error: "error",
+} as const;
+export type ToolStatus = (typeof ToolStatus)[keyof typeof ToolStatus];
 
 type ToolEntry = {
   id: number;
@@ -147,7 +154,7 @@ export function parseToolEvent(
       label: nonZeroExitLabel,
       detail,
       severity: "warn",
-      status: "warn",
+      status: ToolStatus.Warn,
       ...(agentName ? { agentName } : {}),
     };
   }
@@ -165,12 +172,12 @@ export function parseToolEvent(
     stateUpper === "IN_PROGRESS" ||
     stateUpper === "INPROGRESS";
   const status: ToolStatus = rawError
-    ? "error"
+    ? ToolStatus.Error
     : rawCancelled
-    ? "warn"
+    ? ToolStatus.Warn
     : isRunningState
-    ? "running"
-    : "completed";
+    ? ToolStatus.Running
+    : ToolStatus.Completed;
 
   const labelMap: Record<string, string> = {
     read_file: "读取文件",
@@ -299,7 +306,7 @@ function findActiveBackgroundTool(items: TimelineItem[]): ToolEntry | null {
     if (item.kind === "tool_group") {
       for (let j = item.tools.length - 1; j >= 0; j--) {
         const tool = item.tools[j];
-        if (tool.status === "running" && !tool.isImplicitActive) {
+        if (tool.status === ToolStatus.Running && !tool.isImplicitActive) {
           return tool;
         }
       }
@@ -391,7 +398,7 @@ const ToolGroupCard: React.FC<{
     const hiddenEarlierCount = tools.length - visibleTools.length;
 
     const isToolRowSpinning = (t: ToolEntry, idxInVisible: number): boolean => {
-      if (!isActiveGroup || t.status !== "running") return false;
+      if (!isActiveGroup || t.status !== ToolStatus.Running) return false;
       if (t.isImplicitActive) {
         return (
           idxInVisible === visibleTools.length - 1 &&
@@ -818,7 +825,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
   ({ task, events, liveStreamText, nowTs }) => {
     const { t } = useI18n();
     const nonZeroExitLabel = t("artifactDrawer.timeline.commandNonZeroExit");
-    const isRunning = task.status === "running" || task.status === "queued";
+    const isRunning = isTaskRunning(task);
     const storeHasLiveStream = useAppStore((s) =>
       liveStreamText !== undefined
         ? false
@@ -907,7 +914,7 @@ export const AgentTimeline: React.FC<AgentTimelineProps> = React.memo(
                 existing.detail === parsed.detail &&
                 existing.agentName === parsed.agentName
               ) {
-                if (existing.status === "running") {
+                if (existing.status === ToolStatus.Running) {
                   mergedIdx = i;
                   break;
                 }

@@ -34,6 +34,14 @@ import {
   isTeamRunning,
   isWorkspaceTask,
 } from "../store/appStore";
+import {
+  TeamStatus,
+  getTaskStatusFlags,
+  isTaskStoppedOrError,
+  isTeamActive,
+  isTeamNotDisbanded,
+  isTeamPaused,
+} from "../utils/status";
 import { useI18n } from "../i18n";
 
 interface TeamBoardDrawerProps {
@@ -87,7 +95,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     return teams[0];
   }, [teams, activeTeamId]);
 
-  const canPost = Boolean(current && current.team.status !== "disbanded");
+  const canPost = Boolean(current && isTeamNotDisbanded(current));
   const imageAttachments = useImageAttachments({
     disabled: sending || !canPost,
     nativeDropEnabled: nativeDropEnabled && isTopLayer && canPost,
@@ -141,19 +149,19 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     inputRef.current?.focus();
   };
 
-  const statusBadge = (status: string) => {
+  const statusBadge = (status: TeamStatus) => {
     switch (status) {
-      case "paused":
+      case TeamStatus.Paused:
         return {
           label: t("team.statusPaused"),
           cls: "bg-amber-500/18 text-amber-200 border-amber-400/35",
         };
-      case "completed":
+      case TeamStatus.Completed:
         return {
           label: t("team.statusCompleted"),
           cls: "bg-sky-500/18 text-sky-200 border-sky-400/35",
         };
-      case "disbanded":
+      case TeamStatus.Disbanded:
         return {
           label: t("team.statusDisbanded"),
           cls: "bg-slate-500/20 text-slate-400 border-line",
@@ -223,12 +231,10 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
           <div className="flex items-center gap-1.5 shrink-0">
             {current &&
               onResumeTeam &&
-              current.team.status !== "disbanded" &&
+              isTeamNotDisbanded(current) &&
               !isTeamRunning(current) &&
-              (current.team.status === "paused" ||
-                current.members.some(
-                  (m) => m.status === "stopped" || m.status === "error"
-                )) && (
+              (isTeamPaused(current) ||
+                current.members.some(isTaskStoppedOrError)) && (
                 <button
                   type="button"
                   onClick={() => void onResumeTeam(current.team.id)}
@@ -238,7 +244,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   <span>{t("team.resume")}</span>
                 </button>
               )}
-            {current && current.team.status !== "disbanded" && (
+            {current && isTeamNotDisbanded(current) && (
               <ConfirmPopover
                 title={t("team.disbandConfirmTitle")}
                 description={t("team.disbandConfirmDesc")}
@@ -332,10 +338,8 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
               </div>
               <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
                 {current.members.map((m) => {
-                  const isRunning =
-                    m.status === "running" || m.status === "queued";
-                  const isWaiting = m.status === "waiting_input";
-                  const isError = m.status === "error";
+                  const { isRunning, isWaiting, isError, isStandby, isDone } =
+                    getTaskStatusFlags(m);
                   const hasDiff =
                     m.diffFilesCount > 0 ||
                     m.diffAdditions > 0 ||
@@ -357,9 +361,9 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                                 ? "bg-amber-400"
                                 : isError
                                 ? "bg-rose-400"
-                                : m.status === "standby"
+                                : isStandby
                                 ? "bg-violet-400"
-                                : m.status === "done"
+                                : isDone
                                 ? "bg-emerald-400"
                                 : "bg-slate-500"
                             }`}
@@ -557,11 +561,11 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
             </div>
 
             {/* Dynamic Continuation Strip & User Steering Input */}
-            {current.team.status !== "disbanded" && (
+            {isTeamNotDisbanded(current) && (
               <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 space-y-2">
                 <ContinuationBanner
                   triggerId={`team:${current.team.id}`}
-                  targetActive={current.team.status === "active"}
+                  targetActive={isTeamActive(current)}
                 />
                 <form
                   onSubmit={(e) => void handleSubmit(e)}

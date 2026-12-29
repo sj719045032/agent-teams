@@ -13,6 +13,7 @@ import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
 import { useAppStore } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
+import { isTaskActiveExecution } from "../../utils/status";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectAutonomySection } from "../settings/ProjectAutonomySection";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
@@ -43,7 +44,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const activeCountMap = useMemo(() => {
     const m = new Map<string, number>();
     for (const t of tasks) {
-      if (t.status === "running" || t.status === "waiting_input") {
+      if (isTaskActiveExecution(t)) {
         m.set(t.projectId, (m.get(t.projectId) ?? 0) + 1);
       }
     }

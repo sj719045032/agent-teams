@@ -20,6 +20,7 @@ import type { Task } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
+import { getTaskStatusFlags } from "../utils/status";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { RunLocationBadge } from "./RunLocationBadge";
@@ -51,13 +52,15 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     onQuoteTaskToMaster,
   }) => {
     const { t } = useI18n();
-    const isRunning = task.status === "running" || task.status === "queued";
-    const isStandby = task.status === "standby";
-    const isWaiting = task.status === "waiting_input";
-    const isError = task.status === "error";
-    const isDone = task.status === "done";
-    const isStopped = task.status === "stopped";
-    const isArchived = task.status === "archived";
+    const {
+      isRunning,
+      isStandby,
+      isWaiting,
+      isError,
+      isDone,
+      isStopped,
+      isArchived,
+    } = getTaskStatusFlags(task);
     const displayTitle =
       task.teamId && task.memberName
         ? task.title.replace(

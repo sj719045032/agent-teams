@@ -16,7 +16,14 @@ import { useI18n } from "../i18n";
 import { CopyButton } from "./CopyButton";
 import { VerificationReceiptBadge } from "./VerificationReceiptBadge";
 
-export type ChangedFileStatus = "added" | "deleted" | "modified" | "renamed";
+export const ChangedFileStatus = {
+  Added: "added",
+  Deleted: "deleted",
+  Modified: "modified",
+  Renamed: "renamed",
+} as const;
+export type ChangedFileStatus =
+  (typeof ChangedFileStatus)[keyof typeof ChangedFileStatus];
 
 export interface ChangedFileSummary {
   path: string;
@@ -155,16 +162,16 @@ export function parseChangedFiles(diffText: string): ChangedFileSummary[] {
     }
 
     const status: ChangedFileStatus = isNewFile
-      ? "added"
+      ? ChangedFileStatus.Added
       : isDeletedFile
-      ? "deleted"
+      ? ChangedFileStatus.Deleted
       : isRenamed || (headerOld !== headerNew && !isNewFile && !isDeletedFile)
-      ? "renamed"
-      : "modified";
+      ? ChangedFileStatus.Renamed
+      : ChangedFileStatus.Modified;
 
     const path =
       renameTo ||
-      (status === "deleted"
+      (status === ChangedFileStatus.Deleted
         ? minusPath || headerOld
         : plusPath || headerNew || minusPath || headerOld);
 
@@ -338,11 +345,11 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
 
   const statusLabel = (s: ChangedFileStatus) => {
     switch (s) {
-      case "added":
+      case ChangedFileStatus.Added:
         return t("artifactDrawer.changes.statusAdded");
-      case "deleted":
+      case ChangedFileStatus.Deleted:
         return t("artifactDrawer.changes.statusDeleted");
-      case "renamed":
+      case ChangedFileStatus.Renamed:
         return t("artifactDrawer.changes.statusRenamed");
       default:
         return t("artifactDrawer.changes.statusModified");

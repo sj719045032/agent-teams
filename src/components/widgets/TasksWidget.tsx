@@ -6,6 +6,13 @@ import {
   selectStandaloneTasks,
   useAppStore,
 } from "../../store/appStore";
+import {
+  TaskStatus,
+  getTaskSortRank,
+  isTaskDone,
+  isTaskRunning,
+  isTaskUnarchived,
+} from "../../utils/status";
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
@@ -31,19 +38,6 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
     : null;
 
   const filteredTasks = useMemo(() => {
-    const rank = (s: string) =>
-      s === "waiting_input"
-        ? 0
-        : s === "error"
-        ? 1
-        : s === "running" || s === "queued"
-        ? 2
-        : s === "stopped"
-        ? 3
-        : s === "done"
-        ? 4
-        : 5;
-
     const baseTasks =
       taskIds && taskIds.length > 0
         ? tasks
@@ -62,14 +56,14 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
           return false;
         }
         if (filter === "all") return true;
-        if (filter === "active") return t.status !== "archived";
-        if (filter === "running") {
-          return t.status === "running" || t.status === "queued";
+        if (filter === "active") return isTaskUnarchived(t);
+        if (filter === TaskStatus.Running) {
+          return isTaskRunning(t);
         }
         return t.status === filter;
       })
       .sort((a, b) => {
-        const d = rank(a.status) - rank(b.status);
+        const d = getTaskSortRank(a) - getTaskSortRank(b);
         return d !== 0 ? d : b.lastActivityAt - a.lastActivityAt;
       });
   }, [tasks, filter, projectFilter, taskIds]);
@@ -80,7 +74,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   }, [teams, filter, projectFilter, taskIds]);
 
   const doneInView = useMemo(
-    () => filteredTasks.filter((t) => t.status === "done"),
+    () => filteredTasks.filter(isTaskDone),
     [filteredTasks]
   );
 

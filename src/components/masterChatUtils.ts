@@ -1,6 +1,13 @@
 import type { Locale } from "../i18n";
 import type { MasterMessage, Task, TeamDetail } from "../types";
 import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
+import {
+  isTaskDone,
+  isTaskError,
+  isTaskRunning,
+  isTaskUrgentOrDone,
+  isTaskWaitingInput,
+} from "../utils/status";
 import { parseCompactionDividerContent } from "./masterMessageTemplates";
 import type { NextActionChip } from "./widgets/widgetDirectives";
 
@@ -84,22 +91,22 @@ export function inferFallbackActions(
     .filter((t): t is Task => Boolean(t));
   const text = msg.content;
 
-  const waiting = related.find((t) => t.status === "waiting_input");
-  const errored = related.find((t) => t.status === "error");
+  const waiting = related.find(isTaskWaitingInput);
+  const errored = related.find(isTaskError);
   const doneWorktree = related.find(
     (t) =>
-      t.status === "done" &&
+      isTaskDone(t) &&
       t.isolationType === "worktree" &&
       (t.diffFilesCount > 0 || t.diffAdditions > 0 || t.diffDeletions > 0)
   );
   const doneReadOnly = related.find(
     (t) =>
-      t.status === "done" &&
+      isTaskDone(t) &&
       t.diffFilesCount === 0 &&
       t.diffAdditions === 0 &&
       t.diffDeletions === 0
   );
-  const doneAny = related.find((t) => t.status === "done");
+  const doneAny = related.find(isTaskDone);
 
   const generalLabel = isEn ? "General" : "通用";
   if (waiting) {
@@ -150,10 +157,10 @@ export function inferFallbackActions(
     chips.push({
       label: isEn ? "Archive Completed" : "归档已完成任务",
       prompt: isEn
-        ? related.filter((t) => t.status === "done").length > 1
+        ? related.filter(isTaskDone).length > 1
           ? "Archive these completed tasks."
           : `Archive task "${doneAny.title}".`
-        : related.filter((t) => t.status === "done").length > 1
+        : related.filter(isTaskDone).length > 1
         ? "帮我把这几个已完成的任务归档。"
         : `帮我归档任务「${doneAny.title}」。`,
       send: true,
@@ -161,9 +168,7 @@ export function inferFallbackActions(
   }
 
   if (chips.length === 0) {
-    const running = related.find(
-      (t) => t.status === "running" || t.status === "queued"
-    );
+    const running = related.find(isTaskRunning);
     if (running) {
       const label = formatTaskProjectLabel(running, generalLabel);
       chips.push({
@@ -248,11 +253,7 @@ export function resolveComposerNextActions(
   const lastFallback = inferFallbackActions(last, taskMap, locale);
   const lastHasUrgentOrTerminal = last.relatedTaskIds.some((id) => {
     const t = taskMap.get(id);
-    return (
-      t?.status === "waiting_input" ||
-      t?.status === "error" ||
-      t?.status === "done"
-    );
+    return Boolean(t && isTaskUrgentOrDone(t));
   });
   if (lastHasUrgentOrTerminal && lastFallback.length > 0) {
     return lastFallback;

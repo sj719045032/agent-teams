@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { ApprovalDecisionAction, PendingApproval } from "../types";
 import { useI18n } from "../i18n";
+import { WorkflowStepStatus, isWorkflowStepFailed } from "../utils/status";
 
 export interface ParsedGateMetadata {
   title: string | null;
@@ -60,14 +61,18 @@ export function extractGateMetadata(
   if (Array.isArray(raw.prepareSteps)) {
     for (const item of raw.prepareSteps) {
       if (typeof item === "string") {
-        prepareSteps.push({ name: item, status: "passed" });
+        prepareSteps.push({ name: item, status: WorkflowStepStatus.Passed });
       } else if (item && typeof item === "object") {
         const rec = item as Record<string, unknown>;
         const name = asString(rec.name) ?? asString(rec.command) ?? "";
         if (name) {
           prepareSteps.push({
             name,
-            status: asString(rec.status) ?? (rec.passed === false ? "failed" : "passed"),
+            status:
+              asString(rec.status) ??
+              (rec.passed === false
+                ? WorkflowStepStatus.Failed
+                : WorkflowStepStatus.Passed),
             summary: asString(rec.summary) ?? undefined,
           });
         }
@@ -231,7 +236,7 @@ export const WorkflowGateCard: React.FC<WorkflowGateCardProps> = ({
               </div>
               <ul className="space-y-1">
                 {meta.prepareSteps.map((step, i) => {
-                  const failed = step.status === "failed";
+                  const failed = isWorkflowStepFailed(step);
                   return (
                     <li
                       key={`${step.name}-${i}`}

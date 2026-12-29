@@ -5,6 +5,12 @@ import {
   type UiCardSpec,
 } from "./widgets/widgetDirectives";
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
+import {
+  isTaskCompletedOrArchived,
+  isTaskError,
+  isTaskWaitingInput,
+  isTeamPaused,
+} from "../utils/status";
 
 export type SystemReportTone = "error" | "attention" | "team" | "done" | "info";
 export type SystemReportSource = "team" | "task";
@@ -143,19 +149,18 @@ export function classifySystemReportTone(
   relatedTasks: ReadonlyArray<Task>,
   relatedTaskIds?: ReadonlyArray<string>
 ): SystemReportTone {
-  const hasErrorTask = relatedTasks.some((t) => t.status === "error");
+  const hasErrorTask = relatedTasks.some(isTaskError);
   const hasErrorTeamMember = relatedTeams.some((d) =>
-    d.members.some((m) => m.status === "error")
+    d.members.some(isTaskError)
   );
   if (hasErrorTask || hasErrorTeamMember) {
     return "error";
   }
 
-  const hasWaitingTask = relatedTasks.some((t) => t.status === "waiting_input");
+  const hasWaitingTask = relatedTasks.some(isTaskWaitingInput);
   const hasPausedOrWaitingTeam = relatedTeams.some(
     (d) =>
-      d.team.status === "paused" ||
-      d.members.some((m) => m.status === "waiting_input")
+      isTeamPaused(d) || d.members.some(isTaskWaitingInput)
   );
   if (hasWaitingTask || hasPausedOrWaitingTeam) {
     return "attention";
@@ -176,9 +181,7 @@ export function classifySystemReportTone(
     if (source === "team") {
       return "team";
     }
-    if (
-      relatedTasks.every((t) => t.status === "done" || t.status === "archived")
-    ) {
+    if (relatedTasks.every(isTaskCompletedOrArchived)) {
       return "done";
     }
     return "info";

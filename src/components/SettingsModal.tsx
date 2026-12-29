@@ -8,7 +8,11 @@ import type {
   TelemetrySummary,
 } from "../types";
 import { api } from "../lib/api";
-import { useAppUpdater } from "../lib/appUpdater";
+import {
+  AppUpdateStatus,
+  isUpdateActionable,
+  useAppUpdater,
+} from "../lib/appUpdater";
 import { useI18n } from "../i18n";
 import { normalizeProviderId, useProviderModels } from "../providers";
 import { EnginesModelsTab } from "./settings/EnginesModelsTab";
@@ -50,8 +54,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { t } = useI18n();
   const updater = useAppUpdater();
-  const hasUpdateAttention =
-    updater.status === "available" || updater.status === "ready";
+  const hasUpdateAttention = isUpdateActionable(updater.status);
   const [activeTab, setActiveTab] = useState<SettingsTab>("engines");
   const [form, setForm] = useState<AppSettings>({
     ...settings,
@@ -264,7 +267,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {tab.id === "diagnostics" && hasUpdateAttention && (
                     <span
                       className={`w-1.5 h-1.5 rounded-full ${
-                        updater.status === "ready"
+                        updater.status === AppUpdateStatus.Ready
                           ? "bg-emerald-400"
                           : "bg-indigo-400"
                       }`}

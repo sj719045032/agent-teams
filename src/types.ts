@@ -434,10 +434,12 @@ export interface MasterStreamEvent {
   text: string;
 }
 
+export type MasterTraceStepStatus = "running" | "done" | "error";
+
 export interface MasterTraceStep {
   id: string;
   title: string;
-  status: "running" | "done" | "error" | string;
+  status: MasterTraceStepStatus | string;
 }
 
 export interface MasterTraceEvent {
@@ -548,11 +550,13 @@ export interface ApprovalResolvedEvent {
   allowTask: boolean;
 }
 
+export type TeamStatus = "active" | "paused" | "completed" | "disbanded";
+
 export interface Team {
   id: string;
   title: string;
   goal: string;
-  status: "active" | "paused" | "completed" | "disbanded" | string;
+  status: TeamStatus;
   maxHandoffRounds: number;
   handoffRoundsUsed: number;
   createdAt: number;
