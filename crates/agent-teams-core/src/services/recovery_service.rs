@@ -17,7 +17,7 @@ use crate::git::{self, WorktreeRepairOutcome};
 use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::models::{
-    Task, TaskStatus, TeamStatus, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
+    Task, TaskStatus, TeamDetail, TeamStatus, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
 };
 use crate::recovery::{RecoveryReport, RECOVERY_EVENT_TYPE};
 use crate::services::workflow_service::{
@@ -806,6 +806,362 @@ impl StartupRecoveryService {
             "startup-recovery-changed",
             &Option::<StartupRecoveryState>::None,
         );
+    }
+
+    /// Resumes all startup-interrupted standalone tasks, paused teams & paused workflows
+    /// atomically and idempotently via injected execution callbacks:
+    /// - Completed (`done`), `archived`, or already-running tasks are never re-dispatched.
+    /// - Completed or `disbanded` teams are never re-activated.
+    /// - `Completed`, `Cancelled`, or `AwaitingGate` workflows are never bypassed or re-dispatched.
+    /// - Tasks linked to a recovered workflow are deduplicated against standalone/team resumes.
+    pub fn resume_interrupted_work<FTask, FTeam, FWorkflow>(
+        &self,
+        mut resume_task: FTask,
+        mut resume_team: FTeam,
+        mut resume_workflow: FWorkflow,
+    ) -> Result<ResumeInterruptedResult>
+    where
+        FTask: FnMut(&str, &str) -> Result<()>,
+        FTeam: FnMut(&str) -> Result<TeamDetail>,
+        FWorkflow: FnMut(&str) -> std::result::Result<WorkflowRun, String>,
+    {
+        let Some(state) = self.take_pending_recovery() else {
+            emit_serialized(
+                self.host.as_ref(),
+                "startup-recovery-changed",
+                &Option::<StartupRecoveryState>::None,
+            );
+            return Ok(ResumeInterruptedResult::default());
+        };
+
+        let mut result = ResumeInterruptedResult::default();
+        let mut resumed_task_ids: HashSet<String> = HashSet::new();
+        let mut resumed_team_ids: HashSet<String> = HashSet::new();
+
+        self.resume_standalone_tasks(
+            &state.standalone_task_ids,
+            &mut resume_task,
+            &mut resumed_task_ids,
+            &mut result,
+        );
+        self.resume_paused_teams(
+            &state.team_ids,
+            &mut resume_team,
+            &mut resumed_task_ids,
+            &mut resumed_team_ids,
+            &mut result,
+        );
+        self.resume_paused_workflows(
+            &state.workflow_run_ids,
+            &mut resume_task,
+            &mut resume_team,
+            &mut resume_workflow,
+            &mut resumed_task_ids,
+            &mut resumed_team_ids,
+            &mut result,
+        );
+
+        emit_serialized(
+            self.host.as_ref(),
+            "startup-recovery-changed",
+            &Option::<StartupRecoveryState>::None,
+        );
+        Ok(result)
+    }
+
+    fn resume_standalone_tasks<FTask>(
+        &self,
+        task_ids: &[String],
+        resume_task: &mut FTask,
+        resumed_task_ids: &mut HashSet<String>,
+        result: &mut ResumeInterruptedResult,
+    ) where
+        FTask: FnMut(&str, &str) -> Result<()>,
+    {
+        for task_id in task_ids {
+            let Ok(Some(task)) = self.db.get_task(task_id) else {
+                continue;
+            };
+            if TaskStatus::from_str_opt(&task.status) != Some(TaskStatus::Stopped) {
+                continue;
+            }
+            if let WorktreeConsistencyOutcome::Blocked { reason } =
+                self.validate_and_repair_task_worktree(&task)
+            {
+                logging::warn(
+                    "recovery",
+                    &format!("跳过工作区异常的中断任务 {}: {}", task_id, reason),
+                );
+                result.failed += 1;
+                continue;
+            }
+            match resume_task(
+                task_id,
+                "上次运行因应用重启被中断，请从断点继续完成原任务。",
+            ) {
+                Ok(()) => {
+                    result.resumed_tasks += 1;
+                    resumed_task_ids.insert(task_id.clone());
+                }
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断任务 {} 失败: {}", task_id, e),
+                    );
+                    result.failed += 1;
+                }
+            }
+        }
+    }
+
+    fn resume_paused_teams<FTeam>(
+        &self,
+        team_ids: &[String],
+        resume_team: &mut FTeam,
+        resumed_task_ids: &mut HashSet<String>,
+        resumed_team_ids: &mut HashSet<String>,
+        result: &mut ResumeInterruptedResult,
+    ) where
+        FTeam: FnMut(&str) -> Result<TeamDetail>,
+    {
+        for team_id in team_ids {
+            let still_paused = self
+                .db
+                .get_team(team_id)
+                .ok()
+                .flatten()
+                .and_then(|t| TeamStatus::from_str_opt(&t.status))
+                == Some(TeamStatus::Paused);
+            if !still_paused {
+                continue;
+            }
+            match resume_team(team_id) {
+                Ok(detail) => {
+                    result.resumed_teams += 1;
+                    resumed_team_ids.insert(team_id.clone());
+                    for member in detail.members {
+                        if TaskStatus::from_str_opt(&member.status)
+                            .is_some_and(TaskStatus::is_live)
+                        {
+                            resumed_task_ids.insert(member.id);
+                        }
+                    }
+                }
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断小队 {} 失败: {}", team_id, e),
+                    );
+                    result.failed += 1;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_paused_workflows<FTask, FTeam, FWorkflow>(
+        &self,
+        workflow_ids: &[String],
+        resume_task: &mut FTask,
+        resume_team: &mut FTeam,
+        resume_workflow: &mut FWorkflow,
+        resumed_task_ids: &mut HashSet<String>,
+        resumed_team_ids: &mut HashSet<String>,
+        result: &mut ResumeInterruptedResult,
+    ) where
+        FTask: FnMut(&str, &str) -> Result<()>,
+        FTeam: FnMut(&str) -> Result<TeamDetail>,
+        FWorkflow: FnMut(&str) -> std::result::Result<WorkflowRun, String>,
+    {
+        for wf_id in workflow_ids {
+            let Ok(Some(run)) = self.db.get_workflow_run(wf_id) else {
+                continue;
+            };
+            if run.status != WorkflowRunStatus::Paused {
+                continue;
+            }
+            let updated_run = match resume_workflow(wf_id) {
+                Ok(r) => r,
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断工作流 {} 失败: {}", wf_id, e),
+                    );
+                    result.failed += 1;
+                    continue;
+                }
+            };
+            if !updated_run.status.is_active() {
+                continue;
+            }
+            result.resumed_workflows += 1;
+
+            let step_idx = updated_run.current_step_index.max(0) as usize;
+            let Some(current_step) = updated_run.steps.get(step_idx) else {
+                continue;
+            };
+
+            if let Some(ref linked_task_id) = current_step.linked_task_id {
+                self.resume_workflow_linked_task(
+                    wf_id,
+                    linked_task_id,
+                    resume_task,
+                    resumed_task_ids,
+                    result,
+                );
+            } else if let Some(ref linked_team_id) = current_step.linked_team_id {
+                self.resume_workflow_linked_team(
+                    wf_id,
+                    linked_team_id,
+                    resume_team,
+                    resumed_team_ids,
+                    result,
+                );
+            }
+        }
+    }
+
+    fn resume_workflow_linked_task<FTask>(
+        &self,
+        wf_id: &str,
+        linked_task_id: &str,
+        resume_task: &mut FTask,
+        resumed_task_ids: &mut HashSet<String>,
+        result: &mut ResumeInterruptedResult,
+    ) where
+        FTask: FnMut(&str, &str) -> Result<()>,
+    {
+        if resumed_task_ids.contains(linked_task_id) {
+            return;
+        }
+        let Ok(Some(task)) = self.db.get_task(linked_task_id) else {
+            return;
+        };
+        if TaskStatus::from_str_opt(&task.status) != Some(TaskStatus::Stopped) {
+            return;
+        }
+        if let WorktreeConsistencyOutcome::Blocked { reason } =
+            self.validate_and_repair_task_worktree(&task)
+        {
+            logging::warn(
+                "recovery",
+                &format!(
+                    "工作流 {} 关联任务 {} 工作区异常，跳过自动续跑: {}",
+                    wf_id, linked_task_id, reason
+                ),
+            );
+            result.failed += 1;
+            return;
+        }
+        match resume_task(
+            linked_task_id,
+            "上次运行因应用重启被中断，工作流已恢复，请从断点继续完成当前步骤。",
+        ) {
+            Ok(()) => {
+                result.resumed_tasks += 1;
+                resumed_task_ids.insert(linked_task_id.to_string());
+            }
+            Err(e) => {
+                logging::warn(
+                    "recovery",
+                    &format!("恢复工作流 {} 关联任务 {} 失败: {}", wf_id, linked_task_id, e),
+                );
+                result.failed += 1;
+            }
+        }
+    }
+
+    fn resume_workflow_linked_team<FTeam>(
+        &self,
+        wf_id: &str,
+        linked_team_id: &str,
+        resume_team: &mut FTeam,
+        resumed_team_ids: &mut HashSet<String>,
+        result: &mut ResumeInterruptedResult,
+    ) where
+        FTeam: FnMut(&str) -> Result<TeamDetail>,
+    {
+        if resumed_team_ids.contains(linked_team_id) {
+            return;
+        }
+        let is_paused = self
+            .db
+            .get_team(linked_team_id)
+            .ok()
+            .flatten()
+            .and_then(|t| TeamStatus::from_str_opt(&t.status))
+            == Some(TeamStatus::Paused);
+        if !is_paused {
+            return;
+        }
+        match resume_team(linked_team_id) {
+            Ok(_) => {
+                result.resumed_teams += 1;
+                resumed_team_ids.insert(linked_team_id.to_string());
+            }
+            Err(e) => {
+                logging::warn(
+                    "recovery",
+                    &format!("恢复工作流 {} 关联小队 {} 失败: {}", wf_id, linked_team_id, e),
+                );
+                result.failed += 1;
+            }
+        }
+    }
+
+    /// Triggered once right after the embedded MCP server finishes binding:
+    /// if `AppSettings::auto_resume_interrupted` is enabled, automatically resumes all
+    /// interrupted standalone tasks, paused teams & paused workflows from the prior session;
+    /// otherwise emits the pending recovery banner state to the UI.
+    pub fn maybe_auto_resume_interrupted<FTask, FTeam, FWorkflow>(
+        &self,
+        resume_task: FTask,
+        resume_team: FTeam,
+        resume_workflow: FWorkflow,
+    ) -> Option<ResumeInterruptedResult>
+    where
+        FTask: FnMut(&str, &str) -> Result<()>,
+        FTeam: FnMut(&str) -> Result<TeamDetail>,
+        FWorkflow: FnMut(&str) -> std::result::Result<WorkflowRun, String>,
+    {
+        let auto_resume = self
+            .db
+            .load_settings()
+            .map(|s| s.auto_resume_interrupted)
+            .unwrap_or(false);
+        if !auto_resume {
+            if let Some(pending) = self.get_pending_recovery() {
+                emit_serialized(
+                    self.host.as_ref(),
+                    "startup-recovery-changed",
+                    &Some(pending),
+                );
+            }
+            return None;
+        }
+        self.get_pending_recovery()?;
+        match self.resume_interrupted_work(resume_task, resume_team, resume_workflow) {
+            Ok(res)
+                if res.resumed_tasks > 0
+                    || res.resumed_teams > 0
+                    || res.resumed_workflows > 0 =>
+            {
+                logging::info(
+                    "recovery",
+                    &format!(
+                        "启动自动恢复完成：续跑 {} 个独立任务、{} 个协作小队、{} 条工作流（失败 {}）",
+                        res.resumed_tasks, res.resumed_teams, res.resumed_workflows, res.failed
+                    ),
+                );
+                emit_serialized(self.host.as_ref(), "startup-recovery-auto-resumed", &res);
+                Some(res)
+            }
+            Ok(res) => Some(res),
+            Err(e) => {
+                logging::warn("recovery", &format!("启动自动恢复中断任务失败: {}", e));
+                None
+            }
+        }
     }
 }
 

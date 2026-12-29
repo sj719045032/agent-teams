@@ -1,8 +1,11 @@
+pub mod approval_service;
+pub mod callback_service;
 pub mod continuation_service;
 pub mod delivery_service;
 pub mod diagnostics_service;
 pub mod file_preview;
 pub mod git_service;
+pub mod master_session_service;
 pub mod native_swarm;
 pub mod project_service;
 pub mod recovery_service;
@@ -12,4 +15,5 @@ pub mod task_service;
 pub mod team_service;
 pub mod verification_service;
 pub mod watchdog;
+pub mod worker_event_service;
 pub mod workflow_service;
