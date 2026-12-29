@@ -518,6 +518,16 @@ impl Database {
         Ok(())
     }
 
+    pub fn clear_task_conversation_id(&self, id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET agy_conversation_id = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_task(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;

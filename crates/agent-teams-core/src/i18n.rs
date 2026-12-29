@@ -173,6 +173,8 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("向子 Agent 发送指令", "Send instruction to worker"))
     } else if lower.contains("merge_task_worktree") {
         Some(("合并 Worktree 分支", "Merge worktree branch"))
+    } else if lower.contains("cleanup_merged_tasks") {
+        Some(("清理已合入的 Worktree 与任务", "Clean up merged worktrees & tasks"))
     } else if lower.contains("cleanup_task_worktree") {
         Some(("清理 Worktree", "Clean up worktree"))
     } else if lower.contains("stop_task") {

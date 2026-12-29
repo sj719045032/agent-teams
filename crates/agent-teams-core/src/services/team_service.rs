@@ -877,7 +877,9 @@ impl TeamService {
             workdir: String,
             branch_name: Option<String>,
             base_branch: Option<String>,
+            pr_url: Option<String>,
             has_worktree_owner: bool,
+            owner_task_ids: HashSet<String>,
             member_ids: Vec<String>,
             member_labels: Vec<String>,
         }
@@ -902,6 +904,7 @@ impl TeamService {
                 let g = &mut worktree_groups[idx];
                 if m.isolation_type == "worktree" {
                     g.has_worktree_owner = true;
+                    g.owner_task_ids.insert(m.id.clone());
                     if g.branch_name.is_none() {
                         g.branch_name = m.branch_name.clone();
                     }
@@ -909,17 +912,26 @@ impl TeamService {
                         g.base_branch = m.base_branch.clone();
                     }
                 }
+                if g.pr_url.is_none() {
+                    g.pr_url = m.pr_url.clone();
+                }
                 g.member_ids.push(m.id.clone());
                 g.member_labels.push(label);
             } else {
                 let idx = worktree_groups.len();
                 group_idx_by_key.insert(key, idx);
+                let mut owner_task_ids = HashSet::new();
+                if m.isolation_type == "worktree" {
+                    owner_task_ids.insert(m.id.clone());
+                }
                 worktree_groups.push(WorktreeGroup {
                     project_id: m.project_id.clone(),
                     workdir: m.workdir.clone(),
                     branch_name: m.branch_name.clone(),
                     base_branch: m.base_branch.clone(),
+                    pr_url: m.pr_url.clone(),
                     has_worktree_owner: m.isolation_type == "worktree",
+                    owner_task_ids,
                     member_ids: vec![m.id.clone()],
                     member_labels: vec![label],
                 });
@@ -939,7 +951,23 @@ impl TeamService {
             let group_label = group.member_labels.join("、");
             let branch_hint = group.branch_name.as_deref().unwrap_or("worktree");
 
-            // Hold project_git_lock across active-ref check, unmerged-change check, and cleanup
+            let Ok(Some(project)) = self.db.get_project(&group.project_id) else {
+                preserved_members.push(format!("{} ({})", group_label, branch_hint));
+                continue;
+            };
+
+            // Pre-evaluate cleanup safety (including optional remote PR merge check) OUTSIDE
+            // `project_git_lock` so network `gh` calls never stall concurrent git operations.
+            let prechecked_safety = git::evaluate_worktree_cleanup_safety(
+                &project.path,
+                &group.workdir,
+                group.branch_name.as_deref(),
+                group.base_branch.as_deref(),
+                group.pr_url.as_deref(),
+                false,
+            );
+
+            // Hold project_git_lock across active-ref check, TOCTOU safety re-check, and cleanup
             // so no concurrent task dispatch/edit can race with worktree removal.
             let git_lock = self.project_git_locks.get(&group.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -961,17 +989,29 @@ impl TeamService {
                 continue;
             }
 
-            let has_unmerged_changes =
+            let locally_unmerged =
                 git::worktree_has_unmerged_changes(&group.workdir, group.base_branch.as_deref());
-            if has_unmerged_changes {
+            let safe_via_merged_pr = if locally_unmerged {
+                prechecked_safety.safe
+                    && prechecked_safety.safe_reason
+                        == Some(crate::models::WorktreeCleanupSafeReason::PrMerged)
+                    && !git::is_dirty(&group.workdir)
+                    && prechecked_safety
+                        .verified_head_sha
+                        .as_deref()
+                        .is_some_and(|expected_head| {
+                            git::head_commit_sha(std::path::Path::new(&group.workdir))
+                                .ok()
+                                .as_deref()
+                                == Some(expected_head)
+                        })
+            } else {
+                true
+            };
+            if locally_unmerged && !safe_via_merged_pr {
                 preserved_members.push(format!("{} ({})", group_label, branch_hint));
                 continue;
             }
-
-            let Ok(Some(project)) = self.db.get_project(&group.project_id) else {
-                preserved_members.push(format!("{} ({})", group_label, branch_hint));
-                continue;
-            };
 
             match git::cleanup_worktree(
                 &project.path,
@@ -981,12 +1021,21 @@ impl TeamService {
             ) {
                 Ok(msg) => {
                     for tid in &group.member_ids {
+                        let next_iso = if group.owner_task_ids.contains(tid) {
+                            crate::models::ISOLATION_WORKTREE_CLEANED
+                        } else {
+                            crate::models::ISOLATION_DIRECT
+                        };
                         let _ = self.db.update_task_workdir_and_isolation(
                             tid,
-                            "direct",
+                            next_iso,
                             &project.path,
                             group.base_branch.as_deref(),
                         );
+                        let _ = self.db.clear_task_conversation_id(tid);
+                        if group.owner_task_ids.contains(tid) {
+                            let _ = self.db.update_task_diff_stats(tid, 0, 0, 0);
+                        }
                         let _ = self
                             .db
                             .append_task_event(tid, "cleanup", None, None, &msg);
@@ -2235,7 +2284,10 @@ mod tests {
         assert_eq!(m_owner_after.status, "archived");
         assert_eq!(m_shared_after.status, "archived");
         assert_eq!(m_clean_after.status, "archived");
-        assert_eq!(m_clean_after.isolation_type, "direct");
+        assert_eq!(
+            m_clean_after.isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
         assert_eq!(m_owner_after.isolation_type, "worktree");
 
         let msgs = db.list_team_messages("team-disband-1", None, 20).unwrap();

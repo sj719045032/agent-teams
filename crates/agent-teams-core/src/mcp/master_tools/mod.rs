@@ -242,6 +242,7 @@ pub(super) fn execute_tool_structured(
         | "stop_task"
         | "merge_task_worktree"
         | "cleanup_task_worktree"
+        | "cleanup_merged_tasks"
         | "archive_task"
         | "unarchive_task"
         | "archive_completed_tasks"

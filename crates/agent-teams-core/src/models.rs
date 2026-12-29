@@ -152,6 +152,11 @@ pub const BUILTIN_WORKSPACE_PROJECT_ID: &str = "__workspace__";
 pub const PROJECT_KIND_USER: &str = "user";
 pub const PROJECT_KIND_WORKSPACE: &str = "workspace";
 
+pub const ISOLATION_DIRECT: &str = "direct";
+pub const ISOLATION_WORKTREE: &str = "worktree";
+pub const ISOLATION_SHARED: &str = "shared";
+pub const ISOLATION_WORKTREE_CLEANED: &str = "worktree_cleaned";
+
 pub const STEP_KIND_STEP: &str = "step";
 pub const STEP_KIND_THINKING: &str = "thinking";
 
@@ -922,10 +927,12 @@ impl Task {
 
     /// Returns whether this task owns/tracks workspace code diffs.
     /// Team members sharing another member's worktree (`team_id.is_some() && isolation_type == "shared"`,
-    /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, while
-    /// standalone DAG tasks inheriting an upstream workdir still track their own diffs.
+    /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, and
+    /// tasks whose worktree was already cleaned (`worktree_cleaned`) do not inherit main-repo diffs,
+    /// while standalone DAG tasks inheriting an upstream workdir still track their own diffs.
     pub fn tracks_code_diff(&self) -> bool {
-        !(self.team_id.is_some() && self.isolation_type == "shared")
+        self.isolation_type != ISOLATION_WORKTREE_CLEANED
+            && !(self.team_id.is_some() && self.isolation_type == ISOLATION_SHARED)
     }
 }
 
@@ -1244,6 +1251,98 @@ pub struct TaskGitContext {
     pub default_base_branch: String,
     pub target_branches: Vec<String>,
     pub pr_state: Option<String>,
+}
+
+/// Read-only remote PR metadata returned by hosting provider CLI (`gh pr view`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrInfo {
+    pub url: Option<String>,
+    /// Canonical lowercase state: `"open" | "merged" | "closed"`.
+    pub state: String,
+    /// Commit SHA at the tip of the PR head branch when queried/merged.
+    pub head_ref_oid: Option<String>,
+}
+
+/// Structured reason why a worktree is verified safe to remove and archive.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupSafeReason {
+    AlreadyMissing,
+    NoUnmergedChanges,
+    PrMerged,
+}
+
+/// Structured Fail-Closed reason why a worktree must be preserved.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupBlockReason {
+    SharedWithActiveTask,
+    NotAGitRepo,
+    WorktreeDirty,
+    PrStillOpen,
+    PrClosedUnmerged,
+    LocalCommitsAfterPrMerge,
+    UnmergedChanges,
+}
+
+/// Single-source-of-truth safety verdict for removing a task's isolated worktree.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeCleanupSafety {
+    pub safe: bool,
+    #[serde(default)]
+    pub safe_reason: Option<WorktreeCleanupSafeReason>,
+    #[serde(default)]
+    pub block_reason: Option<WorktreeCleanupBlockReason>,
+    pub detail: String,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub pr_state: Option<String>,
+    #[serde(default)]
+    pub verified_head_sha: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanedWorktreeItem {
+    pub task_id: String,
+    pub project: String,
+    pub title: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub reason: WorktreeCleanupSafeReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedWorktreeCleanupItem {
+    pub task_id: String,
+    pub project: String,
+    pub title: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub pr_state: Option<String>,
+    pub reason: WorktreeCleanupBlockReason,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CleanupMergedWorktreesReport {
+    pub dry_run: bool,
+    pub scanned_count: usize,
+    pub cleaned: Vec<CleanedWorktreeItem>,
+    pub skipped: Vec<SkippedWorktreeCleanupItem>,
+    #[serde(default)]
+    pub errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -23,11 +23,11 @@ use crate::master::{
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::{
     AppSettings, AttachContinuationResult, Attachment, AutonomyLevel, BacklogItem, BacklogStatus,
-    ContinuationUpdateMode, CreatePrResult, CreateTeamInput, DeliveryAction, DeliveryOutcome,
-    DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage, MergeResult,
-    ModelInfo, PendingContinuation, Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup,
-    Task, TaskEvent, TaskGitContext, Team, TeamDetail, TeamMessage, UiActionEvent,
-    VerificationReceipt, WorkflowGateDecision, WorkflowRun,
+    CleanupMergedWorktreesReport, ContinuationUpdateMode, CreatePrResult, CreateTeamInput,
+    DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
+    MasterMessage, MergeResult, ModelInfo, PendingContinuation, Project, ProjectRunbook,
+    PushBranchResult, QueuedTaskFollowup, Task, TaskEvent, TaskGitContext, Team, TeamDetail,
+    TeamMessage, UiActionEvent, VerificationReceipt, WorkflowGateDecision, WorkflowRun,
 };
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
@@ -919,6 +919,17 @@ impl Orchestrator {
     pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
         self.git_service
             .cleanup_task_worktree(task_id, delete_branch, |promoted_id| {
+                self.task_service.launch_promoted_task(promoted_id);
+            })
+    }
+
+    pub fn cleanup_merged_worktrees(
+        &self,
+        project_filter: Option<&str>,
+        dry_run: bool,
+    ) -> Result<CleanupMergedWorktreesReport> {
+        self.git_service
+            .cleanup_merged_worktrees(project_filter, dry_run, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
             })
     }

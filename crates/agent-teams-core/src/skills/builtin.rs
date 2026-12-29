@@ -236,8 +236,8 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         playbook: Some(
             "用户启用了「归档与清理工作区（/clean）」技能。\n\
              执行约束：\n\
-             1. 调用 `archive_completed_tasks` 归档已完成的独立任务。\n\
-             2. 盘点 `<LIVE_WORKSPACE_STATE>` 中的临时 Worktree 与已完成/已暂停的协作小队：仅建议或清理无未合并改动的安全 Worktree；存在未合并代码改动的 Worktree 必须明确保留并提醒用户验收，切勿丢失代码。\n\
+             1. 优先调用 `cleanup_merged_tasks` 自动核验并安全清理已合入（含已合并 PR）或无未合并改动的临时 Worktree 并归档；对跳过的未合入/脏工作区项，必须如实汇报原因并保留现场，严禁强删未合并代码。\n\
+             2. 对无需清理 Worktree 的已完成无改动独立任务，可按需调用 `archive_completed_tasks` 归档；并盘点已完成/已暂停的协作小队，提示可安全解散的小队。\n\
              3. 在 `<next_actions>` 中提供无 UUID 的自然语言一键清理/解散建议。",
         ),
     },

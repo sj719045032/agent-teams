@@ -4,7 +4,7 @@ use super::{
     current_branch, detect_default_base_branch, git_cmd, is_dirty, is_git_repo,
     run_cmd_with_timeout, GH_AUTH_TIMEOUT, GH_CLI_TIMEOUT, GIT_PUSH_TIMEOUT,
 };
-use crate::models::{PushBranchResult, TaskGitContext};
+use crate::models::{PushBranchResult, RemotePrInfo, TaskGitContext};
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::process::Command;
@@ -416,15 +416,78 @@ pub(super) fn extract_http_url_from_text(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+#[cfg(test)]
 fn parse_gh_pr_state_json(stdout: &[u8]) -> Option<String> {
+    parse_gh_pr_info_json(stdout).map(|info| info.state)
+}
+
+/// Parses `gh pr view --json url,state,headRefOid` output into structured [`RemotePrInfo`].
+pub(crate) fn parse_gh_pr_info_json(stdout: &[u8]) -> Option<RemotePrInfo> {
     let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
     let raw = val.get("state").and_then(|v| v.as_str())?.trim();
-    match raw.to_ascii_uppercase().as_str() {
-        "OPEN" => Some("open".to_string()),
-        "MERGED" => Some("merged".to_string()),
-        "CLOSED" => Some("closed".to_string()),
-        _ => None,
+    let state = match raw.to_ascii_uppercase().as_str() {
+        "OPEN" => "open".to_string(),
+        "MERGED" => "merged".to_string(),
+        "CLOSED" => "closed".to_string(),
+        _ => return None,
+    };
+    let url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string);
+    let head_ref_oid = val
+        .get("headRefOid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(RemotePrInfo {
+        url,
+        state,
+        head_ref_oid,
+    })
+}
+
+/// Read-only lookup of GitHub PR state & `headRefOid` via `gh pr view` (using per-subprocess
+/// matching `GH_TOKEN`, never mutating global `gh` active account state).
+///
+/// Prefers explicit `pr_url` over `branch_name` so deleted or reused branch names never
+/// mis-resolve to an unrelated historical PR.
+pub fn inspect_github_pr_info(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    pr_url: Option<&str>,
+) -> Option<RemotePrInfo> {
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return None;
     }
+    let remote_url = git_cmd(repo_dir, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let is_github = parse_git_remote(&remote_url)
+        .map(|p| p.kind == GitHostKind::GitHub)
+        .unwrap_or(false);
+    if !is_github {
+        return None;
+    }
+
+    let pr_ref = pr_url.map(str::trim).filter(|s| !s.is_empty());
+    let br_ref = branch_name.map(str::trim).filter(|s| !s.is_empty());
+    let target = pr_ref.or(br_ref)?;
+    let token = resolve_github_token_for_remote(repo_dir, &remote_url);
+
+    let out = run_gh_cmd(
+        repo_dir,
+        &["pr", "view", target, "--json", "url,state,headRefOid"],
+        token.as_deref(),
+    )
+    .ok()
+    .filter(|o| o.status.success())?;
+    parse_gh_pr_info_json(&out.stdout)
 }
 
 fn is_priority_target_branch(name: &str) -> bool {
@@ -561,25 +624,8 @@ pub fn inspect_git_context(
         remote_url.as_deref(),
         pr_url.map(str::trim).filter(|s| !s.is_empty()),
     ) {
-        (Some(url), Some(pr_ref)) => {
-            let is_github = parse_git_remote(url)
-                .map(|p| p.kind == GitHostKind::GitHub)
-                .unwrap_or(false);
-            if is_github {
-                let target = excluded_branch.unwrap_or(pr_ref);
-                let token = resolve_github_token_for_remote(repo_dir, url);
-                run_gh_cmd(
-                    repo_dir,
-                    &["pr", "view", target, "--json", "state"],
-                    token.as_deref(),
-                )
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| parse_gh_pr_state_json(&o.stdout))
-            } else {
-                None
-            }
-        }
+        (Some(_), Some(pr_ref)) => inspect_github_pr_info(repo_dir, excluded_branch, Some(pr_ref))
+            .map(|info| info.state),
         _ => None,
     };
 
@@ -823,12 +869,23 @@ mod tests {
         assert!(!ctx.target_branches.contains(&"HEAD".to_string()));
         assert!(ctx.target_branches.len() <= 15);
 
-        // PR state JSON parsing helper
+        // PR state & headRefOid JSON parsing helper
         assert_eq!(parse_gh_pr_state_json(br#"{"state":"OPEN"}"#).as_deref(), Some("open"));
         assert_eq!(parse_gh_pr_state_json(br#"{"state":"MERGED"}"#).as_deref(), Some("merged"));
         assert_eq!(parse_gh_pr_state_json(br#"{"state":"CLOSED"}"#).as_deref(), Some("closed"));
         assert_eq!(parse_gh_pr_state_json(br#"{"state":"UNKNOWN"}"#), None);
         assert_eq!(parse_gh_pr_state_json(b"not-json"), None);
+
+        let full_pr = parse_gh_pr_info_json(
+            br#"{"url":"https://github.com/acme/repo/pull/99","state":"MERGED","headRefOid":"abc123def456"}"#,
+        )
+        .expect("full PR JSON should parse");
+        assert_eq!(full_pr.state, "merged");
+        assert_eq!(
+            full_pr.url.as_deref(),
+            Some("https://github.com/acme/repo/pull/99")
+        );
+        assert_eq!(full_pr.head_ref_oid.as_deref(), Some("abc123def456"));
 
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);

@@ -34,7 +34,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
      - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","workflow_run_id"?,"workflow_step_id"?,"continuation_goal"?,"backlog_item_id"?,"model"?,"provider"?,"attachment_ids"?:[...]}`
      - 多阶段流水线主动用 `depends_on` 串联依赖，同分支接力配 `inherit_workdir_from`；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
      - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，严令只读审查）；跨仓联动每仓 1 角色；单引擎深挖用 `native_team:true`。
-     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `run_task_verification` / `deliver_task` | `start_workflow_run` / `list_workflow_runs` / `advance_workflow_step` | `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
+     - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `cleanup_merged_tasks` / `run_task_verification` / `deliver_task` | `start_workflow_run` / `list_workflow_runs` / `advance_workflow_step` | `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
    - **项目待办与动态续推**：
      - `list_backlog_items` / `create_backlog_item`（必填 `user_commitment`；**仅写用户明确拍板项，禁写未确认建议**） / `update_backlog_item` / `delete_backlog_item`（派发传 `backlog_item_id` 自动联动）。
      - `attach_continuation_goal`（运行中动态补挂/更新后续目标，`mode:"append"|"replace"`；返回 `already_settled` 时立即本轮衔接） / `clear_continuation_goal`。
@@ -148,6 +148,9 @@ fn build_live_tasks_and_teams_json(tasks: &[Task], teams: &[Team]) -> (Vec<Value
             if let Some(branch) = t.branch_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
             {
                 obj.insert("branch".to_string(), json!(branch));
+            }
+            if let Some(pr_url) = t.pr_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                obj.insert("pr_url".to_string(), json!(pr_url));
             }
             let latest = t.latest_step_text.trim();
             if !latest.is_empty() {

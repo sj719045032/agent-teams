@@ -257,7 +257,7 @@ export interface Task {
   mode: WorkerMode;
   model: string;
   provider?: AgentCliProviderId;
-  isolationType: "direct" | "worktree" | "shared" | string;
+  isolationType: "direct" | "worktree" | "shared" | "worktree_cleaned" | string;
   workdir: string;
   branchName: string | null;
   baseBranch: string | null;

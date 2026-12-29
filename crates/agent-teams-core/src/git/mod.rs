@@ -14,15 +14,16 @@ pub use pr::{
     PreparedPrPush, PreparedWorktreeUpdate,
 };
 pub use remote::{
-    build_web_pr_url, execute_current_branch_push, inspect_git_context,
+    build_web_pr_url, execute_current_branch_push, inspect_git_context, inspect_github_pr_info,
     prepare_current_branch_push, push_current_branch, PreparedBranchPush,
 };
 pub use worktree::{
-    cleanup_worktree, create_worktree_dir, merge_worktree, normalize_workdir_key,
-    plan_workdir_with_prompt, plan_workdir_with_prompt_in_root, prepare_workdir,
-    prepare_workdir_in_root, prepare_workdir_with_prompt, prune_worktrees,
-    repair_missing_worktree, run_worktree_init_script, worktree_has_unmerged_changes,
-    PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
+    cleanup_worktree, create_worktree_dir, evaluate_worktree_cleanup_safety,
+    evaluate_worktree_cleanup_safety_with_pr, is_commit_ancestor, merge_worktree,
+    normalize_workdir_key, plan_workdir_with_prompt, plan_workdir_with_prompt_in_root,
+    prepare_workdir, prepare_workdir_in_root, prepare_workdir_with_prompt, prune_worktrees,
+    recreate_worktree_from_base_in_root, repair_missing_worktree, run_worktree_init_script,
+    worktree_has_unmerged_changes, PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
 };
 
 use anyhow::{Context, Result};

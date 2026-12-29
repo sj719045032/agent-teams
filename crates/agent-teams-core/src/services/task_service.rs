@@ -1641,6 +1641,102 @@ impl TaskService {
         self.send_to_task_inner(task_id, message, None, None, None, false, vec![], false)
     }
 
+    /// Recreates a fresh isolated worktree from the project's latest `base_branch` when a user
+    /// unarchives and continues/resumes a task whose previous worktree was already cleaned
+    /// (`isolation_type == "worktree_cleaned"`). Preserves task history & summary without ever
+    /// falling back to editing the main repository directory in-place.
+    pub(crate) fn ensure_worktree_for_cleaned_task(&self, task: &Task) -> Result<Task> {
+        if task.isolation_type != crate::models::ISOLATION_WORKTREE_CLEANED
+            || crate::models::is_builtin_workspace_id(&task.project_id)
+        {
+            return Ok(task.clone());
+        }
+        let Some(project) = self.db.get_project(&task.project_id)? else {
+            return Ok(task.clone());
+        };
+        if !Path::new(&project.path).exists() || !git::is_git_repo(&project.path) {
+            return Ok(task.clone());
+        }
+
+        let prepared = {
+            let git_lock = self.project_git_lock(&project.id);
+            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            git::recreate_worktree_from_base_in_root(
+                &project.path,
+                &project.name,
+                &task.id,
+                &task.title,
+                Some(&task.prompt),
+                task.base_branch.as_deref(),
+                &self.worktrees_root,
+            )?
+        };
+
+        if let Some(script) = project
+            .init_script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let allowed = matches!(
+                self.diagnostics_service.evaluate_command_guardrail(
+                    Some(&task.id),
+                    Some(&project.id),
+                    "init_script",
+                    script,
+                    Path::new(&project.path),
+                ),
+                GuardrailDecision::Allow
+            );
+            if allowed {
+                if let Some(warn_msg) = git::run_worktree_init_script(
+                    script,
+                    &prepared.workdir,
+                    &project.path,
+                    Duration::from_secs(60),
+                    None,
+                ) {
+                    logging::warn(
+                        "worktree-restore",
+                        &format!("重建 Worktree 后执行 init_script 告警: {}", warn_msg),
+                    );
+                }
+            }
+        }
+
+        self.db.update_task_workspace(
+            &task.id,
+            crate::models::ISOLATION_WORKTREE,
+            &prepared.workdir,
+            prepared.branch_name.as_deref(),
+            prepared.base_branch.as_deref(),
+        )?;
+        let _ = self.db.update_task_pr_url(&task.id, None);
+        let _ = self.db.clear_task_conversation_id(&task.id);
+        let _ = self.db.update_task_diff_stats(&task.id, 0, 0, 0);
+
+        let restored_note = format!(
+            "已基于最新 {} 重建独立 Worktree 分支 {}，继续沿用任务上下文执行。",
+            prepared.base_branch.as_deref().unwrap_or("HEAD"),
+            prepared.branch_name.as_deref().unwrap_or("worktree")
+        );
+        if let Ok(ev) = self.db.append_task_event(
+            &task.id,
+            "worktree_restored",
+            None,
+            None,
+            &restored_note,
+        ) {
+            self.emit_event("task-event", ev);
+        }
+        self.emit_task_updated(&task.id);
+
+        Ok(self
+            .db
+            .get_task(&task.id)?
+            .unwrap_or_else(|| task.clone()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn send_to_task_inner(
         &self,
@@ -1660,6 +1756,7 @@ impl TaskService {
         if prev_task.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
         }
+        let prev_task = self.ensure_worktree_for_cleaned_task(&prev_task)?;
         if reset_verify_retries {
             self.verification_service
                 .enforce_send_to_task_delivery_gate(&prev_task, &message)
@@ -2139,6 +2236,7 @@ impl TaskService {
         if prev_task.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档任务已封存，请先取消归档后再续跑"));
         }
+        let prev_task = self.ensure_worktree_for_cleaned_task(&prev_task)?;
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
@@ -3021,13 +3119,35 @@ impl TaskService {
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
         let task_before = self.db.get_task(task_id).ok().flatten();
         if let Some(ref task) = task_before {
+            // Pre-evaluate cleanup safety (including optional remote PR merge check) OUTSIDE
+            // `project_git_lock` so slow network `gh` calls never stall concurrent project git ops.
+            let prechecked_safety = if task.isolation_type == crate::models::ISOLATION_WORKTREE {
+                self.db.get_project(&task.project_id).ok().flatten().map(|proj| {
+                    git::evaluate_worktree_cleanup_safety(
+                        &proj.path,
+                        &task.workdir,
+                        task.branch_name.as_deref(),
+                        task.base_branch.as_deref(),
+                        task.pr_url.as_deref(),
+                        false,
+                    )
+                })
+            } else {
+                None
+            };
+
             let git_lock = self.project_git_lock(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             // Re-read task inside lock to prevent TOCTOU with concurrent worktree/status mutations
-            let locked_task = self.db.get_task(task_id).ok().flatten().unwrap_or_else(|| task.clone());
+            let locked_task = self
+                .db
+                .get_task(task_id)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| task.clone());
 
-            if locked_task.isolation_type == "worktree" {
+            if locked_task.isolation_type == crate::models::ISOLATION_WORKTREE {
                 let target_key = git::normalize_workdir_key(&locked_task.workdir);
                 let peer_sharing = self
                     .db
@@ -3057,10 +3177,27 @@ impl TaskService {
                     self.clear_queued_task_followups(task_id);
                     self.cancel_task_approvals(task_id);
                 } else {
-                    if git::worktree_has_unmerged_changes(
+                    let locally_unmerged = git::worktree_has_unmerged_changes(
                         &locked_task.workdir,
                         locked_task.base_branch.as_deref(),
-                    ) {
+                    );
+                    let safe_via_merged_pr = if locally_unmerged {
+                        prechecked_safety.as_ref().is_some_and(|s| {
+                            s.safe
+                                && s.safe_reason
+                                    == Some(crate::models::WorktreeCleanupSafeReason::PrMerged)
+                                && !git::is_dirty(&locked_task.workdir)
+                                && s.verified_head_sha.as_deref().is_some_and(|expected_head| {
+                                    git::head_commit_sha(Path::new(&locked_task.workdir))
+                                        .ok()
+                                        .as_deref()
+                                        == Some(expected_head)
+                                })
+                        })
+                    } else {
+                        true
+                    };
+                    if locally_unmerged && !safe_via_merged_pr {
                         let branch_hint = locked_task.branch_name.as_deref().unwrap_or("worktree");
                         return Err(anyhow!(
                             "该任务的 Worktree ({}) 存在未合并或未提交的代码改动，请先合并或显式清理 Worktree 后再删除任务。",

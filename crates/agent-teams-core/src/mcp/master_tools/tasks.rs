@@ -170,6 +170,7 @@ pub(super) fn execute(
                 "provider": task.provider,
                 "isolation_type": task.isolation_type,
                 "branch_name": task.branch_name,
+                "pr_url": task.pr_url,
                 "workdir": task.workdir,
                 "mode": task.mode,
                 "linked_backlog_item_id": linked_backlog_item_id
@@ -213,6 +214,7 @@ pub(super) fn execute(
                         "provider": t.provider,
                         "isolation_type": t.isolation_type,
                         "branch_name": t.branch_name,
+                        "pr_url": t.pr_url,
                         "latest_step": t.latest_step_text,
                         "waiting_reason": t.waiting_reason,
                         "error_message": t.error_message,
@@ -326,6 +328,7 @@ pub(super) fn execute(
                 "provider": task.provider,
                 "isolation_type": task.isolation_type,
                 "branch_name": task.branch_name,
+                "pr_url": task.pr_url,
                 "workdir": task.workdir,
                 "latest_step": task.latest_step_text,
                 "latest_agent_reply": latest_agent_reply,
@@ -446,6 +449,20 @@ pub(super) fn execute(
                 .unwrap_or(true);
             let msg = orch.cleanup_task_worktree(&task_id, del_br)?;
             Ok(ToolExecResult::mutation(msg))
+        }
+        "cleanup_merged_tasks" => {
+            let project_filter = args.get("project").and_then(|v| v.as_str());
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let report = orch.cleanup_merged_worktrees(project_filter, dry_run)?;
+            let text = serde_json::to_string_pretty(&report)?;
+            if dry_run {
+                Ok(ToolExecResult::query(text))
+            } else {
+                Ok(ToolExecResult::mutation(text))
+            }
         }
         "archive_task" => {
             let raw_id = args
@@ -852,5 +869,153 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(ws_root);
         let _ = std::fs::remove_file(tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_cleanup_merged_tasks_and_pr_url_visibility() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "agent-teams-mcp-clean-{}",
+            Uuid::new_v4()
+        ));
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&repo_str, &["init", "-b", "main"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let defs = tool_definitions();
+        assert!(
+            defs.as_array()
+                .expect("tool_definitions must be an array")
+                .iter()
+                .any(|d| d["name"].as_str() == Some("cleanup_merged_tasks")),
+            "cleanup_merged_tasks must be exposed in Master MCP schemas"
+        );
+
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-mcp-clean".into(),
+            name: "mcp-clean-repo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let wt = crate::git::prepare_workdir_in_root(
+            &repo_str,
+            "mcp-clean-repo",
+            "1111aaaa-clean",
+            "Cleanable wt",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let pr_url = "https://github.com/acme/mcp-clean-repo/pull/7";
+        db.insert_task(&Task {
+            id: "1111aaaa-clean".into(),
+            project_id: "proj-mcp-clean".into(),
+            project_name: "mcp-clean-repo".into(),
+            title: "Cleanable wt".into(),
+            prompt: "work".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            pr_url: Some(pr_url.into()),
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // list_tasks & get_task_detail must include pr_url
+        let list_out = execute_tool_structured(&orch, "list_tasks", &json!({})).unwrap();
+        assert!(list_out.text.contains(pr_url));
+        let detail_out = execute_tool_structured(
+            &orch,
+            "get_task_detail",
+            &json!({ "task_id": "1111aaaa-clean" }),
+        )
+        .unwrap();
+        assert!(detail_out.text.contains(pr_url));
+
+        // dry_run=true -> Query intent & preserves worktree
+        let dry = execute_tool_structured(
+            &orch,
+            "cleanup_merged_tasks",
+            &json!({ "project": "mcp-clean-repo", "dry_run": true }),
+        )
+        .unwrap();
+        assert_eq!(dry.intent, crate::mcp::result::ToolIntent::Query);
+        assert!(std::path::Path::new(&wt.workdir).exists());
+
+        // dry_run=false -> Mutation intent, removes worktree, marks worktree_cleaned + archived
+        let real = execute_tool_structured(
+            &orch,
+            "cleanup_merged_tasks",
+            &json!({ "project": "mcp-clean-repo", "dry_run": false }),
+        )
+        .unwrap();
+        assert_eq!(real.intent, crate::mcp::result::ToolIntent::Mutation);
+        assert!(!std::path::Path::new(&wt.workdir).exists());
+        let updated = db.get_task("1111aaaa-clean").unwrap().unwrap();
+        assert_eq!(updated.status, "archived");
+        assert_eq!(
+            updated.isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

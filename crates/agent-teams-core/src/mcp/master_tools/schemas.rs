@@ -499,14 +499,25 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "cleanup_task_worktree",
-            "description": "清理指定任务的隔离 Worktree 目录和临时分支并归档。",
+            "description": "清理指定任务的隔离 Worktree 目录和临时分支并归档（请先确认已合并或用户明确要求放弃改动；批量清理已合入工作区请优先使用 cleanup_merged_tasks）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_id": { "type": "string" },
-                    "delete_branch": { "type": "boolean", "description": "是否同时删除 agent/* 临时分支，默认 true" }
+                    "delete_branch": { "type": "boolean", "description": "是否同时删除临时特性分支，默认 true" }
                 },
                 "required": ["task_id"]
+            }
+        },
+        {
+            "name": "cleanup_merged_tasks",
+            "description": "安全扫描并清理已完结的隔离 Worktree 任务（自动核验工作区干净、本地无未合并改动或远端 GitHub PR 已合入且无合入后新增本地提交，兼容 Merge/Squash/Rebase），仅清理确认安全的 Worktree 并归档，未合入或存在本地改动的任务严格保留并返回跳过原因。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string", "description": "可选：只扫描/清理指定项目（ID 或名称）的任务" },
+                    "dry_run": { "type": "boolean", "description": "是否仅预览可清理/跳过清单而不实际删除，默认 false" }
+                }
             }
         },
         {
