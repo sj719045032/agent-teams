@@ -2693,4 +2693,83 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn test_repo_baton_runbooks_json_discovers_cleanly_and_passes_guardrails() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root")
+            .to_path_buf();
+        let runbooks_file = repo_root.join(".baton").join("runbooks.json");
+        assert!(
+            runbooks_file.is_file(),
+            "repository runbook manifest must exist at {}",
+            runbooks_file.display()
+        );
+
+        let (dir, db, _host, orch, dummy_proj) =
+            setup_test_env(AutonomyLevel::HandsFree, "auto");
+        let repo_proj = Project {
+            id: "proj-agent-teams-self".into(),
+            name: "agent-teams".into(),
+            path: repo_root.to_string_lossy().to_string(),
+            ..dummy_proj
+        };
+        db.upsert_project(&repo_proj).unwrap();
+
+        let discovered = orch
+            .discover_project_runbooks(&repo_proj.id)
+            .expect("repo .baton/runbooks.json should discover without schema or guardrail errors");
+        let rb = discovered
+            .iter()
+            .find(|r| r.id == format!("{}:build-and-install-baton", repo_proj.id))
+            .expect("build-and-install-baton runbook should be discovered");
+
+        assert!(!rb.authorized_by_user, "freshly discovered runbook defaults to unauthorized");
+        assert!(rb.commit_step.irreversible, "commit step must be irreversible");
+        assert!(
+            rb.prepare_steps
+                .iter()
+                .any(|s| s.command.contains("pnpm tauri build --bundles app")),
+            "prepare steps should run pnpm tauri build --bundles app"
+        );
+        assert!(
+            rb.commit_step
+                .command
+                .contains("rm -rf /Applications/Baton.app")
+                && rb.commit_step.command.contains("ditto"),
+            "commit step should replace /Applications/Baton.app using ditto"
+        );
+
+        // Verify all prepare steps are strictly `Allow` under Balanced and Strict guardrails
+        for policy in [
+            crate::guardrails::GuardrailPolicy::balanced(),
+            crate::guardrails::GuardrailPolicy::strict(),
+        ] {
+            for step in &rb.prepare_steps {
+                let decision =
+                    crate::guardrails::evaluate_command(&step.command, &repo_root, &policy);
+                assert_eq!(
+                    decision,
+                    GuardrailDecision::Allow,
+                    "prepare step '{}' should be allowed under {:?}: {:?}",
+                    step.name,
+                    policy.mode,
+                    decision
+                );
+            }
+            let commit_decision =
+                crate::guardrails::evaluate_command(&rb.commit_step.command, &repo_root, &policy);
+            assert!(
+                !commit_decision.is_blocked(),
+                "commit step '{}' must not be blocked under {:?}: {:?}",
+                rb.commit_step.name,
+                policy.mode,
+                commit_decision
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

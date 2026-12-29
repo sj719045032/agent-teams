@@ -1,0 +1,27 @@
+{
+  "runbooks": [
+    {
+      "id": "build-and-install-baton",
+      "name": "打包并覆盖安装 Baton.app",
+      "description": "确定性本地打包 macOS Baton.app（0 Token 消耗），校验构建产物后经人工闸门确认覆盖安装到 /Applications/Baton.app",
+      "prepareSteps": [
+        {
+          "name": "打包构建 Baton.app",
+          "description": "执行 pnpm tauri build 仅打包本地 macOS .app（跳过更新签名产物与 DMG）",
+          "command": "pnpm tauri build --bundles app --config '{\"bundle\":{\"createUpdaterArtifacts\":false}}'"
+        },
+        {
+          "name": "校验构建产物",
+          "description": "确认 Baton.app 目录、可执行文件与 Info.plist 完整有效并输出产物大小",
+          "command": "APP_PATH=\"${CARGO_TARGET_DIR:-target}/release/bundle/macos/Baton.app\" && test -d \"$APP_PATH\" && test -x \"$APP_PATH/Contents/MacOS/agent-teams\" && test -f \"$APP_PATH/Contents/Info.plist\" && plutil -lint \"$APP_PATH/Contents/Info.plist\" && du -sh \"$APP_PATH\""
+        }
+      ],
+      "commitStep": {
+        "name": "覆盖安装到 /Applications/Baton.app",
+        "description": "确认构建产物存在后移除旧版 /Applications/Baton.app 并使用 ditto 覆盖安装",
+        "command": "APP_PATH=\"${CARGO_TARGET_DIR:-target}/release/bundle/macos/Baton.app\" && test -d \"$APP_PATH\" && rm -rf /Applications/Baton.app && ditto \"$APP_PATH\" /Applications/Baton.app && ls -ld /Applications/Baton.app",
+        "irreversible": true
+      }
+    }
+  ]
+}
