@@ -15,7 +15,8 @@ pub use pr::{
 };
 pub use remote::{
     build_web_pr_url, execute_current_branch_push, inspect_git_context, inspect_github_pr_info,
-    prepare_current_branch_push, push_current_branch, PreparedBranchPush,
+    prepare_current_branch_push, probe_github_pr_info, push_current_branch, PreparedBranchPush,
+    RemotePrLookupError,
 };
 pub use worktree::{
     cleanup_worktree, create_worktree_dir, evaluate_worktree_cleanup_safety,
