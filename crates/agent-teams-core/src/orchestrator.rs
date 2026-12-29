@@ -1,41 +1,71 @@
 //! Thin orchestration facade & service composition root (`Orchestrator`).
 //!
-//! Wires together independent domain services (`StartupRecoveryService`, `ApprovalService`,
-//! `DeliveryService`, `MasterSessionService`, `CallbackDispatchService`, `WorkerEventService`,
-//! `MasterContinuationEngine`, `TaskScheduler`, `WorkerPool`), runs production startup crash
-//! recovery before exposing the orchestrator to UI/MCP/background loops, and exposes a stable
-//! facade for GUI shells (`src-tauri`) and MCP handlers.
+//! Wires together all independent domain services via explicit dependency injection:
+//! - Leaf/mid services: `StartupRecoveryService`, `ApprovalService`, `BacklogService`,
+//!   `DeliveryService`, `MasterSessionService`, `CallbackDispatchService`, `NativeSwarmService`,
+//!   `VerificationService`, `SettingsService`, `DiagnosticsService`, `WorkflowService`, `GitService`
+//! - Coordination services: `TaskService`, `ProjectService`, `ContinuationService`, `TeamService`,
+//!   `WatchdogService`, `WorkerEventService`
+//!
+//! Runs production startup crash recovery before exposing the orchestrator to UI/MCP/background
+//! loops, and exposes a stable, thin facade for GUI shells (`src-tauri`) and MCP handlers.
 
 use crate::db::Database;
+use crate::diagnostics::DiagnosticExportResult;
+use crate::guardrails::GuardrailDecision;
 use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::master::{
     MasterContextUsage, MasterRuntimeState, MasterStreamEvent, MasterTraceEvent,
-    PersistentMasterAcp, TaskStreamEvent,
+    PersistentMasterAcp,
 };
+use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::{
-    CreatePrResult, DeliveryAction, DeliveryOutcome, MasterMessage, MergeResult, ModelInfo,
-    Project, QueuedTaskFollowup, UiActionEvent, VerificationReceipt,
+    AppSettings, AttachContinuationResult, Attachment, AutonomyLevel, BacklogItem, BacklogStatus,
+    ContinuationUpdateMode, CreatePrResult, CreateTeamInput, DeliveryAction, DeliveryOutcome,
+    DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage, MergeResult,
+    ModelInfo, PendingContinuation, Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup,
+    Task, TaskEvent, TaskGitContext, Team, TeamDetail, TeamMessage, UiActionEvent,
+    VerificationReceipt, WorkflowGateDecision, WorkflowRun,
 };
-use crate::scheduler::{SchedulerConfig, TaskScheduler};
+use crate::recovery::WorktreeGcReport;
+use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
 use crate::services::approval_service::ApprovalService;
 use crate::services::backlog_service::{
     BacklogCreateSource, BacklogService, CreateBacklogRequest, UpdateBacklogRequest,
 };
 use crate::services::callback_service::CallbackDispatchService;
-use crate::services::continuation_service::MasterContinuationEngine;
+use crate::services::continuation_service::{
+    CallbackBatchPlan, ContinuationService, ContinuationServiceDeps, MasterContinuationEngine,
+};
 use crate::services::delivery_service::{DeliveryRuntime, DeliveryService};
+use crate::services::diagnostics_service::DiagnosticsService;
+use crate::services::file_preview::LocalFilePreview;
+use crate::services::git_service::GitService;
 use crate::services::master_session_service::MasterSessionService;
+use crate::services::native_swarm::{NativeMultiAgentSnapshot, NativeSwarmService};
+use crate::services::project_service::ProjectService;
+use crate::services::settings_service::SettingsService;
+use crate::services::task_service::{TaskDispatchOptions, TaskService, TaskServiceDeps};
+use crate::services::team_service::{TeamService, TeamServiceDeps};
+use crate::services::verification_service::VerificationService;
+use crate::services::watchdog::{StallFinding, WatchdogService, WatchdogServiceDeps};
 use crate::services::worker_event_service::WorkerEventService;
+use crate::services::workflow_service::{WorkflowService, WorkflowStepOutcome, WorkflowStepSpec};
+use crate::services::KeyedLockMap;
+use crate::system_profile::SystemProfile;
 use crate::worker::approval::{ApprovalBroker, PendingApproval};
+use crate::worker::provider::ProviderBinaryStatus;
 use crate::worker::registry::ProviderRegistry;
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::Result;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 pub use crate::services::project_service::{build_terminal_open_command, parse_ide_command};
@@ -45,31 +75,34 @@ pub use crate::services::recovery_service::{
 };
 pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
 
-#[derive(Debug, Clone)]
-pub(crate) struct QueuedLaunchSpec {
-    pub prompt: String,
-    pub force_skip_permissions: bool,
-    pub attachment_paths: Vec<String>,
-    pub native_team: bool,
-}
-
 pub struct Orchestrator {
     pub db: Arc<Database>,
     pub workers: Arc<WorkerPool>,
     pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
-    pub continuation: MasterContinuationEngine,
+    pub continuation: Arc<MasterContinuationEngine>,
     pub provider_registry: Arc<ProviderRegistry>,
     pub host: Arc<dyn HostBridge>,
     pub runtime: tokio::runtime::Handle,
 
     // Independent domain services composed via explicit dependency injection
-    pub recovery: StartupRecoveryService,
+    pub recovery: Arc<StartupRecoveryService>,
     pub approval_service: Arc<ApprovalService>,
     pub backlog_service: Arc<BacklogService>,
     pub delivery_service: Arc<DeliveryService>,
     pub master_session_service: Arc<MasterSessionService>,
     pub callback_service: Arc<CallbackDispatchService>,
+    pub native_swarm_service: Arc<NativeSwarmService>,
+    pub verification_service: Arc<VerificationService>,
+    pub settings_service: Arc<SettingsService>,
+    pub diagnostics_service: Arc<DiagnosticsService>,
+    pub workflow_service: Arc<WorkflowService>,
+    pub git_service: Arc<GitService>,
+    pub task_service: Arc<TaskService>,
+    pub project_service: Arc<ProjectService>,
+    pub continuation_service: Arc<ContinuationService>,
+    pub team_service: Arc<TeamService>,
+    pub watchdog_service: Arc<WatchdogService>,
     pub worker_event_service: Arc<WorkerEventService>,
 
     // Shared runtime channels & coordination primitives
@@ -80,16 +113,9 @@ pub struct Orchestrator {
     pub master_acp_pid: Arc<AtomicU32>,
     pub master_cancel_requested: Arc<AtomicBool>,
     pub shutting_down: Arc<AtomicBool>,
-    pub mcp_url: Mutex<String>,
-    team_mcp_secret: Mutex<String>,
+    pub mcp_url: Arc<Mutex<String>>,
+    team_mcp_secret: Arc<Mutex<String>>,
     pub stalled_notified: Arc<Mutex<HashSet<String>>>,
-    pub cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
-    pub cached_providers: Mutex<Option<Vec<crate::worker::provider::ProviderBinaryStatus>>>,
-    project_git_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    team_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
-    pub(crate) task_started_at: Mutex<HashMap<String, i64>>,
-    pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
-    pub(crate) queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
     worktrees_root: PathBuf,
 }
 
@@ -106,9 +132,7 @@ impl Orchestrator {
         let max_workers = db
             .load_settings()
             .map(|s| s.max_concurrent_workers)
-            .unwrap_or_else(|_| {
-                crate::system_profile::SystemProfile::current().recommended_max_concurrent_workers
-            });
+            .unwrap_or_else(|_| SystemProfile::current().recommended_max_concurrent_workers);
         let scheduler = Arc::new(TaskScheduler::new(SchedulerConfig::new(
             max_workers,
             max_workers,
@@ -117,16 +141,29 @@ impl Orchestrator {
         let worktrees_root = db.worktrees_root().to_path_buf();
         let enable_startup_gc = db.uses_primary_data_dir();
 
+        // Shared Layer-0 primitives
         let workers = Arc::new(WorkerPool::new());
         let approvals = Arc::new(ApprovalBroker::new());
+        let continuation = Arc::new(MasterContinuationEngine::with_db(Arc::clone(&db)));
+        let provider_registry = Arc::new(ProviderRegistry::with_builtin_providers());
         let stalled_notified = Arc::new(Mutex::new(HashSet::new()));
+        let master_lock = Arc::new(AsyncMutex::new(()));
+        let master_acp = Arc::new(AsyncMutex::new(None));
+        let master_acp_pid = Arc::new(AtomicU32::new(0));
+        let master_cancel_requested = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let mcp_url = Arc::new(Mutex::new(String::new()));
+        let team_mcp_secret = Arc::new(Mutex::new(String::new()));
+        let project_git_locks = Arc::new(KeyedLockMap::new());
+        let team_locks = Arc::new(KeyedLockMap::new());
 
-        let recovery = StartupRecoveryService::new(
+        // Layer-1: Leaf domain services
+        let recovery = Arc::new(StartupRecoveryService::new(
             Arc::clone(&db),
             Arc::clone(&approvals),
             Arc::clone(&host),
             worktrees_root.clone(),
-        );
+        ));
         let approval_service = Arc::new(ApprovalService::new(
             Arc::clone(&db),
             Arc::clone(&approvals),
@@ -135,13 +172,124 @@ impl Orchestrator {
         ));
         let backlog_service = Arc::new(BacklogService::new(Arc::clone(&db), Arc::clone(&host)));
         let delivery_service = Arc::new(DeliveryService::new(Arc::clone(&db), Arc::clone(&host)));
-        let continuation = MasterContinuationEngine::with_db(Arc::clone(&db));
         let master_session_service =
             Arc::new(MasterSessionService::new(Arc::clone(&db), Arc::clone(&host)));
         let callback_service = Arc::new(CallbackDispatchService::new(
             Arc::clone(&db),
             system_callback_tx.clone(),
         ));
+        let native_swarm_service = Arc::new(NativeSwarmService::new(Arc::clone(&db)));
+        let verification_service =
+            Arc::new(VerificationService::new(Arc::clone(&db), Arc::clone(&host)));
+        let settings_service = Arc::new(SettingsService::new(
+            Arc::clone(&db),
+            Arc::clone(&host),
+            Arc::clone(&provider_registry),
+            Arc::clone(&scheduler),
+            Arc::clone(&mcp_url),
+            Arc::clone(&master_acp_pid),
+        ));
+
+        // Layer-2: Mid-level domain services
+        let diagnostics_service = Arc::new(DiagnosticsService::new(
+            Arc::clone(&db),
+            Arc::clone(&host),
+            Arc::clone(&scheduler),
+            Arc::clone(&settings_service),
+            Arc::clone(&master_session_service),
+            Arc::clone(&master_lock),
+        ));
+        let workflow_service = Arc::new(WorkflowService::new(
+            Arc::clone(&db),
+            Arc::clone(&approvals),
+            Arc::clone(&host),
+            Arc::clone(&recovery),
+            Arc::clone(&diagnostics_service),
+        ));
+        let git_service = Arc::new(GitService::new(
+            Arc::clone(&db),
+            Arc::clone(&host),
+            Arc::clone(&scheduler),
+            Arc::clone(&workers),
+            Arc::clone(&approval_service),
+            Arc::clone(&backlog_service),
+            Arc::clone(&verification_service),
+            Arc::clone(&project_git_locks),
+            worktrees_root.clone(),
+        ));
+
+        // Layer-3: Coordination domain services
+        let task_service = Arc::new(TaskService::new(TaskServiceDeps {
+            db: Arc::clone(&db),
+            host: Arc::clone(&host),
+            runtime: runtime.clone(),
+            workers: Arc::clone(&workers),
+            approvals: Arc::clone(&approvals),
+            scheduler: Arc::clone(&scheduler),
+            provider_registry: Arc::clone(&provider_registry),
+            stalled_notified: Arc::clone(&stalled_notified),
+            project_git_locks: Arc::clone(&project_git_locks),
+            team_locks: Arc::clone(&team_locks),
+            mcp_url: Arc::clone(&mcp_url),
+            team_mcp_secret: Arc::clone(&team_mcp_secret),
+            worker_event_tx: worker_event_tx.clone(),
+            worktrees_root: worktrees_root.clone(),
+            approval_service: Arc::clone(&approval_service),
+            callback_service: Arc::clone(&callback_service),
+            settings_service: Arc::clone(&settings_service),
+            verification_service: Arc::clone(&verification_service),
+            diagnostics_service: Arc::clone(&diagnostics_service),
+        }));
+        let project_service = Arc::new(ProjectService::new(
+            Arc::clone(&db),
+            Arc::clone(&host),
+            Arc::clone(&scheduler),
+            Arc::clone(&backlog_service),
+            Arc::clone(&task_service),
+            Arc::clone(&project_git_locks),
+        ));
+        let continuation_service = Arc::new(ContinuationService::new(ContinuationServiceDeps {
+            db: Arc::clone(&db),
+            host: Arc::clone(&host),
+            runtime: runtime.clone(),
+            workers: Arc::clone(&workers),
+            continuation: Arc::clone(&continuation),
+            system_callback_tx: system_callback_tx.clone(),
+            team_locks: Arc::clone(&team_locks),
+            backlog_service: Arc::clone(&backlog_service),
+            workflow_service: Arc::clone(&workflow_service),
+            verification_service: Arc::clone(&verification_service),
+            task_service: Arc::clone(&task_service),
+            delivery_service: Arc::clone(&delivery_service),
+        }));
+        let team_service = Arc::new(TeamService::new(TeamServiceDeps {
+            db: Arc::clone(&db),
+            host: Arc::clone(&host),
+            scheduler: Arc::clone(&scheduler),
+            continuation: Arc::clone(&continuation),
+            stalled_notified: Arc::clone(&stalled_notified),
+            mcp_url: Arc::clone(&mcp_url),
+            team_mcp_secret: Arc::clone(&team_mcp_secret),
+            project_git_locks: Arc::clone(&project_git_locks),
+            team_locks: Arc::clone(&team_locks),
+            system_callback_tx: system_callback_tx.clone(),
+            approval_service: Arc::clone(&approval_service),
+            task_service: Arc::clone(&task_service),
+            git_service: Arc::clone(&git_service),
+            continuation_service: Arc::clone(&continuation_service),
+        }));
+        let watchdog_service = Arc::new(WatchdogService::new(WatchdogServiceDeps {
+            db: Arc::clone(&db),
+            host: Arc::clone(&host),
+            workers: Arc::clone(&workers),
+            continuation: Arc::clone(&continuation),
+            stalled_notified: Arc::clone(&stalled_notified),
+            system_callback_tx: system_callback_tx.clone(),
+            approval_service: Arc::clone(&approval_service),
+            task_service: Arc::clone(&task_service),
+            team_service: Arc::clone(&team_service),
+            continuation_service: Arc::clone(&continuation_service),
+        }));
         let worker_event_service = Arc::new(WorkerEventService::new(
             Arc::clone(&db),
             Arc::clone(&workers),
@@ -158,7 +306,7 @@ impl Orchestrator {
             approvals,
             scheduler,
             continuation,
-            provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
+            provider_registry,
             host,
             runtime: runtime.clone(),
             recovery,
@@ -167,24 +315,28 @@ impl Orchestrator {
             delivery_service,
             master_session_service,
             callback_service,
+            native_swarm_service,
+            verification_service,
+            settings_service,
+            diagnostics_service,
+            workflow_service,
+            git_service,
+            task_service,
+            project_service,
+            continuation_service,
+            team_service,
+            watchdog_service,
             worker_event_service,
             worker_event_tx,
             system_callback_tx,
-            master_lock: Arc::new(AsyncMutex::new(())),
-            master_acp: Arc::new(AsyncMutex::new(None)),
-            master_acp_pid: Arc::new(AtomicU32::new(0)),
-            master_cancel_requested: Arc::new(AtomicBool::new(false)),
-            shutting_down: Arc::new(AtomicBool::new(false)),
-            mcp_url: Mutex::new(String::new()),
-            team_mcp_secret: Mutex::new(String::new()),
+            master_lock,
+            master_acp,
+            master_acp_pid,
+            master_cancel_requested,
+            shutting_down,
+            mcp_url,
+            team_mcp_secret,
             stalled_notified,
-            cached_models: Mutex::new(HashMap::new()),
-            cached_providers: Mutex::new(None),
-            project_git_locks: Mutex::new(HashMap::new()),
-            team_locks: Mutex::new(HashMap::new()),
-            task_started_at: Mutex::new(HashMap::new()),
-            queued_launches: Mutex::new(HashMap::new()),
-            queued_followups: Mutex::new(HashMap::new()),
             worktrees_root,
         });
 
@@ -211,19 +363,19 @@ impl Orchestrator {
             });
         }
         {
-            let orch_clone = Arc::clone(&orch);
+            let watchdog_svc = Arc::clone(&orch.watchdog_service);
+            let delivery_rt: Arc<dyn DeliveryRuntime> = Arc::clone(&orch) as Arc<dyn DeliveryRuntime>;
             runtime.spawn(async move {
-                orch_clone.run_stall_watchdog().await;
+                watchdog_svc.run_stall_watchdog(delivery_rt).await;
             });
         }
 
         // 4. Background safe orphan worktree GC scan (primary data dir only)
         if enable_startup_gc {
-            let orch_clone = Arc::clone(&orch);
+            let git_svc = Arc::clone(&orch.git_service);
             runtime.spawn(async move {
                 let res =
-                    tokio::task::spawn_blocking(move || orch_clone.run_worktree_gc(false, 3600))
-                        .await;
+                    tokio::task::spawn_blocking(move || git_svc.run_worktree_gc(false, 3600)).await;
                 match res {
                     Ok(Ok(report)) => {
                         logging::info(
@@ -277,7 +429,7 @@ impl Orchestrator {
         action: &str,
         reason: Option<String>,
         answers: Option<HashMap<String, Vec<String>>>,
-        overrides: Option<serde_json::Value>,
+        overrides: Option<Value>,
     ) -> Result<PendingApproval> {
         self.approval_service.resolve_with_overrides(
             approval_id,
@@ -286,12 +438,13 @@ impl Orchestrator {
             answers,
             overrides,
             |run_id, step_id, decision| {
-                self.apply_workflow_gate_decision(run_id, step_id, decision)
+                self.workflow_service
+                    .apply_workflow_gate_decision(run_id, step_id, decision)
             },
             |run_id| {
-                let orch = Arc::clone(self);
+                let wf_svc = Arc::clone(&self.workflow_service);
                 self.runtime.spawn(async move {
-                    if let Err(err) = orch.execute_runbook_commit_step(&run_id, None).await {
+                    if let Err(err) = wf_svc.execute_runbook_commit_step(&run_id, None).await {
                         logging::warn(
                             "workflow-runbook",
                             &format!("执行 Runbook 提交步骤失败 (run_id={}): {}", run_id, err),
@@ -306,18 +459,14 @@ impl Orchestrator {
         self.approval_service.apply_approval_requested(approval);
     }
 
-    pub(crate) fn cancel_task_approvals(&self, task_id: &str) {
-        self.approval_service.cancel_for_task(task_id);
-    }
-
     // ---------- Backlog Service Facade ----------
 
     pub fn list_backlog_items(
         &self,
         project_filter: Option<&str>,
-        status: Option<crate::models::BacklogStatus>,
+        status: Option<BacklogStatus>,
         include_closed: bool,
-    ) -> Result<Vec<crate::models::BacklogItem>> {
+    ) -> Result<Vec<BacklogItem>> {
         self.backlog_service
             .list_items(project_filter, status, include_closed)
     }
@@ -326,7 +475,7 @@ impl Orchestrator {
         &self,
         req: CreateBacklogRequest,
         source: BacklogCreateSource,
-    ) -> Result<crate::models::BacklogItem> {
+    ) -> Result<BacklogItem> {
         self.backlog_service.create_item(req, source)
     }
 
@@ -334,7 +483,7 @@ impl Orchestrator {
         &self,
         item_id: &str,
         req: UpdateBacklogRequest,
-    ) -> Result<crate::models::BacklogItem> {
+    ) -> Result<BacklogItem> {
         self.backlog_service.update_item(item_id, req)
     }
 
@@ -394,20 +543,15 @@ impl Orchestrator {
 
     // ---------- Startup Recovery Service Facade ----------
 
-    /// Runs the full idempotent startup crash-recovery pipeline against the current DB state
-    /// while skipping any tasks currently live in `self.workers`.
     pub fn run_startup_recovery(&self) -> Result<StartupRecoveryReport> {
         let active_ids = self.workers.active_task_ids();
         self.recovery.run_startup_recovery(&active_ids)
     }
 
-    /// Returns the most recent `StartupRecoveryReport` captured during startup recovery.
     pub fn last_startup_recovery_report(&self) -> Option<StartupRecoveryReport> {
         self.recovery.last_report()
     }
 
-    /// Returns any pending interrupted standalone tasks, paused teams & paused workflows from
-    /// startup recovery after verifying live DB state.
     pub fn get_startup_recovery(&self) -> Option<StartupRecoveryState> {
         self.recovery.get_pending_recovery()
     }
@@ -419,11 +563,12 @@ impl Orchestrator {
     pub fn resume_interrupted_work(&self) -> Result<ResumeInterruptedResult> {
         let res = self.recovery.resume_interrupted_work(
             |task_id, prompt| {
-                self.send_to_task(task_id, prompt.to_string(), None, None, None, false, vec![])
+                self.task_service
+                    .send_to_task(task_id, prompt.to_string(), None, None, None, false, vec![])
                     .map(|_| ())
             },
-            |team_id| self.resume_team(team_id),
-            |wf_id| self.resume_workflow_run(wf_id),
+            |team_id| self.team_service.resume_team(team_id),
+            |wf_id| self.workflow_service.resume_workflow_run(wf_id),
         )?;
         self.emit_tasks_changed();
         self.emit_teams_changed();
@@ -433,11 +578,12 @@ impl Orchestrator {
     pub fn maybe_auto_resume_interrupted(&self) {
         let resumed = self.recovery.maybe_auto_resume_interrupted(
             |task_id, prompt| {
-                self.send_to_task(task_id, prompt.to_string(), None, None, None, false, vec![])
+                self.task_service
+                    .send_to_task(task_id, prompt.to_string(), None, None, None, false, vec![])
                     .map(|_| ())
             },
-            |team_id| self.resume_team(team_id),
-            |wf_id| self.resume_workflow_run(wf_id),
+            |team_id| self.team_service.resume_team(team_id),
+            |wf_id| self.workflow_service.resume_workflow_run(wf_id),
         );
         if resumed.is_some() {
             self.emit_tasks_changed();
@@ -517,11 +663,11 @@ impl Orchestrator {
         self.master_session_service.clear_turn_ui_cards();
     }
 
-    pub fn record_turn_ui_card(&self, card: serde_json::Value) {
+    pub fn record_turn_ui_card(&self, card: Value) {
         self.master_session_service.record_turn_ui_card(card);
     }
 
-    pub fn take_turn_ui_cards(&self) -> Vec<serde_json::Value> {
+    pub fn take_turn_ui_cards(&self) -> Vec<Value> {
         self.master_session_service.take_turn_ui_cards()
     }
 
@@ -562,7 +708,7 @@ impl Orchestrator {
     pub fn restore_past_session_from_mcp(
         &self,
         session_id: &str,
-    ) -> Result<(crate::migrations::MasterSession, i64)> {
+    ) -> Result<(MasterSession, i64)> {
         self.master_session_service
             .restore_past_session_from_mcp(self, session_id)
     }
@@ -570,7 +716,7 @@ impl Orchestrator {
     pub async fn restore_past_session(
         self: &Arc<Self>,
         session_id: &str,
-    ) -> Result<(crate::migrations::MasterSession, i64)> {
+    ) -> Result<(MasterSession, i64)> {
         self.master_session_service
             .restore_past_session(self, session_id)
             .await
@@ -580,26 +726,777 @@ impl Orchestrator {
         self.master_session_service.compact_context(self).await
     }
 
-    // ---------- Locks, MCP Config, Skills & Host Event Helpers ----------
+    // ---------- Settings & Provider Detection Facade ----------
 
-    pub(crate) fn project_git_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self
-            .project_git_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(project_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+    pub fn check_health(&self) -> HealthStatus {
+        self.settings_service.check_health()
+    }
+
+    pub fn emit_health_changed(&self) {
+        self.settings_service.emit_health_changed();
+    }
+
+    pub fn set_default_worker_mode(
+        &self,
+        mode: &str,
+        apply_to_existing_projects: bool,
+    ) -> Result<AppSettings> {
+        self.settings_service
+            .set_default_worker_mode(mode, apply_to_existing_projects)
+    }
+
+    pub fn set_default_autonomy_level(&self, level: AutonomyLevel) -> Result<AppSettings> {
+        self.settings_service.set_default_autonomy_level(level)
+    }
+
+    pub async fn set_master_model(self: &Arc<Self>, model: &str) -> Result<AppSettings> {
+        self.settings_service.set_master_model(self, model).await
+    }
+
+    pub(crate) fn effective_provider_paths(&self, settings: &AppSettings) -> HashMap<String, String> {
+        self.settings_service.effective_provider_paths(settings)
+    }
+
+    pub fn resolve_agy_binary_path(&self, settings: &AppSettings) -> String {
+        self.settings_service.resolve_agy_binary_path(settings)
+    }
+
+    pub fn detect_providers(&self) -> Vec<ProviderBinaryStatus> {
+        self.settings_service.detect_providers()
+    }
+
+    pub fn get_installed_provider_ids(&self) -> Vec<String> {
+        self.settings_service.get_installed_provider_ids()
+    }
+
+    pub fn list_models_for_provider(
+        &self,
+        provider_id: Option<&str>,
+        force_refresh: bool,
+    ) -> Vec<ModelInfo> {
+        self.settings_service
+            .list_models_for_provider(provider_id, force_refresh)
+    }
+
+    pub fn update_settings(&self, settings: AppSettings) -> Result<AppSettings> {
+        self.settings_service
+            .update_settings(settings, |task_id| {
+                self.task_service.launch_promoted_task(task_id);
+            })
+    }
+
+    // ---------- Diagnostics, Guardrails & Session Switch Facade ----------
+
+    pub fn export_diagnostics(&self) -> Result<DiagnosticExportResult> {
+        self.diagnostics_service.export_diagnostics()
+    }
+
+    pub fn get_telemetry_summary(&self, since_ms: Option<i64>) -> Result<TelemetrySummary> {
+        self.diagnostics_service.get_telemetry_summary(since_ms)
+    }
+
+    pub fn get_scheduler_snapshot(&self) -> SchedulerSnapshot {
+        self.diagnostics_service.get_scheduler_snapshot()
+    }
+
+    pub fn get_system_profile(&self) -> SystemProfile {
+        self.diagnostics_service.get_system_profile()
+    }
+
+    pub fn list_master_sessions(&self, include_archived: bool) -> Result<Vec<MasterSession>> {
+        self.diagnostics_service
+            .list_master_sessions(include_archived)
+    }
+
+    pub async fn create_master_session(
+        self: &Arc<Self>,
+        title: Option<String>,
+    ) -> Result<MasterSession> {
+        self.diagnostics_service
+            .create_master_session(self, title)
+            .await
+    }
+
+    pub async fn switch_master_session(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<MasterSession> {
+        self.diagnostics_service
+            .switch_master_session(self, session_id)
+            .await
+    }
+
+    pub fn evaluate_command_guardrail(
+        &self,
+        task_id: Option<&str>,
+        project_id: Option<&str>,
+        action: &str,
+        command: &str,
+        workdir: &Path,
+    ) -> GuardrailDecision {
+        self.diagnostics_service
+            .evaluate_command_guardrail(task_id, project_id, action, command, workdir)
+    }
+
+    // ---------- Native Swarm Inspector Facade ----------
+
+    pub fn get_task_native_swarm(&self, task_id: &str) -> Result<Option<NativeMultiAgentSnapshot>> {
+        self.native_swarm_service.get_task_native_swarm(task_id)
+    }
+
+    // ---------- Verification Gate Facade ----------
+
+    pub async fn run_task_verification(
+        &self,
+        task_id: &str,
+    ) -> std::result::Result<VerificationReceipt, String> {
+        self.verification_service.run_task_verification(task_id).await
+    }
+
+    pub async fn run_task_verification_with_timeout(
+        &self,
+        task_id: &str,
+        timeout: Duration,
+    ) -> std::result::Result<VerificationReceipt, String> {
+        self.verification_service
+            .run_task_verification_with_timeout(task_id, timeout)
+            .await
+    }
+
+    pub fn list_task_verifications(
+        &self,
+        task_id: &str,
+    ) -> std::result::Result<Vec<VerificationReceipt>, String> {
+        self.verification_service.list_task_verifications(task_id)
+    }
+
+    pub fn check_verification_freshness(
+        &self,
+        task_id: &str,
+    ) -> std::result::Result<(bool, Option<VerificationReceipt>, Option<String>), String> {
+        self.verification_service
+            .check_verification_freshness(task_id)
+    }
+
+    // ---------- Git & Worktree Operations Facade ----------
+
+    pub fn get_task_git_context(&self, task_id: &str) -> Result<TaskGitContext> {
+        self.git_service.get_task_git_context(task_id)
+    }
+
+    pub fn get_task_diff(&self, task_id: &str) -> Result<DiffResult> {
+        self.git_service.get_task_diff(task_id)
+    }
+
+    pub fn create_task_pr(
+        &self,
+        task_id: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: bool,
+        base_branch: Option<&str>,
+    ) -> Result<CreatePrResult> {
+        self.git_service
+            .create_task_pr(task_id, title, body, draft, base_branch)
+    }
+
+    pub fn update_task_pr(
+        &self,
+        task_id: &str,
+        commit_message: Option<&str>,
+    ) -> Result<PushBranchResult> {
+        self.git_service.update_task_pr(task_id, commit_message)
+    }
+
+    pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
+        self.git_service.merge_task_worktree(task_id)
+    }
+
+    pub fn push_task_branch(&self, task_id: &str) -> Result<PushBranchResult> {
+        self.git_service.push_task_branch(task_id)
+    }
+
+    pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
+        self.git_service
+            .cleanup_task_worktree(task_id, delete_branch, |promoted_id| {
+                self.task_service.launch_promoted_task(promoted_id);
+            })
+    }
+
+    pub fn run_worktree_gc(&self, dry_run: bool, min_age_secs: u64) -> Result<WorktreeGcReport> {
+        self.git_service.run_worktree_gc(dry_run, min_age_secs)
+    }
+
+    // ---------- Project, File Preview & Attachment Facade ----------
+
+    pub fn validate_authorized_path(&self, raw_path: &str) -> Result<PathBuf> {
+        self.project_service.validate_authorized_path(raw_path)
+    }
+
+    pub fn read_authorized_file_preview(
+        &self,
+        raw_ref: &str,
+        base_dir: Option<&str>,
+    ) -> Result<LocalFilePreview> {
+        self.project_service
+            .read_authorized_file_preview(raw_ref, base_dir)
+    }
+
+    pub fn read_authorized_image_data_url(
+        &self,
+        raw_ref: &str,
+        base_dir: Option<&str>,
+    ) -> Result<String> {
+        self.project_service
+            .read_authorized_image_data_url(raw_ref, base_dir)
+    }
+
+    pub fn open_path_in_terminal(&self, raw_path: &str) -> Result<()> {
+        self.project_service.open_path_in_terminal(raw_path)
+    }
+
+    pub fn open_path_in_ide(&self, raw_path: &str) -> Result<()> {
+        self.project_service.open_path_in_ide(raw_path)
+    }
+
+    pub fn scan_local_repos(&self, root: Option<&str>, max_depth: usize) -> Result<Vec<Value>> {
+        self.project_service.scan_local_repos(root, max_depth)
+    }
+
+    pub fn save_attachment_bytes(
+        &self,
+        bytes: Vec<u8>,
+        file_name: Option<String>,
+    ) -> Result<Attachment> {
+        self.project_service.save_attachment_bytes(bytes, file_name)
+    }
+
+    pub fn save_attachment_path(&self, path: String) -> Result<Attachment> {
+        self.project_service.save_attachment_path(path)
+    }
+
+    pub fn read_attachment_data_url(&self, attachment_id: &str) -> Result<String> {
+        self.project_service.read_attachment_data_url(attachment_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_project(
+        &self,
+        id: Option<String>,
+        name: String,
+        path: String,
+        description: String,
+        default_mode: String,
+        init_script: Option<String>,
+        default_instructions: String,
+    ) -> Result<Project> {
+        self.project_service.register_project(
+            id,
+            name,
+            path,
+            description,
+            default_mode,
+            init_script,
+            default_instructions,
         )
     }
 
-    pub(crate) fn team_lock(&self, team_id: &str) -> Arc<Mutex<()>> {
-        let mut map = self.team_locks.lock().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(
-            map.entry(team_id.to_string())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
+    pub fn update_project_autonomy_settings(
+        &self,
+        project_id: &str,
+        verify_command: Option<String>,
+        delivery_policy: DeliveryPolicy,
+        autonomy_override: Option<AutonomyLevel>,
+    ) -> Result<Project> {
+        self.project_service.update_project_autonomy_settings(
+            project_id,
+            verify_command,
+            delivery_policy,
+            autonomy_override,
         )
     }
+
+    pub fn detect_project_verify_command(&self, repo_path: &str) -> Option<String> {
+        self.project_service.detect_project_verify_command(repo_path)
+    }
+
+    pub fn detect_verify_command_for_project(&self, project_id: &str) -> Result<Option<String>> {
+        self.project_service
+            .detect_verify_command_for_project(project_id)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<()> {
+        self.project_service.delete_project(id)
+    }
+
+    pub fn project_summary_map(&self) -> HashMap<String, i64> {
+        self.project_service.project_summary_map()
+    }
+
+    // ---------- Task Lifecycle & Queued Follow-ups Facade ----------
+
+    pub fn rename_task(&self, task_id: &str, title: &str) -> Result<Task> {
+        self.task_service.rename_task(task_id, title)
+    }
+
+    pub fn update_task_mode(&self, task_id: &str, mode: &str) -> Result<Task> {
+        self.task_service.update_task_mode(task_id, mode)
+    }
+
+    pub fn update_task_model(&self, task_id: &str, model: &str) -> Result<Task> {
+        self.task_service.update_task_model(task_id, model)
+    }
+
+    pub fn update_task_provider(&self, task_id: &str, provider: &str) -> Result<Task> {
+        self.task_service.update_task_provider(task_id, provider)
+    }
+
+    pub fn get_task_events(&self, task_id: &str) -> Result<Vec<TaskEvent>> {
+        self.task_service.get_task_events(task_id)
+    }
+
+    pub fn dispatch_task(&self, input: DispatchTaskInput) -> Result<Task> {
+        self.task_service.dispatch_task(input)
+    }
+
+    pub fn dispatch_task_with_options(
+        &self,
+        input: DispatchTaskInput,
+        options: TaskDispatchOptions,
+    ) -> Result<Task> {
+        self.task_service.dispatch_task_with_options(input, options)
+    }
+
+    pub fn link_task_to_workflow(
+        &self,
+        task_id: &str,
+        workflow_run_id: Option<&str>,
+        workflow_step_id: Option<&str>,
+    ) -> Result<Task> {
+        self.task_service
+            .link_task_to_workflow(task_id, workflow_run_id, workflow_step_id)
+    }
+
+    pub(crate) fn on_task_terminal_state(
+        &self,
+        task_opt: Option<&Task>,
+        task_id: &str,
+        terminal_status: &str,
+        total_tokens: Option<i64>,
+        record_telemetry: bool,
+    ) -> bool {
+        self.task_service.on_task_terminal_state(
+            task_opt,
+            task_id,
+            terminal_status,
+            total_tokens,
+            record_telemetry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_to_task(
+        &self,
+        task_id: &str,
+        message: String,
+        override_mode: Option<String>,
+        override_model: Option<String>,
+        override_provider: Option<String>,
+        force_skip_permissions: bool,
+        attachment_ids: Vec<String>,
+    ) -> Result<Task> {
+        self.task_service.send_to_task(
+            task_id,
+            message,
+            override_mode,
+            override_model,
+            override_provider,
+            force_skip_permissions,
+            attachment_ids,
+        )
+    }
+
+    pub fn list_queued_task_followups(&self, task_id: &str) -> Vec<QueuedTaskFollowup> {
+        self.task_service.list_queued_task_followups(task_id)
+    }
+
+    pub fn queue_task_followup(
+        &self,
+        task_id: &str,
+        message: String,
+        attachment_ids: Vec<String>,
+    ) -> Result<Vec<QueuedTaskFollowup>> {
+        self.task_service
+            .queue_task_followup(task_id, message, attachment_ids)
+    }
+
+    pub fn cancel_queued_task_followup(
+        &self,
+        task_id: &str,
+        followup_id: &str,
+    ) -> Vec<QueuedTaskFollowup> {
+        self.task_service
+            .cancel_queued_task_followup(task_id, followup_id)
+    }
+
+    pub fn send_queued_task_followup_now(
+        &self,
+        task_id: &str,
+        followup_id: Option<&str>,
+    ) -> Result<Task> {
+        self.task_service
+            .send_queued_task_followup_now(task_id, followup_id)
+    }
+
+    pub(crate) fn drain_queued_followups_if_any(&self, task_id: &str) -> bool {
+        self.task_service.drain_queued_followups_if_any(task_id)
+    }
+
+    pub fn wake_task_for_team_handoff(
+        &self,
+        task_id: &str,
+        clean_board_markdown: String,
+        cli_prompt_with_xml: String,
+    ) -> Result<Task> {
+        self.task_service
+            .wake_task_for_team_handoff(task_id, clean_board_markdown, cli_prompt_with_xml)
+    }
+
+    pub fn resume_task(
+        &self,
+        task_id: &str,
+        message: Option<String>,
+        override_provider: Option<String>,
+        override_model: Option<String>,
+    ) -> Result<Task> {
+        self.task_service
+            .resume_task(task_id, message, override_provider, override_model)
+    }
+
+    pub fn stop_task(&self, task_id: &str) -> Result<()> {
+        self.task_service.stop_task(task_id)
+    }
+
+    pub fn archive_task(&self, task_id: &str) -> Result<()> {
+        self.task_service.archive_task(task_id)
+    }
+
+    pub fn unarchive_task(&self, task_id: &str) -> Result<()> {
+        self.task_service.unarchive_task(task_id)
+    }
+
+    pub fn delete_task(&self, task_id: &str) -> Result<()> {
+        self.task_service.delete_task(task_id)
+    }
+
+    // ---------- Team Collaboration Facade ----------
+
+    pub fn emit_teams_changed(&self) {
+        self.team_service.emit_teams_changed();
+    }
+
+    pub fn team_mcp_url_for_task(&self, team_id: &str, task_id: &str) -> Option<String> {
+        self.team_service.team_mcp_url_for_task(team_id, task_id)
+    }
+
+    pub fn build_team_peer_extra_dirs(
+        &self,
+        team_id: &str,
+        self_task_id: &str,
+        self_workdir: &str,
+    ) -> Vec<String> {
+        self.team_service
+            .build_team_peer_extra_dirs(team_id, self_task_id, self_workdir)
+    }
+
+    pub fn build_team_member_preamble(
+        &self,
+        team_id: &str,
+        self_task_id: &str,
+        member_name: &str,
+    ) -> String {
+        self.team_service
+            .build_team_member_preamble(team_id, self_task_id, member_name)
+    }
+
+    pub fn list_team_details(&self) -> Result<Vec<TeamDetail>> {
+        self.team_service.list_team_details()
+    }
+
+    pub fn get_team_detail(&self, team_id: &str) -> Result<TeamDetail> {
+        self.team_service.get_team_detail(team_id)
+    }
+
+    pub fn create_team(&self, input: CreateTeamInput) -> Result<TeamDetail> {
+        self.team_service.create_team(input)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_team_message(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        explicit_mentions: &[String],
+        content: &str,
+        include_diff: bool,
+        attachment_ids: &[String],
+    ) -> Result<TeamMessage> {
+        self.team_service.post_team_message(
+            team_id,
+            sender_task_id,
+            sender_name,
+            explicit_mentions,
+            content,
+            include_diff,
+            attachment_ids,
+        )
+    }
+
+    pub fn disband_team(&self, team_id: &str) -> Result<Team> {
+        self.team_service.disband_team(team_id)
+    }
+
+    pub fn resume_team(&self, team_id: &str) -> Result<TeamDetail> {
+        self.team_service.resume_team(team_id)
+    }
+
+    pub fn reconcile_team_lifecycle(self: &Arc<Self>, team_id: &str) {
+        self.team_service
+            .reconcile_team_lifecycle(team_id, Arc::clone(self) as Arc<dyn DeliveryRuntime>);
+    }
+
+    pub fn check_pending_team_mentions_on_idle(&self, task_id: &str) {
+        self.team_service
+            .check_pending_team_mentions_on_idle(task_id);
+    }
+
+    // ---------- Workflow & Runbook Facade ----------
+
+    pub fn start_workflow_run(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+        goal: &str,
+        steps: Vec<WorkflowStepSpec>,
+        runbook_id: Option<&str>,
+    ) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service
+            .start_workflow_run(project_id, session_id, goal, steps, runbook_id)
+    }
+
+    pub fn get_workflow_run(
+        &self,
+        run_id: &str,
+    ) -> std::result::Result<Option<WorkflowRun>, String> {
+        self.workflow_service.get_workflow_run(run_id)
+    }
+
+    pub fn list_workflow_runs(
+        &self,
+        project_id: Option<&str>,
+    ) -> std::result::Result<Vec<WorkflowRun>, String> {
+        self.workflow_service.list_workflow_runs(project_id)
+    }
+
+    pub fn pause_workflow_run(&self, run_id: &str) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service.pause_workflow_run(run_id)
+    }
+
+    pub fn resume_workflow_run(&self, run_id: &str) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service.resume_workflow_run(run_id)
+    }
+
+    pub fn cancel_workflow_run(&self, run_id: &str) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service.cancel_workflow_run(run_id)
+    }
+
+    pub fn advance_workflow_step(
+        &self,
+        run_id: &str,
+        step_index: usize,
+        outcome: WorkflowStepOutcome,
+    ) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service
+            .advance_workflow_step(run_id, step_index, outcome)
+    }
+
+    pub async fn request_workflow_gate(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        summary: &str,
+        metadata: Value,
+    ) -> std::result::Result<WorkflowGateDecision, String> {
+        self.workflow_service
+            .request_workflow_gate(run_id, step_id, summary, metadata)
+            .await
+    }
+
+    pub fn apply_workflow_gate_decision(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        decision: &WorkflowGateDecision,
+    ) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service
+            .apply_workflow_gate_decision(run_id, step_id, decision)
+    }
+
+    pub fn recover_interrupted_workflows(&self) -> std::result::Result<Vec<WorkflowRun>, String> {
+        self.workflow_service.recover_interrupted_workflows()
+    }
+
+    pub fn discover_project_runbooks(
+        &self,
+        project_id: &str,
+    ) -> std::result::Result<Vec<ProjectRunbook>, String> {
+        self.workflow_service.discover_project_runbooks(project_id)
+    }
+
+    pub fn list_project_runbooks(
+        &self,
+        project_id: &str,
+    ) -> std::result::Result<Vec<ProjectRunbook>, String> {
+        self.workflow_service.list_project_runbooks(project_id)
+    }
+
+    pub fn authorize_project_runbook(
+        &self,
+        runbook_id: &str,
+        authorized: bool,
+    ) -> std::result::Result<ProjectRunbook, String> {
+        self.workflow_service
+            .authorize_project_runbook(runbook_id, authorized)
+    }
+
+    pub async fn execute_runbook_prepare_phase(
+        &self,
+        project_id: &str,
+        runbook_id: &str,
+        params: Option<Value>,
+    ) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service
+            .execute_runbook_prepare_phase(project_id, runbook_id, params)
+            .await
+    }
+
+    pub async fn execute_runbook_commit_step(
+        &self,
+        run_id: &str,
+        overrides: Option<Value>,
+    ) -> std::result::Result<WorkflowRun, String> {
+        self.workflow_service
+            .execute_runbook_commit_step(run_id, overrides)
+            .await
+    }
+
+    // ---------- Continuation & Post-Task Governance Facade ----------
+
+    pub fn active_master_session_key(&self) -> String {
+        self.continuation_service.active_master_session_key()
+    }
+
+    pub fn resolve_callback_batch_plan(&self, batch: &[SystemCallbackEvent]) -> CallbackBatchPlan {
+        self.continuation_service.resolve_callback_batch_plan(batch)
+    }
+
+    pub(crate) fn spawn_post_task_governance_and_notify(
+        self: &Arc<Self>,
+        task: Task,
+        base_detail: String,
+        has_auto_promoted_downstream: bool,
+    ) {
+        self.continuation_service
+            .spawn_post_task_governance_and_notify(
+                Arc::clone(self) as Arc<dyn DeliveryRuntime>,
+                task,
+                base_detail,
+                has_auto_promoted_downstream,
+            );
+    }
+
+    pub async fn run_post_task_governance_and_notify(
+        self: &Arc<Self>,
+        task: Task,
+        base_detail: String,
+        has_auto_promoted_downstream: bool,
+    ) {
+        self.continuation_service
+            .run_post_task_governance_and_notify(
+                Arc::clone(self) as Arc<dyn DeliveryRuntime>,
+                task,
+                base_detail,
+                has_auto_promoted_downstream,
+            )
+            .await;
+    }
+
+    pub async fn run_team_post_completion_governance_and_notify(
+        self: &Arc<Self>,
+        team: Team,
+        members: Vec<Task>,
+        base_detail: String,
+    ) {
+        self.continuation_service
+            .run_team_post_completion_governance_and_notify(
+                Arc::clone(self) as Arc<dyn DeliveryRuntime>,
+                team,
+                members,
+                base_detail,
+            )
+            .await;
+    }
+
+    pub fn list_pending_continuations(&self) -> Vec<PendingContinuation> {
+        self.continuation_service.list_pending_continuations()
+    }
+
+    pub fn emit_continuations_changed(&self) {
+        self.continuation_service.emit_continuations_changed();
+    }
+
+    pub fn attach_continuation_goal(
+        &self,
+        raw_targets: Vec<String>,
+        goal: String,
+        mode: ContinuationUpdateMode,
+        backlog_item_id: Option<String>,
+        wake_if_already_settled: bool,
+    ) -> Result<AttachContinuationResult> {
+        self.continuation_service.attach_continuation_goal(
+            raw_targets,
+            goal,
+            mode,
+            backlog_item_id,
+            wake_if_already_settled,
+        )
+    }
+
+    pub fn clear_continuation_goal(
+        &self,
+        continuation_id: Option<&str>,
+        target: Option<&str>,
+    ) -> Result<usize> {
+        self.continuation_service
+            .clear_continuation_goal(continuation_id, target)
+    }
+
+    // ---------- Watchdog Facade ----------
+
+    pub fn try_auto_settle_stalled_tool(
+        self: &Arc<Self>,
+        task_id: &str,
+        finding: &StallFinding,
+    ) -> std::result::Result<bool, String> {
+        self.watchdog_service.try_auto_settle_stalled_tool(
+            task_id,
+            finding,
+            Arc::clone(self) as Arc<dyn DeliveryRuntime>,
+        )
+    }
+
+    // ---------- MCP Config, Skills & Host Event Helpers ----------
 
     pub fn set_mcp_url(&self, url: String) {
         let mut guard = self.mcp_url.lock().unwrap_or_else(|e| e.into_inner());
@@ -629,32 +1526,11 @@ impl Orchestrator {
     }
 
     pub fn emit_tasks_changed(&self) {
-        if let Ok(tasks) = self.db.list_tasks(true) {
-            self.emit_event("tasks-updated", tasks);
-        }
+        self.task_service.emit_tasks_changed();
     }
 
     pub fn emit_task_updated(&self, task_id: &str) {
-        if let Ok(Some(task)) = self.db.get_task(task_id) {
-            self.emit_event("task-updated", task);
-        }
-    }
-
-    pub(crate) fn clear_task_live_stream(&self, task_id: &str) {
-        self.emit_event(
-            "task-stream",
-            TaskStreamEvent {
-                task_id: task_id.to_string(),
-                active: false,
-                text: String::new(),
-            },
-        );
-    }
-
-    pub(crate) fn detach_and_stop_task_worker(&self, task_id: &str) -> bool {
-        let had_active = self.workers.detach_and_stop(task_id);
-        self.clear_task_live_stream(task_id);
-        had_active
+        self.task_service.emit_task_updated(task_id);
     }
 
     pub fn emit_projects_changed(&self) {
@@ -675,7 +1551,7 @@ impl Orchestrator {
         }
     }
 
-    pub fn emit_ui_action(&self, kind: &str, payload: serde_json::Value) {
+    pub fn emit_ui_action(&self, kind: &str, payload: Value) {
         self.emit_event(
             "ui-action",
             UiActionEvent {
@@ -685,25 +1561,17 @@ impl Orchestrator {
         );
     }
 
-    pub fn emit_health_changed(&self) {
-        let status = self.check_health();
-        self.emit_event("health-updated", status);
-    }
-
     pub fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
         emit_serialized(self.host.as_ref(), event, &payload);
     }
 
     pub(crate) fn send_native_notification(&self, title: &str, body: &str) {
-        let enabled = self
-            .db
-            .load_settings()
-            .map(|s| s.notifications_enabled)
-            .unwrap_or(true);
-        if !enabled {
-            return;
-        }
-        self.host.notify(title, body);
+        crate::services::send_native_notification_if_enabled(
+            &self.db,
+            self.host.as_ref(),
+            title,
+            body,
+        );
     }
 
     pub fn shutdown_all(&self) {
@@ -748,18 +1616,20 @@ impl DeliveryRuntime for Orchestrator {
         task_id: &str,
         project: &Project,
     ) -> std::result::Result<VerificationReceipt, String> {
-        Orchestrator::enforce_verification_gate(self, task_id, project)
+        self.verification_service
+            .enforce_verification_gate(task_id, project)
     }
 
     fn check_verification_freshness(
         &self,
         task_id: &str,
     ) -> std::result::Result<(bool, Option<VerificationReceipt>, Option<String>), String> {
-        Orchestrator::check_verification_freshness(self, task_id)
+        self.verification_service
+            .check_verification_freshness(task_id)
     }
 
     fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
-        Orchestrator::merge_task_worktree(self, task_id)
+        self.git_service.merge_task_worktree(task_id)
     }
 
     fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
@@ -767,14 +1637,15 @@ impl DeliveryRuntime for Orchestrator {
     }
 
     fn archive_task(&self, task_id: &str) -> Result<()> {
-        Orchestrator::archive_task(self, task_id).map(|_| ())
+        self.task_service.archive_task(task_id)
     }
 
     fn disband_team(&self, team_id: &str) -> Result<()> {
-        Orchestrator::disband_team(self, team_id).map(|_| ())
+        self.team_service.disband_team(team_id).map(|_| ())
     }
 
     fn create_task_pr(&self, task_id: &str, draft: bool) -> Result<CreatePrResult> {
-        Orchestrator::create_task_pr(self, task_id, None, None, draft, None)
+        self.git_service
+            .create_task_pr(task_id, None, None, draft, None)
     }
 }

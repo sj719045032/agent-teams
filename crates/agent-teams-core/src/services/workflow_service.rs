@@ -20,14 +20,16 @@ use crate::models::{
     WorkflowGateDecision, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepKind,
     WorkflowStepStatus,
 };
-use crate::orchestrator::Orchestrator;
+use crate::services::diagnostics_service::DiagnosticsService;
+use crate::services::recovery_service::StartupRecoveryService;
+use crate::services::send_native_notification_if_enabled;
 use crate::worker::approval::{ApprovalBroker, PendingApproval, WorkflowGateRequest};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -110,55 +112,6 @@ struct ShellStepExecResult {
 }
 
 type GateWaiterKey = (String, String);
-
-fn gate_waiters() -> &'static Mutex<HashMap<GateWaiterKey, Vec<oneshot::Sender<WorkflowGateDecision>>>>
-{
-    static WAITERS: OnceLock<
-        Mutex<HashMap<GateWaiterKey, Vec<oneshot::Sender<WorkflowGateDecision>>>>,
-    > = OnceLock::new();
-    WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn register_gate_waiter(run_id: &str, step_id: &str) -> oneshot::Receiver<WorkflowGateDecision> {
-    let (tx, rx) = oneshot::channel();
-    let mut map = gate_waiters().lock().unwrap_or_else(|e| e.into_inner());
-    map.entry((run_id.to_string(), step_id.to_string()))
-        .or_default()
-        .push(tx);
-    rx
-}
-
-fn notify_gate_waiters(run_id: &str, step_id: &str, decision: &WorkflowGateDecision) {
-    let senders = {
-        let mut map = gate_waiters().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(run_id.to_string(), step_id.to_string()))
-            .unwrap_or_default()
-    };
-    for tx in senders {
-        let _ = tx.send(decision.clone());
-    }
-}
-
-fn cancel_all_gate_waiters_for_run(run_id: &str) {
-    let senders: Vec<oneshot::Sender<WorkflowGateDecision>> = {
-        let mut map = gate_waiters().lock().unwrap_or_else(|e| e.into_inner());
-        let keys: Vec<GateWaiterKey> = map
-            .keys()
-            .filter(|(rid, _)| rid == run_id)
-            .cloned()
-            .collect();
-        let mut out = Vec::new();
-        for k in keys {
-            if let Some(list) = map.remove(&k) {
-                out.extend(list);
-            }
-        }
-        out
-    };
-    for tx in senders {
-        let _ = tx.send(WorkflowGateDecision::Cancel);
-    }
-}
 
 pub(crate) fn step_requires_irreversible_gate(step: &WorkflowStep) -> bool {
     step.kind == WorkflowStepKind::ReleaseCheckpoint || step.irreversible
@@ -394,7 +347,82 @@ pub(crate) fn register_workflow_gate_card(
     pending
 }
 
-impl Orchestrator {
+pub struct WorkflowService {
+    db: Arc<Database>,
+    approvals: Arc<ApprovalBroker>,
+    host: Arc<dyn HostBridge>,
+    recovery: Arc<StartupRecoveryService>,
+    diagnostics_service: Arc<DiagnosticsService>,
+    gate_waiters: Mutex<HashMap<GateWaiterKey, Vec<oneshot::Sender<WorkflowGateDecision>>>>,
+}
+
+impl WorkflowService {
+    pub fn new(
+        db: Arc<Database>,
+        approvals: Arc<ApprovalBroker>,
+        host: Arc<dyn HostBridge>,
+        recovery: Arc<StartupRecoveryService>,
+        diagnostics_service: Arc<DiagnosticsService>,
+    ) -> Self {
+        Self {
+            db,
+            approvals,
+            host,
+            recovery,
+            diagnostics_service,
+            gate_waiters: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn emit_event<T: Serialize>(&self, event: &str, payload: T) {
+        emit_serialized(self.host.as_ref(), event, &payload);
+    }
+
+    fn register_gate_waiter(
+        &self,
+        run_id: &str,
+        step_id: &str,
+    ) -> oneshot::Receiver<WorkflowGateDecision> {
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.gate_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry((run_id.to_string(), step_id.to_string()))
+            .or_default()
+            .push(tx);
+        rx
+    }
+
+    fn notify_gate_waiters(&self, run_id: &str, step_id: &str, decision: &WorkflowGateDecision) {
+        let senders = {
+            let mut map = self.gate_waiters.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&(run_id.to_string(), step_id.to_string()))
+                .unwrap_or_default()
+        };
+        for tx in senders {
+            let _ = tx.send(decision.clone());
+        }
+    }
+
+    fn cancel_all_gate_waiters_for_run(&self, run_id: &str) {
+        let senders: Vec<oneshot::Sender<WorkflowGateDecision>> = {
+            let mut map = self.gate_waiters.lock().unwrap_or_else(|e| e.into_inner());
+            let keys: Vec<GateWaiterKey> = map
+                .keys()
+                .filter(|(rid, _)| rid == run_id)
+                .cloned()
+                .collect();
+            let mut out = Vec::new();
+            for k in keys {
+                if let Some(list) = map.remove(&k) {
+                    out.extend(list);
+                }
+            }
+            out
+        };
+        for tx in senders {
+            let _ = tx.send(WorkflowGateDecision::Cancel);
+        }
+    }
+
     fn emit_workflow_run_updated(&self, run: &WorkflowRun) {
         self.emit_event("workflow-run-updated", json!({ "workflowRun": run }));
     }
@@ -712,7 +740,7 @@ impl Orchestrator {
                 }),
             );
         }
-        cancel_all_gate_waiters_for_run(run_id);
+        self.cancel_all_gate_waiters_for_run(run_id);
 
         let now = Utc::now().timestamp_millis();
         for step in &mut run.steps {
@@ -974,7 +1002,9 @@ impl Orchestrator {
                 );
 
                 if should_notify_escalation {
-                    self.send_native_notification(
+                    send_native_notification_if_enabled(
+                        &self.db,
+                        self.host.as_ref(),
                         &format!("工作流需要介入 · {}", step_name),
                         &truncate_tail_utf8(&error, 200),
                     );
@@ -1057,7 +1087,7 @@ impl Orchestrator {
 
         self.emit_workflow_run_updated(&run);
 
-        let rx = register_gate_waiter(run_id, step_id);
+        let rx = self.register_gate_waiter(run_id, step_id);
         let step_snapshot = run.steps[step_idx].clone();
         self.register_workflow_gate_card_internal(&run, &step_snapshot, summary, metadata);
 
@@ -1153,7 +1183,7 @@ impl Orchestrator {
                 };
 
                 if let Some(ref cmd) = updated_command {
-                    let guard = self.evaluate_command_guardrail(
+                    let guard = self.diagnostics_service.evaluate_command_guardrail(
                         run.steps[step_idx].linked_task_id.as_deref(),
                         Some(&project.id),
                         "workflow_gate_override",
@@ -1263,7 +1293,7 @@ impl Orchestrator {
             );
         }
 
-        notify_gate_waiters(run_id, step_id, decision);
+        self.notify_gate_waiters(run_id, step_id, decision);
         self.emit_workflow_run_updated(&run);
         Ok(run)
     }
@@ -1339,7 +1369,7 @@ impl Orchestrator {
                         p_idx + 1
                     ));
                 }
-                let decision = self.evaluate_command_guardrail(
+                let decision = self.diagnostics_service.evaluate_command_guardrail(
                     None,
                     Some(&project.id),
                     "runbook_discover_prepare",
@@ -1359,7 +1389,7 @@ impl Orchestrator {
 
             // Validate commit_step command via Guardrails
             let commit_cmd = entry.commit_step.command.trim();
-            let commit_decision = self.evaluate_command_guardrail(
+            let commit_decision = self.diagnostics_service.evaluate_command_guardrail(
                 None,
                 Some(&project.id),
                 "runbook_discover_commit",
@@ -1528,7 +1558,7 @@ impl Orchestrator {
         for p_step in &runbook.prepare_steps {
             let rendered_cmd =
                 interpolate_command_template(p_step.command.trim(), params.as_ref())?;
-            let guard = self.evaluate_command_guardrail(
+            let guard = self.diagnostics_service.evaluate_command_guardrail(
                 None,
                 Some(&project.id),
                 "runbook_prepare_validate",
@@ -1566,7 +1596,7 @@ impl Orchestrator {
 
         let rendered_commit_cmd =
             interpolate_command_template(runbook.commit_step.command.trim(), params.as_ref())?;
-        let commit_guard = self.evaluate_command_guardrail(
+        let commit_guard = self.diagnostics_service.evaluate_command_guardrail(
             None,
             Some(&project.id),
             "runbook_commit_validate",
@@ -1840,7 +1870,7 @@ impl Orchestrator {
             base_cmd.to_string()
         };
 
-        let guard = self.evaluate_command_guardrail(
+        let guard = self.diagnostics_service.evaluate_command_guardrail(
             step.linked_task_id.as_deref(),
             Some(&project.id),
             "runbook_commit_exec",
@@ -1944,6 +1974,7 @@ mod tests {
     use crate::db::Database;
     use crate::host::HostBridge;
     use crate::models::{AutonomyLevel, DeliveryPolicy, Project};
+    use crate::orchestrator::Orchestrator;
     use std::sync::{Arc, Mutex as StdMutex};
 
     struct CapturingHost {

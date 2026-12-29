@@ -1,17 +1,56 @@
 use crate::attachments;
+use crate::db::Database;
 use crate::git;
+use crate::host::{emit_serialized, HostBridge};
 use crate::models::{
     data_dir, is_builtin_workspace_id, normalize_mode, Attachment, AutonomyLevel, DeliveryPolicy,
     Project, PROJECT_KIND_USER,
 };
-use crate::orchestrator::Orchestrator;
+use crate::scheduler::TaskScheduler;
+use crate::services::backlog_service::BacklogService;
+use crate::services::task_service::TaskService;
+use crate::services::KeyedLockMap;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use uuid::Uuid;
 
-impl Orchestrator {
+pub struct ProjectService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    scheduler: Arc<TaskScheduler>,
+    backlog_service: Arc<BacklogService>,
+    task_service: Arc<TaskService>,
+    project_git_locks: Arc<KeyedLockMap>,
+}
+
+impl ProjectService {
+    pub fn new(
+        db: Arc<Database>,
+        host: Arc<dyn HostBridge>,
+        scheduler: Arc<TaskScheduler>,
+        backlog_service: Arc<BacklogService>,
+        task_service: Arc<TaskService>,
+        project_git_locks: Arc<KeyedLockMap>,
+    ) -> Self {
+        Self {
+            db,
+            host,
+            scheduler,
+            backlog_service,
+            task_service,
+            project_git_locks,
+        }
+    }
+
+    fn emit_projects_changed(&self) {
+        if let Ok(projects) = self.db.list_projects() {
+            emit_serialized(self.host.as_ref(), "projects-updated", &projects);
+        }
+    }
+
     pub fn validate_authorized_path(&self, raw_path: &str) -> Result<std::path::PathBuf> {
         let expanded = expand_tilde(raw_path.trim());
         let target = std::fs::canonicalize(&expanded)
@@ -459,7 +498,7 @@ impl Orchestrator {
         let mut seen_promoted: HashSet<String> = HashSet::new();
 
         {
-            let git_lock = self.project_git_lock(id);
+            let git_lock = self.project_git_locks.get(id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let tasks = self.db.list_tasks_for_project(id)?;
@@ -489,20 +528,7 @@ impl Orchestrator {
             }
 
             for t in &tasks {
-                self.cancel_task_approvals(&t.id);
-                self.detach_and_stop_task_worker(&t.id);
-                self.queued_launches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&t.id);
-                self.task_started_at
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&t.id);
-                self.stalled_notified
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&t.id);
+                self.task_service.cleanup_task_runtime_for_removal(&t.id);
 
                 let cancel_res = self.scheduler.cancel(&t.id);
                 for promoted in cancel_res.promoted {
@@ -527,11 +553,11 @@ impl Orchestrator {
         }
 
         for task_id in promoted_other_projects {
-            self.launch_promoted_task(&task_id);
+            self.task_service.launch_promoted_task(&task_id);
         }
 
         self.emit_projects_changed();
-        self.emit_tasks_changed();
+        self.task_service.emit_tasks_changed();
         self.backlog_service.emit_backlog_changed();
         Ok(())
     }
@@ -1235,6 +1261,7 @@ mod tests {
     async fn test_register_project_preserves_autonomy_config_and_control_plane_updater_works() {
         use crate::db::Database;
         use crate::host::HostBridge;
+        use crate::orchestrator::Orchestrator;
         use std::sync::Arc;
 
         struct NoopHost;

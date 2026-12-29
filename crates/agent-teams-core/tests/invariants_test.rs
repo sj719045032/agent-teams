@@ -1422,3 +1422,56 @@ async fn invariant_approval_requested_persists_detail_into_waiting_reason_not_er
         );
     }
 }
+
+// ============================================================================
+// 6. Architectural Decoupling Invariant (AGENTS.md §1.8)
+// ============================================================================
+
+#[test]
+fn invariant_services_are_decoupled_di_structs_without_scattered_impl_orchestrator_or_global_registries()
+{
+    let services_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("services");
+    let entries = std::fs::read_dir(&services_dir).expect("read src/services directory");
+
+    let mut checked_files = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        checked_files += 1;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let content = std::fs::read_to_string(&path).expect("read service file");
+
+        for (idx, line) in content.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !trimmed.starts_with("impl Orchestrator"),
+                "AGENTS.md §1.8 violation: {}:{} defines `impl Orchestrator` outside orchestrator.rs",
+                file_name,
+                idx + 1
+            );
+            if matches!(file_name, "task_service.rs" | "workflow_service.rs") {
+                assert!(
+                    !trimmed.contains("OnceLock") && !trimmed.contains("Arc::as_ptr"),
+                    "AGENTS.md §1.8 violation: {}:{} must use instance-scoped state instead of process-global OnceLock/Arc::as_ptr registries",
+                    file_name,
+                    idx + 1
+                );
+            }
+        }
+    }
+    assert!(
+        checked_files >= 18,
+        "expected to inspect all service modules under src/services, found {}",
+        checked_files
+    );
+}

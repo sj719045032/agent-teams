@@ -6,8 +6,8 @@
 //! - `codex multi_agent_v2`: aggregates `[subagent:...]` / `[tool:collab/...]` lifecycle steps
 //! - `claude` native subagents: aggregates `[tool:Agent ...]` / `[tool:Task ...]` subagent delegations
 
+use crate::db::Database;
 use crate::models::{Task, TaskEvent};
-use crate::orchestrator::Orchestrator;
 use crate::worker::provider::truncate_hint;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const MAX_SUBAGENT_STEPS: usize = 60;
 const MAX_TRANSCRIPT_TAIL_BYTES: u64 = 512 * 1024;
@@ -820,7 +821,15 @@ pub(crate) fn parse_claude_subagents_from_events(
     })
 }
 
-impl Orchestrator {
+pub struct NativeSwarmService {
+    db: Arc<Database>,
+}
+
+impl NativeSwarmService {
+    pub fn new(db: Arc<Database>) -> Self {
+        Self { db }
+    }
+
     /// Returns a unified read-only snapshot of any CLI-native Swarm / multi-agent
     /// activity associated with `task_id`, or `None` for ordinary single-agent tasks.
     pub fn get_task_native_swarm(&self, task_id: &str) -> Result<Option<NativeMultiAgentSnapshot>> {

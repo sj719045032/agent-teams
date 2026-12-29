@@ -1,20 +1,52 @@
+use crate::db::Database;
 use crate::diagnostics::DiagnosticExportResult;
 use crate::guardrails::{self, AuditEntry, GuardrailDecision, GuardrailMode, GuardrailPolicy};
+use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::master;
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::data_dir;
 use crate::orchestrator::Orchestrator;
-use crate::scheduler::SchedulerSnapshot;
+use crate::scheduler::{SchedulerSnapshot, TaskScheduler};
+use crate::services::master_session_service::MasterSessionService;
+use crate::services::settings_service::SettingsService;
 use crate::system_profile::SystemProfile;
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::sync::Arc;
+use tokio::sync::Mutex as AsyncMutex;
 
-impl Orchestrator {
+pub struct DiagnosticsService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    scheduler: Arc<TaskScheduler>,
+    settings_service: Arc<SettingsService>,
+    master_session_service: Arc<MasterSessionService>,
+    master_lock: Arc<AsyncMutex<()>>,
+}
+
+impl DiagnosticsService {
+    pub fn new(
+        db: Arc<Database>,
+        host: Arc<dyn HostBridge>,
+        scheduler: Arc<TaskScheduler>,
+        settings_service: Arc<SettingsService>,
+        master_session_service: Arc<MasterSessionService>,
+        master_lock: Arc<AsyncMutex<()>>,
+    ) -> Self {
+        Self {
+            db,
+            host,
+            scheduler,
+            settings_service,
+            master_session_service,
+            master_lock,
+        }
+    }
+
     pub fn export_diagnostics(&self) -> Result<DiagnosticExportResult> {
-        let providers = self.detect_providers();
-        let health = self.check_health();
+        let providers = self.settings_service.detect_providers();
+        let health = self.settings_service.check_health();
         let providers_json = serde_json::json!({
             "health": health,
             "providers": providers,
@@ -65,7 +97,8 @@ impl Orchestrator {
     }
 
     pub async fn create_master_session(
-        self: &Arc<Self>,
+        &self,
+        orch: &Arc<Orchestrator>,
         title: Option<String>,
     ) -> Result<MasterSession> {
         let _guard = self.master_lock.lock().await;
@@ -97,16 +130,19 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = None;
         self.db.save_settings(&settings)?;
-        self.clear_master_context_usage();
-        master::drop_warm_master(self).await;
-        self.emit_settings_changed();
-        self.emit_master_messages_changed();
-        self.emit_continuations_changed();
+        self.master_session_service.clear_context_usage();
+        master::drop_warm_master(orch).await;
+        emit_serialized(self.host.as_ref(), "settings-updated", &settings);
+        if let Ok(msgs) = self.db.list_master_messages(200) {
+            emit_serialized(self.host.as_ref(), "master-messages-updated", &msgs);
+        }
+        orch.emit_continuations_changed();
         Ok(session)
     }
 
     pub async fn switch_master_session(
-        self: &Arc<Self>,
+        &self,
+        orch: &Arc<Orchestrator>,
         session_id: &str,
     ) -> Result<MasterSession> {
         let _guard = self.master_lock.lock().await;
@@ -125,11 +161,13 @@ impl Orchestrator {
         let mut settings = self.db.load_settings()?;
         settings.master_conversation_id = session.conversation_id.clone();
         self.db.save_settings(&settings)?;
-        self.clear_master_context_usage();
-        master::drop_warm_master(self).await;
-        self.emit_settings_changed();
-        self.emit_master_messages_changed();
-        self.emit_continuations_changed();
+        self.master_session_service.clear_context_usage();
+        master::drop_warm_master(orch).await;
+        emit_serialized(self.host.as_ref(), "settings-updated", &settings);
+        if let Ok(msgs) = self.db.list_master_messages(200) {
+            emit_serialized(self.host.as_ref(), "master-messages-updated", &msgs);
+        }
+        orch.emit_continuations_changed();
         Ok(session)
     }
 

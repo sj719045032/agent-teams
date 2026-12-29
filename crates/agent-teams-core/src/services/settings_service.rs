@@ -1,3 +1,5 @@
+use crate::db::Database;
+use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
 use crate::logging;
 use crate::master;
@@ -7,14 +9,61 @@ use crate::models::{
     HealthStatus, ModelInfo,
 };
 use crate::orchestrator::Orchestrator;
-use crate::scheduler::{SchedulerConfig, MAX_CONCURRENCY, MIN_CONCURRENCY};
+use crate::scheduler::{SchedulerConfig, TaskScheduler, MAX_CONCURRENCY, MIN_CONCURRENCY};
 use crate::worker::provider::ProviderBinaryStatus;
+use crate::worker::registry::ProviderRegistry;
 use anyhow::Result;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
-impl Orchestrator {
+pub struct SettingsService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    provider_registry: Arc<ProviderRegistry>,
+    scheduler: Arc<TaskScheduler>,
+    mcp_url: Arc<Mutex<String>>,
+    master_acp_pid: Arc<AtomicU32>,
+    cached_models: Mutex<HashMap<String, Vec<ModelInfo>>>,
+    cached_providers: Mutex<Option<Vec<ProviderBinaryStatus>>>,
+}
+
+impl SettingsService {
+    pub fn new(
+        db: Arc<Database>,
+        host: Arc<dyn HostBridge>,
+        provider_registry: Arc<ProviderRegistry>,
+        scheduler: Arc<TaskScheduler>,
+        mcp_url: Arc<Mutex<String>>,
+        master_acp_pid: Arc<AtomicU32>,
+    ) -> Self {
+        Self {
+            db,
+            host,
+            provider_registry,
+            scheduler,
+            mcp_url,
+            master_acp_pid,
+            cached_models: Mutex::new(HashMap::new()),
+            cached_providers: Mutex::new(None),
+        }
+    }
+
+    fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
+        emit_serialized(self.host.as_ref(), event, &payload);
+    }
+
+    fn emit_projects_changed(&self) {
+        if let Ok(projects) = self.db.list_projects() {
+            self.emit_event("projects-updated", projects);
+        }
+    }
+
+    pub fn emit_health_changed(&self) {
+        let status = self.check_health();
+        self.emit_event("health-updated", status);
+    }
+
     pub fn check_health(&self) -> HealthStatus {
         let settings = self.db.load_settings().unwrap_or_default();
         let master_provider_id = normalize_provider_id(&settings.master_provider);
@@ -36,7 +85,11 @@ impl Orchestrator {
                         .unwrap_or_else(|| master_provider_id.clone())
                 }
             });
-        let mcp_ready = !self.get_mcp_url().is_empty();
+        let mcp_ready = !self
+            .mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
         let master_connected = if master_provider_id == "agy" {
             self.master_acp_pid.load(Ordering::SeqCst) > 0
         } else {
@@ -87,11 +140,15 @@ impl Orchestrator {
         Ok(settings)
     }
 
-    pub async fn set_master_model(self: &Arc<Self>, model: &str) -> Result<AppSettings> {
+    pub async fn set_master_model(
+        &self,
+        orch: &Arc<Orchestrator>,
+        model: &str,
+    ) -> Result<AppSettings> {
         let mut settings = self.db.load_settings()?;
         settings.master_model = model.trim().to_string();
         self.db.save_settings(&settings)?;
-        master::sync_master_model(self, &settings.master_model).await;
+        master::sync_master_model(orch, &settings.master_model).await;
         self.emit_event("settings-updated", settings.clone());
         Ok(settings)
     }
@@ -204,7 +261,14 @@ impl Orchestrator {
         models
     }
 
-    pub fn update_settings(&self, mut settings: AppSettings) -> Result<AppSettings> {
+    pub fn update_settings<F>(
+        &self,
+        mut settings: AppSettings,
+        on_promoted: F,
+    ) -> Result<AppSettings>
+    where
+        F: Fn(&str),
+    {
         let prev = self.db.load_settings().ok();
         if settings.master_conversation_id.is_none() {
             if let Some(ref cur) = prev {
@@ -303,7 +367,7 @@ impl Orchestrator {
             settings.max_concurrent_workers,
         ));
         for task in promoted {
-            self.launch_promoted_task(&task.task_id);
+            on_promoted(&task.task_id);
         }
 
         if should_emit_health {

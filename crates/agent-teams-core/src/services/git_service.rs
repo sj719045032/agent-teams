@@ -1,12 +1,88 @@
+use crate::db::Database;
 use crate::git;
+use crate::host::{emit_serialized, HostBridge};
+use crate::master::TaskStreamEvent;
 use crate::models::{
     CreatePrResult, DiffResult, MergeResult, PushBranchResult, TaskGitContext,
 };
-use crate::orchestrator::Orchestrator;
 use crate::recovery::{self, WorktreeGcReport};
+use crate::scheduler::TaskScheduler;
+use crate::services::approval_service::ApprovalService;
+use crate::services::backlog_service::BacklogService;
+use crate::services::verification_service::VerificationService;
+use crate::services::KeyedLockMap;
+use crate::worker::WorkerPool;
 use anyhow::{anyhow, Result};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-impl Orchestrator {
+pub struct GitService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    scheduler: Arc<TaskScheduler>,
+    workers: Arc<WorkerPool>,
+    approval_service: Arc<ApprovalService>,
+    backlog_service: Arc<BacklogService>,
+    verification_service: Arc<VerificationService>,
+    project_git_locks: Arc<KeyedLockMap>,
+    worktrees_root: PathBuf,
+}
+
+impl GitService {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db: Arc<Database>,
+        host: Arc<dyn HostBridge>,
+        scheduler: Arc<TaskScheduler>,
+        workers: Arc<WorkerPool>,
+        approval_service: Arc<ApprovalService>,
+        backlog_service: Arc<BacklogService>,
+        verification_service: Arc<VerificationService>,
+        project_git_locks: Arc<KeyedLockMap>,
+        worktrees_root: PathBuf,
+    ) -> Self {
+        Self {
+            db,
+            host,
+            scheduler,
+            workers,
+            approval_service,
+            backlog_service,
+            verification_service,
+            project_git_locks,
+            worktrees_root,
+        }
+    }
+
+    fn emit_task_updated(&self, task_id: &str) {
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            emit_serialized(self.host.as_ref(), "task-updated", &task);
+        }
+    }
+
+    fn emit_tasks_changed(&self) {
+        if let Ok(tasks) = self.db.list_tasks(true) {
+            emit_serialized(self.host.as_ref(), "tasks-updated", &tasks);
+        }
+    }
+
+    fn detach_and_stop_task_worker(&self, task_id: &str) {
+        self.workers.detach_and_stop(task_id);
+        emit_serialized(
+            self.host.as_ref(),
+            "task-stream",
+            &TaskStreamEvent {
+                task_id: task_id.to_string(),
+                active: false,
+                text: String::new(),
+            },
+        );
+    }
+
+    fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
     pub fn get_task_git_context(&self, task_id: &str) -> Result<TaskGitContext> {
         let task = self
             .db
@@ -138,10 +214,13 @@ impl Orchestrator {
         // Hold project_git_lock ONLY during fast local verification + worktree commit/validation;
         // release BEFORE slow network `git push` / `gh pr create`.
         let prepared = {
-            let git_lock = self.project_git_lock(&task.project_id);
+            let git_lock = self.project_git_locks.get(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
             if !draft {
-                if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+                if let Err(reason) = self
+                    .verification_service
+                    .enforce_verification_gate(task_id, &project)
+                {
                     let _ = self.db.record_audit_log(
                         Some(task_id),
                         "task_pr",
@@ -207,7 +286,7 @@ impl Orchestrator {
 
         // Hold project_git_lock ONLY during local commit/validation; release before network push.
         let prepared = {
-            let git_lock = self.project_git_lock(&task.project_id);
+            let git_lock = self.project_git_locks.get(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
             git::prepare_worktree_branch_update(&task.workdir, &base, branch, commit_message)?
         };
@@ -243,9 +322,12 @@ impl Orchestrator {
             .map(str::to_string)
             .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
 
-        let git_lock = self.project_git_lock(&task.project_id);
+        let git_lock = self.project_git_locks.get(&task.project_id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+        if let Err(reason) = self
+            .verification_service
+            .enforce_verification_gate(task_id, &project)
+        {
             let _ = self.db.record_audit_log(
                 Some(task_id),
                 "task_merge",
@@ -287,7 +369,7 @@ impl Orchestrator {
 
         // Hold project_git_lock ONLY for local cleanliness/branch check; release before network push.
         let prepared = {
-            let git_lock = self.project_git_lock(&task.project_id);
+            let git_lock = self.project_git_locks.get(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
             git::prepare_current_branch_push(&target_dir)?
         };
@@ -299,7 +381,15 @@ impl Orchestrator {
         Ok(res)
     }
 
-    pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
+    pub fn cleanup_task_worktree<F>(
+        &self,
+        task_id: &str,
+        delete_branch: bool,
+        on_promoted: F,
+    ) -> Result<String>
+    where
+        F: Fn(&str),
+    {
         let task = self
             .db
             .get_task(task_id)?
@@ -312,7 +402,7 @@ impl Orchestrator {
             .get_project(&task.project_id)?
             .ok_or_else(|| anyhow!("找不到所属项目"))?;
 
-        let git_lock = self.project_git_lock(&task.project_id);
+        let git_lock = self.project_git_locks.get(&task.project_id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let target_key = git::normalize_workdir_key(&task.workdir);
@@ -335,7 +425,7 @@ impl Orchestrator {
             ));
         }
 
-        self.cancel_task_approvals(task_id);
+        self.approval_service.cancel_for_task(task_id);
         self.detach_and_stop_task_worker(task_id);
         let msg = git::cleanup_worktree(
             &project.path,
@@ -371,7 +461,7 @@ impl Orchestrator {
             .append_task_event(task_id, "cleanup", None, None, &msg);
         let cancel_res = self.scheduler.cancel(task_id);
         for promoted in cancel_res.promoted {
-            self.launch_promoted_task(&promoted.task_id);
+            on_promoted(&promoted.task_id);
         }
         self.emit_tasks_changed();
         Ok(msg)
