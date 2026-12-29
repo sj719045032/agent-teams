@@ -8,16 +8,12 @@
 //!   + `build_callback_prompt`): per-session hop accounting with a hard circuit breaker at
 //!   `max_auto_orchestrator_hops` and dynamic transient prompt assembly (NEVER persisted to DB
 //!   per `AGENTS.md §1.3`).
-//! - Dual-axis elevation policy (`should_skip_research_to_worktree_elevation`): strictly requires
-//!   `HandsFree` + (`Auto` | `Turbo`) + isolated worktree + explicit end-to-end user intent;
-//!   in-place edits on the main branch NEVER skip confirmation.
 
 use crate::i18n::{normalize_locale, Locale};
 use crate::models::{
     clamp_auto_orchestrator_hops, clamp_auto_verify_retries, AppSettings, AutonomyLevel,
     DeliveryPolicy, Project,
 };
-use crate::worker::permission::PermissionMode;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -400,26 +396,6 @@ pub fn build_callback_prompt(
     };
 
     format!("{}{}{}", header, workflow_block, events_summary.trim())
-}
-
-/// Determines whether a research-to-fix handoff may skip the interactive `request_task_elevation`
-/// confirmation card and proceed directly into an isolated worktree.
-///
-/// Strict security invariant (all 4 conditions MUST hold):
-/// 1. `autonomy == AutonomyLevel::HandsFree`
-/// 2. `permission_mode` is `Auto` or `Turbo`
-/// 3. `target_is_isolated_worktree == true` (in-place edits on the main branch ALWAYS return `false`)
-/// 4. `user_requested_end_to_end == true`
-pub fn should_skip_research_to_worktree_elevation(
-    autonomy: AutonomyLevel,
-    permission_mode: PermissionMode,
-    target_is_isolated_worktree: bool,
-    user_requested_end_to_end: bool,
-) -> bool {
-    autonomy == AutonomyLevel::HandsFree
-        && matches!(permission_mode, PermissionMode::Auto | PermissionMode::Turbo)
-        && target_is_isolated_worktree
-        && user_requested_end_to_end
 }
 
 #[cfg(test)]
@@ -809,45 +785,5 @@ mod tests {
             }
         );
         assert_eq!(engine.hops_used("s1"), 0);
-    }
-
-    #[test]
-    fn test_dual_axis_elevation_matrix_exhaustive() {
-        let autonomies = [
-            AutonomyLevel::Supervised,
-            AutonomyLevel::Milestone,
-            AutonomyLevel::HandsFree,
-        ];
-        let modes = [
-            PermissionMode::Plan,
-            PermissionMode::AcceptEdits,
-            PermissionMode::Auto,
-            PermissionMode::Turbo,
-        ];
-
-        for autonomy in autonomies {
-            for mode in modes {
-                for isolated in [false, true] {
-                    for end_to_end in [false, true] {
-                        let actual = should_skip_research_to_worktree_elevation(
-                            autonomy, mode, isolated, end_to_end,
-                        );
-                        let expected = autonomy == AutonomyLevel::HandsFree
-                            && matches!(mode, PermissionMode::Auto | PermissionMode::Turbo)
-                            && isolated
-                            && end_to_end;
-                        assert_eq!(
-                            actual, expected,
-                            "mismatch for autonomy={:?}, mode={:?}, isolated={}, end_to_end={}",
-                            autonomy, mode, isolated, end_to_end
-                        );
-                        // In-place main branch edits MUST ALWAYS require explicit confirmation
-                        if !isolated {
-                            assert!(!actual);
-                        }
-                    }
-                }
-            }
-        }
     }
 }

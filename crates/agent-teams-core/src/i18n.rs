@@ -159,8 +159,6 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("检查代码变更", "Inspect code changes"))
     } else if lower.contains("send_to_task") {
         Some(("向子 Agent 发送指令", "Send instruction to worker"))
-    } else if lower.contains("request_task_elevation") {
-        Some(("发起只读转可写确认", "Request write-upgrade confirmation"))
     } else if lower.contains("merge_task_worktree") {
         Some(("合并 Worktree 分支", "Merge worktree branch"))
     } else if lower.contains("cleanup_task_worktree") {

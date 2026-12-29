@@ -321,7 +321,7 @@ describe("UI Markdown integrations & isolated streaming", () => {
     expect(html).toContain("@agent-teams</code>");
   });
 
-  it("renders ApprovalBanner questions, option descriptions, and elevation previews as Markdown without nested links in buttons", () => {
+  it("renders ApprovalBanner questions and option descriptions as Markdown without nested links in buttons", () => {
     const questionApproval: PendingApproval = {
       approvalId: "ap-q1",
       taskId: "t1",
@@ -370,36 +370,6 @@ describe("UI Markdown integrations & isolated streaming", () => {
     expect(qHtml).toContain("splitStreamingMarkdownBlocks</code>");
     // Option button must NOT contain nested <a> tags
     expect(qHtml).not.toContain('<a href="https://example.com"');
-
-    const elevApproval: PendingApproval = {
-      approvalId: "ap-e1",
-      taskId: "t2",
-      taskTitle: "Plan upgrade",
-      projectName: "agent-teams",
-      provider: "claude",
-      toolName: "plan_upgrade",
-      kind: "elevation",
-      interactionType: "elevation",
-      title: "升级为可写执行",
-      detail: "## 执行计划\n- 修改 `src/App.tsx`\n- 运行 **全量测试**",
-      createdAt: 1_700_000_000_000,
-    };
-
-    const eHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "zh-CN",
-        children: React.createElement(ApprovalBanner, {
-          approvals: [elevApproval],
-          onResolve: async () => {},
-          onInspectTask: () => {},
-        }),
-      })
-    );
-
-    expect(eHtml).toContain("<h2");
-    expect(eHtml).toContain("执行计划");
-    expect(eHtml).toContain("src/App.tsx</code>");
-    expect(eHtml).toContain("全量测试</strong>");
   });
 
   it("renders SessionsWidget preview snippets and CollapsibleMarkdown cleanly", () => {

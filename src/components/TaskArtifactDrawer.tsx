@@ -11,14 +11,12 @@ import {
   CornerDownLeft,
   ExternalLink,
   FileDiff,
-  FilePenLine,
   FileText,
   FolderOpen,
   GitBranch,
   GitMerge,
   GitPullRequest,
   Loader2,
-  Lock,
   Maximize2,
   Minimize2,
   MoreHorizontal,
@@ -85,20 +83,6 @@ import { RunLocationBadge, formatCompactWorkdir } from "./RunLocationBadge";
 const EMPTY_QUEUED_FOLLOWUPS: QueuedTaskFollowup[] = [];
 
 export type ArtifactTab = "summary" | "timeline" | "swarm" | "diff";
-
-export type PlanFollowupTarget =
-  | "plan"
-  | "writable_in_place"
-  | "writable_worktree";
-
-export function resolveWritableUpgradeMode(
-  defaultWorkerMode: string | null | undefined
-): "accept-edits" | "auto" | "turbo" {
-  const normalized = (defaultWorkerMode || "").trim().toLowerCase();
-  if (normalized === "turbo") return "turbo";
-  if (normalized === "auto") return "auto";
-  return "accept-edits";
-}
 
 export function resolveLatestTaskOutput(
   liveStreamText: string,
@@ -256,22 +240,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   onQuoteToMaster,
 }) => {
   const { t } = useI18n();
-  const defaultWorkerMode = useAppStore((s) => s.settings.defaultWorkerMode);
   const teamPeerTasks = useAppStore((s) =>
     task.teamId
       ? s.teams.find((tm) => tm.team.id === task.teamId)?.members
       : undefined
   );
-  const isPlanMode = (task.mode || "").trim().toLowerCase() === "plan";
-  const targetWritableMode = useMemo(
-    () => resolveWritableUpgradeMode(defaultWorkerMode),
-    [defaultWorkerMode]
-  );
-  const targetWritableModeLabel = useMemo(() => {
-    if (targetWritableMode === "turbo") return t("approval.modeTurbo");
-    if (targetWritableMode === "auto") return t("approval.modeAuto");
-    return t("approval.modeAcceptEdits");
-  }, [targetWritableMode, t]);
   const isRunning = task.status === "running" || task.status === "queued";
   const isStandby = task.status === "standby";
   const isWaiting = task.status === "waiting_input";
@@ -303,8 +276,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   const [pushing, setPushing] = useState(false);
   const [cleaning, setCleaning] = useState(false);
   const [followupInput, setFollowupInput] = useState("");
-  const [planFollowupTarget, setPlanFollowupTarget] =
-    useState<PlanFollowupTarget>("plan");
   const [sendingFollowup, setSendingFollowup] = useState(false);
   const [steerKeyHeld, setSteerKeyHeld] = useState(false);
   const [steeringFollowupId, setSteeringFollowupId] = useState<string | null>(
@@ -441,7 +412,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       setMoreMenuOpen(false);
       setFeedback(null);
       setFollowupInput("");
-      setPlanFollowupTarget("plan");
     }
     void loadNativeSwarm(false);
     let active = true;
@@ -491,12 +461,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
       window.removeEventListener("blur", onBlur);
     };
   }, [isRunning, isArchived]);
-
-  useEffect(() => {
-    if (!isPlanMode && planFollowupTarget !== "plan") {
-      setPlanFollowupTarget("plan");
-    }
-  }, [isPlanMode, planFollowupTarget]);
 
   useEffect(() => {
     void loadGitContext();
@@ -701,17 +665,13 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     }
   };
 
-  const effectivePlanTarget: PlanFollowupTarget = isPlanMode
-    ? planFollowupTarget
-    : "plan";
   const isSteerMode = isRunning && steerKeyHeld;
 
   const handleSendFollowup = async (opts?: { steerNow?: boolean }) => {
     const text = followupInput.trim();
     const attIds = imageAttachments.attachmentIds;
-    const allowEmptyForUpgrade = !isRunning && effectivePlanTarget !== "plan";
     if (
-      (!text && attIds.length === 0 && !allowEmptyForUpgrade) ||
+      (!text && attIds.length === 0) ||
       isArchived ||
       sendingFollowup ||
       imageAttachments.uploading
@@ -722,8 +682,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
     setSendingFollowup(true);
     setFeedback(null);
     try {
+      const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
       if (isRunning && !opts?.steerNow) {
-        const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
         const updated = await api.queueTaskFollowup(
           task.id,
           effectiveMessage,
@@ -732,64 +692,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         appStoreActions.setTaskQueuedFollowups(task.id, updated);
         setFollowupInput("");
         imageAttachments.clearAttachments();
-      } else if (isRunning && opts?.steerNow) {
-        const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
-        await api.sendToTask(
-          task.id,
-          effectiveMessage,
-          undefined,
-          false,
-          undefined,
-          attIds
-        );
-        setFollowupInput("");
-        imageAttachments.clearAttachments();
-        if (tab === "diff") {
-          setTab("timeline");
-        }
-        onRefreshEvents(task.id);
-      } else if (effectivePlanTarget === "writable_worktree") {
-        const effectiveMessage =
-          text || t("artifactDrawer.planUpgrade.defaultWorktreePrompt");
-        const created = await api.promoteTaskToWorktree(task.id, {
-          instruction: effectiveMessage,
-          overrideMode: targetWritableMode,
-          attachmentIds: attIds,
-        });
-        setFollowupInput("");
-        setPlanFollowupTarget("plan");
-        imageAttachments.clearAttachments();
-        appStoreActions.pushToast({
-          type: "success",
-          text: t("artifactDrawer.planUpgrade.worktreePromotedToast", {
-            title: created.title,
-          }),
-        });
-        if (onSwitchToTask) {
-          onSwitchToTask(created.id, "timeline");
-        } else {
-          onRefreshEvents(task.id);
-        }
-      } else if (effectivePlanTarget === "writable_in_place") {
-        const effectiveMessage =
-          text || t("artifactDrawer.planUpgrade.defaultInPlacePrompt");
-        await api.sendToTask(
-          task.id,
-          effectiveMessage,
-          targetWritableMode,
-          false,
-          undefined,
-          attIds
-        );
-        setFollowupInput("");
-        setPlanFollowupTarget("plan");
-        imageAttachments.clearAttachments();
-        if (tab === "diff") {
-          setTab("timeline");
-        }
-        onRefreshEvents(task.id);
       } else {
-        const effectiveMessage = text || t("artifactDrawer.imageOnlyFallback");
         await api.sendToTask(
           task.id,
           effectiveMessage,
@@ -1743,78 +1646,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                 </div>
               </div>
             )}
-            {isPlanMode && !isRunning && (
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div
-                  role="radiogroup"
-                  aria-label={t("artifactDrawer.planUpgrade.modePlan")}
-                  className="inline-flex items-center p-0.5 rounded-lg bg-canvas border border-line gap-0.5"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={effectivePlanTarget === "plan"}
-                    disabled={isRunning || sendingFollowup}
-                    onClick={() => setPlanFollowupTarget("plan")}
-                    title={t("artifactDrawer.planUpgrade.planHint")}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
-                      effectivePlanTarget === "plan"
-                        ? "bg-sky-500/20 text-sky-200 border-sky-400/35"
-                        : "text-slate-400 hover:text-slate-200 border-transparent"
-                    }`}
-                  >
-                    <Lock className="w-3 h-3" />
-                    <span>{t("artifactDrawer.planUpgrade.modePlan")}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={effectivePlanTarget === "writable_in_place"}
-                    disabled={isRunning || sendingFollowup}
-                    onClick={() => setPlanFollowupTarget("writable_in_place")}
-                    title={t("artifactDrawer.planUpgrade.inPlaceHint")}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
-                      effectivePlanTarget === "writable_in_place"
-                        ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
-                        : "text-slate-400 hover:text-emerald-200 border-transparent"
-                    }`}
-                  >
-                    <FilePenLine className="w-3 h-3" />
-                    <span>
-                      {t("artifactDrawer.planUpgrade.modeWritable", {
-                        mode: targetWritableModeLabel,
-                      })}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={effectivePlanTarget === "writable_worktree"}
-                    disabled={isRunning || sendingFollowup}
-                    onClick={() => setPlanFollowupTarget("writable_worktree")}
-                    title={t("artifactDrawer.planUpgrade.worktreeHint")}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-45 ${
-                      effectivePlanTarget === "writable_worktree"
-                        ? "bg-violet-500/22 text-violet-200 border-violet-400/40"
-                        : "text-slate-400 hover:text-violet-200 border-transparent"
-                    }`}
-                  >
-                    <GitBranch className="w-3 h-3" />
-                    <span>{t("artifactDrawer.planUpgrade.modeWorktree")}</span>
-                  </button>
-                </div>
-
-                <span className="text-[11px] text-slate-400 truncate">
-                  {effectivePlanTarget === "writable_in_place"
-                    ? t("artifactDrawer.planUpgrade.inPlaceHint")
-                    : effectivePlanTarget === "writable_worktree"
-                    ? t("artifactDrawer.planUpgrade.worktreeHint")
-                    : t("artifactDrawer.planUpgrade.planHint")}
-                </span>
-              </div>
-            )}
             {imageAttachments.error && (
               <p className="text-[11.5px] text-rose-300 px-1">
                 {imageAttachments.error}
@@ -1824,10 +1655,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               className={`rounded-xl bg-canvas border overflow-hidden transition-colors ${
                 isSteerMode
                   ? "border-amber-400/55 focus-within:border-amber-400/80"
-                  : effectivePlanTarget === "writable_in_place"
-                  ? "border-emerald-400/35 focus-within:border-emerald-400/65"
-                  : effectivePlanTarget === "writable_worktree"
-                  ? "border-violet-400/35 focus-within:border-violet-400/65"
                   : "border-line focus-within:border-indigo-400/55"
               }`}
             >
@@ -1877,10 +1704,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   placeholder={
                     isRunning
                       ? t("artifactDrawer.directChatRunningPlaceholder")
-                      : effectivePlanTarget === "writable_in_place"
-                      ? t("artifactDrawer.planUpgrade.inPlacePlaceholder")
-                      : effectivePlanTarget === "writable_worktree"
-                      ? t("artifactDrawer.planUpgrade.worktreePlaceholder")
                       : t("artifactDrawer.directChatPlaceholder")
                   }
                   className="flex-1 resize-none max-h-24 bg-transparent px-1.5 py-1.5 text-[12.5px] leading-[1.45] text-slate-100 placeholder:text-slate-500 focus:outline-none disabled:opacity-50"
@@ -1903,8 +1726,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   disabled={
                     sendingFollowup ||
                     imageAttachments.uploading ||
-                    ((isRunning || effectivePlanTarget === "plan") &&
-                      !followupInput.trim() &&
+                    (!followupInput.trim() &&
                       imageAttachments.attachments.length === 0)
                   }
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white disabled:opacity-35 transition-colors cursor-pointer shrink-0 ${
@@ -1912,10 +1734,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       ? "bg-amber-600 hover:bg-amber-500"
                       : isRunning
                       ? "bg-sky-600 hover:bg-sky-500"
-                      : effectivePlanTarget === "writable_in_place"
-                      ? "bg-emerald-600 hover:bg-emerald-500"
-                      : effectivePlanTarget === "writable_worktree"
-                      ? "bg-violet-600 hover:bg-violet-500"
                       : "bg-indigo-600 hover:bg-indigo-500"
                   }`}
                 >
@@ -1925,10 +1743,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                     <Zap className="w-3.5 h-3.5" />
                   ) : isRunning ? (
                     <Clock className="w-3.5 h-3.5" />
-                  ) : effectivePlanTarget === "writable_worktree" ? (
-                    <GitBranch className="w-3.5 h-3.5" />
-                  ) : effectivePlanTarget === "writable_in_place" ? (
-                    <FilePenLine className="w-3.5 h-3.5" />
                   ) : (
                     <Send className="w-3.5 h-3.5" />
                   )}
@@ -1937,10 +1751,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                       ? t("artifactDrawer.directChatSteer")
                       : isRunning
                       ? t("artifactDrawer.directChatQueue")
-                      : effectivePlanTarget === "writable_in_place"
-                      ? t("artifactDrawer.planUpgrade.sendInPlace")
-                      : effectivePlanTarget === "writable_worktree"
-                      ? t("artifactDrawer.planUpgrade.sendWorktree")
                       : t("artifactDrawer.directChatSend")}
                   </span>
                 </button>

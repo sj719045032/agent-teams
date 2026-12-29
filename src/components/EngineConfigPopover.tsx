@@ -117,11 +117,6 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
         () => [
           { value: "turbo", label: t("settings.workerMode.turboShort") },
           { value: "auto", label: t("settings.workerMode.autoShort") },
-          {
-            value: "accept-edits",
-            label: t("settings.workerMode.acceptEditsShort"),
-          },
-          { value: "plan", label: t("settings.workerMode.planShort") },
         ],
         [t]
       );

@@ -98,7 +98,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
       const primaryProject = projects[0] ?? null;
       const currentMode: WorkerMode = settings.defaultWorkerMode || "auto";
       const isAuto = currentMode === "auto";
-      const isAcceptEdits = currentMode === "accept-edits";
+      const isTurbo = currentMode === "turbo";
 
       const installedProviders = useMemo(
         () => providers.filter((p) => p.installed),
@@ -183,7 +183,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
         }
       };
 
-      const handleSwitchMode = async (mode: "auto" | "accept-edits") => {
+      const handleSwitchMode = async (mode: "auto" | "turbo") => {
         if (switchingMode || currentMode === mode) return;
         setSwitchingMode(true);
         try {
@@ -503,8 +503,8 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                         <p className="text-[11.5px] text-slate-400 mt-0.5">
                           {isAuto
                             ? t("onboarding.quickstart.modeAutoDesc")
-                            : isAcceptEdits
-                            ? t("onboarding.quickstart.modeAcceptEditsDesc")
+                            : isTurbo
+                            ? t("onboarding.quickstart.modeTurboDesc")
                             : t("onboarding.quickstart.modeOtherDesc", {
                                 mode: currentMode,
                               })}
@@ -513,7 +513,7 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     </div>
                   </div>
 
-                  {/* 1-Click Auto / Accept-Edits Mode Switch */}
+                  {/* 1-Click Auto / Turbo Mode Switch */}
                   <div className="pl-7 sm:pl-0 flex items-center gap-1 p-0.5 rounded-xl bg-field border border-line shrink-0 self-start">
                     <button
                       type="button"
@@ -531,15 +531,15 @@ export const OnboardingQuickstart: React.FC<OnboardingQuickstartProps> =
                     <button
                       type="button"
                       disabled={switchingMode}
-                      onClick={() => void handleSwitchMode("accept-edits")}
+                      onClick={() => void handleSwitchMode("turbo")}
                       className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                        isAcceptEdits
-                          ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/35"
+                        isTurbo
+                          ? "bg-amber-500/20 text-amber-200 border border-amber-400/35"
                           : "text-slate-400 hover:text-slate-200 border border-transparent"
                       }`}
                     >
-                      <Shield className="w-3 h-3 text-emerald-300" />
-                      {t("onboarding.quickstart.modeAcceptEditsBtn")}
+                      <Shield className="w-3 h-3 text-amber-300" />
+                      {t("onboarding.quickstart.modeTurboBtn")}
                     </button>
                   </div>
                 </div>

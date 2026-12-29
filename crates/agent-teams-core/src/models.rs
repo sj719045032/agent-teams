@@ -615,7 +615,7 @@ pub struct Project {
     pub name: String,
     pub path: String,
     pub description: String,
-    pub default_mode: String, // turbo | auto | accept-edits | plan
+    pub default_mode: String, // auto | turbo
     pub init_script: Option<String>,
     #[serde(default)]
     pub default_instructions: String,
@@ -650,7 +650,7 @@ pub struct Task {
     pub title: String,
     pub prompt: String,
     pub status: String, // queued | running | waiting_input | done | error | stopped | archived
-    pub mode: String,   // turbo | auto | accept-edits | plan
+    pub mode: String,   // auto | turbo
     pub model: String,  // empty = follow global/agy default, or resolved model id
     #[serde(default = "default_provider_val")]
     pub provider: String, // agy | codex | claude
@@ -690,10 +690,11 @@ pub struct Task {
 
 impl Task {
     /// Returns whether this task owns/tracks workspace code diffs.
-    /// Read-only `plan` tasks never write code, so scanning a shared working tree's
-    /// `git diff` would falsely attribute sibling tasks' or user edits to them.
+    /// Team members sharing another member's worktree (`team_id.is_some() && isolation_type == "shared"`,
+    /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, while
+    /// standalone DAG tasks inheriting an upstream workdir still track their own diffs.
     pub fn tracks_code_diff(&self) -> bool {
-        self.mode != "plan"
+        !(self.team_id.is_some() && self.isolation_type == "shared")
     }
 }
 
@@ -748,8 +749,6 @@ pub struct CreateTeamMemberInput {
     pub provider: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
-    #[serde(default)]
-    pub read_only: bool,
     #[serde(default)]
     pub isolation: Option<String>,
     /// Optional member name in the same team whose workdir/worktree this member shares
@@ -826,7 +825,7 @@ pub struct AppSettings {
     pub terminal_command: String,
     pub agy_path: String,
     #[serde(default = "default_worker_mode_val")]
-    pub default_worker_mode: String, // turbo | auto | accept-edits | plan
+    pub default_worker_mode: String, // auto | turbo
     #[serde(default = "default_master_model_val")]
     pub master_model: String,
     #[serde(default)]
@@ -920,10 +919,9 @@ impl Default for AppSettings {
 
 pub fn normalize_mode(mode: &str) -> &'static str {
     match mode.trim().to_ascii_lowercase().as_str() {
-        "turbo" => "turbo",
-        "auto" => "auto",
-        "accept-edits" | "accept_edits" => "accept-edits",
-        "plan" => "plan",
+        "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => "turbo",
+        "auto" | "accept-edits" | "accept_edits" | "acceptedits" | "plan" | "read-only"
+        | "readonly" => "auto",
         _ => "turbo",
     }
 }
@@ -1044,7 +1042,7 @@ pub struct DispatchTaskInput {
     pub title: String,
     pub prompt: String,
     pub isolation: Option<String>, // auto | direct | worktree
-    pub mode: Option<String>,      // turbo | auto | accept-edits | plan
+    pub mode: Option<String>,      // auto | turbo
     pub model: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,  // agy | codex | claude

@@ -19,7 +19,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     title: overrides.title ?? "Swarm inspection",
     prompt: overrides.prompt ?? "Audit workspace",
     status: overrides.status ?? "done",
-    mode: overrides.mode ?? "plan",
+    mode: overrides.mode ?? "auto",
     model: overrides.model ?? "gemini-4-neon-high",
     provider: overrides.provider ?? "agy",
     isolationType: overrides.isolationType ?? "worktree",

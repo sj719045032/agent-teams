@@ -772,10 +772,6 @@ function AppWorkspace({
           showToast("success", tRef.current("approval.toastAllowedOnce"));
         } else if (decision === "answer") {
           showToast("success", tRef.current("approval.toastAnswered"));
-        } else if (decision === "upgrade_in_place") {
-          showToast("success", tRef.current("approval.toastUpgradedInPlace"));
-        } else if (decision === "upgrade_worktree") {
-          showToast("success", tRef.current("approval.toastUpgradedWorktree"));
         } else if (decision === "approve" || decision === "approve_gate") {
           showToast("success", tRef.current("approval.toastGateApproved"));
         } else if (decision === "edit" || decision === "edit_and_continue") {
@@ -805,10 +801,6 @@ function AppWorkspace({
       if (live) {
         if (live.interactionType === "question") {
           showToast("info", tRef.current("approval.questionBannerTitle"));
-          return;
-        }
-        if (live.interactionType === "elevation") {
-          showToast("info", tRef.current("approval.elevationBannerTitle"));
           return;
         }
         await handleResolveApproval(live.approvalId, "allow_once");

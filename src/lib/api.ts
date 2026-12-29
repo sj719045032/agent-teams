@@ -122,20 +122,6 @@ export const api = {
       forceSkipPermissions: forceSkipPermissions ?? false,
       attachmentIds: attachmentIds ?? [],
     }),
-  promoteTaskToWorktree: (
-    taskId: string,
-    options?: {
-      instruction?: string | null;
-      overrideMode?: string | null;
-      attachmentIds?: string[];
-    }
-  ) =>
-    invoke<Task>("promote_task_to_worktree", {
-      taskId,
-      instruction: options?.instruction ?? null,
-      overrideMode: options?.overrideMode ?? null,
-      attachmentIds: options?.attachmentIds ?? [],
-    }),
   listQueuedTaskFollowups: (taskId: string) =>
     invoke<QueuedTaskFollowup[]>("list_queued_task_followups", { taskId }),
   queueTaskFollowup: (

@@ -1,5 +1,5 @@
 //! Master Orchestration Plane (`/mcp/{token}`).
-//! Expresses high-level business intent (`read_only`, `native_team`, `create_team`),
+//! Expresses high-level business intent (`native_team`, `create_team`),
 //! never exposes control-plane permission elevation or approval resolution.
 
 use crate::i18n;
@@ -122,7 +122,6 @@ fn team_master_tool_definitions() -> Vec<Value> {
                                 "prompt": { "type": "string", "description": "成员职责说明（提醒其在节点完成后用 team_post @队友）" },
                                 "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定该成员使用的 CLI 引擎" },
                                 "model": { "type": "string", "description": "可选模型 ID" },
-                                "read_only": { "type": "boolean", "description": "是否强制只读规划/审查模式（审查者建议 true）" },
                                 "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略" },
                                 "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的工作目录/Worktree（非常适合异构 Code Review 或调研-复核闭环）" },
                                 "native_team": { "type": "boolean", "description": "可选：该成员内部是否同时启用引擎原生多 Agent 模式" },
@@ -293,7 +292,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "dispatch_task",
-            "description": "派发一个子 Agent 任务（可绑定已接入项目，也可省略 project 派发无代码仓库的通用调研/方案任务）。权限级别严格遵循用户在界面配置的默认权限策略；仅当任务只需只读调研/方案评审且不改文件时传 read_only: true。",
+            "description": "派发一个子 Agent 任务（可绑定已接入项目，也可省略 project 派发无代码仓库的通用调研/方案任务）。权限级别严格遵循用户在界面配置的默认权限策略（auto / turbo）；若任务仅做只读调研或评审，请在 prompt 中明确要求不修改源码。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -301,7 +300,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
-                    "read_only": { "type": "boolean", "description": "可选：设为 true 时强制以只读规划模式运行（不修改任何文件）；省略或 false 时完全遵循用户配置的默认权限模式" },
                     "native_team": { "type": "boolean", "description": "可选：设为 true 时启用目标引擎的原生多 Agent/Swarm 编排（agy 自动透传 /swarm，claude 启用原生 Agent Teams 与斜杠技能，codex 启用 multi_agent_v2）" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
@@ -352,23 +350,6 @@ pub(crate) fn tool_definitions() -> Value {
                     "message": { "type": "string" },
                     "model": { "type": "string", "description": "可选切换并持久化该任务使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选：将该任务无缝交接切换到另一个 CLI 引擎（agy/codex/claude）继续执行" },
-                    "attachment_ids": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "可选：透传用户附带的图片附件 ID 列表"
-                    }
-                },
-                "required": ["task_id", "message"]
-            }
-        },
-        {
-            "name": "request_task_elevation",
-            "description": "当用户要求直接在已有的只读（plan）排查任务上修改代码/修复时调用。不会越权修改任务权限，而是向用户界面发送轻量提权确认卡（允许并原地修复 / 允许并转 Worktree），待用户显式拍板后自动执行。",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string", "description": "目标只读排查任务的 ID（或前 6+ 位）" },
-                    "message": { "type": "string", "description": "用户确认提权后将发送给子 Agent 执行的修复指令" },
                     "attachment_ids": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -914,23 +895,14 @@ pub(super) fn execute_tool_structured(
                 .get("isolation")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
-            // Plan A: Control plane vs Orchestration plane separation.
-            // MCP callers cannot specify or escalate permission `mode`; they may only
-            // declare read-only intent (`read_only: true` -> `plan`), otherwise the
-            // user's configured default worker permission policy is strictly inherited.
-            let read_only = args
-                .get("read_only")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            // Control plane vs Orchestration plane separation:
+            // MCP callers cannot specify or escalate permission `mode`; the user's
+            // configured default worker permission policy (`auto` | `turbo`) is strictly inherited.
             let native_team = args
                 .get("native_team")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mode = if read_only {
-                Some("plan".to_string())
-            } else {
-                None
-            };
+            let mode = None;
             let model = args
                 .get("model")
                 .and_then(|v| v.as_str())
@@ -1027,10 +999,6 @@ pub(super) fn execute_tool_structured(
                     .and_then(|v| v.as_str())
                     .map(normalize_provider_id);
                 let model = item.get("model").and_then(|v| v.as_str()).map(str::to_string);
-                let read_only = item
-                    .get("read_only")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 let isolation = item
                     .get("isolation")
                     .and_then(|v| v.as_str())
@@ -1064,7 +1032,6 @@ pub(super) fn execute_tool_structured(
                     prompt,
                     provider,
                     model,
-                    read_only,
                     isolation,
                     share_workdir_with,
                     native_team,
@@ -1337,31 +1304,6 @@ pub(super) fn execute_tool_structured(
                 "message": "已向子 Agent 发送指令并恢复执行"
             }))?)
             .with_dispatched_task(dispatched_id))
-        }
-        "request_task_elevation" => {
-            let raw_id = args
-                .get("task_id")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
-            let task_id = resolve_task_id(orch, raw_id)?;
-            let message = args
-                .get("message")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("缺少 message"))?
-                .to_string();
-            let attachment_ids = parse_attachment_ids(args);
-            let pending = orch.request_task_elevation(&task_id, message, attachment_ids)?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
-                "approval_id": pending.approval_id,
-                "task_id": pending.task_id,
-                "project": pending.project_name,
-                "title": pending.task_title,
-                "current_mode": pending.task_mode,
-                "target_mode": pending.target_mode,
-                "status": "awaiting_user_confirmation",
-                "message": "已向用户发送只读转可写确认卡片，请引导用户点击输入框上方卡片中的「允许并原地修复」或「允许并转 Worktree」。"
-            }))?)
-            .with_touched_task(task_id))
         }
         "get_task_diff" => {
             let raw_id = args
@@ -1652,6 +1594,7 @@ mod tests {
         assert!(!names.contains(&"open_diff_view"));
         assert!(!names.contains(&"get_project_git_log"));
         assert!(!names.contains(&"create_task_pr"));
+        assert!(!names.contains(&"request_task_elevation"));
         // Core task/team/project & task-diff tools remain intact
         assert!(names.contains(&"get_task_diff"));
         assert!(names.contains(&"dispatch_task"));
@@ -1805,144 +1748,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_request_task_elevation_never_silently_mutates_mode_and_validates_plan() {
-        use crate::db::Database;
-        use crate::host::HostBridge;
-        use crate::models::{Project, Task};
-        use std::sync::Mutex;
-        use uuid::Uuid;
-
-        struct RecordingHost(Mutex<Vec<(String, serde_json::Value)>>);
-        impl HostBridge for RecordingHost {
-            fn emit_event(&self, event: &str, payload: serde_json::Value) {
-                self.0.lock().unwrap().push((event.to_string(), payload));
-            }
-            fn notify(&self, _title: &str, _body: &str) {}
-        }
-
-        // Schema invariant: request_task_elevation must NEVER accept `mode`
-        let defs = tool_definitions();
-        let elev_tool = defs
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["name"] == "request_task_elevation")
-            .expect("request_task_elevation tool must be defined");
-        let props = elev_tool["inputSchema"]["properties"].as_object().unwrap();
-        assert!(!props.contains_key("mode"));
-        assert!(props.contains_key("task_id"));
-        assert!(props.contains_key("message"));
-
-        let tmp = std::env::temp_dir().join(format!("agent-teams-elev-mcp-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(tmp.clone()).unwrap());
-        let host = Arc::new(RecordingHost(Mutex::new(Vec::new())));
-        let orch = Orchestrator::new(
-            Arc::clone(&db),
-            Arc::clone(&host) as Arc<dyn HostBridge>,
-            tokio::runtime::Handle::current(),
-        );
-
-        let project = Project {
-            id: "proj-elev".to_string(),
-            name: "demo".to_string(),
-            path: "/tmp/demo".to_string(),
-            description: String::new(),
-            default_mode: "auto".to_string(),
-            init_script: None,
-            default_instructions: String::new(),
-            kind: "user".to_string(),
-            verify_command: None,
-            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
-            autonomy_override: None,
-            created_at: 1,
-        };
-        db.upsert_project(&project).unwrap();
-
-        let make_task = |id: &str, mode: &str| Task {
-            id: id.to_string(),
-            project_id: project.id.clone(),
-            project_name: project.name.clone(),
-            title: format!("Task {}", id),
-            prompt: "Audit issue".to_string(),
-            status: "done".to_string(),
-            mode: mode.to_string(),
-            model: String::new(),
-            provider: "agy".to_string(),
-            isolation_type: "direct".to_string(),
-            workdir: project.path.clone(),
-            branch_name: None,
-            base_branch: None,
-            pr_url: None,
-            agy_conversation_id: None,
-            latest_step_text: "已完成（只读）".to_string(),
-            latest_step_kind: crate::models::default_step_kind(),
-            final_summary: Some("Root cause located in foo.rs".to_string()),
-            error_message: None,
-            waiting_reason: None,
-            total_tokens: 0,
-            diff_files_count: 0,
-            diff_additions: 0,
-            diff_deletions: 0,
-            team_id: None,
-            member_name: String::new(),
-            verify_retries_used: 0,
-            inherit_workdir_from: None,
-            workflow_run_id: None,
-            workflow_step_id: None,
-            last_activity_at: 1,
-            created_at: 1,
-            updated_at: 1,
-        };
-        db.insert_task(&make_task("task-plan-only", "plan")).unwrap();
-        db.insert_task(&make_task("task-already-auto", "auto"))
-            .unwrap();
-
-        // Already-writable task is rejected with helpful guidance
-        let err = execute_tool(
-            &orch,
-            "request_task_elevation",
-            &json!({ "task_id": "task-already-auto", "message": "Fix now" }),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("已是可写模式"));
-
-        // Plan task registers confirmation card WITHOUT mutating task.mode
-        let out = execute_tool(
-            &orch,
-            "request_task_elevation",
-            &json!({
-                "task_id": "task-plan-only",
-                "message": "按刚才的方案修复 foo.rs"
-            }),
-        )
-        .unwrap();
-        let parsed: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["status"], "awaiting_user_confirmation");
-        let approval_id = parsed["approval_id"].as_str().unwrap().to_string();
-
-        // DB mode MUST remain "plan" until user clicks confirm
-        assert_eq!(
-            db.get_task("task-plan-only").unwrap().unwrap().mode,
-            "plan"
-        );
-        let pending = orch.list_pending_approvals();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].interaction_type, "elevation");
-        assert_eq!(pending[0].detail, "按刚才的方案修复 foo.rs");
-
-        // User denying keeps mode as "plan"
-        orch.resolve_approval(&approval_id, "deny", None, None)
-            .unwrap();
-        assert_eq!(
-            db.get_task("task-plan-only").unwrap().unwrap().mode,
-            "plan"
-        );
-        assert!(orch.list_pending_approvals().is_empty());
-
-        let _ = std::fs::remove_file(tmp);
-    }
-
-    #[tokio::test]
     async fn test_builtin_general_workspace_supports_projectless_tasks_teams_and_isolation() {
         use crate::db::Database;
         use crate::host::HostBridge;
@@ -2082,7 +1887,6 @@ mod tests {
                         prompt: "做调研".to_string(),
                         provider: Some("agy".to_string()),
                         model: None,
-                        read_only: false,
                         isolation: None,
                         share_workdir_with: None,
                         native_team: false,
@@ -2096,7 +1900,6 @@ mod tests {
                         prompt: "复核调研结论".to_string(),
                         provider: Some("agy".to_string()),
                         model: None,
-                        read_only: true,
                         isolation: None,
                         share_workdir_with: Some("researcher".to_string()),
                         native_team: false,
@@ -2400,7 +2203,7 @@ mod tests {
             name: "demo".to_string(),
             path: repo_dir.to_string_lossy().to_string(),
             description: "orig".to_string(),
-            default_mode: "accept-edits".to_string(),
+            default_mode: "auto".to_string(),
             init_script: Some("echo safe".to_string()),
             default_instructions: String::new(),
             kind: "user".to_string(),
@@ -2467,7 +2270,7 @@ mod tests {
         assert_eq!(persisted.verify_command.as_deref(), Some("cargo test"));
         assert_eq!(persisted.delivery_policy, DeliveryPolicy::CreateDraftPr);
         assert_eq!(persisted.autonomy_override, Some(AutonomyLevel::Milestone));
-        assert_eq!(persisted.default_mode, "accept-edits");
+        assert_eq!(persisted.default_mode, "auto");
         assert_eq!(persisted.init_script.as_deref(), Some("echo safe"));
 
         let _ = std::fs::remove_dir_all(repo_dir);

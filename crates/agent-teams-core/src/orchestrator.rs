@@ -287,9 +287,7 @@ impl Orchestrator {
         let decision = ApprovalDecision::from_action(action, reason, answers)?;
         let allowed = decision.is_allowed();
         let allow_task = decision.is_allow_task();
-        let (info, elevation_opt) = self
-            .approvals
-            .resolve_with_elevation(approval_id, decision.clone())?;
+        let info = self.approvals.resolve(approval_id, decision)?;
         self.emit_event(
             "approval-resolved",
             serde_json::json!({
@@ -299,33 +297,6 @@ impl Orchestrator {
                 "allowTask": allow_task,
             }),
         );
-
-        if let Some(elev) = elevation_opt {
-            match decision {
-                ApprovalDecision::UpgradeInPlace
-                | ApprovalDecision::AllowOnce
-                | ApprovalDecision::AllowTask => {
-                    self.send_to_task(
-                        &elev.task_id,
-                        elev.instruction,
-                        Some(elev.target_mode),
-                        None,
-                        None,
-                        false,
-                        elev.attachment_ids,
-                    )?;
-                }
-                ApprovalDecision::UpgradeWorktree => {
-                    self.promote_task_to_worktree(
-                        &elev.task_id,
-                        Some(elev.instruction),
-                        Some(elev.target_mode),
-                        elev.attachment_ids,
-                    )?;
-                }
-                ApprovalDecision::Deny { .. } | ApprovalDecision::Answer { .. } => {}
-            }
-        }
 
         Ok(info)
     }
@@ -2002,10 +1973,6 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
         }
 
         let task_opt = self.db.get_task(&task_id).ok().flatten();
-        let mode = task_opt
-            .as_ref()
-            .map(|t| t.mode.as_str())
-            .unwrap_or("turbo");
 
         if let Some(tok) = total_tokens {
             let _ = self.db.update_task_progress(
@@ -2040,8 +2007,6 @@ fn derive_archived_session_title(messages: &[MasterMessage], locale: i18n::Local
                 Some(reason),
                 "waiting_input",
             )
-        } else if mode == "plan" {
-            ("done", "已完成（只读）", None, "done")
         } else {
             ("done", "已完成，待验收", None, "done")
         };

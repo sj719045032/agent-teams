@@ -385,11 +385,6 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                             compact
                             branchMaxWidthClass="max-w-[160px]"
                           />
-                          {m.mode === "plan" && (
-                            <span className="px-1 py-0.2 rounded bg-violet-500/15 text-violet-300 text-[10px] shrink-0">
-                              plan
-                            </span>
-                          )}
                         </div>
 
                         <div className="flex items-center gap-1 shrink-0">

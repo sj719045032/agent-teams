@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 14;
+pub const LATEST_SCHEMA_VERSION: u32 = 15;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +179,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 14,
         name: "autonomy_verification_workflows_and_runbooks",
         up: migrate_v14_autonomy_verification_workflows_and_runbooks,
+    },
+    Migration {
+        version: 15,
+        name: "consolidate_permission_modes_to_auto_turbo",
+        up: migrate_v15_consolidate_permission_modes,
     },
 ];
 
@@ -870,6 +875,30 @@ fn migrate_v14_autonomy_verification_workflows_and_runbooks(conn: &Connection) -
     Ok(())
 }
 
+fn migrate_v15_consolidate_permission_modes(conn: &Connection) -> Result<()> {
+    // Consolidate legacy `plan` / `accept-edits` modes into `auto` (never escalate to `turbo`).
+    conn.execute(
+        "UPDATE app_settings
+         SET value = 'auto'
+         WHERE key = 'default_worker_mode'
+           AND LOWER(TRIM(value)) IN ('plan', 'read-only', 'readonly', 'accept-edits', 'accept_edits', 'acceptedits')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE projects
+         SET default_mode = 'auto'
+         WHERE LOWER(TRIM(default_mode)) IN ('plan', 'read-only', 'readonly', 'accept-edits', 'accept_edits', 'acceptedits')",
+        [],
+    )?;
+    conn.execute(
+        "UPDATE tasks
+         SET mode = 'auto'
+         WHERE LOWER(TRIM(mode)) IN ('plan', 'read-only', 'readonly', 'accept-edits', 'accept_edits', 'acceptedits')",
+        [],
+    )?;
+    Ok(())
+}
+
 // ---------- Master Sessions CRUD & Compaction ----------
 
 pub fn create_master_session(
@@ -1321,7 +1350,7 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 13);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![14]);
+        assert_eq!(report.applied_versions, vec![14, 15]);
 
         // Verify all v14 columns on projects & tasks
         for col in ["verify_command", "delivery_policy", "autonomy_override"] {
@@ -1377,5 +1406,73 @@ mod tests {
         assert_eq!(second.from_version, LATEST_SCHEMA_VERSION);
         assert_eq!(second.to_version, LATEST_SCHEMA_VERSION);
         assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v15_consolidates_legacy_plan_and_accept_edits_to_auto() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v14: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 14)
+            .collect();
+        run_migration_list(&conn, &up_to_v14).unwrap();
+
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('default_worker_mode', 'accept-edits')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, path, description, default_mode, created_at)
+             VALUES ('p1', 'demo', '/tmp/demo', '', 'plan', 1),
+                    ('p2', 'turbo-proj', '/tmp/t', '', 'turbo', 2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks (id, project_id, title, prompt, status, mode, isolation_type, workdir, created_at, updated_at, last_activity_at)
+             VALUES ('t1', 'p1', 'Plan task', 'audit', 'done', 'plan', 'direct', '/tmp/demo', 1, 1, 1),
+                    ('t2', 'p1', 'Accept task', 'edit', 'done', 'accept-edits', 'direct', '/tmp/demo', 2, 2, 2),
+                    ('t3', 'p2', 'Turbo task', 'ship', 'done', 'turbo', 'worktree', '/tmp/t', 3, 3, 3)",
+            [],
+        )
+        .unwrap();
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 14);
+        assert_eq!(report.to_version, 15);
+        assert_eq!(report.applied_versions, vec![15]);
+
+        let default_mode: String = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = 'default_worker_mode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_mode, "auto");
+
+        let p1_mode: String = conn
+            .query_row("SELECT default_mode FROM projects WHERE id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        let p2_mode: String = conn
+            .query_row("SELECT default_mode FROM projects WHERE id = 'p2'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(p1_mode, "auto");
+        assert_eq!(p2_mode, "turbo");
+
+        let t1_mode: String = conn
+            .query_row("SELECT mode FROM tasks WHERE id = 't1'", [], |r| r.get(0))
+            .unwrap();
+        let t2_mode: String = conn
+            .query_row("SELECT mode FROM tasks WHERE id = 't2'", [], |r| r.get(0))
+            .unwrap();
+        let t3_mode: String = conn
+            .query_row("SELECT mode FROM tasks WHERE id = 't3'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(t1_mode, "auto");
+        assert_eq!(t2_mode, "auto");
+        assert_eq!(t3_mode, "turbo");
     }
 }

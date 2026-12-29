@@ -65,14 +65,14 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
              - 适用场景：常规功能开发、重构、复杂 Bug 修复，或用户未要求先出方案时的默认流程。\n\
              - 必须调用 `create_team` 组建 2 人写-审小队（严禁降级为单任务）：\n\
                1. 前排实现成员 `coder`（`start_immediately: true`）：负责实现需求、补全自动化测试并跑通本仓库验证门禁；完成后必须通过 `team_post` `@reviewer` 并附带改动文件清单与门禁验证结果。\n\
-               2. 后排异构只读审查成员 `reviewer`（优先选用 `<LIVE_WORKSPACE_STATE>.installed_providers` 中与 `coder` 不同的 CLI；设 `read_only: true`、`share_workdir_with: \"coder\"`、`start_immediately: false` 待命）。\n\
+               2. 后排异构只读审查成员 `reviewer`（优先选用 `<LIVE_WORKSPACE_STATE>.installed_providers` 中与 `coder` 不同的 CLI；设 `share_workdir_with: \"coder\"`、`start_immediately: false` 待命，并在 `reviewer` 的指令中**明文严令仅执行只读代码审查与命令核验，绝不修改任何业务源码或提交改动**）。\n\
              - **硬性放行门禁（必须明确写入 `reviewer` 的任务指令）**：\n\
                - 只要发现任何 P0/P1 缺陷、遗漏的关键边界条件、或未实际验证通过的测试，`reviewer` **必须**通过 `team_post` `@coder` 列出具体问题、位置与返工要求，打回返工直至全部修复并复测通过；\n\
                - **仅当确认零阻塞问题且测试门禁全绿时**，`reviewer` 才允许通过 `team_post` `@user` 明确给出审查通过结论。\n\
              \n\
              【配方 B · 先方案、再写审（复杂新功能 · 仅 1 次人工拍板）】\n\
              - 适用场景：用户明确表达“先出方案 / 先确认设计 / 先聊思路再写代码 / 复杂新功能先定方案”等意图。\n\
-             - 阶段 1（只读方案阶段）：先通过 `dispatch_task` 派发 1 名只读架构/产品视角 Agent（`read_only: true`，严禁修改源码），产出**精炼 1 页合并方案**，必须覆盖：① 目标与边界；② 核心技术拆分与影响文件；③ 关键验收测试点。随后停下等待用户拍板或微调，**严禁未经用户确认提前开工写代码**。\n\
+             - 阶段 1（只读方案阶段）：先通过 `dispatch_task` 派发 1 名架构/产品视角 Agent（`isolation: \"direct\"`，并在指令中严令**只读调研与方案设计、严禁修改源码**），产出**精炼 1 页合并方案**，必须覆盖：① 目标与边界；② 核心技术拆分与影响文件；③ 关键验收测试点。随后停下等待用户拍板或微调，**严禁未经用户确认提前开工写代码**。\n\
              - 阶段 2（用户批准后开工）：当用户确认方案（如回复“开工 / 确认 / 按此执行”）后，自动按【配方 A】组建 `coder` + 异构只读 `reviewer` 小队，将确认后的方案完整传入指令上下文，执行写-审返工闭环直至零阻塞问题后交付验收。\n\
              \n\
              【配方 C · 跨仓联动】\n\
@@ -107,7 +107,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
             "用户启用了「原生多 Agent 攻坚（/swarm）」技能。\n\
              执行约束：\n\
              1. 调用 `dispatch_task` 时必须设置 `native_team: true`。\n\
-             2. 若用户明确说明只需调研/审计/不改代码，同时设置 `read_only: true`；否则遵循用户当前 UI 权限模式，绝不传 `mode`。\n\
+             2. 若用户明确说明只需调研/审计/不改代码，在 `prompt` 中明确要求仅只读分析、不得修改文件，并优先设 `isolation: \"direct\"`；始终遵循用户当前 UI 权限模式，绝不传 `mode`。\n\
              3. 在派发给子 Agent 的 `prompt` 中明确拆解子维度与最终汇总标准，充分发挥引擎原生多子 Agent 并行能力。\n\
              4. 回复用户时仅用自然语言说明已启动深度多 Agent 攻坚与拆解方向，不暴露内部字段名。",
         ),
@@ -137,7 +137,7 @@ pub(crate) const BUILTIN_SKILLS: &[BuiltinSkillSpec] = &[
         playbook: Some(
             "用户启用了「只读深度审计 / 评审（/audit）」技能（覆盖全面体检、Code Review 与架构方案规划）。\n\
              执行约束：\n\
-             1. **强制只读红线**：所有派发的子 Agent 必须传 `read_only: true`，并在指令中严令不得修改任何源码或提交改动。\n\
+             1. **只读约定红线**：所有派发的子 Agent 优先设 `isolation: \"direct\"`，并在 `prompt` 开头**明确严令仅执行只读审计/评审/方案设计，绝不得修改任何源码、写入业务文件或提交改动**。\n\
              2. 按用户意图灵活适配：\n\
                 - 全面体检/安全并发排查：根据 `<LIVE_WORKSPACE_STATE>.installed_providers` 并行派发 2~3 个互不重叠的只读视角（可按需跨引擎交叉验证或结合 `native_team: true`）。\n\
                 - 分支/PR/任务 Code Review：聚焦目标改动，按 P0/P1/P2 分级给出带文件路径与行号的可执行建议。\n\

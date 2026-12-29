@@ -294,20 +294,11 @@ impl AgentCliProvider for ClaudeProvider {
             };
         }
 
-        let (claude_mode, desc) = match normalized {
-            "accept-edits" => (
-                "acceptEdits",
-                "Auto-accept file edits (--permission-mode acceptEdits)",
-            ),
-            "plan" => ("plan", "Read-only planning mode (--permission-mode plan)"),
-            _ => ("auto", "Claude Code auto permission mode (--permission-mode auto)"),
-        };
-
         PermissionModeMapping {
             normalized_mode: normalized.to_string(),
-            cli_args: vec!["--permission-mode".to_string(), claude_mode.to_string()],
+            cli_args: vec!["--permission-mode".to_string(), "auto".to_string()],
             auto_skip_permissions: false,
-            description: desc.to_string(),
+            description: "Claude Code auto permission mode (--permission-mode auto)".to_string(),
         }
     }
 
@@ -695,7 +686,7 @@ mod tests {
             run_id: 21,
             workdir: "/tmp/claude-repo".into(),
             prompt: "重构路由层".into(),
-            mode: "accept-edits".into(),
+            mode: "auto".into(),
             model: "sonnet".into(),
             session_id: None,
             fresh_retry_prompt: None,
@@ -726,11 +717,13 @@ mod tests {
         assert!(!auto.auto_skip_permissions);
         assert_eq!(auto.cli_args, vec!["--permission-mode", "auto"]);
 
-        let accept = provider.map_permission_mode("accept-edits", false);
-        assert_eq!(accept.cli_args, vec!["--permission-mode", "acceptEdits"]);
+        let legacy_accept = provider.map_permission_mode("accept-edits", false);
+        assert_eq!(legacy_accept.normalized_mode, "auto");
+        assert_eq!(legacy_accept.cli_args, vec!["--permission-mode", "auto"]);
 
-        let plan = provider.map_permission_mode("plan", false);
-        assert_eq!(plan.cli_args, vec!["--permission-mode", "plan"]);
+        let legacy_plan = provider.map_permission_mode("plan", false);
+        assert_eq!(legacy_plan.normalized_mode, "auto");
+        assert_eq!(legacy_plan.cli_args, vec!["--permission-mode", "auto"]);
     }
 
     #[test]
