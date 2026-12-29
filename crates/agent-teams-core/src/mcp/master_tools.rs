@@ -803,7 +803,7 @@ pub(super) fn execute_tool_structured(
                 .db
                 .load_settings()
                 .map(|s| s.default_worker_mode)
-                .unwrap_or_else(|_| "turbo".to_string());
+                .unwrap_or_else(|_| "auto".to_string());
             let p = orch.register_project(
                 None,
                 name,

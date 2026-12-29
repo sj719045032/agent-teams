@@ -917,13 +917,10 @@ impl Default for AppSettings {
     }
 }
 
+/// Normalizes any raw permission mode string via the single Fail-Closed parser
+/// (`PermissionMode::parse`): unknown, empty, or corrupted inputs ALWAYS tighten to `"auto"`.
 pub fn normalize_mode(mode: &str) -> &'static str {
-    match mode.trim().to_ascii_lowercase().as_str() {
-        "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => "turbo",
-        "auto" | "accept-edits" | "accept_edits" | "acceptedits" | "plan" | "read-only"
-        | "readonly" => "auto",
-        _ => "turbo",
-    }
+    crate::worker::permission::PermissionMode::parse(mode).as_str()
 }
 
 pub fn resolve_default_agy_path() -> String {
