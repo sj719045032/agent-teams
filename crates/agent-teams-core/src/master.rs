@@ -202,13 +202,10 @@ pub fn infer_context_window(provider_id: &str, model: &str) -> i64 {
     match normalize_provider_id(provider_id).as_str() {
         "agy" => 1_048_576,
         "claude" => 200_000,
-        "codex" => {
-            if lower_model.contains("gpt-5") {
+        "codex"
+            if lower_model.contains("gpt-5") => {
                 272_000
-            } else {
-                200_000
             }
-        }
         _ => 200_000,
     }
 }
@@ -372,8 +369,8 @@ pub(crate) fn extract_provider_line_usage(
                 }
             }
         }
-        "codex" => {
-            if val.get("type").and_then(|v| v.as_str()) == Some("turn.completed") {
+        "codex"
+            if val.get("type").and_then(|v| v.as_str()) == Some("turn.completed") => {
                 if let Some(usage) = val.get("usage") {
                     // Verified against codex-cli 0.180.0: `cached_input_tokens` is a subset of `input_tokens`.
                     let input = usage.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -384,7 +381,6 @@ pub(crate) fn extract_provider_line_usage(
                     }
                 }
             }
-        }
         _ => {}
     }
 }
@@ -439,7 +435,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
 ## 核心铁律
 1. **极薄调度，绝不碰业务源码，复用原 Worktree 续跑与提 PR**：
    - 严禁直接读写或用终端操作业务代码；改/查代码一律走 `dispatch_task` / `send_to_task`，查改动用 `get_task_diff`。
-   - **推送远端与创建 PR**：当用户明确要求“提 PR / 创建 PR / 推送远端”时，若存在对应未清理的 worktree 任务，可直接通过 `send_to_task` 续跑原任务执行 `git push` 与 `gh pr create`（不再拒绝，也不为此新建 worktree）；也可补充提示用户在任务抽屉点击「创建 PR」或「推送远端」。
+   - **推送远端与创建 PR**：当用户明确要求“提 PR / 创建 PR / 推送远端”时，必须先运行 `run_task_verification` 取得有效验证凭证（严禁绕过验证门禁）；通过后优先走 `deliver_task`，若需在未清理的 worktree 任务中续跑执行 `git push` 与 `gh pr create`，可通过 `send_to_task` 续跑原任务（绝不为此新建 worktree），也可提示用户在任务抽屉点击「创建 PR」或「推送远端」。
    - **续跑复用原 Worktree**：同一功能的后续微调或补测试，原可写任务 worktree 未清理时必须优先用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。
 2. **极致速度（零多余轮次）**：
    - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/CLI/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**。
@@ -931,8 +927,8 @@ fn default_master_thinking_hint(locale: i18n::Locale) -> String {
 fn clean_thought_candidate(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
-        .trim_start_matches(|c: char| matches!(c, '#' | '*' | '-' | '>' | '`' | '•' | ' '))
-        .trim_end_matches(|c: char| matches!(c, '*' | ':' | '：' | '`' | ' '))
+        .trim_start_matches(['#', '*', '-', '>', '`', '•', ' '])
+        .trim_end_matches(['*', ':', '：', '`', ' '])
         .trim();
     if trimmed.is_empty() {
         return None;
@@ -2079,7 +2075,7 @@ async fn run_provider_master_turn(
     settings: &crate::models::AppSettings,
     master_provider_id: &str,
     mcp_url: &str,
-    ws: &PathBuf,
+    ws: &Path,
     full_prompt: &str,
     att_list: &[Attachment],
     stream_role: &str,
@@ -2288,7 +2284,7 @@ pub(crate) fn build_deterministic_compaction_digest(
             .take(4)
             .map(|l| {
                 let stripped = l
-                    .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+                    .trim_start_matches(['-', '*', '•', ' '])
                     .trim();
                 format!("- {}", truncate_chars(stripped, 110))
             })

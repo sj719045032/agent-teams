@@ -63,6 +63,17 @@ const PROTECTED_PROJECT_CONTROL_PLANE_FIELDS: &[&str] = &[
     "initScript",
 ];
 
+/// Control-plane task execution fields strictly reserved for the User UI (`AGENTS.md §1.4`).
+/// Master MCP `dispatch_task` and `send_to_task` must atomically reject any payload carrying
+/// permission mode overrides or permission-bypass flags.
+const PROTECTED_TASK_EXEC_CONTROL_PLANE_FIELDS: &[&str] = &[
+    "mode",
+    "override_mode",
+    "overrideMode",
+    "force_skip_permissions",
+    "forceSkipPermissions",
+];
+
 fn reject_protected_control_plane_fields(
     args: &Value,
     protected_fields: &[&str],
@@ -443,7 +454,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "send_to_task",
-            "description": "向指定任务对应的子 Agent 发送追问、补充要求或推送/提 PR 指令，底层保持该任务既有权限策略自动续跑。",
+            "description": "向指定任务对应的子 Agent 发送追问或补充要求，底层保持该任务既有权限策略自动续跑。若指令涉及推送远端、创建/合并 PR 或合并主分支，必须先通过 run_task_verification 取得有效验证凭证（VerificationReceipt），否则将被门禁拒绝。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -488,7 +499,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "merge_task_worktree",
-            "description": "将一个 Worktree 隔离任务的改动安全合并回项目主分支（自动检查主仓是否干净、遇冲突自动中止保护）。",
+            "description": "将一个 Worktree 隔离任务的改动安全合并回项目主分支（严格校验最新通过且树哈希匹配的 VerificationReceipt，自动检查主仓是否干净、遇冲突自动中止保护）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1028,6 +1039,11 @@ pub(super) fn execute_tool_structured(
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&models)?))
         }
         "dispatch_task" => {
+            reject_protected_control_plane_fields(
+                args,
+                PROTECTED_TASK_EXEC_CONTROL_PLANE_FIELDS,
+                "设置界面（Settings UI）",
+            )?;
             let project = args
                 .get("project")
                 .and_then(|v| v.as_str())
@@ -1495,6 +1511,11 @@ pub(super) fn execute_tool_structured(
             .with_touched_task(task_id))
         }
         "send_to_task" => {
+            reject_protected_control_plane_fields(
+                args,
+                PROTECTED_TASK_EXEC_CONTROL_PLANE_FIELDS,
+                "设置界面（Settings UI）",
+            )?;
             let raw_id = args
                 .get("task_id")
                 .and_then(|v| v.as_str())

@@ -8,17 +8,14 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[derive(Default)]
 pub enum GuardrailMode {
     Strict,
+    #[default]
     Balanced,
     Permissive,
 }
 
-impl Default for GuardrailMode {
-    fn default() -> Self {
-        Self::Balanced
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -806,11 +803,10 @@ fn find_matching_sensitive_marker<'a>(
         let m_lower = marker.to_ascii_lowercase();
         if let Some(idx) = lower.find(&m_lower) {
             let after_idx = idx + m_lower.len();
-            let boundary_ok = match lower.as_bytes().get(after_idx) {
-                None => true,
-                Some(b'/' | b' ' | b'\t' | b'\'' | b'"' | b';' | b'*') => true,
-                _ => false,
-            };
+            let boundary_ok = matches!(
+                lower.as_bytes().get(after_idx),
+                None | Some(b'/' | b' ' | b'\t' | b'\'' | b'"' | b';' | b'*')
+            );
             if boundary_ok {
                 return Some(marker.as_str());
             }

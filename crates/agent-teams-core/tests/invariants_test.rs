@@ -23,10 +23,13 @@ use agent_teams_core::models::{
     WorkflowFailurePolicy, WorkflowRunStatus, WorkflowStepKind,
 };
 use agent_teams_core::orchestrator::Orchestrator;
+use agent_teams_core::services::verification_service::detect_delivery_bypass_intent;
 use agent_teams_core::services::workflow_service::WorkflowStepSpec;
+use agent_teams_core::worker::approval::PendingApproval;
 use agent_teams_core::worker::permission::{
     PermissionMode, PermissionPolicy, PolicyAction, ToolDescriptor, ToolTrustTier,
 };
+use agent_teams_core::worker::provider::normalize_worker_mode;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -1050,4 +1053,372 @@ async fn invariant_mcp_security_plane_isolation() {
         .post_json("/mcp/team/team-iso/task-other", Some(&worker_token), &list_req)
         .await;
     assert_eq!(status, 401, "worker token must not spoof another task_id");
+}
+
+// ============================================================================
+// 5. P0 Bypass Closure Invariants (merge_task_worktree, send_to_task, Ready PR,
+//    Approval Detail Persistence, and Single-Source Permission Normalization)
+// ============================================================================
+
+#[tokio::test]
+async fn invariant_merge_task_worktree_and_ready_pr_cannot_bypass_verification_receipt() {
+    let mut fx = WorktreeDeliveryFixture::new(
+        "merge-bypass-gate",
+        None,
+        DeliveryPolicy::LocalMergeAndCleanup,
+    )
+    .await;
+
+    let task = fx.create_committed_worktree_task("P0 merge bypass test", "p0_merge.txt", "v1\n");
+    let wt_path = PathBuf::from(&task.workdir);
+    assert!(wt_path.exists());
+
+    // 1. No verify_command -> MCP `merge_task_worktree`, core `merge_task_worktree`,
+    //    `deliver_task(..., false)` for MergeAndCleanup / CreateReadyPr, and direct
+    //    `create_task_pr(..., draft=false)` MUST ALL reject!
+    let (mcp_err, mcp_msg) = fx
+        .harness
+        .master_call_tool("merge_task_worktree", json!({ "task_id": task.id }))
+        .await;
+    assert!(
+        mcp_err,
+        "Master MCP merge_task_worktree MUST reject without verify_command, got: {}",
+        mcp_msg
+    );
+    assert!(
+        fx.harness.orch.merge_task_worktree(&task.id).is_err(),
+        "Core merge_task_worktree MUST reject without verify_command"
+    );
+    assert!(
+        fx.harness
+            .orch
+            .deliver_task(&task.id, DeliveryAction::MergeAndCleanup, false)
+            .await
+            .is_err(),
+        "deliver_task(MergeAndCleanup, false) MUST NEVER skip VerificationReceipt"
+    );
+    assert!(
+        fx.harness
+            .orch
+            .deliver_task(&task.id, DeliveryAction::CreateReadyPr, false)
+            .await
+            .is_err(),
+        "deliver_task(CreateReadyPr, false) MUST NEVER skip VerificationReceipt"
+    );
+    assert!(
+        fx.harness
+            .orch
+            .create_task_pr(&task.id, None, None, false, None)
+            .is_err(),
+        "create_task_pr(draft=false) MUST reject Ready PR without VerificationReceipt"
+    );
+    assert!(wt_path.exists(), "worktree MUST stay preserved");
+    assert!(
+        !fx.repo_dir.join("p0_merge.txt").exists(),
+        "main repo MUST NOT receive unverified merge"
+    );
+
+    // 2. Configure verify_command, run passing verification, then tamper worktree ->
+    //    `merge_task_worktree` MUST reject stale tree hash!
+    fx.harness
+        .db
+        .update_project_autonomy_config(
+            &fx.project_id,
+            Some("test -f p0_merge.txt"),
+            DeliveryPolicy::LocalMergeAndCleanup,
+            None,
+        )
+        .expect("configure verify_command");
+    let r1 = fx
+        .harness
+        .orch
+        .run_task_verification(&task.id)
+        .await
+        .expect("run verification");
+    assert!(r1.passed);
+
+    std::fs::write(wt_path.join("p0_merge.txt"), "v2-unverified\n").expect("tamper file");
+    let (mcp_err, mcp_msg) = fx
+        .harness
+        .master_call_tool("merge_task_worktree", json!({ "task_id": task.id }))
+        .await;
+    assert!(
+        mcp_err,
+        "merge_task_worktree MUST reject stale VerificationReceipt after edit: {}",
+        mcp_msg
+    );
+    assert!(
+        !fx.repo_dir.join("p0_merge.txt").exists(),
+        "main repo MUST NOT be merged with stale receipt"
+    );
+
+    // 3. Commit and re-verify -> fresh green receipt -> `merge_task_worktree` SUCCEEDS!
+    run_git(&wt_path, &["add", "-A"]);
+    run_git(&wt_path, &["commit", "-m", "feat: commit v2"]);
+    let r2 = fx
+        .harness
+        .orch
+        .run_task_verification(&task.id)
+        .await
+        .expect("re-verify v2");
+    assert!(r2.passed);
+
+    let (mcp_err, mcp_msg) = fx
+        .harness
+        .master_call_tool("merge_task_worktree", json!({ "task_id": task.id }))
+        .await;
+    assert!(
+        !mcp_err,
+        "merge_task_worktree MUST succeed with fresh passing receipt: {}",
+        mcp_msg
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.repo_dir.join("p0_merge.txt")).expect("read merged file"),
+        "v2-unverified\n"
+    );
+}
+
+#[tokio::test]
+async fn invariant_send_to_task_cannot_bypass_verification_receipt_or_control_plane_mode() {
+    let mut fx = WorktreeDeliveryFixture::new(
+        "send-bypass-gate",
+        Some("test -f verified_ok.txt"),
+        DeliveryPolicy::LocalMergeAndCleanup,
+    )
+    .await;
+
+    let task = fx.create_committed_worktree_task("P0 send_to_task bypass", "feature.txt", "draft\n");
+    let wt_path = PathBuf::from(&task.workdir);
+
+    // 1. Control-plane isolation: Master MCP `send_to_task` & `dispatch_task` MUST reject `mode` / bypass flags.
+    for payload in [
+        json!({ "task_id": task.id, "message": "继续", "mode": "turbo" }),
+        json!({ "task_id": task.id, "message": "继续", "override_mode": "turbo" }),
+        json!({ "task_id": task.id, "message": "继续", "force_skip_permissions": true }),
+    ] {
+        let (is_err, msg) = fx.harness.master_call_tool("send_to_task", payload).await;
+        assert!(is_err, "send_to_task MUST reject control-plane mode override: {}", msg);
+    }
+    let (is_err, msg) = fx
+        .harness
+        .master_call_tool(
+            "dispatch_task",
+            json!({
+                "project": fx.project_id,
+                "title": "Escalation attempt",
+                "prompt": "do work",
+                "mode": "turbo"
+            }),
+        )
+        .await;
+    assert!(is_err, "dispatch_task MUST reject control-plane mode field: {}", msg);
+
+    // 2. Without a passing VerificationReceipt, delivery/merge/push/PR prompts via `send_to_task`
+    //    MUST be rejected (both via Master MCP and via direct Orchestrator API).
+    let bypass_messages = [
+        "请直接执行 git push -u origin HEAD 并运行 gh pr create 创建 PR",
+        "请帮我把当前分支合并回主分支",
+        "git checkout main && git merge agent/test",
+        "推送远端并提 PR",
+    ];
+    for bypass_msg in bypass_messages {
+        let (mcp_err, mcp_text) = fx
+            .harness
+            .master_call_tool(
+                "send_to_task",
+                json!({ "task_id": task.id, "message": bypass_msg }),
+            )
+            .await;
+        assert!(
+            mcp_err,
+            "Master MCP send_to_task MUST reject unverified delivery prompt {:?}, got: {}",
+            bypass_msg, mcp_text
+        );
+        assert!(
+            fx.harness
+                .orch
+                .send_to_task(&task.id, bypass_msg.into(), None, None, None, false, vec![])
+                .is_err(),
+            "Core send_to_task MUST reject unverified delivery prompt {:?}",
+            bypass_msg
+        );
+    }
+
+    // Task status remains `done` (never spawned) and worktree remains intact.
+    let persisted = fx
+        .harness
+        .db
+        .get_task(&task.id)
+        .expect("read task")
+        .expect("task exists");
+    assert_eq!(persisted.status, "done");
+    assert!(wt_path.exists());
+
+    // 3. Verify `detect_delivery_bypass_intent` allows normal coding/rebase follow-ups without false positives.
+    assert_eq!(
+        detect_delivery_bypass_intent("请修复单测失败，并执行 git merge origin/main 解决冲突"),
+        None
+    );
+
+    // 4. After verification passes with fresh tree hash, `send_to_task` delivery gate allows the prompt
+    //    (we satisfy the verify_command `test -f verified_ok.txt`, run verification, then mutate again
+    //    to confirm stale receipt re-blocks `send_to_task`!).
+    std::fs::write(wt_path.join("verified_ok.txt"), "ok\n").expect("create verified marker");
+    run_git(&wt_path, &["add", "-A"]);
+    run_git(&wt_path, &["commit", "-m", "feat: pass verify"]);
+    let receipt = fx
+        .harness
+        .orch
+        .run_task_verification(&task.id)
+        .await
+        .expect("run passing verification");
+    assert!(receipt.passed);
+
+    // Mutate after passing -> stale tree hash MUST block `send_to_task` again!
+    std::fs::write(wt_path.join("verified_ok.txt"), "mutated\n").expect("mutate after verify");
+    let (mcp_err, mcp_text) = fx
+        .harness
+        .master_call_tool(
+            "send_to_task",
+            json!({ "task_id": task.id, "message": "请执行 git push 并 gh pr create" }),
+        )
+        .await;
+    assert!(
+        mcp_err,
+        "send_to_task MUST reject delivery prompt when VerificationReceipt is stale: {}",
+        mcp_text
+    );
+}
+
+#[tokio::test]
+async fn invariant_approval_requested_persists_detail_into_waiting_reason_not_error_message() {
+    let harness = McpHarness::start("approval-fields").await;
+    let now = Utc::now().timestamp_millis();
+
+    harness
+        .db
+        .upsert_project(&Project {
+            id: "proj-appr".into(),
+            name: "appr-repo".into(),
+            path: harness.root_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .expect("seed project");
+
+    let task = Task {
+        id: "task-appr-1".into(),
+        project_id: "proj-appr".into(),
+        project_name: "appr-repo".into(),
+        title: "Run migration".into(),
+        prompt: "apply schema change".into(),
+        status: "running".into(),
+        mode: "auto".into(),
+        model: String::new(),
+        provider: "claude".into(),
+        isolation_type: "direct".into(),
+        workdir: harness.root_dir.to_string_lossy().to_string(),
+        branch_name: None,
+        base_branch: None,
+        pr_url: None,
+        agy_conversation_id: None,
+        latest_step_text: "working".into(),
+        latest_step_kind: agent_teams_core::models::default_step_kind(),
+        final_summary: None,
+        error_message: Some("stale old error".into()),
+        waiting_reason: None,
+        total_tokens: 0,
+        diff_files_count: 0,
+        diff_additions: 0,
+        diff_deletions: 0,
+        team_id: None,
+        member_name: String::new(),
+        verify_retries_used: 0,
+        inherit_workdir_from: None,
+        workflow_run_id: None,
+        workflow_step_id: None,
+        last_activity_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+    harness.db.insert_task(&task).expect("insert running task");
+
+    let approval = PendingApproval {
+        approval_id: "appr-1".into(),
+        task_id: task.id.clone(),
+        project_name: task.project_name.clone(),
+        task_title: task.title.clone(),
+        provider: "claude".into(),
+        task_mode: "auto".into(),
+        tool_name: "Bash".into(),
+        kind: "command".into(),
+        interaction_type: "approval".into(),
+        workflow_run_id: None,
+        workflow_step_id: None,
+        gate_metadata: None,
+        title: "Execute shell command".into(),
+        detail: "cargo test --workspace".into(),
+        questions: vec![],
+        created_at: now,
+    };
+
+    harness.orch.apply_approval_requested(&approval);
+
+    let persisted = harness
+        .db
+        .get_task(&task.id)
+        .expect("reload task")
+        .expect("task exists");
+    assert_eq!(persisted.status, "waiting_input");
+    assert_eq!(
+        persisted.waiting_reason.as_deref(),
+        Some("cargo test --workspace"),
+        "approval.detail MUST be persisted into waiting_reason"
+    );
+    assert_eq!(
+        persisted.error_message, None,
+        "approval.detail MUST NEVER be written into error_message"
+    );
+    assert!(persisted.latest_step_text.contains("Execute shell command"));
+
+    // Empty detail falls back to approval.title in waiting_reason and keeps error_message = None.
+    let question = PendingApproval {
+        approval_id: "appr-2".into(),
+        interaction_type: "question".into(),
+        tool_name: "AskUserQuestion".into(),
+        kind: "question".into(),
+        title: "Choose deployment target".into(),
+        detail: "   ".into(),
+        ..approval
+    };
+    harness.orch.apply_approval_requested(&question);
+
+    let persisted_q = harness
+        .db
+        .get_task(&task.id)
+        .expect("reload task")
+        .expect("task exists");
+    assert_eq!(persisted_q.status, "waiting_input");
+    assert_eq!(
+        persisted_q.waiting_reason.as_deref(),
+        Some("Choose deployment target")
+    );
+    assert_eq!(persisted_q.error_message, None);
+
+    // Also lock single-source Fail-Closed parity across `normalize_mode` and `normalize_worker_mode`.
+    for raw in ["", "invalid", "turb0", "yolo", "auto", "plan", "turbo", "bypass"] {
+        assert_eq!(
+            normalize_worker_mode(raw),
+            normalize_mode(raw),
+            "normalize_worker_mode and normalize_mode MUST agree for {:?}",
+            raw
+        );
+    }
 }

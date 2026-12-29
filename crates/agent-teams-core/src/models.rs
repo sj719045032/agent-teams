@@ -1135,4 +1135,34 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn test_normalize_mode_strictly_fail_closed_never_escalates_to_turbo() {
+        for explicit_turbo in ["turbo", "TURBO", "  turbo ", "bypass", "bypass-permissions", "bypassPermissions"] {
+            assert_eq!(normalize_mode(explicit_turbo), "turbo");
+        }
+        for safe_or_invalid in [
+            "",
+            "   ",
+            "auto",
+            "AUTO",
+            "plan",
+            "read-only",
+            "accept-edits",
+            "acceptEdits",
+            "turb0",
+            "turbo-max",
+            "yolo",
+            "full-access",
+            "root",
+            "unknown_mode",
+        ] {
+            assert_eq!(
+                normalize_mode(safe_or_invalid),
+                "auto",
+                "normalize_mode({:?}) must Fail-Closed to \"auto\"",
+                safe_or_invalid
+            );
+        }
+    }
 }

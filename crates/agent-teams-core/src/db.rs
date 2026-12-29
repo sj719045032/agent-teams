@@ -1983,7 +1983,7 @@ impl Database {
             params![next_active.id],
         )?;
 
-        Ok(migrations::get_master_session(&conn, &archived_session_id)?)
+        migrations::get_master_session(&conn, &archived_session_id)
     }
 
     /// Restores a previously archived Master session back onto the active single-canvas UI

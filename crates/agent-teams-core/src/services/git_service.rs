@@ -135,11 +135,23 @@ impl Orchestrator {
             },
         };
 
-        // Hold project_git_lock ONLY during fast local worktree commit/validation;
+        // Hold project_git_lock ONLY during fast local verification + worktree commit/validation;
         // release BEFORE slow network `git push` / `gh pr create`.
         let prepared = {
             let git_lock = self.project_git_lock(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !draft {
+                if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+                    let _ = self.db.record_audit_log(
+                        Some(task_id),
+                        "task_pr",
+                        branch,
+                        "rejected",
+                        &reason,
+                    );
+                    return Err(anyhow!("{}", reason));
+                }
+            }
             git::prepare_worktree_for_pr(&task.workdir, &base, branch, resolved_title)?
         };
         let res = git::execute_pr_push_and_create(&task.workdir, prepared, &resolved_body, draft)?;
@@ -231,6 +243,16 @@ impl Orchestrator {
 
         let git_lock = self.project_git_lock(&task.project_id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(reason) = self.enforce_verification_gate(task_id, &project) {
+            let _ = self.db.record_audit_log(
+                Some(task_id),
+                "task_merge",
+                branch,
+                "rejected",
+                &reason,
+            );
+            return Err(anyhow!("{}", reason));
+        }
         let res = git::merge_worktree(&project.path, &task.workdir, branch, &base, &task.title)?;
         let _ = self
             .db

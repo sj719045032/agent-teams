@@ -247,14 +247,14 @@ impl ToolDescriptor {
             .strip_prefix("mcp__agent-teams-board__")
             .or_else(|| lower.strip_prefix("mcp__agent_teams_board__"))
         {
-            let server_ok = server_clean.map_or(true, is_board_server_name);
+            let server_ok = server_clean.is_none_or(is_board_server_name);
             if server_ok {
                 canonical_board_tool_name(rest)
             } else {
                 None
             }
         } else if lower == "mcp__agent-teams-board" || lower == "mcp__agent_teams_board" {
-            let server_ok = server_clean.map_or(true, is_board_server_name);
+            let server_ok = server_clean.is_none_or(is_board_server_name);
             if server_ok {
                 tool_clean.and_then(canonical_board_tool_name)
             } else {

@@ -158,7 +158,7 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
                     search_from = idx + open_tok.len();
                     continue;
                 }
-                if best.map_or(true, |(_, best_start)| idx < best_start) {
+                if best.is_none_or(|(_, best_start)| idx < best_start) {
                     best = Some((tag, idx));
                 }
                 break;

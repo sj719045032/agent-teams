@@ -33,12 +33,21 @@ pub enum PermissionMode {
 }
 
 impl PermissionMode {
-    pub fn parse(raw: &str) -> Self {
+    /// Strict parser that recognizes canonical modes (`auto` / `turbo`) and legacy
+    /// aliases, returning `Err` for any unknown, empty, or corrupted mode string.
+    pub fn try_parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => Self::Turbo,
-            // Legacy values (`plan`, `read-only`, `accept-edits`, etc.) safely downgrade to `Auto`.
-            _ => Self::Auto,
+            "turbo" | "bypass" | "bypass-permissions" | "bypasspermissions" => Ok(Self::Turbo),
+            "auto" | "accept-edits" | "accept_edits" | "acceptedits" | "plan" | "read-only"
+            | "readonly" => Ok(Self::Auto),
+            other => Err(format!("不支持的权限模式: '{}'", other)),
         }
+    }
+
+    /// Lossy Fail-Closed parser: any unknown, empty, corrupted, or legacy value
+    /// ALWAYS tightens to `PermissionMode::Auto` and NEVER fails-open to `Turbo`.
+    pub fn parse(raw: &str) -> Self {
+        Self::try_parse(raw).unwrap_or(Self::Auto)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -231,6 +240,13 @@ mod tests {
         assert_eq!(PermissionMode::parse("acceptEdits"), PermissionMode::Auto);
         assert_eq!(PermissionMode::parse("plan"), PermissionMode::Auto);
         assert_eq!(PermissionMode::parse("read-only"), PermissionMode::Auto);
+        // Unknown / empty / typo values MUST Fail-Closed to Auto and be rejected by try_parse
+        for invalid in ["", "  ", "turb0", "yolo", "admin", "danger-full-access", "invalid"] {
+            assert_eq!(PermissionMode::parse(invalid), PermissionMode::Auto);
+            assert!(PermissionMode::try_parse(invalid).is_err());
+        }
+        assert_eq!(PermissionMode::try_parse("turbo").unwrap(), PermissionMode::Turbo);
+        assert_eq!(PermissionMode::try_parse("auto").unwrap(), PermissionMode::Auto);
 
         assert!(PermissionMode::Auto.uses_interactive_approval(false));
         assert!(!PermissionMode::Turbo.uses_interactive_approval(false));

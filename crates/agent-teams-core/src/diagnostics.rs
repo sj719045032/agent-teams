@@ -145,8 +145,7 @@ fn redact_prefixed_secrets(input: &str) -> String {
 
         if is_boundary_before(prev_char) {
             for &(prefix, min_suffix) in PREFIXES {
-                if rest.starts_with(prefix) {
-                    let after_prefix = &rest[prefix.len()..];
+                if let Some(after_prefix) = rest.strip_prefix(prefix) {
                     let suffix_len: usize = after_prefix
                         .char_indices()
                         .take_while(|&(_, c)| is_token_char(c))

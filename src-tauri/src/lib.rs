@@ -1235,9 +1235,7 @@ pub fn run() {
             }) {
                 logging::warn("notification", &format!("注册通知点击回调失败: {}", e));
             }
-            let rt_handle = match tauri::async_runtime::handle() {
-                tauri::async_runtime::RuntimeHandle::Tokio(h) => h,
-            };
+            let tauri::async_runtime::RuntimeHandle::Tokio(rt_handle) = tauri::async_runtime::handle();
             let orch = Orchestrator::new(
                 Arc::clone(&db),
                 Arc::new(TauriHostBridge(handle)),
