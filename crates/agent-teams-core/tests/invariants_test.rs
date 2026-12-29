@@ -1430,22 +1430,34 @@ async fn invariant_approval_requested_persists_detail_into_waiting_reason_not_er
 #[test]
 fn invariant_services_are_decoupled_di_structs_without_scattered_impl_orchestrator_or_global_registries()
 {
+    fn collect_service_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_service_rs_files(&path, out);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
     let services_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("src")
         .join("services");
-    let entries = std::fs::read_dir(&services_dir).expect("read src/services directory");
+    let mut service_files = Vec::new();
+    collect_service_rs_files(&services_dir, &mut service_files);
 
     let mut checked_files = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
+    for path in service_files {
         checked_files += 1;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default();
+        let rel_path = path
+            .strip_prefix(&services_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         let content = std::fs::read_to_string(&path).expect("read service file");
 
         for (idx, line) in content.lines().enumerate() {
@@ -1456,14 +1468,18 @@ fn invariant_services_are_decoupled_di_structs_without_scattered_impl_orchestrat
             assert!(
                 !trimmed.starts_with("impl Orchestrator"),
                 "AGENTS.md §1.8 violation: {}:{} defines `impl Orchestrator` outside orchestrator.rs",
-                file_name,
+                rel_path,
                 idx + 1
             );
-            if matches!(file_name, "task_service.rs" | "workflow_service.rs") {
+            if rel_path == "task_service.rs"
+                || rel_path.starts_with("task_service/")
+                || rel_path == "workflow_service.rs"
+                || rel_path.starts_with("workflow_service/")
+            {
                 assert!(
                     !trimmed.contains("OnceLock") && !trimmed.contains("Arc::as_ptr"),
                     "AGENTS.md §1.8 violation: {}:{} must use instance-scoped state instead of process-global OnceLock/Arc::as_ptr registries",
-                    file_name,
+                    rel_path,
                     idx + 1
                 );
             }
