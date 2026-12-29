@@ -87,6 +87,7 @@ fn git_cmd(dir: &str, args: &[&str]) -> Result<std::process::Output> {
     cmd.arg("-C")
         .arg(dir)
         .args(args)
+        .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
         .env("GIT_TERMINAL_PROMPT", "0");
     let out = run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
         .with_context(|| format!("Failed to execute git {:?} in {}", args, dir))?;
@@ -175,6 +176,7 @@ pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
         cmd.arg("-C")
             .arg(&dir_str)
             .args(args)
+            .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_INDEX_FILE", &tmp_index);
         run_cmd_with_timeout(cmd, LOCAL_GIT_TIMEOUT, &format!("git {:?}", args))
@@ -753,11 +755,8 @@ fn run_init_script_with_timeout(
         return Some("init_script 已因任务取消而跳过".to_string());
     }
 
-    let mut cmd = Command::new("sh");
-    cmd.arg("-lc")
-        .arg(script)
-        .current_dir(wt_path)
-        .env("REPO_ROOT", project_path)
+    let mut cmd = crate::shell_env::build_std_shell_command(script, wt_path);
+    cmd.env("REPO_ROOT", project_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

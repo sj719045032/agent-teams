@@ -4,12 +4,12 @@ use crate::git;
 use crate::guardrails::{self, GuardrailDecision, GuardrailPolicy};
 use crate::models::{Project, Task, VerificationReceipt};
 use crate::orchestrator::Orchestrator;
+use crate::shell_env::{self, ResolvedShellEnv};
 use chrono::Utc;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 use uuid::Uuid;
 
 /// Default wall-clock timeout for a project's deterministic `verify_command` (5 minutes).
@@ -108,15 +108,19 @@ async fn execute_shell_command_with_timeout(
     workdir: &Path,
     timeout: Duration,
 ) -> Result<ShellExecOutput, String> {
+    let env = shell_env::resolved_shell_env_async().await;
+    execute_shell_command_with_env(command, workdir, timeout, env).await
+}
+
+async fn execute_shell_command_with_env(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+    env: &ResolvedShellEnv,
+) -> Result<ShellExecOutput, String> {
     let start = Instant::now();
-    let mut cmd = Command::new("sh");
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut cmd = shell_env::build_tokio_shell_command_with_env(command, workdir, env);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     #[cfg(unix)]
     {
@@ -735,5 +739,60 @@ mod tests {
                 assert!(!alive, "grandchild pid {} should have been killed on timeout", gpid);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_execute_shell_command_with_env_resolves_gui_missing_toolchains_cleanly() {
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("baton-ver-env-{}", Uuid::new_v4()));
+        let fake_pnpm_bin = dir.join("user-pnpm-bin");
+        let fake_cargo_bin = dir.join("user-cargo-bin");
+        std::fs::create_dir_all(&fake_pnpm_bin).unwrap();
+        std::fs::create_dir_all(&fake_cargo_bin).unwrap();
+
+        let pnpm_stub = fake_pnpm_bin.join("baton_mock_pnpm");
+        let cargo_stub = fake_cargo_bin.join("baton_mock_cargo");
+        std::fs::write(&pnpm_stub, "#!/bin/sh\necho \"pnpm-ok:$PNPM_HOME\"\n").unwrap();
+        std::fs::write(&cargo_stub, "#!/bin/sh\necho \"cargo-ok:$RUSTFLAGS\"\n").unwrap();
+        std::fs::set_permissions(&pnpm_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&cargo_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            "PNPM_HOME".to_string(),
+            fake_pnpm_bin.to_string_lossy().into_owned(),
+        );
+        let env = ResolvedShellEnv {
+            path: format!(
+                "{}:{}:/usr/bin:/bin",
+                fake_pnpm_bin.display(),
+                fake_cargo_bin.display()
+            ),
+            extra_env,
+            source_shell: Some("/bin/zsh".to_string()),
+            probe_succeeded: true,
+        };
+
+        let out = execute_shell_command_with_env(
+            "baton_mock_pnpm && RUSTFLAGS=\"-D warnings\" baton_mock_cargo",
+            &dir,
+            Duration::from_secs(5),
+            &env,
+        )
+        .await
+        .expect("verification command should run");
+
+        assert!(out.passed, "expected pass, output: {}", out.combined_output);
+        assert_eq!(out.exit_code, 0);
+        assert!(!out.timed_out);
+        assert_eq!(
+            out.combined_output.trim(),
+            format!("pnpm-ok:{}\ncargo-ok:-D warnings", fake_pnpm_bin.display())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

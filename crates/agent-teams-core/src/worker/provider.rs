@@ -334,12 +334,11 @@ fn is_file_path(path: &str) -> bool {
 }
 
 fn find_in_path(bin_name: &str, path_env: &str) -> Option<String> {
-    for dir in path_env.split(':') {
-        let trimmed = dir.trim();
-        if trimmed.is_empty() {
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() {
             continue;
         }
-        let full: PathBuf = Path::new(trimmed).join(bin_name);
+        let full: PathBuf = dir.join(bin_name);
         if full.is_file() {
             return Some(full.to_string_lossy().to_string());
         }
@@ -400,10 +399,15 @@ pub fn localize_tool_label(tool_name: &str) -> &str {
     crate::worker::permission::canonical_tool_label(tool_name).unwrap_or(tool_name)
 }
 
-/// Builds a default environment map containing enriched `PATH`.
+/// Builds a default environment map containing resolved login-shell toolchain variables
+/// and enriched `PATH`.
 pub fn default_provider_env() -> HashMap<String, String> {
-    let mut env = HashMap::new();
-    env.insert("PATH".to_string(), enriched_path_env());
+    let resolved = crate::shell_env::resolved_shell_env();
+    let mut env = HashMap::with_capacity(resolved.extra_env.len() + 1);
+    for (k, v) in &resolved.extra_env {
+        env.insert(k.clone(), v.clone());
+    }
+    env.insert("PATH".to_string(), resolved.path.clone());
     env
 }
 

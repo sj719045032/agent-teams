@@ -396,21 +396,7 @@ pub fn prepend_transient_worker_preamble(guidance: Option<&str>, prompt: &str) -
 }
 
 pub fn enriched_path_env() -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        parts.push(home.join(".local/bin").to_string_lossy().to_string());
-        parts.push(home.join(".cargo/bin").to_string_lossy().to_string());
-    }
-    parts.push("/opt/homebrew/bin".to_string());
-    parts.push("/usr/local/bin".to_string());
-    parts.push("/usr/bin".to_string());
-    parts.push("/bin".to_string());
-    if let Ok(existing) = std::env::var("PATH") {
-        if !existing.is_empty() {
-            parts.push(existing);
-        }
-    }
-    parts.join(":")
+    crate::shell_env::enriched_path_env()
 }
 
 #[cfg(test)]
