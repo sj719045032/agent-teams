@@ -1696,3 +1696,865 @@ mod handshake_cancel_tests {
     }
 }
 
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::worker::permission::PermissionMode;
+    use std::collections::HashMap;
+
+    #[test]
+    fn test_parse_and_build_codex_user_input_edge_cases() {
+        // Missing or blank questions return None
+        assert!(parse_codex_user_input_request(&json!({})).is_none());
+        assert!(
+            parse_codex_user_input_request(&json!({ "questions": [{ "question": "  " }] }))
+                .is_none()
+        );
+
+        // Secret free-text question without options (allow_other automatically true) + optioned question
+        let params = json!({
+            "questions": [
+                {
+                    "header": "Secrets",
+                    "question": "Enter API token",
+                    "isOther": false,
+                    "isSecret": true,
+                    "options": []
+                },
+                {
+                    "id": "env",
+                    "question": "Select environment",
+                    "isOther": false,
+                    "isSecret": false,
+                    "options": [
+                        { "label": " ", "description": "ignored" },
+                        { "label": "Staging", "description": "Pre-prod" }
+                    ]
+                }
+            ]
+        });
+        let (title, detail, questions) = parse_codex_user_input_request(&params).unwrap();
+        assert_eq!(title, "Enter API token");
+        assert_eq!(detail, "[Secrets] Enter API token\nSelect environment");
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].id, "q0");
+        assert!(questions[0].allow_other);
+        assert!(questions[0].is_secret);
+        assert_eq!(questions[1].id, "env");
+        assert!(!questions[1].allow_other);
+        assert!(!questions[1].is_secret);
+        assert_eq!(questions[1].options.len(), 1);
+
+        // Answer trims whitespace and emits empty array for unanswered question
+        let mut ans = HashMap::new();
+        ans.insert("q0".to_string(), vec![" tok-123 ".into(), "".into()]);
+        let resp = build_codex_user_input_response(
+            &json!("rpc-q1"),
+            &questions,
+            &ApprovalDecision::Answer { answers: ans },
+        );
+        assert_eq!(resp["id"], "rpc-q1");
+        assert_eq!(resp["result"]["answers"]["q0"]["answers"], json!(["tok-123"]));
+        assert_eq!(resp["result"]["answers"]["env"]["answers"], json!([]));
+
+        // Deny produces empty answers object
+        let deny_resp = build_codex_user_input_response(
+            &json!(8),
+            &questions,
+            &ApprovalDecision::Deny { reason: None },
+        );
+        assert_eq!(deny_resp["result"]["answers"], json!({}));
+    }
+
+    #[test]
+    fn test_parse_codex_approval_request_variants_and_network_escalation() {
+        // Argv array quoting (including spaces and single quotes)
+        let argv_params = json!({
+            "command": ["git", "commit", "-m", "fix it's bug"],
+            "cwd": "/repo",
+            "reason": "commit fix"
+        });
+        let parsed = parse_codex_approval_request("execCommandApproval", &argv_params);
+        assert_eq!(parsed.tool_name, "command_execution");
+        assert_eq!(parsed.kind, "command");
+        assert_eq!(
+            parsed.shell_command.as_deref(),
+            Some("git commit -m 'fix it'\\''s bug'")
+        );
+        assert!(parsed.detail.contains("(cwd: /repo)"));
+        assert!(parsed.detail.contains("commit fix"));
+
+        // Managed network escalation MUST clear shell_command so it is never auto-allowed as read-only
+        let net_params = json!({
+            "command": "curl https://api.example.com",
+            "networkApprovalContext": { "host": "api.example.com" }
+        });
+        let net_parsed =
+            parse_codex_approval_request("item/commandExecution/requestApproval", &net_params);
+        assert!(net_parsed.shell_command.is_none());
+
+        // File change approval with grantRoot + reason
+        let patch_params = json!({
+            "grantRoot": "/workspace/crates",
+            "reason": "Apply refactor patch"
+        });
+        let patch = parse_codex_approval_request("applyPatchApproval", &patch_params);
+        assert_eq!(patch.tool_name, "file_change");
+        assert_eq!(patch.kind, "file_edit");
+        assert!(patch.title.contains("/workspace/crates"));
+        assert!(patch.detail.contains("Apply refactor patch"));
+        assert!(patch.detail.contains("目标目录: /workspace/crates"));
+
+        // Permissions request approval & response scoping (turn / session / deny)
+        let perm_params = json!({
+            "reason": "Write outside sandbox",
+            "permissions": { "fileSystem": { "write": ["/tmp/out"] } }
+        });
+        let perm_parsed =
+            parse_codex_approval_request("item/permissions/requestApproval", &perm_params);
+        assert_eq!(perm_parsed.kind, "permissions");
+        assert_eq!(perm_parsed.title, "Write outside sandbox");
+
+        let once = build_codex_approval_response(
+            &json!(1),
+            "item/permissions/requestApproval",
+            &perm_params,
+            &ApprovalDecision::AllowOnce,
+        );
+        assert_eq!(once["result"]["scope"], "turn");
+        assert_eq!(once["result"]["permissions"], perm_params["permissions"]);
+
+        let session = build_codex_approval_response(
+            &json!(2),
+            "item/permissions/requestApproval",
+            &perm_params,
+            &ApprovalDecision::AllowTask,
+        );
+        assert_eq!(session["result"]["scope"], "session");
+
+        let denied = build_codex_approval_response(
+            &json!(3),
+            "item/permissions/requestApproval",
+            &perm_params,
+            &ApprovalDecision::Deny { reason: None },
+        );
+        assert_eq!(denied["result"], json!({ "permissions": {} }));
+    }
+
+    #[test]
+    fn test_parse_codex_mcp_elicitation_fallbacks() {
+        // Fallback when serverName, tool_name, and message are missing
+        let minimal = parse_codex_mcp_elicitation_request(&json!({ "mode": "form" }));
+        assert_eq!(minimal.raw_tool_name, "mcp__mcp");
+        assert!(minimal.mcp_server.is_none());
+        assert!(minimal.mcp_tool.is_none());
+        assert_eq!(minimal.title, "MCP 工具 mcp");
+
+        // Alternate `_meta.codex_mcp_tool_name` key without message
+        let alt = parse_codex_mcp_elicitation_request(&json!({
+            "serverName": "linear",
+            "_meta": { "codex_mcp_tool_name": "list_issues" }
+        }));
+        assert_eq!(alt.raw_tool_name, "mcp__linear__list_issues");
+        assert_eq!(alt.mcp_server.as_deref(), Some("linear"));
+        assert_eq!(alt.mcp_tool.as_deref(), Some("list_issues"));
+        assert_eq!(alt.title, "MCP 工具 linear/list_issues");
+    }
+
+    #[test]
+    fn test_codex_subagent_helpers_snake_case_and_edge_cases() {
+        assert_eq!(normalize_codex_subagent_name(""), None);
+        assert_eq!(normalize_codex_subagent_name("/"), None);
+        assert_eq!(
+            normalize_codex_subagent_name("/custom_worker").as_deref(),
+            Some("custom_worker")
+        );
+
+        let mut names = HashMap::new();
+        record_codex_subagent_names_from_item(
+            "sub_agent_activity",
+            &json!({ "agent_thread_id": "thr_s1", "agent_path": "/root/sec_scan" }),
+            &mut names,
+        );
+        record_codex_subagent_names_from_item(
+            "collab_agent_tool_call",
+            &json!({
+                "receiver_thread_ids": ["thr_s2"],
+                "nickname": "qa_runner"
+            }),
+            &mut names,
+        );
+        assert_eq!(names.get("thr_s1").map(String::as_str), Some("sec_scan"));
+        assert_eq!(names.get("thr_s2").map(String::as_str), Some("qa_runner"));
+
+        assert_eq!(resolve_codex_subagent_name(&json!({}), &names), "subagent");
+        assert_eq!(
+            resolve_codex_subagent_name(&json!({ "threadId": "abc" }), &names),
+            "subagent-abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_codex_worker_spawn_failure_emits_error() {
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-codex-spawn".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-codex-spawn".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "codex".into(),
+            binary_path: "/nonexistent/path/to/codex-missing-bin".into(),
+            workdir: std::env::temp_dir().to_string_lossy().to_string(),
+            prompt: "hi".into(),
+            mode: PermissionMode::Auto,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let mut error_msg = None;
+        while let Ok(ev) = event_rx.try_recv() {
+            if let WorkerEvent::Error { message, .. } = ev {
+                error_msg = Some(message);
+            }
+        }
+        assert!(
+            error_msg
+                .as_deref()
+                .map(|m| m.contains("无法启动 codex app-server"))
+                .unwrap_or(false),
+            "expected spawn error, got: {:?}",
+            error_msg
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod protocol_runner_tests {
+    use super::*;
+    use crate::worker::permission::PermissionMode;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn write_executable(&self, name: &str, body: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let p = self.0.join(name);
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_req(
+        task_id: &str,
+        run_id: u64,
+        binary: &Path,
+        workdir: &Path,
+        mode: PermissionMode,
+    ) -> InteractiveWorkerRequest {
+        InteractiveWorkerRequest {
+            task_id: task_id.into(),
+            run_id,
+            project_name: "demo".into(),
+            task_title: "Codex Protocol Test".into(),
+            provider_id: "codex".into(),
+            binary_path: binary.to_string_lossy().to_string(),
+            workdir: workdir.to_string_lossy().to_string(),
+            prompt: "Audit protocol".into(),
+            mode,
+            model: "gpt-5.4@medium".into(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_codex_streaming_multi_agent_isolation_tools_and_done() {
+        let dir = TempDirGuard::new("codex-stream");
+        let args_log = dir.path().join("args.txt");
+        let rpc_log = dir.path().join("rpc.jsonl");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args_log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{rpc_log}"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"serverInfo":{{"name":"codex"}}}}}}\n' "$id"
+      ;;
+    *'"method":"thread/resume"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"thread not found"}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr-root-1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"turn":{{"id":"turn-1"}}}}}}\n' "$id"
+      # Root text deltas across two itemIds (should insert paragraph break)
+      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"threadId":"thr-root-1","itemId":"msg-1","delta":"Paragraph one."}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"threadId":"thr-root-1","itemId":"msg-2","delta":"Paragraph two."}}}}\n'
+      # Root commandExecution started + completed (flushes prose, tracks active tool)
+      printf '{{"jsonrpc":"2.0","method":"item/started","params":{{"threadId":"thr-root-1","item":{{"type":"commandExecution","id":"cmd-1","command":"cargo test","status":"running"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"commandExecution","id":"cmd-1","command":"cargo test","status":"completed"}}}}}}\n'
+      # Root fileChange and failed mcpToolCall
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"fileChange","status":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/started","params":{{"threadId":"thr-root-1","item":{{"type":"mcpToolCall","id":"mcp-1","server":"github","tool":"list_prs","status":"inProgress"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"mcpToolCall","id":"mcp-1","server":"github","tool":"list_prs","status":"failed","error":{{"message":"403 forbidden"}}}}}}}}\n'
+      # Multi-agent v2 child activity, child delta (must NOT leak), child tool, child turn/completed (must NOT end root!)
+      printf '{{"jsonrpc":"2.0","method":"item/started","params":{{"threadId":"thr-root-1","item":{{"type":"subAgentActivity","agentThreadId":"thr-child-1","agentPath":"/root/db_audit","kind":"started"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"subAgentActivity","agentThreadId":"thr-child-1","agentPath":"/root/db_audit","kind":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"collabAgentToolCall","tool":"spawn","status":"completed","prompt":"check schema"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{{"threadId":"thr-child-1","itemId":"cmsg-1","delta":"CHILD_DELTA_MUST_NOT_LEAK"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-child-1","item":{{"type":"commandExecution","id":"ccmd-1","command":"sqlite3 --version","status":"completed"}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-child-1","item":{{"type":"agentMessage","text":"DB schema audit OK."}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-child-1","turn":{{"status":"completed"}}}}}}\n'
+      # Token usage + final answer + root turn/completed
+      printf '{{"jsonrpc":"2.0","method":"thread/tokenUsage/updated","params":{{"threadId":"thr-root-1","tokenUsage":{{"total":{{"totalTokens":987}}}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"item/completed","params":{{"threadId":"thr-root-1","item":{{"type":"agentMessage","phase":"final_answer","text":"Final root summary."}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-root-1","turn":{{"status":"completed"}}}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            args_log = args_log.display(),
+            rpc_log = rpc_log.display(),
+        );
+        let stub = dir.write_executable("codex-stream.sh", &script);
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-codex-stream".into(), oneshot::channel().0);
+
+        let mut req = make_req(
+            "t-codex-stream",
+            run_id,
+            &stub,
+            dir.path(),
+            PermissionMode::Turbo,
+        );
+        // Set stale session_id to also exercise thread/resume -> fallback to thread/start
+        req.session_id = Some("stale-thr-0".into());
+        req.native_team = true;
+
+        run_codex_app_server_worker(req, event_tx, Arc::clone(&workers), approvals, cancel_rx)
+            .await;
+
+        // Verify multi_agent_v2 CLI flag & turn/start effort
+        let args_txt = std::fs::read_to_string(&args_log).unwrap();
+        assert!(args_txt.contains("features.multi_agent_v2=true"));
+        let rpc_lines: Vec<Value> = std::fs::read_to_string(&rpc_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let turn_start = rpc_lines
+            .iter()
+            .find(|v| v["method"] == "turn/start")
+            .expect("expected turn/start RPC");
+        assert_eq!(turn_start["params"]["effort"], "medium");
+        assert!(turn_start["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("multi_agent_v2"));
+
+        let mut init_evt = None;
+        let mut steps: Vec<(String, String, String)> = Vec::new();
+        let mut stream_texts = Vec::new();
+        let mut done_evt = None;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::Init {
+                    conversation_id,
+                    model,
+                    ..
+                } => init_evt = Some((conversation_id, model)),
+                WorkerEvent::Stream { active, text, .. } => stream_texts.push((active, text)),
+                WorkerEvent::Step {
+                    step_type,
+                    summary_text,
+                    raw_content,
+                    ..
+                } => steps.push((step_type, summary_text, raw_content)),
+                WorkerEvent::Done {
+                    response,
+                    total_tokens,
+                    ..
+                } => done_evt = Some((response, total_tokens)),
+                other => panic!("unexpected event: {:?}", other),
+            }
+        }
+
+        assert_eq!(
+            init_evt,
+            Some(("thr-root-1".to_string(), Some("gpt-5.4".to_string())))
+        );
+        assert!(stream_texts
+            .iter()
+            .all(|(_, t)| !t.contains("CHILD_DELTA_MUST_NOT_LEAK")));
+        assert!(matches!(stream_texts.last(), Some((false, t)) if t.is_empty()));
+
+        // Flushed intermediate root prose has paragraph break between msg-1 and msg-2
+        assert!(steps.iter().any(|(ty, _, raw)| {
+            ty == "agent_response" && raw == "Paragraph one.\n\nParagraph two."
+        }));
+        // Failed MCP tool step includes error message
+        assert!(steps.iter().any(|(ty, summary, raw)| {
+            ty == "tool" && summary.contains("403 forbidden") && raw.contains("github/list_prs")
+        }));
+        // subAgentActivity emitted only once (on item/completed, not item/started)
+        let sub_activity_count = steps
+            .iter()
+            .filter(|(_, _, raw)| raw.starts_with("[subagent:/root/db_audit"))
+            .count();
+        assert_eq!(sub_activity_count, 1);
+        // Child tool call attributed to @db_audit
+        assert!(steps.iter().any(|(ty, summary, raw)| {
+            ty == "tool"
+                && summary.starts_with("@db_audit · ")
+                && raw.starts_with("[@db_audit] ")
+        }));
+        // Child turn/completed emitted subagent_report without terminating root
+        assert!(steps.iter().any(|(ty, _, raw)| {
+            ty == "subagent_report" && raw == "[subagent_report:db_audit] DB schema audit OK."
+        }));
+
+        assert_eq!(done_evt, Some(("Final root summary.".to_string(), Some(987))));
+        assert!(workers
+            .runtime_activity("t-codex-stream")
+            .unwrap()
+            .active_tools
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_codex_approvals_mcp_elicitation_question_and_unsupported_rpc() {
+        let dir = TempDirGuard::new("codex-callbacks");
+        let resp_log = dir.path().join("server_resp.jsonl");
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"thread":{{"id":"thr-cb-1"}}}}}}\n' "$id"
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      # 1. Built-in team board MCP elicitation -> auto-accepted (InternalSafe)
+      printf '{{"jsonrpc":"2.0","id":101,"method":"mcpServer/elicitation/request","params":{{"serverName":"agent_teams_board","message":"Post to board","_meta":{{"tool_name":"team_post"}}}}}}\n'
+      IFS= read -r r1
+      printf '%s\n' "$r1" >> "{resp_log}"
+      # 2. External MCP elicitation -> prompts user in Auto mode (Deny)
+      printf '{{"jsonrpc":"2.0","id":102,"method":"mcpServer/elicitation/request","params":{{"serverName":"github","message":"Create PR","_meta":{{"tool_name":"create_pr"}}}}}}\n'
+      IFS= read -r r2
+      printf '%s\n' "$r2" >> "{resp_log}"
+      # 3. Dangerous shell approval -> guardrail blocks immediately (decline)
+      printf '{{"jsonrpc":"2.0","id":103,"method":"item/commandExecution/requestApproval","params":{{"command":"rm -rf /","cwd":"/tmp"}}}}\n'
+      IFS= read -r r3
+      printf '%s\n' "$r3" >> "{resp_log}"
+      # 4. Safe shell approval -> prompts user (AllowOnce -> accept)
+      printf '{{"jsonrpc":"2.0","id":104,"method":"item/commandExecution/requestApproval","params":{{"command":"cargo check","cwd":"/tmp"}}}}\n'
+      IFS= read -r r4
+      printf '%s\n' "$r4" >> "{resp_log}"
+      # 5. Permissions approval -> prompts user (AllowTask -> scope: session)
+      printf '{{"jsonrpc":"2.0","id":105,"method":"item/permissions/requestApproval","params":{{"reason":"Write cache","permissions":{{"fileSystem":{{"write":["/tmp/cache"]}}}}}}}}\n'
+      IFS= read -r r5
+      printf '%s\n' "$r5" >> "{resp_log}"
+      # 6. Structured user question -> MUST still prompt even after AllowTask!
+      printf '{{"jsonrpc":"2.0","id":106,"method":"item/tool/requestUserInput","params":{{"questions":[{{"id":"mode","header":"Deploy","question":"Target env?","isOther":false,"options":[{{"label":"prod","description":"Production"}}]}}]}}}}\n'
+      IFS= read -r r6
+      printf '%s\n' "$r6" >> "{resp_log}"
+      # 7. Unsupported server request -> JSON-RPC -32601 error
+      printf '{{"jsonrpc":"2.0","id":107,"method":"unknown/serverCall","params":{{}}}}\n'
+      IFS= read -r r7
+      printf '%s\n' "$r7" >> "{resp_log}"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"threadId":"thr-cb-1","turn":{{"status":"completed","items":[{{"type":"agentMessage","text":"Callbacks verified."}}]}}}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+            resp_log = resp_log.display(),
+        );
+        let stub = dir.write_executable("codex-cb.sh", &script);
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-codex-cb".into(), oneshot::channel().0);
+
+        let req = make_req(
+            "t-codex-cb",
+            run_id,
+            &stub,
+            dir.path(),
+            PermissionMode::Auto,
+        );
+
+        let approvals_bg = Arc::clone(&approvals);
+        let resolver = tokio::spawn(async move {
+            let mut seen_kinds = Vec::new();
+            for _ in 0..300 {
+                let pending = approvals_bg.list_pending();
+                if let Some(item) = pending.first() {
+                    seen_kinds.push((item.tool_name.clone(), item.kind.clone()));
+                    let decision = if item.tool_name == "requestUserInput" {
+                        let mut answers = HashMap::new();
+                        answers.insert("mode".to_string(), vec!["prod".to_string()]);
+                        ApprovalDecision::Answer { answers }
+                    } else if item.kind == "tool" {
+                        ApprovalDecision::Deny {
+                            reason: Some("拒绝外部 MCP".into()),
+                        }
+                    } else if item.kind == "command" {
+                        ApprovalDecision::AllowOnce
+                    } else {
+                        ApprovalDecision::AllowTask
+                    };
+                    let _ = approvals_bg.resolve(&item.approval_id, decision);
+                    if seen_kinds.len() == 4 {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            seen_kinds
+        });
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx),
+        )
+        .await
+        .expect("codex callback test timed out");
+
+        let seen = resolver.await.unwrap();
+        assert_eq!(seen.len(), 4, "expected 4 interactive prompts, got: {:?}", seen);
+        assert_eq!(seen[0].1, "tool");
+        assert_eq!(seen[1].1, "command");
+        assert_eq!(seen[2].1, "permissions");
+        assert_eq!(seen[3].0, "requestUserInput");
+
+        let responses: Vec<Value> = std::fs::read_to_string(&resp_log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(responses.len(), 7);
+
+        // 1. InternalSafe MCP auto-accepted
+        assert_eq!(responses[0]["id"], 101);
+        assert_eq!(responses[0]["result"]["action"], "accept");
+        // 2. External MCP declined
+        assert_eq!(responses[1]["id"], 102);
+        assert_eq!(responses[1]["result"]["action"], "decline");
+        // 3. Guardrail blocked shell command declined
+        assert_eq!(responses[2]["id"], 103);
+        assert_eq!(responses[2]["result"]["decision"], "decline");
+        // 4. Safe shell accepted once
+        assert_eq!(responses[3]["id"], 104);
+        assert_eq!(responses[3]["result"]["decision"], "accept");
+        // 5. Permissions accepted for session
+        assert_eq!(responses[4]["id"], 105);
+        assert_eq!(responses[4]["result"]["scope"], "session");
+        assert_eq!(
+            responses[4]["result"]["permissions"]["fileSystem"]["write"],
+            json!(["/tmp/cache"])
+        );
+        // 6. Question answered
+        assert_eq!(responses[5]["id"], 106);
+        assert_eq!(
+            responses[5]["result"]["answers"]["mode"]["answers"],
+            json!(["prod"])
+        );
+        // 7. Unsupported server request rejected with -32601
+        assert_eq!(responses[6]["id"], 107);
+        assert_eq!(responses[6]["error"]["code"], -32601);
+
+        let mut saw_done_fallback = false;
+        let mut saw_guardrail = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::Step { step_type, .. } if step_type == "guardrail" => {
+                    saw_guardrail = true;
+                }
+                WorkerEvent::Done { response, .. } if response == "Callbacks verified." => {
+                    saw_done_fallback = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_guardrail);
+        assert!(saw_done_fallback);
+    }
+
+    #[tokio::test]
+    async fn test_codex_abnormal_exits_and_protocol_errors() {
+        let dir = TempDirGuard::new("codex-errors");
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+
+        // Case 1: initialize returns JSON-RPC error
+        let init_err = dir.write_executable(
+            "codex-init-err.sh",
+            r#"#!/bin/sh
+IFS= read -r _
+printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"bad protocol"}}\n'
+exit 0
+"#,
+        );
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (_c1, crx1) = oneshot::channel();
+        let r1 = workers.start_new_run("t-cx-err1".into(), oneshot::channel().0);
+        run_codex_app_server_worker(
+            make_req("t-cx-err1", r1, &init_err, dir.path(), PermissionMode::Turbo),
+            tx1,
+            Arc::clone(&workers),
+            Arc::clone(&approvals),
+            crx1,
+        )
+        .await;
+        let err1 = std::iter::from_fn(|| rx1.try_recv().ok()).find_map(|e| match e {
+            WorkerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            err1.as_deref()
+                .map(|m| m.contains("initialize") && m.contains("bad protocol"))
+                .unwrap_or(false),
+            "expected initialize RPC error, got: {:?}",
+            err1
+        );
+
+        // Case 2: thread/start returns result without threadId
+        let no_tid = dir.write_executable(
+            "codex-no-tid.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"; exit 0 ;;
+  esac
+done
+"#,
+        );
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        let (_c2, crx2) = oneshot::channel();
+        let r2 = workers.start_new_run("t-cx-err2".into(), oneshot::channel().0);
+        run_codex_app_server_worker(
+            make_req("t-cx-err2", r2, &no_tid, dir.path(), PermissionMode::Turbo),
+            tx2,
+            Arc::clone(&workers),
+            Arc::clone(&approvals),
+            crx2,
+        )
+        .await;
+        let err2 = std::iter::from_fn(|| rx2.try_recv().ok()).find_map(|e| match e {
+            WorkerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            err2.as_deref()
+                .map(|m| m.contains("未返回 threadId"))
+                .unwrap_or(false),
+            "expected missing threadId error, got: {:?}",
+            err2
+        );
+
+        // Case 3: turn/completed with status == "failed"
+        let turn_fail = dir.write_executable(
+            "codex-turn-fail.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-f1"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"threadId":"thr-f1","turn":{"status":"failed","error":{"message":"context window exceeded"}}}}\n'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        );
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        let (_c3, crx3) = oneshot::channel();
+        let r3 = workers.start_new_run("t-cx-err3".into(), oneshot::channel().0);
+        run_codex_app_server_worker(
+            make_req("t-cx-err3", r3, &turn_fail, dir.path(), PermissionMode::Turbo),
+            tx3,
+            Arc::clone(&workers),
+            Arc::clone(&approvals),
+            crx3,
+        )
+        .await;
+        let err3 = std::iter::from_fn(|| rx3.try_recv().ok()).find_map(|e| match e {
+            WorkerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        });
+        assert_eq!(err3.as_deref(), Some("context window exceeded"));
+
+        // Case 4: crash mid-turn (EOF before turn/completed) with stderr
+        let crash_mid = dir.write_executable(
+            "codex-crash.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-c1"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      echo "panic: broken pipe in app-server" >&2
+      exit 1
+      ;;
+  esac
+done
+"#,
+        );
+        let (tx4, mut rx4) = mpsc::unbounded_channel();
+        let (_c4, crx4) = oneshot::channel();
+        let r4 = workers.start_new_run("t-cx-err4".into(), oneshot::channel().0);
+        run_codex_app_server_worker(
+            make_req("t-cx-err4", r4, &crash_mid, dir.path(), PermissionMode::Turbo),
+            tx4,
+            Arc::clone(&workers),
+            Arc::clone(&approvals),
+            crx4,
+        )
+        .await;
+        let err4 = std::iter::from_fn(|| rx4.try_recv().ok()).find_map(|e| match e {
+            WorkerEvent::Error { message, .. } => Some(message),
+            _ => None,
+        });
+        assert!(
+            err4.as_deref()
+                .map(|m| m.contains("broken pipe in app-server"))
+                .unwrap_or(false),
+            "expected stderr crash message, got: {:?}",
+            err4
+        );
+    }
+
+    #[tokio::test]
+    async fn test_codex_cancel_while_waiting_on_user_input_emits_stopped() {
+        let dir = TempDirGuard::new("codex-cancel-q");
+        let stub = dir.write_executable(
+            "codex-wait-q.sh",
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"thread/start"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"thread":{"id":"thr-q1"}}}\n' "$id" ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":55,"method":"item/tool/requestUserInput","params":{"questions":[{"id":"confirm","question":"Continue deployment?"}]}}\n'
+      sleep 30
+      ;;
+  esac
+done
+"#,
+        );
+
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-codex-cancel-q".into(), oneshot::channel().0);
+
+        let req = make_req(
+            "t-codex-cancel-q",
+            run_id,
+            &stub,
+            dir.path(),
+            PermissionMode::Auto,
+        );
+
+        let approvals_wait = Arc::clone(&approvals);
+        let handle = tokio::spawn(async move {
+            run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
+        });
+
+        let mut saw_pending = false;
+        for _ in 0..200 {
+            if !approvals_wait.list_pending().is_empty() {
+                saw_pending = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_pending, "expected pending question before cancelling");
+        let _ = cancel_tx.send(());
+
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("codex worker should cancel promptly")
+            .unwrap();
+
+        let mut saw_resolved_denied = false;
+        let mut saw_stopped = false;
+        let mut saw_error = false;
+        while let Ok(ev) = event_rx.try_recv() {
+            match ev {
+                WorkerEvent::ApprovalResolved { allowed: false, .. } => saw_resolved_denied = true,
+                WorkerEvent::Stopped { task_id, .. } if task_id == "t-codex-cancel-q" => {
+                    saw_stopped = true;
+                }
+                WorkerEvent::Error { .. } => saw_error = true,
+                _ => {}
+            }
+        }
+        assert!(saw_resolved_denied);
+        assert!(saw_stopped);
+        assert!(!saw_error);
+        assert!(approvals_wait.list_pending().is_empty());
+    }
+}
+
