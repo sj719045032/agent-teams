@@ -11,22 +11,30 @@
 
 use crate::db::Database;
 use crate::git;
+use crate::host::{emit_serialized, HostBridge};
 use crate::i18n::{normalize_locale, Locale};
 use crate::logging;
 pub use crate::models::PendingContinuation;
 use crate::models::{
     clamp_auto_orchestrator_hops, clamp_auto_verify_retries, AppSettings,
     AttachContinuationOutcome, AttachContinuationResult, AutonomyLevel, ContinuationUpdateMode,
-    DeliveryPolicy, Project, Task, TaskStatus, Team, TeamStatus, WorkflowRun, WorkflowRunStatus,
-    WorkflowStepStatus,
+    DeliveryOutcome, DeliveryPolicy, Project, Task, TaskStatus, Team, TeamStatus, WorkflowRun,
+    WorkflowRunStatus, WorkflowStepStatus,
 };
-use crate::orchestrator::Orchestrator;
+use crate::services::backlog_service::BacklogService;
+use crate::services::delivery_service::{DeliveryRuntime, DeliveryService};
 use crate::services::report_batch::{CallbackSignal, PostTaskOutcomeSummary, SystemCallbackEvent};
-use crate::services::workflow_service::WorkflowStepOutcome;
+use crate::services::task_service::TaskService;
+use crate::services::team_service::emit_teams_changed_for_db;
+use crate::services::verification_service::VerificationService;
+use crate::services::workflow_service::{WorkflowService, WorkflowStepOutcome};
+use crate::services::KeyedLockMap;
+use crate::worker::WorkerPool;
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 const MAX_CONTINUATION_GOAL_CHARS: usize = 1200;
@@ -1386,7 +1394,96 @@ fn build_verify_retry_prompt(
     )
 }
 
-impl Orchestrator {
+/// Explicit dependency bundle for constructing [`ContinuationService`].
+pub struct ContinuationServiceDeps {
+    pub db: Arc<Database>,
+    pub host: Arc<dyn HostBridge>,
+    pub runtime: tokio::runtime::Handle,
+    pub workers: Arc<WorkerPool>,
+    pub continuation: Arc<MasterContinuationEngine>,
+    pub system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    pub team_locks: Arc<KeyedLockMap>,
+    pub backlog_service: Arc<BacklogService>,
+    pub workflow_service: Arc<WorkflowService>,
+    pub verification_service: Arc<VerificationService>,
+    pub task_service: Arc<TaskService>,
+    pub delivery_service: Arc<DeliveryService>,
+}
+
+/// Orchestration service coordinating multi-stage callback continuation, workflow step
+/// synchronization, dynamic continuation goal attachment, and post-task / post-team
+/// deterministic verification & delivery governance (`ContinuationService`).
+pub struct ContinuationService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    runtime: tokio::runtime::Handle,
+    workers: Arc<WorkerPool>,
+    continuation: Arc<MasterContinuationEngine>,
+    system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    team_locks: Arc<KeyedLockMap>,
+    backlog_service: Arc<BacklogService>,
+    workflow_service: Arc<WorkflowService>,
+    verification_service: Arc<VerificationService>,
+    task_service: Arc<TaskService>,
+    delivery_service: Arc<DeliveryService>,
+}
+
+impl ContinuationService {
+    pub fn new(deps: ContinuationServiceDeps) -> Self {
+        Self {
+            db: deps.db,
+            host: deps.host,
+            runtime: deps.runtime,
+            workers: deps.workers,
+            continuation: deps.continuation,
+            system_callback_tx: deps.system_callback_tx,
+            team_locks: deps.team_locks,
+            backlog_service: deps.backlog_service,
+            workflow_service: deps.workflow_service,
+            verification_service: deps.verification_service,
+            task_service: deps.task_service,
+            delivery_service: deps.delivery_service,
+        }
+    }
+
+    fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
+        emit_serialized(self.host.as_ref(), event, &payload);
+    }
+
+    fn emit_task_updated(&self, task_id: &str) {
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            self.emit_event("task-updated", task);
+        }
+    }
+
+    fn emit_teams_changed(&self) {
+        emit_teams_changed_for_db(&self.db, self.host.as_ref());
+    }
+
+    async fn auto_deliver_via_runtime(
+        &self,
+        delivery_runtime: &dyn DeliveryRuntime,
+        task_id: &str,
+    ) -> std::result::Result<DeliveryOutcome, String> {
+        let team_id = self
+            .db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .and_then(|t| t.team_id);
+        let res = self
+            .delivery_service
+            .auto_deliver_task_by_policy(delivery_runtime, task_id)
+            .await;
+        if let Ok(ref outcome) = res {
+            if outcome.merged || outcome.pr_url.is_some() {
+                self.backlog_service
+                    .complete_items_for_delivered_entity(Some(task_id), team_id.as_deref());
+            }
+        }
+        res
+    }
+
     /// Returns the canonical Master session key used for hop accounting & continuation intents.
     /// Uses `active_master_session_id` so underlying CLI session compaction/rotation never
     /// resets or splits hop accounting mid-conversation.
@@ -1463,7 +1560,7 @@ impl Orchestrator {
             match ev.kind.as_str() {
                 "done" | "delivered" | "team_completed" => {
                     let brief: String = ev.detail.chars().take(400).collect();
-                    let _ = self.advance_workflow_step(
+                    let _ = self.workflow_service.advance_workflow_step(
                         &run.id,
                         step_idx,
                         WorkflowStepOutcome::Passed {
@@ -1476,7 +1573,7 @@ impl Orchestrator {
                 }
                 "error" | "verification_failed" | "team_paused" => {
                     let err_brief: String = ev.detail.chars().take(400).collect();
-                    let _ = self.advance_workflow_step(
+                    let _ = self.workflow_service.advance_workflow_step(
                         &run.id,
                         step_idx,
                         WorkflowStepOutcome::Failed {
@@ -1721,14 +1818,16 @@ impl Orchestrator {
     /// event loop so other concurrent workers are never stalled.
     pub(crate) fn spawn_post_task_governance_and_notify(
         self: &Arc<Self>,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
         task: Task,
         base_detail: String,
         has_auto_promoted_downstream: bool,
     ) {
         self.continuation.begin_settlement_in_flight(&task.id);
-        let orch = Arc::clone(self);
+        let svc = Arc::clone(self);
         self.runtime.spawn(async move {
-            orch.run_post_task_governance_and_notify(
+            svc.run_post_task_governance_and_notify(
+                delivery_runtime,
                 task,
                 base_detail,
                 has_auto_promoted_downstream,
@@ -1741,7 +1840,8 @@ impl Orchestrator {
     /// the resulting `SystemCallbackEvent` (unless a bounded verification self-heal retry was
     /// automatically dispatched to the worker).
     pub async fn run_post_task_governance_and_notify(
-        self: &Arc<Self>,
+        &self,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
         task: Task,
         base_detail: String,
         has_auto_promoted_downstream: bool,
@@ -1762,7 +1862,8 @@ impl Orchestrator {
         let has_code_changes = task_has_code_changes(&task);
 
         let initial_fresh = if verify_cmd.is_some() && has_code_changes {
-            self.check_verification_freshness(&task.id)
+            self.verification_service
+                .check_verification_freshness(&task.id)
                 .ok()
                 .and_then(|(is_fresh, latest, _)| {
                     if is_fresh {
@@ -1805,7 +1906,7 @@ impl Orchestrator {
             );
             self.emit_task_updated(&task.id);
 
-            match self.run_task_verification(&task.id).await {
+            match self.verification_service.run_task_verification(&task.id).await {
                 Ok(receipt) => {
                     // Abort silently if user/Master superseded the task while verification ran.
                     let still_done = self
@@ -1882,7 +1983,10 @@ impl Orchestrator {
                 let cmd_label = verify_cmd.as_deref().unwrap_or("verify_command");
                 let retry_prompt =
                     build_verify_retry_prompt(cmd_label, attempt, max_retries, &failure_tail);
-                if let Err(e) = self.send_to_task_for_verify_retry(&task.id, retry_prompt) {
+                if let Err(e) = self
+                    .task_service
+                    .send_to_task_for_verify_retry(&task.id, retry_prompt)
+                {
                     logging::warn(
                         "post-task-verify",
                         &format!("触发任务 {} 验证失败自动修复失败: {}", task.id, e),
@@ -1958,7 +2062,10 @@ impl Orchestrator {
                 );
             }
             PostTaskDirective::AutoDeliverByPolicy => {
-                match self.auto_deliver_task_by_policy(&task.id).await {
+                match self
+                    .auto_deliver_via_runtime(delivery_runtime.as_ref(), &task.id)
+                    .await
+                {
                     Ok(deliv) if deliv.merged || deliv.pr_url.is_some() => {
                         let summary = if deliv.merged {
                             format!(
@@ -2118,21 +2225,28 @@ impl Orchestrator {
     /// worktree members before emitting the consolidated team callback to Master).
     pub(crate) fn spawn_team_post_completion_governance_and_notify(
         self: &Arc<Self>,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
         team: Team,
         members: Vec<Task>,
         base_detail: String,
     ) {
         self.continuation
             .begin_settlement_in_flight(&format!("team:{}", team.id));
-        let orch = Arc::clone(self);
+        let svc = Arc::clone(self);
         self.runtime.spawn(async move {
-            orch.run_team_post_completion_governance_and_notify(team, members, base_detail)
-                .await;
+            svc.run_team_post_completion_governance_and_notify(
+                delivery_runtime,
+                team,
+                members,
+                base_detail,
+            )
+            .await;
         });
     }
 
     pub async fn run_team_post_completion_governance_and_notify(
-        self: &Arc<Self>,
+        &self,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
         team: Team,
         members: Vec<Task>,
         base_detail: String,
@@ -2175,7 +2289,8 @@ impl Orchestrator {
                 .map(str::to_string);
 
             let initial_fresh = if verify_cmd.is_some() {
-                self.check_verification_freshness(&member.id)
+                self.verification_service
+                    .check_verification_freshness(&member.id)
                     .ok()
                     .and_then(|(is_fresh, latest, _)| {
                         if is_fresh {
@@ -2205,7 +2320,11 @@ impl Orchestrator {
 
             let mut directive = decide_post_task_action(&ctx);
             if directive == PostTaskDirective::RunVerification {
-                match self.run_task_verification(&member.id).await {
+                match self
+                    .verification_service
+                    .run_task_verification(&member.id)
+                    .await
+                {
                     Ok(receipt) => {
                         // Abort silently if user/Master reactivated or disbanded the team while verification ran.
                         let still_completed = self
@@ -2246,7 +2365,7 @@ impl Orchestrator {
                     let retry_prompt =
                         build_verify_retry_prompt(cmd_label, attempt, max_retries, &failure_tail);
                     let reactivated = {
-                        let t_lock = self.team_lock(&team.id);
+                        let t_lock = self.team_locks.get(&team.id);
                         let _g = t_lock.lock().unwrap_or_else(|e| e.into_inner());
                         self.db
                             .update_team_status_if(&team.id, "completed", "active")
@@ -2266,6 +2385,7 @@ impl Orchestrator {
                         );
                         self.emit_teams_changed();
                         if self
+                            .task_service
                             .send_to_task_for_verify_retry(&member.id, retry_prompt)
                             .is_ok()
                         {
@@ -2289,7 +2409,10 @@ impl Orchestrator {
                 PostTaskDirective::AutoDeliverByPolicy => {
                     any_verified_passed = true;
                     last_receipt_id = ctx.fresh_receipt.as_ref().map(|r| r.receipt_id.clone());
-                    match self.auto_deliver_task_by_policy(&member.id).await {
+                    match self
+                        .auto_deliver_via_runtime(delivery_runtime.as_ref(), &member.id)
+                        .await
+                    {
                         Ok(deliv) if deliv.merged || deliv.pr_url.is_some() => {
                             let label = if deliv.merged {
                                 format!(
@@ -2545,7 +2668,7 @@ fn classify_continuation_targets(
     Ok((active_triggers, already_settled_triggers))
 }
 
-impl Orchestrator {
+impl ContinuationService {
     /// Emits a settlement callback event that transfers ownership of 1 `in_flight_settlements`
     /// reference to the callback channel; rolls back the reference immediately if send fails.
     fn send_in_flight_callback(&self, entity_id: &str, event: SystemCallbackEvent) -> bool {
@@ -2697,6 +2820,7 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator::Orchestrator;
 
     fn sample_project(autonomy_override: Option<AutonomyLevel>) -> Project {
         Project {

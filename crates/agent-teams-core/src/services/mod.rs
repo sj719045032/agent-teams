@@ -1,3 +1,8 @@
+use crate::db::Database;
+use crate::host::HostBridge;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 pub mod approval_service;
 pub mod backlog_service;
 pub mod callback_service;
@@ -18,3 +23,41 @@ pub mod verification_service;
 pub mod watchdog;
 pub mod worker_event_service;
 pub mod workflow_service;
+
+/// Thread-safe per-key mutex registry shared across domain services (e.g. per-project Git locks
+/// and per-team lifecycle locks) without relying on process-global statics.
+#[derive(Default)]
+pub struct KeyedLockMap {
+    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl KeyedLockMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+}
+
+/// Sends a desktop notification via `host` unless the user has disabled notifications in settings.
+pub(crate) fn send_native_notification_if_enabled(
+    db: &Database,
+    host: &dyn HostBridge,
+    title: &str,
+    body: &str,
+) {
+    let enabled = db
+        .load_settings()
+        .map(|s| s.notifications_enabled)
+        .unwrap_or(true);
+    if !enabled {
+        return;
+    }
+    host.notify(title, body);
+}

@@ -1,13 +1,15 @@
 //! Deterministic verification gate execution and tree-hash bound receipts (`VerificationReceipt`).
 
+use crate::db::Database;
 use crate::git;
 use crate::guardrails::{self, GuardrailDecision, GuardrailPolicy};
+use crate::host::{emit_serialized, HostBridge};
 use crate::models::{Project, Task, VerificationReceipt};
-use crate::orchestrator::Orchestrator;
 use crate::shell_env::{self, ResolvedShellEnv};
 use chrono::Utc;
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
@@ -219,7 +221,16 @@ fn combine_stream_output(stdout_bytes: &[u8], stderr_bytes: &[u8]) -> String {
     }
 }
 
-impl Orchestrator {
+pub struct VerificationService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+}
+
+impl VerificationService {
+    pub fn new(db: Arc<Database>, host: Arc<dyn HostBridge>) -> Self {
+        Self { db, host }
+    }
+
     /// Runs the project's deterministic `verify_command` inside the task's effective workdir
     /// with default timeout protection (`DEFAULT_VERIFY_TIMEOUT_SECS`), persists a tree-hash
     /// bound `VerificationReceipt`, records clean `task_events` + `audit_logs`, and emits
@@ -355,7 +366,7 @@ impl Orchestrator {
             Some("verification_gate"),
             &event_content,
         ) {
-            self.emit_event("task-event", ev);
+            emit_serialized(self.host.as_ref(), "task-event", &ev);
         }
 
         let audit_decision = if receipt.passed {
@@ -776,6 +787,7 @@ mod tests {
     use crate::db::Database;
     use crate::host::HostBridge;
     use crate::models::{DeliveryPolicy, Project, Task};
+    use crate::orchestrator::Orchestrator;
     use std::path::PathBuf;
     use std::process::Command as StdCommand;
     use std::sync::{Arc, Mutex};

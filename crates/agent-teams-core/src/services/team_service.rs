@@ -1,14 +1,24 @@
+use crate::db::Database;
 use crate::git;
+use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::models::{
     CreateTeamInput, DispatchTaskInput, Task, Team, TeamDetail, TeamMessage,
 };
-use crate::orchestrator::{CallbackSignal, Orchestrator, SystemCallbackEvent};
+use crate::scheduler::TaskScheduler;
+use crate::services::approval_service::ApprovalService;
+use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
+use crate::services::delivery_service::DeliveryRuntime;
+use crate::services::git_service::GitService;
+use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
+use crate::services::task_service::TaskService;
+use crate::services::{send_native_notification_if_enabled, KeyedLockMap};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub const DEFAULT_MAX_HANDOFF_ROUNDS: i64 = 8;
@@ -139,16 +149,183 @@ pub fn derive_team_mcp_url(
     Some(format!("{}/mcp/team/{}/{}/{}", prefix, worker_token, tid, wid))
 }
 
-impl Orchestrator {
-    pub fn emit_teams_changed(&self) {
-        if let Ok(details) = self.list_team_details() {
-            self.emit_event("teams-updated", details);
+pub(crate) fn list_team_details_for_db(db: &Database) -> Result<Vec<TeamDetail>> {
+    let teams = db.list_teams(24)?;
+    let mut out = Vec::with_capacity(teams.len());
+    for team in teams {
+        let members = db.list_tasks_for_team(&team.id)?;
+        let messages = db.list_team_messages(&team.id, None, 120)?;
+        out.push(TeamDetail {
+            team,
+            members,
+            messages,
+        });
+    }
+    Ok(out)
+}
+
+pub(crate) fn emit_teams_changed_for_db(db: &Database, host: &dyn HostBridge) {
+    if let Ok(details) = list_team_details_for_db(db) {
+        emit_serialized(host, "teams-updated", &details);
+    }
+}
+
+pub(crate) fn build_team_peer_extra_dirs_for_db(
+    db: &Database,
+    team_id: &str,
+    self_task_id: &str,
+    self_workdir: &str,
+) -> Vec<String> {
+    let Ok(members) = db.list_tasks_for_team(team_id) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let self_trimmed = self_workdir.trim();
+    if !self_trimmed.is_empty() {
+        seen.insert(git::normalize_workdir_key(self_trimmed));
+    }
+    let mut dirs = Vec::new();
+    for m in members {
+        if m.id == self_task_id {
+            continue;
+        }
+        let wd = m.workdir.trim();
+        let resolved = if !wd.is_empty() && Path::new(wd).exists() {
+            Some(wd.to_string())
+        } else {
+            db.get_project(&m.project_id)
+                .ok()
+                .flatten()
+                .map(|p| p.path.trim().to_string())
+                .filter(|p| !p.is_empty() && Path::new(p).exists())
+        };
+        if let Some(dir) = resolved {
+            let key = git::normalize_workdir_key(&dir);
+            if !key.is_empty() && seen.insert(key) {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs
+}
+
+pub(crate) fn build_team_member_preamble_for_db(
+    db: &Database,
+    team_id: &str,
+    self_task_id: &str,
+    member_name: &str,
+) -> String {
+    let Ok(Some(team)) = db.get_team(team_id) else {
+        return String::new();
+    };
+    let members = db.list_tasks_for_team(team_id).unwrap_or_default();
+    let mut roster_lines = Vec::new();
+    for m in &members {
+        let role_tag = if m.id == self_task_id { " (你)" } else { "" };
+        let name = if m.member_name.is_empty() {
+            m.id.chars().take(8).collect::<String>()
+        } else {
+            m.member_name.clone()
+        };
+        roster_lines.push(format!(
+            "- @{}{} | 引擎: {} | 权限: {} | 项目: {} | 目录: {} | 状态: {}",
+            name, role_tag, m.provider, m.mode, m.project_name, m.workdir, m.status
+        ));
+    }
+
+    format!(
+        "<TEAM_COLLABORATION_CONTEXT>\n\
+你正在 Baton 协作小队「{}」中工作（你的角色名：@{}）。\n\
+小队总目标：{}\n\
+当前小队花名册：\n{}\n\n\
+协作协议（通过已挂载的 MCP Server `agent-teams-board` 调用）：\n\
+1. 需要查看队友进度/目录时调用 `team_roster`；需要读取最新留言时调用 `team_read`。\n\
+2. 完成关键节点、交接代码给审查者、或需要跨仓库队友配合时，调用 `team_post` 并在内容里用 `@角色名`（如 `@reviewer-claude`）明确点名对方——系统会自动唤醒休眠中的队友！提交代码审查时请传 `include_diff: true`。\n\
+3. 保持精炼、就事论事；若无待办事项无需反复互相回复，完成职责后汇报结论即可。\n\
+</TEAM_COLLABORATION_CONTEXT>",
+        team.title,
+        member_name,
+        if team.goal.trim().is_empty() {
+            team.title.as_str()
+        } else {
+            team.goal.as_str()
+        },
+        roster_lines.join("\n")
+    )
+}
+
+/// Explicit dependency bundle for constructing [`TeamService`].
+pub struct TeamServiceDeps {
+    pub db: Arc<Database>,
+    pub host: Arc<dyn HostBridge>,
+    pub scheduler: Arc<TaskScheduler>,
+    pub continuation: Arc<MasterContinuationEngine>,
+    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub mcp_url: Arc<Mutex<String>>,
+    pub team_mcp_secret: Arc<Mutex<String>>,
+    pub project_git_locks: Arc<KeyedLockMap>,
+    pub team_locks: Arc<KeyedLockMap>,
+    pub system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    pub approval_service: Arc<ApprovalService>,
+    pub task_service: Arc<TaskService>,
+    pub git_service: Arc<GitService>,
+    pub continuation_service: Arc<ContinuationService>,
+}
+
+/// Multi-agent team collaboration bus, `@mention` wakeup, lifecycle convergence, and safe
+/// disbandment service (`TeamService`).
+pub struct TeamService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    scheduler: Arc<TaskScheduler>,
+    continuation: Arc<MasterContinuationEngine>,
+    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    mcp_url: Arc<Mutex<String>>,
+    team_mcp_secret: Arc<Mutex<String>>,
+    project_git_locks: Arc<KeyedLockMap>,
+    team_locks: Arc<KeyedLockMap>,
+    system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    approval_service: Arc<ApprovalService>,
+    task_service: Arc<TaskService>,
+    git_service: Arc<GitService>,
+    continuation_service: Arc<ContinuationService>,
+}
+
+impl TeamService {
+    pub fn new(deps: TeamServiceDeps) -> Self {
+        Self {
+            db: deps.db,
+            host: deps.host,
+            scheduler: deps.scheduler,
+            continuation: deps.continuation,
+            stalled_notified: deps.stalled_notified,
+            mcp_url: deps.mcp_url,
+            team_mcp_secret: deps.team_mcp_secret,
+            project_git_locks: deps.project_git_locks,
+            team_locks: deps.team_locks,
+            system_callback_tx: deps.system_callback_tx,
+            approval_service: deps.approval_service,
+            task_service: deps.task_service,
+            git_service: deps.git_service,
+            continuation_service: deps.continuation_service,
         }
     }
 
+    pub fn emit_teams_changed(&self) {
+        emit_teams_changed_for_db(&self.db, self.host.as_ref());
+    }
+
     pub fn team_mcp_url_for_task(&self, team_id: &str, task_id: &str) -> Option<String> {
-        let base = self.get_mcp_url();
-        let secret = self.get_team_mcp_secret();
+        let base = self
+            .mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let secret = self
+            .team_mcp_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         derive_team_mcp_url(&base, &secret, team_id, task_id)
     }
 
@@ -158,38 +335,7 @@ impl Orchestrator {
         self_task_id: &str,
         self_workdir: &str,
     ) -> Vec<String> {
-        let Ok(members) = self.db.list_tasks_for_team(team_id) else {
-            return Vec::new();
-        };
-        let mut seen = HashSet::new();
-        let self_trimmed = self_workdir.trim();
-        if !self_trimmed.is_empty() {
-            seen.insert(git::normalize_workdir_key(self_trimmed));
-        }
-        let mut dirs = Vec::new();
-        for m in members {
-            if m.id == self_task_id {
-                continue;
-            }
-            let wd = m.workdir.trim();
-            let resolved = if !wd.is_empty() && Path::new(wd).exists() {
-                Some(wd.to_string())
-            } else {
-                self.db
-                    .get_project(&m.project_id)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.path.trim().to_string())
-                    .filter(|p| !p.is_empty() && Path::new(p).exists())
-            };
-            if let Some(dir) = resolved {
-                let key = git::normalize_workdir_key(&dir);
-                if !key.is_empty() && seen.insert(key) {
-                    dirs.push(dir);
-                }
-            }
-        }
-        dirs
+        build_team_peer_extra_dirs_for_db(&self.db, team_id, self_task_id, self_workdir)
     }
 
     pub fn build_team_member_preamble(
@@ -198,58 +344,11 @@ impl Orchestrator {
         self_task_id: &str,
         member_name: &str,
     ) -> String {
-        let Ok(Some(team)) = self.db.get_team(team_id) else {
-            return String::new();
-        };
-        let members = self.db.list_tasks_for_team(team_id).unwrap_or_default();
-        let mut roster_lines = Vec::new();
-        for m in &members {
-            let role_tag = if m.id == self_task_id { " (你)" } else { "" };
-            let name = if m.member_name.is_empty() {
-                m.id.chars().take(8).collect::<String>()
-            } else {
-                m.member_name.clone()
-            };
-            roster_lines.push(format!(
-                "- @{}{} | 引擎: {} | 权限: {} | 项目: {} | 目录: {} | 状态: {}",
-                name, role_tag, m.provider, m.mode, m.project_name, m.workdir, m.status
-            ));
-        }
-
-        format!(
-            "<TEAM_COLLABORATION_CONTEXT>\n\
-你正在 Baton 协作小队「{}」中工作（你的角色名：@{}）。\n\
-小队总目标：{}\n\
-当前小队花名册：\n{}\n\n\
-协作协议（通过已挂载的 MCP Server `agent-teams-board` 调用）：\n\
-1. 需要查看队友进度/目录时调用 `team_roster`；需要读取最新留言时调用 `team_read`。\n\
-2. 完成关键节点、交接代码给审查者、或需要跨仓库队友配合时，调用 `team_post` 并在内容里用 `@角色名`（如 `@reviewer-claude`）明确点名对方——系统会自动唤醒休眠中的队友！提交代码审查时请传 `include_diff: true`。\n\
-3. 保持精炼、就事论事；若无待办事项无需反复互相回复，完成职责后汇报结论即可。\n\
-</TEAM_COLLABORATION_CONTEXT>",
-            team.title,
-            member_name,
-            if team.goal.trim().is_empty() {
-                team.title.as_str()
-            } else {
-                team.goal.as_str()
-            },
-            roster_lines.join("\n")
-        )
+        build_team_member_preamble_for_db(&self.db, team_id, self_task_id, member_name)
     }
 
     pub fn list_team_details(&self) -> Result<Vec<TeamDetail>> {
-        let teams = self.db.list_teams(24)?;
-        let mut out = Vec::with_capacity(teams.len());
-        for team in teams {
-            let members = self.db.list_tasks_for_team(&team.id)?;
-            let messages = self.db.list_team_messages(&team.id, None, 120)?;
-            out.push(TeamDetail {
-                team,
-                members,
-                messages,
-            });
-        }
-        Ok(out)
+        list_team_details_for_db(&self.db)
     }
 
     pub fn get_team_detail(&self, team_id: &str) -> Result<TeamDetail> {
@@ -426,7 +525,7 @@ impl Orchestrator {
                 .map(str::to_string)
                 .unwrap_or_else(|| title.clone());
 
-            match self.dispatch_task(DispatchTaskInput {
+            match self.task_service.dispatch_task(DispatchTaskInput {
                 project_id: member.project,
                 title: task_title,
                 prompt: member.prompt,
@@ -457,12 +556,9 @@ impl Orchestrator {
                     let mut seen_promoted: HashSet<String> = HashSet::new();
 
                     for created in created_tasks.iter().rev() {
-                        self.cancel_task_approvals(&created.id);
-                        self.detach_and_stop_task_worker(&created.id);
-                        self.queued_launches
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&created.id);
+                        self.approval_service.cancel_for_task(&created.id);
+                        self.task_service.detach_and_stop_task_worker(&created.id);
+                        self.task_service.remove_queued_launch(&created.id);
                         let cancel_res = self.scheduler.cancel(&created.id);
                         for promoted in cancel_res.promoted {
                             if !created_ids.contains(&promoted.task_id)
@@ -472,7 +568,7 @@ impl Orchestrator {
                             }
                         }
                         if created.isolation_type == "worktree" {
-                            let git_lock = self.project_git_lock(&created.project_id);
+                            let git_lock = self.project_git_locks.get(&created.project_id);
                             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
                             if let Ok(Some(proj)) = self.db.get_project(&created.project_id) {
                                 let _ = git::cleanup_worktree(
@@ -487,9 +583,9 @@ impl Orchestrator {
                     }
                     let _ = self.db.delete_team(&team.id);
                     for promoted_id in promoted_other {
-                        self.launch_promoted_task(&promoted_id);
+                        self.task_service.launch_promoted_task(&promoted_id);
                     }
-                    self.emit_tasks_changed();
+                    self.task_service.emit_tasks_changed();
                     self.emit_teams_changed();
                     return Err(anyhow!("创建协作小队失败（已回滚已建成员）: {}", e));
                 }
@@ -548,7 +644,7 @@ impl Orchestrator {
         // Compute optional diff snapshot outside team_lock to avoid holding the team mutex during git diff.
         let artifact_summary = if include_diff {
             if let Some(tid) = sender_task_id {
-                match self.get_task_diff(tid) {
+                match self.git_service.get_task_diff(tid) {
                     Ok(diff) if !diff.files.is_empty() => {
                         let file_list = diff
                             .files
@@ -578,7 +674,7 @@ impl Orchestrator {
         };
 
         let (msg, wake_targets, fuse_tripped_title) = {
-            let t_lock = self.team_lock(team_id);
+            let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let team = self
@@ -696,7 +792,9 @@ impl Orchestrator {
         };
 
         if let Some(title) = fuse_tripped_title {
-            self.send_native_notification(
+            send_native_notification_if_enabled(
+                &self.db,
+                self.host.as_ref(),
                 &format!("小队触发轮次熔断 · {}", title),
                 "已达到自动互唤上限并暂停，请打开团队留言板确认。",
             );
@@ -717,7 +815,7 @@ impl Orchestrator {
     ///   worktrees and notifies the user.
     /// - Finally archives non-error members cleanly while retaining error members for inspection.
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
-        let t_lock = self.team_lock(team_id);
+        let t_lock = self.team_locks.get(team_id);
         let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
         let _ = self
@@ -734,18 +832,15 @@ impl Orchestrator {
 
         // Phase 1: Stop & detach ALL active members BEFORE inspecting or cleaning any worktree.
         for m in &members {
-            self.clear_worktree_tracking(&m.id);
+            self.task_service.clear_worktree_tracking(&m.id);
             if matches!(m.status.as_str(), "running" | "queued" | "waiting_input") {
-                self.cancel_task_approvals(&m.id);
+                self.approval_service.cancel_for_task(&m.id);
                 self.stalled_notified
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&m.id);
-                self.queued_launches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&m.id);
-                self.detach_and_stop_task_worker(&m.id);
+                self.task_service.remove_queued_launch(&m.id);
+                self.task_service.detach_and_stop_task_worker(&m.id);
                 let _ = self.db.update_task_status_if(
                     &m.id,
                     &["running", "queued", "waiting_input"],
@@ -762,7 +857,8 @@ impl Orchestrator {
                     None,
                     "小队解散，进程已中止",
                 );
-                self.on_task_terminal_state(Some(m), &m.id, "stopped", None, true);
+                self.task_service
+                    .on_task_terminal_state(Some(m), &m.id, "stopped", None, true);
             }
         }
 
@@ -837,7 +933,7 @@ impl Orchestrator {
 
             // Hold project_git_lock across active-ref check, unmerged-change check, and cleanup
             // so no concurrent task dispatch/edit can race with worktree removal.
-            let git_lock = self.project_git_lock(&group.project_id);
+            let git_lock = self.project_git_locks.get(&group.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let project_tasks = self
@@ -951,7 +1047,7 @@ impl Orchestrator {
             &note_parts.join("\n"),
             "",
         );
-        self.emit_tasks_changed();
+        self.task_service.emit_tasks_changed();
         self.emit_teams_changed();
         self.db
             .get_team(team_id)?
@@ -963,7 +1059,7 @@ impl Orchestrator {
     /// when none are stopped/error).
     pub fn resume_team(&self, team_id: &str) -> Result<TeamDetail> {
         let targets = {
-            let t_lock = self.team_lock(team_id);
+            let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let team = self
@@ -1031,7 +1127,7 @@ impl Orchestrator {
                 "上次运行被中断，请从断点继续完成你在小队中的分工，完成后按小队协作规范汇报结果。"
                     .to_string()
             };
-            match self.send_to_task(&member.id, prompt, None, None, None, false, vec![]) {
+            match self.task_service.send_to_task(&member.id, prompt, None, None, None, false, vec![]) {
                 Ok(_) => resumed_any = true,
                 Err(e) => {
                     logging::warn(
@@ -1046,14 +1142,14 @@ impl Orchestrator {
         }
 
         if !resumed_any {
-            let t_lock = self.team_lock(team_id);
+            let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
             let _ = self.db.update_team_status_if(team_id, "active", "paused");
             self.emit_teams_changed();
             return Err(first_err.unwrap_or_else(|| anyhow!("恢复小队成员失败")));
         }
 
-        self.emit_tasks_changed();
+        self.task_service.emit_tasks_changed();
         self.emit_teams_changed();
         self.get_team_detail(team_id)
     }
@@ -1070,7 +1166,11 @@ impl Orchestrator {
     ///   - ALL members finished cleanly (`done | archived`, with zero `error`, `stopped`, or un-woken `standby`) -> `completed`
     ///   - Any member in `error`, `stopped`, or still un-woken in `standby` -> `paused`
     ///   - Emits ONE consolidated phase report to Master chat + ONE desktop notification.
-    pub fn reconcile_team_lifecycle(self: &Arc<Self>, team_id: &str) {
+    pub fn reconcile_team_lifecycle(
+        &self,
+        team_id: &str,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
+    ) {
         enum TeamPostAction {
             WakeStandby(Vec<Task>),
             CompletedGovernance {
@@ -1083,7 +1183,7 @@ impl Orchestrator {
 
         let mut _team_settlement_guard = None;
         let post_action: TeamPostAction = {
-            let t_lock = self.team_lock(team_id);
+            let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let Ok(Some(team)) = self.db.get_team(team_id) else {
@@ -1332,7 +1432,13 @@ impl Orchestrator {
                 members,
                 base_detail,
             } => {
-                self.spawn_team_post_completion_governance_and_notify(team, members, base_detail);
+                self.continuation_service
+                    .spawn_team_post_completion_governance_and_notify(
+                        delivery_runtime,
+                        team,
+                        members,
+                        base_detail,
+                    );
             }
             TeamPostAction::None => {}
         }
@@ -1451,7 +1557,12 @@ impl Orchestrator {
             .append_team_message(team_id, None, "system", &[], &board_note, "");
         self.emit_teams_changed();
 
-        self.send_native_notification(&notify_title, &notify_body);
+        send_native_notification_if_enabled(
+            &self.db,
+            self.host.as_ref(),
+            &notify_title,
+            &notify_body,
+        );
 
         let mut detail = format!(
             "小队「{}」(team_id: {}) 阶段状态：{}\n目标：{}\n成员汇总：\n{}",
@@ -1516,7 +1627,7 @@ impl Orchestrator {
         }
 
         let should_wake = {
-            let t_lock = self.team_lock(team_id);
+            let t_lock = self.team_locks.get(team_id);
             let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
             let Ok(Some(team)) = self.db.get_team(team_id) else {
@@ -1625,7 +1736,7 @@ impl Orchestrator {
                 unread_att_ids.len(),
                 clean_board_markdown
             );
-            self.send_to_task(
+            self.task_service.send_to_task(
                 &target.id,
                 handoff_message,
                 None,
@@ -1644,7 +1755,8 @@ impl Orchestrator {
                 target.member_name,
                 lines.join("\n\n")
             );
-            self.wake_task_for_team_handoff(&target.id, clean_board_markdown, wake_prompt)
+            self.task_service
+                .wake_task_for_team_handoff(&target.id, clean_board_markdown, wake_prompt)
         };
 
         if let Err(e) = wake_result {
@@ -1659,6 +1771,7 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::orchestrator::Orchestrator;
 
     #[test]
     fn test_sanitize_member_name() {

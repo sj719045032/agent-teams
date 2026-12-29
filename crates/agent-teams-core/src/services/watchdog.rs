@@ -1,14 +1,22 @@
 //! Background stall watchdog monitoring running tasks for silent hangs
 //! and orphaned/long-running in-flight tool calls.
 
+use crate::db::Database;
+use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
-use crate::orchestrator::Orchestrator;
+use crate::services::approval_service::ApprovalService;
+use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
+use crate::services::delivery_service::DeliveryRuntime;
 use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
+use crate::services::send_native_notification_if_enabled;
+use crate::services::task_service::TaskService;
+use crate::services::team_service::TeamService;
 use crate::worker::provider::truncate_hint;
-use crate::worker::WorkerRuntimeActivity;
+use crate::worker::{WorkerPool, WorkerRuntimeActivity};
 use chrono::Utc;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
 
 /// Minimum silent duration before a long-running in-flight tool triggers a stall warning
 /// at `effective_threshold` (avoids false alarms when the worker is actively progressing
@@ -192,7 +200,50 @@ pub(crate) fn format_stall_messages(
     }
 }
 
-impl Orchestrator {
+/// Explicit dependency bundle for constructing [`WatchdogService`].
+pub struct WatchdogServiceDeps {
+    pub db: Arc<Database>,
+    pub host: Arc<dyn HostBridge>,
+    pub workers: Arc<WorkerPool>,
+    pub continuation: Arc<MasterContinuationEngine>,
+    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    pub approval_service: Arc<ApprovalService>,
+    pub task_service: Arc<TaskService>,
+    pub team_service: Arc<TeamService>,
+    pub continuation_service: Arc<ContinuationService>,
+}
+
+/// Background stall watchdog & safe stalled-tool auto-settlement service (`WatchdogService`).
+pub struct WatchdogService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    workers: Arc<WorkerPool>,
+    continuation: Arc<MasterContinuationEngine>,
+    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    approval_service: Arc<ApprovalService>,
+    task_service: Arc<TaskService>,
+    team_service: Arc<TeamService>,
+    continuation_service: Arc<ContinuationService>,
+}
+
+impl WatchdogService {
+    pub fn new(deps: WatchdogServiceDeps) -> Self {
+        Self {
+            db: deps.db,
+            host: deps.host,
+            workers: deps.workers,
+            continuation: deps.continuation,
+            stalled_notified: deps.stalled_notified,
+            system_callback_tx: deps.system_callback_tx,
+            approval_service: deps.approval_service,
+            task_service: deps.task_service,
+            team_service: deps.team_service,
+            continuation_service: deps.continuation_service,
+        }
+    }
+
     /// Deterministic safe auto-settlement for a running task whose worker already flushed
     /// its final prose conclusion (`prose_flushed_after_tool == true`) while an orphaned
     /// background command remains open, provided `settings.auto_settle_stalled_tools == true`.
@@ -205,9 +256,10 @@ impl Orchestrator {
     ///   (`event_type = "auto_settle"`), writes an `audit_logs` entry, marks the task `done`,
     ///   and triggers normal terminal-state promotion / team reconciliation.
     pub fn try_auto_settle_stalled_tool(
-        self: &Arc<Self>,
+        &self,
         task_id: &str,
         finding: &StallFinding,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
     ) -> Result<bool, String> {
         let (tool_name, title, tool_elapsed_ms) = match &finding.reason {
             StallReason::StalledBackgroundTool {
@@ -273,16 +325,13 @@ impl Orchestrator {
 
         // Detach & stop the stuck worker run BEFORE writing `done` so late WorkerEvent::Stopped
         // cannot race and overwrite `done` with `stopped`.
-        self.cancel_task_approvals(task_id);
-        self.detach_and_stop_task_worker(task_id);
+        self.approval_service.cancel_for_task(task_id);
+        self.task_service.detach_and_stop_task_worker(task_id);
         self.stalled_notified
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(task_id);
-        self.queued_launches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.task_service.remove_queued_launch(task_id);
 
         // Best-effort refresh of git diff stats for writable tasks.
         if task.tracks_code_diff() {
@@ -342,7 +391,7 @@ impl Orchestrator {
             Some("watchdog_auto_settle"),
             &event_content,
         ) {
-            self.emit_event("task-event", ev);
+            emit_serialized(self.host.as_ref(), "task-event", &ev);
         }
 
         let _ = self.db.record_audit_log(
@@ -358,9 +407,9 @@ impl Orchestrator {
             ),
         );
 
-        self.emit_tasks_changed();
+        self.task_service.emit_tasks_changed();
         let updated_task = self.db.get_task(task_id).ok().flatten();
-        let promoted_downstream = self.on_task_terminal_state(
+        let promoted_downstream = self.task_service.on_task_terminal_state(
             updated_task.as_ref().or(Some(&task)),
             task_id,
             "done",
@@ -369,9 +418,10 @@ impl Orchestrator {
         );
 
         if let Some(tid) = updated_task.as_ref().and_then(|t| t.team_id.as_deref()) {
-            self.emit_teams_changed();
-            self.check_pending_team_mentions_on_idle(task_id);
-            self.reconcile_team_lifecycle(tid);
+            self.team_service.emit_teams_changed();
+            self.team_service.check_pending_team_mentions_on_idle(task_id);
+            self.team_service
+                .reconcile_team_lifecycle(tid, delivery_runtime);
         } else if let Some(t) = updated_task {
             let notif = i18n::notification_text_with_detail(
                 "done",
@@ -380,19 +430,33 @@ impl Orchestrator {
                 Some(&event_content),
                 loc,
             );
-            self.send_native_notification(&notif.title, &notif.body);
+            send_native_notification_if_enabled(
+                &self.db,
+                self.host.as_ref(),
+                &notif.title,
+                &notif.body,
+            );
             let summary_preview: String = preserved_summary.chars().take(1800).collect();
             let base_detail = format!(
                 "状态: done（自动收口阻塞后台命令: {}）\n子 Agent 输出摘要:\n{}",
                 tool_desc, summary_preview
             );
-            self.spawn_post_task_governance_and_notify(t, base_detail, promoted_downstream);
+            self.continuation_service
+                .spawn_post_task_governance_and_notify(
+                    delivery_runtime,
+                    t,
+                    base_detail,
+                    promoted_downstream,
+                );
         }
 
         Ok(true)
     }
 
-    pub(crate) async fn run_stall_watchdog(self: Arc<Self>) {
+    pub(crate) async fn run_stall_watchdog(
+        self: Arc<Self>,
+        delivery_runtime: Arc<dyn DeliveryRuntime>,
+    ) {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
         loop {
             interval.tick().await;
@@ -444,7 +508,7 @@ impl Orchestrator {
 
                 for (t, finding) in to_notify {
                     if self
-                        .try_auto_settle_stalled_tool(&t.id, &finding)
+                        .try_auto_settle_stalled_tool(&t.id, &finding, Arc::clone(&delivery_runtime))
                         .unwrap_or(false)
                     {
                         continue;
@@ -458,7 +522,7 @@ impl Orchestrator {
                         Some("stall_warning"),
                         &drawer_alert,
                     ) {
-                        self.emit_event("task-event", ev);
+                        emit_serialized(self.host.as_ref(), "task-event", &ev);
                     }
                     let notif = i18n::notification_text_with_detail(
                         "stalled",
@@ -467,7 +531,12 @@ impl Orchestrator {
                         Some(&stall_detail),
                         loc,
                     );
-                    self.send_native_notification(&notif.title, &notif.body);
+                    send_native_notification_if_enabled(
+                        &self.db,
+                        self.host.as_ref(),
+                        &notif.title,
+                        &notif.body,
+                    );
                     let _ = self.system_callback_tx.send(CallbackSignal::Event(
                         SystemCallbackEvent::new(
                             t.id,
@@ -612,6 +681,7 @@ mod tests {
         use crate::db::Database;
         use crate::host::HostBridge;
         use crate::models::{DeliveryPolicy, Project, Task};
+        use crate::orchestrator::Orchestrator;
         use tokio::sync::oneshot;
         use uuid::Uuid;
 

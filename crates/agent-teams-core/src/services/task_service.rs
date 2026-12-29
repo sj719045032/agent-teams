@@ -5,25 +5,45 @@ use crate::git;
 use crate::guardrails::GuardrailDecision;
 use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
+use crate::master::TaskStreamEvent;
 use crate::migrations::TelemetryRun;
 use crate::models::{
-    normalize_mode, normalize_provider_id, DispatchTaskInput, Task, TaskEvent,
+    normalize_mode, normalize_provider_id, DispatchTaskInput, QueuedTaskFollowup, Task, TaskEvent,
 };
-use crate::orchestrator::{Orchestrator, QueuedLaunchSpec};
-use crate::scheduler::{ScheduleDecision, TaskPriority};
+use crate::scheduler::{ScheduleDecision, TaskPriority, TaskScheduler};
+use crate::services::approval_service::ApprovalService;
+use crate::services::callback_service::CallbackDispatchService;
+use crate::services::diagnostics_service::DiagnosticsService;
+use crate::services::settings_service::SettingsService;
+use crate::services::team_service::{
+    build_team_member_preamble_for_db, build_team_peer_extra_dirs_for_db, derive_team_mcp_url,
+    emit_teams_changed_for_db,
+};
+use crate::services::verification_service::VerificationService;
+use crate::services::KeyedLockMap;
+use crate::worker::approval::ApprovalBroker;
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
 use crate::worker::permission::{PermissionMode, PermissionPolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
+use crate::worker::registry::ProviderRegistry;
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedLaunchSpec {
+    pub prompt: String,
+    pub force_skip_permissions: bool,
+    pub attachment_paths: Vec<String>,
+    pub native_team: bool,
+}
 
 #[derive(Debug, Clone)]
 struct PendingWorktreeSpec {
@@ -53,96 +73,96 @@ struct WorktreeEntry {
 }
 
 #[derive(Default)]
-struct WorktreePrepRegistry {
-    worktrees: HashMap<(usize, String), WorktreeEntry>,
-    shared_owners: HashMap<(usize, String), String>,
+struct WorktreePrepState {
+    worktrees: HashMap<String, WorktreeEntry>,
+    shared_owners: HashMap<String, String>,
 }
 
-fn worktree_registry() -> &'static Mutex<WorktreePrepRegistry> {
-    static REGISTRY: OnceLock<Mutex<WorktreePrepRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(WorktreePrepRegistry::default()))
+/// Instance-scoped worktree preparation coordinator owned by [`TaskService`].
+///
+/// Tracks planned worktrees and shared-workdir ownership strictly per service instance,
+/// completely eliminating process-global static registries and `Arc::as_ptr` isolation hacks.
+#[derive(Default)]
+struct WorktreePrepTracker {
+    state: Mutex<WorktreePrepState>,
 }
 
-fn db_scope_key(db: &Arc<Database>) -> usize {
-    Arc::as_ptr(db) as usize
-}
-
-fn register_planned_worktree(scope: usize, task_id: &str, spec: PendingWorktreeSpec) {
-    let mut reg = worktree_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let (tx, _rx) = watch::channel(WorktreeReadyState::Pending);
-    reg.worktrees.insert(
-        (scope, task_id.to_string()),
-        WorktreeEntry {
-            spec: Some(spec),
-            preparing_task_id: None,
-            preparing_run_id: None,
-            tx,
-        },
-    );
-}
-
-fn register_shared_owner(scope: usize, task_id: &str, owner_task_id: &str) {
-    let mut reg = worktree_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    reg.shared_owners
-        .insert((scope, task_id.to_string()), owner_task_id.to_string());
-}
-
-fn cleanup_task_worktree_tracking(scope: usize, task_id: &str) {
-    let mut reg = worktree_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = reg.worktrees.remove(&(scope, task_id.to_string())) {
-        let _ = entry.tx.send_replace(WorktreeReadyState::Cancelled);
+impl WorktreePrepTracker {
+    fn register_planned_worktree(&self, task_id: &str, spec: PendingWorktreeSpec) {
+        let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, _rx) = watch::channel(WorktreeReadyState::Pending);
+        reg.worktrees.insert(
+            task_id.to_string(),
+            WorktreeEntry {
+                spec: Some(spec),
+                preparing_task_id: None,
+                preparing_run_id: None,
+                tx,
+            },
+        );
     }
-    reg.shared_owners.remove(&(scope, task_id.to_string()));
-}
 
-fn mark_worktree_state_if_run(
-    scope: usize,
-    owner_task_id: &str,
-    launcher_task_id: &str,
-    run_id: u64,
-    next_state: WorktreeReadyState,
-    clear_spec: bool,
-) {
-    let mut reg = worktree_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = reg.worktrees.get_mut(&(scope, owner_task_id.to_string())) {
-        if entry.preparing_task_id.as_deref() == Some(launcher_task_id)
-            && entry.preparing_run_id == Some(run_id)
-        {
-            entry.preparing_task_id = None;
-            entry.preparing_run_id = None;
-            if clear_spec {
-                entry.spec = None;
+    fn register_shared_owner(&self, task_id: &str, owner_task_id: &str) {
+        let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        reg.shared_owners
+            .insert(task_id.to_string(), owner_task_id.to_string());
+    }
+
+    fn shared_owner_for(&self, task_id: &str) -> Option<String> {
+        let reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        reg.shared_owners.get(task_id).cloned()
+    }
+
+    fn cleanup_task(&self, task_id: &str) {
+        let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = reg.worktrees.remove(task_id) {
+            let _ = entry.tx.send_replace(WorktreeReadyState::Cancelled);
+        }
+        reg.shared_owners.remove(task_id);
+    }
+
+    fn mark_state_if_run(
+        &self,
+        owner_task_id: &str,
+        launcher_task_id: &str,
+        run_id: u64,
+        next_state: WorktreeReadyState,
+        clear_spec: bool,
+    ) {
+        let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = reg.worktrees.get_mut(owner_task_id) {
+            if entry.preparing_task_id.as_deref() == Some(launcher_task_id)
+                && entry.preparing_run_id == Some(run_id)
+            {
+                entry.preparing_task_id = None;
+                entry.preparing_run_id = None;
+                if clear_spec {
+                    entry.spec = None;
+                }
+                let _ = entry.tx.send_replace(next_state);
             }
-            let _ = entry.tx.send_replace(next_state);
         }
     }
-}
 
-fn try_reclaim_owner_spec_after_cancel(
-    scope: usize,
-    owner_task_id: &str,
-    run_id: u64,
-) -> Option<PendingWorktreeSpec> {
-    let mut reg = worktree_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let entry = reg.worktrees.get_mut(&(scope, owner_task_id.to_string()))?;
-    if matches!(&*entry.tx.borrow(), WorktreeReadyState::Preparing | WorktreeReadyState::Ready { .. }) {
-        return None;
+    fn try_reclaim_owner_spec_after_cancel(
+        &self,
+        owner_task_id: &str,
+        run_id: u64,
+    ) -> Option<PendingWorktreeSpec> {
+        let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = reg.worktrees.get_mut(owner_task_id)?;
+        if matches!(
+            &*entry.tx.borrow(),
+            WorktreeReadyState::Preparing | WorktreeReadyState::Ready { .. }
+        ) {
+            return None;
+        }
+        let spec = entry.spec.clone()?;
+        entry.preparing_task_id = Some(owner_task_id.to_string());
+        entry.preparing_run_id = Some(run_id);
+        let _ = entry.tx.send_replace(WorktreeReadyState::Preparing);
+        Some(spec)
     }
-    let spec = entry.spec.clone()?;
-    entry.preparing_task_id = Some(owner_task_id.to_string());
-    entry.preparing_run_id = Some(run_id);
-    let _ = entry.tx.send_replace(WorktreeReadyState::Preparing);
-    Some(spec)
 }
 
 enum WorkerWorkspacePrep {
@@ -308,7 +328,180 @@ pub fn normalize_task_title(raw: &str) -> Result<String> {
     Ok(capped)
 }
 
-impl Orchestrator {
+/// Explicit dependency bundle for constructing [`TaskService`].
+pub struct TaskServiceDeps {
+    pub db: Arc<Database>,
+    pub host: Arc<dyn HostBridge>,
+    pub runtime: tokio::runtime::Handle,
+    pub workers: Arc<WorkerPool>,
+    pub approvals: Arc<ApprovalBroker>,
+    pub scheduler: Arc<TaskScheduler>,
+    pub provider_registry: Arc<ProviderRegistry>,
+    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub project_git_locks: Arc<KeyedLockMap>,
+    pub team_locks: Arc<KeyedLockMap>,
+    pub mcp_url: Arc<Mutex<String>>,
+    pub team_mcp_secret: Arc<Mutex<String>>,
+    pub worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    pub worktrees_root: PathBuf,
+    pub approval_service: Arc<ApprovalService>,
+    pub callback_service: Arc<CallbackDispatchService>,
+    pub settings_service: Arc<SettingsService>,
+    pub verification_service: Arc<VerificationService>,
+    pub diagnostics_service: Arc<DiagnosticsService>,
+}
+
+/// Core task lifecycle, DAG promotion, queued follow-up, and async worktree materialization
+/// service (`TaskService`).
+pub struct TaskService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    runtime: tokio::runtime::Handle,
+    workers: Arc<WorkerPool>,
+    approvals: Arc<ApprovalBroker>,
+    scheduler: Arc<TaskScheduler>,
+    provider_registry: Arc<ProviderRegistry>,
+    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    project_git_locks: Arc<KeyedLockMap>,
+    team_locks: Arc<KeyedLockMap>,
+    mcp_url: Arc<Mutex<String>>,
+    team_mcp_secret: Arc<Mutex<String>>,
+    worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    worktrees_root: PathBuf,
+    approval_service: Arc<ApprovalService>,
+    callback_service: Arc<CallbackDispatchService>,
+    settings_service: Arc<SettingsService>,
+    verification_service: Arc<VerificationService>,
+    diagnostics_service: Arc<DiagnosticsService>,
+    worktree_prep: Arc<WorktreePrepTracker>,
+    task_started_at: Mutex<HashMap<String, i64>>,
+    queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
+    queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
+}
+
+impl TaskService {
+    pub fn new(deps: TaskServiceDeps) -> Self {
+        Self {
+            db: deps.db,
+            host: deps.host,
+            runtime: deps.runtime,
+            workers: deps.workers,
+            approvals: deps.approvals,
+            scheduler: deps.scheduler,
+            provider_registry: deps.provider_registry,
+            stalled_notified: deps.stalled_notified,
+            project_git_locks: deps.project_git_locks,
+            team_locks: deps.team_locks,
+            mcp_url: deps.mcp_url,
+            team_mcp_secret: deps.team_mcp_secret,
+            worker_event_tx: deps.worker_event_tx,
+            worktrees_root: deps.worktrees_root,
+            approval_service: deps.approval_service,
+            callback_service: deps.callback_service,
+            settings_service: deps.settings_service,
+            verification_service: deps.verification_service,
+            diagnostics_service: deps.diagnostics_service,
+            worktree_prep: Arc::new(WorktreePrepTracker::default()),
+            task_started_at: Mutex::new(HashMap::new()),
+            queued_launches: Mutex::new(HashMap::new()),
+            queued_followups: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn emit_event<T: serde::Serialize>(&self, event: &str, payload: T) {
+        emit_serialized(self.host.as_ref(), event, &payload);
+    }
+
+    pub(crate) fn emit_tasks_changed(&self) {
+        if let Ok(tasks) = self.db.list_tasks(true) {
+            self.emit_event("tasks-updated", tasks);
+        }
+    }
+
+    pub(crate) fn emit_task_updated(&self, task_id: &str) {
+        if let Ok(Some(task)) = self.db.get_task(task_id) {
+            self.emit_event("task-updated", task);
+        }
+    }
+
+    fn emit_teams_changed(&self) {
+        emit_teams_changed_for_db(&self.db, self.host.as_ref());
+    }
+
+    pub(crate) fn detach_and_stop_task_worker(&self, task_id: &str) -> bool {
+        let had_active = self.workers.detach_and_stop(task_id);
+        self.emit_event(
+            "task-stream",
+            TaskStreamEvent {
+                task_id: task_id.to_string(),
+                active: false,
+                text: String::new(),
+            },
+        );
+        had_active
+    }
+
+    pub(crate) fn remove_queued_launch(&self, task_id: &str) {
+        self.queued_launches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+    }
+
+    pub(crate) fn remove_task_started_at(&self, task_id: &str) {
+        self.task_started_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+    }
+
+    pub(crate) fn cleanup_task_runtime_for_removal(&self, task_id: &str) {
+        self.approval_service.cancel_for_task(task_id);
+        self.detach_and_stop_task_worker(task_id);
+        self.remove_queued_launch(task_id);
+        self.remove_task_started_at(task_id);
+        self.clear_queued_task_followups(task_id);
+        self.stalled_notified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(task_id);
+        self.clear_worktree_tracking(task_id);
+    }
+
+    fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
+    fn project_git_lock(&self, project_id: &str) -> Arc<Mutex<()>> {
+        self.project_git_locks.get(project_id)
+    }
+
+    fn team_lock(&self, team_id: &str) -> Arc<Mutex<()>> {
+        self.team_locks.get(team_id)
+    }
+
+    fn team_mcp_url_for_task(&self, team_id: &str, task_id: &str) -> Option<String> {
+        let base = self
+            .mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let secret = self
+            .team_mcp_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        derive_team_mcp_url(&base, &secret, team_id, task_id)
+    }
+
+    fn cancel_task_approvals(&self, task_id: &str) {
+        self.approval_service.cancel_for_task(task_id);
+    }
+
+    fn notify_callback_batches_changed(&self) {
+        self.callback_service.notify_batches_changed();
+    }
+
     pub fn rename_task(&self, task_id: &str, title: &str) -> Result<Task> {
         let normalized = normalize_task_title(title)?;
         let existing = self
@@ -551,7 +744,7 @@ impl Orchestrator {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let decision = self.evaluate_command_guardrail(
+            let decision = self.diagnostics_service.evaluate_command_guardrail(
                 Some(&task_id),
                 Some(&project.id),
                 "init_script",
@@ -851,13 +1044,12 @@ impl Orchestrator {
 
             self.db.insert_task(&task)?;
 
-            let scope = db_scope_key(&self.db);
             let has_pending_wt = pending_spec.is_some();
             if let Some(spec) = pending_spec {
-                register_planned_worktree(scope, &task.id, spec);
+                self.worktree_prep.register_planned_worktree(&task.id, spec);
             }
             if let Some(owner_id) = shared_owner_id {
-                register_shared_owner(scope, &task.id, &owner_id);
+                self.worktree_prep.register_shared_owner(&task.id, &owner_id);
             }
 
             if !depends_on.is_empty() {
@@ -933,7 +1125,8 @@ impl Orchestrator {
             }
         }
         if let Some(ref tid) = task.team_id {
-            let preamble = self.build_team_member_preamble(tid, &task.id, &task.member_name);
+            let preamble =
+                build_team_member_preamble_for_db(&self.db, tid, &task.id, &task.member_name);
             if !preamble.is_empty() {
                 if effective_prompt.trim_start().starts_with('/') {
                     effective_prompt = format!("{}\n\n{}", effective_prompt, preamble);
@@ -1465,7 +1658,8 @@ impl Orchestrator {
             return Err(anyhow!("归档任务已封存，请先取消归档后再继续发送指令"));
         }
         if reset_verify_retries {
-            self.enforce_send_to_task_delivery_gate(&prev_task, &message)
+            self.verification_service
+                .enforce_send_to_task_delivery_gate(&prev_task, &message)
                 .map_err(|e| anyhow!("{}", e))?;
         }
         if reset_verify_retries && prev_task.verify_retries_used > 0 {
@@ -1572,8 +1766,12 @@ impl Orchestrator {
         };
         if cold_restart {
             if let Some(ref tid) = prev_task.team_id {
-                let preamble =
-                    self.build_team_member_preamble(tid, &prev_task.id, &prev_task.member_name);
+                let preamble = build_team_member_preamble_for_db(
+                    &self.db,
+                    tid,
+                    &prev_task.id,
+                    &prev_task.member_name,
+                );
                 if !preamble.is_empty() {
                     worker_prompt = format!("{}\n\n{}", preamble, worker_prompt);
                 }
@@ -2117,14 +2315,8 @@ impl Orchestrator {
     }
 
     fn find_shared_workdir_owner_id(&self, task: &Task) -> Option<String> {
-        let scope = db_scope_key(&self.db);
-        {
-            let reg = worktree_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(owner_id) = reg.shared_owners.get(&(scope, task.id.clone())) {
-                return Some(owner_id.clone());
-            }
+        if let Some(owner_id) = self.worktree_prep.shared_owner_for(&task.id) {
+            return Some(owner_id);
         }
         let target_key = git::normalize_workdir_key(&task.workdir);
         if target_key.is_empty() {
@@ -2186,7 +2378,7 @@ impl Orchestrator {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .and_then(|script| {
-                match self.evaluate_command_guardrail(
+                match self.diagnostics_service.evaluate_command_guardrail(
                     Some(&task.id),
                     Some(&project.id),
                     "init_script",
@@ -2224,13 +2416,14 @@ impl Orchestrator {
     }
 
     fn claim_workspace_prep(&self, task: &Task, run_id: u64) -> WorkerWorkspacePrep {
-        let scope = db_scope_key(&self.db);
         if task.isolation_type == "worktree" {
             {
-                let mut reg = worktree_registry()
+                let mut reg = self
+                    .worktree_prep
+                    .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = reg.worktrees.get_mut(&(scope, task.id.clone())) {
+                if let Some(entry) = reg.worktrees.get_mut(&task.id) {
                     let cur_state = entry.tx.borrow().clone();
                     if matches!(cur_state, WorktreeReadyState::Preparing)
                         && entry.preparing_task_id.as_deref() != Some(task.id.as_str())
@@ -2252,12 +2445,14 @@ impl Orchestrator {
             }
             if !Path::new(&task.workdir).join(".git").exists() {
                 if let Some(spec) = self.reconstruct_worktree_spec(task) {
-                    let mut reg = worktree_registry()
+                    let mut reg = self
+                        .worktree_prep
+                        .state
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     let (tx, _rx) = watch::channel(WorktreeReadyState::Preparing);
                     reg.worktrees.insert(
-                        (scope, task.id.clone()),
+                        task.id.clone(),
                         WorktreeEntry {
                             spec: Some(spec.clone()),
                             preparing_task_id: Some(task.id.clone()),
@@ -2276,10 +2471,12 @@ impl Orchestrator {
                 return WorkerWorkspacePrep::Immediate;
             };
             {
-                let mut reg = worktree_registry()
+                let mut reg = self
+                    .worktree_prep
+                    .state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = reg.worktrees.get_mut(&(scope, owner_id.clone())) {
+                if let Some(entry) = reg.worktrees.get_mut(&owner_id) {
                     let cur_state = entry.tx.borrow().clone();
                     match cur_state {
                         WorktreeReadyState::Preparing => {
@@ -2341,12 +2538,14 @@ impl Orchestrator {
                     && !Path::new(&owner.workdir).join(".git").exists()
                 {
                     if let Some(spec) = self.reconstruct_worktree_spec(&owner) {
-                        let mut reg = worktree_registry()
+                        let mut reg = self
+                            .worktree_prep
+                            .state
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let (tx, _rx) = watch::channel(WorktreeReadyState::Preparing);
                         reg.worktrees.insert(
-                            (scope, owner_id.clone()),
+                            owner_id.clone(),
                             WorktreeEntry {
                                 spec: Some(spec.clone()),
                                 preparing_task_id: Some(task.id.clone()),
@@ -2383,7 +2582,7 @@ impl Orchestrator {
             &settings.worker_model,
         );
         let provider_kind = AgentCliKind::from_id(&provider_id);
-        let custom_paths = self.effective_provider_paths(&settings);
+        let custom_paths = self.settings_service.effective_provider_paths(&settings);
         let tx = self.worker_event_tx.clone();
         let workers = Arc::clone(&self.workers);
         let perm_mode = PermissionMode::parse(&task.mode);
@@ -2438,7 +2637,7 @@ impl Orchestrator {
         let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
             (
                 self.team_mcp_url_for_task(tid, &task.id),
-                self.build_team_peer_extra_dirs(tid, &task.id, &task.workdir),
+                build_team_peer_extra_dirs_for_db(&self.db, tid, &task.id, &task.workdir),
             )
         } else {
             (None, vec![])
@@ -2465,7 +2664,7 @@ impl Orchestrator {
         let db = Arc::clone(&self.db);
         let host = Arc::clone(&self.host);
         let git_lock = self.project_git_lock(&task.project_id);
-        let scope = db_scope_key(&self.db);
+        let worktree_prep = Arc::clone(&self.worktree_prep);
 
         self.runtime.spawn(async move {
             match workspace_prep {
@@ -2480,7 +2679,7 @@ impl Orchestrator {
                 }
                 WorkerWorkspacePrep::MaterializeSelf { spec } => {
                     let Some(ready_workdir) = run_async_worktree_materialization(
-                        scope,
+                        Arc::clone(&worktree_prep),
                         interactive_req.task_id.clone(),
                         interactive_req.task_id.clone(),
                         run_id,
@@ -2510,7 +2709,7 @@ impl Orchestrator {
                     spec,
                 } => {
                     let Some(ready_workdir) = run_async_worktree_materialization(
-                        scope,
+                        Arc::clone(&worktree_prep),
                         owner_task_id,
                         interactive_req.task_id.clone(),
                         run_id,
@@ -2627,16 +2826,12 @@ impl Orchestrator {
                                 // If the worktree owner itself was waiting on a peer whose prep got
                                 // cancelled, cleanly take over materialization instead of failing.
                                 if target_isolation_type == "worktree" {
-                                    if let Some(reclaimed_spec) =
-                                        try_reclaim_owner_spec_after_cancel(
-                                            scope,
-                                            &owner_task_id,
-                                            run_id,
-                                        )
+                                    if let Some(reclaimed_spec) = worktree_prep
+                                        .try_reclaim_owner_spec_after_cancel(&owner_task_id, run_id)
                                     {
                                         let Some(ready_workdir) =
                                             run_async_worktree_materialization(
-                                                scope,
+                                                Arc::clone(&worktree_prep),
                                                 owner_task_id.clone(),
                                                 interactive_req.task_id.clone(),
                                                 run_id,
@@ -2918,7 +3113,7 @@ impl Orchestrator {
                     }
                 }
             }
-            cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+            self.worktree_prep.cleanup_task(task_id);
             self.db.delete_task(task_id)?;
         } else {
             self.detach_and_stop_task_worker(task_id);
@@ -2927,7 +3122,7 @@ impl Orchestrator {
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(task_id);
             self.cancel_task_approvals(task_id);
-            cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+            self.worktree_prep.cleanup_task(task_id);
             self.db.delete_task(task_id)?;
         }
 
@@ -2947,7 +3142,7 @@ impl Orchestrator {
     }
 
     pub(crate) fn clear_worktree_tracking(&self, task_id: &str) {
-        cleanup_task_worktree_tracking(db_scope_key(&self.db), task_id);
+        self.worktree_prep.cleanup_task(task_id);
     }
 }
 
@@ -2958,7 +3153,7 @@ impl Orchestrator {
 /// and guarantees clean cancellation/error rollback via `WorkerEvent::Stopped` / `Error`.
 #[allow(clippy::too_many_arguments)]
 async fn run_async_worktree_materialization(
-    scope: usize,
+    worktree_prep: Arc<WorktreePrepTracker>,
     owner_task_id: String,
     launcher_task_id: String,
     run_id: u64,
@@ -2979,8 +3174,7 @@ async fn run_async_worktree_materialization(
     });
 
     if cancel_rx.try_recv().is_ok() || !workers.is_current_run(&launcher_task_id, run_id) {
-        mark_worktree_state_if_run(
-            scope,
+        worktree_prep.mark_state_if_run(
             &owner_task_id,
             &launcher_task_id,
             run_id,
@@ -3065,8 +3259,7 @@ async fn run_async_worktree_materialization(
             if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
                 let _ = clean_handle.await;
             }
-            mark_worktree_state_if_run(
-                scope,
+            worktree_prep.mark_state_if_run(
                 &owner_task_id,
                 &launcher_task_id,
                 run_id,
@@ -3090,8 +3283,7 @@ async fn run_async_worktree_materialization(
                 if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
                     let _ = clean_handle.await;
                 }
-                mark_worktree_state_if_run(
-                    scope,
+                worktree_prep.mark_state_if_run(
                     &owner_task_id,
                     &launcher_task_id,
                     run_id,
@@ -3104,8 +3296,7 @@ async fn run_async_worktree_materialization(
                 });
                 return None;
             }
-            mark_worktree_state_if_run(
-                scope,
+            worktree_prep.mark_state_if_run(
                 &owner_task_id,
                 &launcher_task_id,
                 run_id,
@@ -3121,8 +3312,7 @@ async fn run_async_worktree_materialization(
         }
         Err(join_err) => {
             let msg = format!("Worktree 准备后台任务异常退出: {}", join_err);
-            mark_worktree_state_if_run(
-                scope,
+            worktree_prep.mark_state_if_run(
                 &owner_task_id,
                 &launcher_task_id,
                 run_id,
@@ -3142,8 +3332,7 @@ async fn run_async_worktree_materialization(
         if let Some(clean_handle) = cleanup_if_cancelled_new_dir() {
             let _ = clean_handle.await;
         }
-        mark_worktree_state_if_run(
-            scope,
+        worktree_prep.mark_state_if_run(
             &owner_task_id,
             &launcher_task_id,
             run_id,
@@ -3201,8 +3390,7 @@ async fn run_async_worktree_materialization(
         }
     }
 
-    mark_worktree_state_if_run(
-        scope,
+    worktree_prep.mark_state_if_run(
         &owner_task_id,
         &launcher_task_id,
         run_id,
@@ -4177,7 +4365,8 @@ done
 
     #[tokio::test]
     async fn test_queued_task_followups_queue_cancel_merge_and_archive_cleanup() {
-        use super::{Arc, Orchestrator, Utc, Uuid};
+        use super::{Arc, Utc, Uuid};
+        use crate::orchestrator::Orchestrator;
         let dir = std::env::temp_dir().join(format!("baton-qf-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let db = Arc::new(Database::open(dir.join("test.db")).unwrap());
@@ -4269,7 +4458,7 @@ done
         assert_eq!(after_cancel[1].message, "第三步：更新 README");
 
         // Merge helper combines messages in order and deduplicates attachment IDs
-        let (merged_msg, merged_atts) = Orchestrator::merge_queued_items(after_cancel);
+        let (merged_msg, merged_atts) = super::TaskService::merge_queued_items(after_cancel);
         assert_eq!(merged_msg, "第一步：查日志\n\n第三步：更新 README");
         assert_eq!(merged_atts, vec!["att-1".to_string(), "att-3".to_string()]);
 
@@ -4303,7 +4492,7 @@ done
             capture.clone(),
             tokio::runtime::Handle::current(),
         );
-        orch2.detach_and_stop_task_worker("t-qf");
+        orch2.task_service.detach_and_stop_task_worker("t-qf");
         let emitted = capture.events.lock().unwrap().clone();
         assert!(
             emitted.iter().any(|(name, payload)| {
@@ -4527,7 +4716,9 @@ done
         db.insert_task(&upstream_task).unwrap();
 
         // 3. build_upstream_results MUST populate real changed_files (both committed + untracked!)
-        let upstreams = orch.build_upstream_results(&["task-stage1".to_string()]);
+        let upstreams = orch
+            .task_service
+            .build_upstream_results(&["task-stage1".to_string()]);
         assert_eq!(upstreams.len(), 1);
         assert!(
             upstreams[0].changed_files.contains(&"stage1.rs".to_string()),
@@ -4679,5 +4870,49 @@ done
         assert_eq!(linked.workflow_step_id.as_deref(), Some(step_id.as_str()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_worktree_prep_tracker_is_strictly_instance_scoped() {
+        use super::{PendingWorktreeSpec, WorktreePrepTracker};
+        use crate::git::WorkdirPlan;
+
+        let tracker_a = WorktreePrepTracker::default();
+        let tracker_b = WorktreePrepTracker::default();
+
+        tracker_a.register_planned_worktree(
+            "same-task-id",
+            PendingWorktreeSpec {
+                project_path: "/tmp/repo-a".to_string(),
+                plan: WorkdirPlan {
+                    isolation_type: "worktree".to_string(),
+                    workdir: "/tmp/wt-a".to_string(),
+                    branch_name: Some("feat/a".to_string()),
+                    base_branch: Some("main".to_string()),
+                    needs_materialization: true,
+                },
+                init_script: None,
+            },
+        );
+        tracker_a.register_shared_owner("peer-task", "owner-a");
+        tracker_b.register_shared_owner("peer-task", "owner-b");
+
+        assert_eq!(
+            tracker_a.shared_owner_for("peer-task").as_deref(),
+            Some("owner-a")
+        );
+        assert_eq!(
+            tracker_b.shared_owner_for("peer-task").as_deref(),
+            Some("owner-b")
+        );
+
+        // Cleaning up tracker_a MUST NOT affect tracker_b's state for the same task IDs
+        tracker_a.cleanup_task("same-task-id");
+        tracker_a.cleanup_task("peer-task");
+        assert_eq!(tracker_a.shared_owner_for("peer-task"), None);
+        assert_eq!(
+            tracker_b.shared_owner_for("peer-task").as_deref(),
+            Some("owner-b")
+        );
     }
 }
