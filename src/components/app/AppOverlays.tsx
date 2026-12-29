@@ -1,0 +1,325 @@
+import React, { Suspense, lazy } from "react";
+import { api } from "../../lib/api";
+import type {
+  AppSettings,
+  HealthStatus,
+  ModelInfo,
+  Project,
+  ProviderBinaryStatus,
+  Task,
+  TaskEvent,
+  TeamDetail,
+} from "../../types";
+import {
+  appStoreActions,
+  type AppToast,
+  type PreviewFileTarget,
+} from "../../store/appStore";
+import { useI18n } from "../../i18n";
+import { SettingsModal } from "../SettingsModal";
+import { ProjectSettingsModal } from "../settings/ProjectSettingsModal";
+import { OnboardingTour } from "../onboarding";
+import type { ArtifactTab } from "../TaskArtifactDrawer";
+
+const LazyTaskArtifactDrawer = lazy(() =>
+  import("../TaskArtifactDrawer").then((m) => ({
+    default: m.TaskArtifactDrawer,
+  }))
+);
+
+const LazyTeamBoardDrawer = lazy(() =>
+  import("../TeamBoardDrawer").then((m) => ({
+    default: m.TeamBoardDrawer,
+  }))
+);
+
+const LazyFilePreviewDrawer = lazy(() =>
+  import("../FilePreviewDrawer").then((m) => ({
+    default: m.FilePreviewDrawer,
+  }))
+);
+
+interface AppOverlaysProps {
+  teams: TeamDetail[];
+  teamBoardDrawer: { open: boolean; teamId: string | null };
+  setTeamBoardDrawer: React.Dispatch<
+    React.SetStateAction<{ open: boolean; teamId: string | null }>
+  >;
+  activeArtifactTask: Task | null;
+  inspectedTask: {
+    id: string;
+    tab?: ArtifactTab;
+    returnTeamId?: string | null;
+  } | null;
+  inspectedTaskEvents: TaskEvent[];
+  onCloseInspectedTask: () => void;
+  onInspectTask: (
+    taskId: string,
+    tab?: ArtifactTab,
+    returnTeamId?: string | null
+  ) => void;
+  onOpenTeamBoard: (teamId?: string) => void;
+  onRefreshEvents: (taskId: string) => void;
+  onStopTask: (taskId: string) => void;
+  onResumeTask: (task: Task) => void;
+  onChangeTaskProvider: (taskId: string, provider: string) => Promise<void>;
+  onQuickApprove: (taskId: string) => void;
+  onQuickMerge: (taskId: string) => Promise<void>;
+  onArchiveTask: (taskId: string) => void;
+  onUnarchiveTask: (taskId: string) => void;
+  onDeleteTask: (taskId: string) => void;
+  onQuoteTaskToMaster: (task: Task, hint?: string) => void;
+  onPostTeamMessage: (
+    teamId: string,
+    content: string,
+    attachmentIds?: string[]
+  ) => Promise<void>;
+  onResumeTeam: (teamId: string) => Promise<void> | void;
+  onDisbandTeam: (teamId: string) => Promise<void>;
+  previewFile: PreviewFileTarget | null;
+  editingProject: Project | null;
+  onCloseEditingProject: () => void;
+  settingsOpen: boolean;
+  onCloseSettings: () => void;
+  settings: AppSettings;
+  models: ModelInfo[];
+  providers: ProviderBinaryStatus[];
+  health: HealthStatus | null;
+  onRefreshProviders: () => Promise<void>;
+  onResetMaster: () => Promise<void>;
+  onSyncBackendLocale: (language: string | null) => void;
+  showToast: (type: "info" | "success" | "error", text: string) => void;
+  effectiveDrawerPinned: boolean;
+  canToggleDrawerPin: boolean;
+  onToggleDrawerPin: () => void;
+  showOnboardingModal: boolean;
+  onDismissOnboarding: () => void;
+  onboardingModalContent: React.ReactNode;
+  tourOpen: boolean;
+  tourStep: number;
+  onTourStepChange: (step: number) => void;
+  onCloseTour: () => void;
+  onCompleteTour: () => void;
+  toast: AppToast | null;
+}
+
+export const AppOverlays: React.FC<AppOverlaysProps> = ({
+  teams,
+  teamBoardDrawer,
+  setTeamBoardDrawer,
+  activeArtifactTask,
+  inspectedTask,
+  inspectedTaskEvents,
+  onCloseInspectedTask,
+  onInspectTask,
+  onOpenTeamBoard,
+  onRefreshEvents,
+  onStopTask,
+  onResumeTask,
+  onChangeTaskProvider,
+  onQuickApprove,
+  onQuickMerge,
+  onArchiveTask,
+  onUnarchiveTask,
+  onDeleteTask,
+  onQuoteTaskToMaster,
+  onPostTeamMessage,
+  onResumeTeam,
+  onDisbandTeam,
+  previewFile,
+  editingProject,
+  onCloseEditingProject,
+  settingsOpen,
+  onCloseSettings,
+  settings,
+  models,
+  providers,
+  health,
+  onRefreshProviders,
+  onResetMaster,
+  onSyncBackendLocale,
+  showToast,
+  effectiveDrawerPinned,
+  canToggleDrawerPin,
+  onToggleDrawerPin,
+  showOnboardingModal,
+  onDismissOnboarding,
+  onboardingModalContent,
+  tourOpen,
+  tourStep,
+  onTourStepChange,
+  onCloseTour,
+  onCompleteTour,
+  toast,
+}) => {
+  const { t } = useI18n();
+  const drawerNativeDropEnabled =
+    !previewFile && !settingsOpen && !editingProject;
+
+  return (
+    <>
+      {showOnboardingModal && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          onClick={onDismissOnboarding}
+        >
+          <div
+            className="w-full max-w-[820px] max-h-[88vh] overflow-y-auto rounded-2xl shadow-[0_24px_80px_rgba(0,0,0,0.75)]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {onboardingModalContent}
+          </div>
+        </div>
+      )}
+
+      {teamBoardDrawer.open && (
+        <Suspense fallback={null}>
+          <LazyTeamBoardDrawer
+            teams={teams}
+            activeTeamId={teamBoardDrawer.teamId}
+            isTopLayer={!activeArtifactTask && !previewFile}
+            pinned={effectiveDrawerPinned}
+            nativeDropEnabled={drawerNativeDropEnabled}
+            onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+            onSelectTeam={(tid) =>
+              setTeamBoardDrawer({ open: true, teamId: tid })
+            }
+            onClose={() =>
+              setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
+            }
+            onInspectTask={(taskId, tab) => {
+              const sourceTeamId =
+                teamBoardDrawer.teamId ??
+                teams.find((x) => x.members.some((m) => m.id === taskId))?.team
+                  .id ??
+                null;
+              onInspectTask(taskId, tab, sourceTeamId);
+            }}
+            onPostMessage={onPostTeamMessage}
+            onResumeTeam={onResumeTeam}
+            onDisbandTeam={onDisbandTeam}
+          />
+        </Suspense>
+      )}
+
+      {activeArtifactTask && (
+        <Suspense fallback={null}>
+          <LazyTaskArtifactDrawer
+            key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
+            task={activeArtifactTask}
+            events={inspectedTaskEvents}
+            initialTab={inspectedTask?.tab}
+            stacked={teamBoardDrawer.open}
+            pinned={effectiveDrawerPinned}
+            nativeDropEnabled={drawerNativeDropEnabled}
+            onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+            providers={providers}
+            onClose={onCloseInspectedTask}
+            onBackToTeam={
+              teamBoardDrawer.open
+                ? onCloseInspectedTask
+                : inspectedTask?.returnTeamId
+                ? () => onOpenTeamBoard(inspectedTask.returnTeamId!)
+                : undefined
+            }
+            onSwitchToTask={(nextId, tab) =>
+              onInspectTask(nextId, tab, inspectedTask?.returnTeamId)
+            }
+            onRefreshEvents={onRefreshEvents}
+            onStopTask={onStopTask}
+            onResumeTask={onResumeTask}
+            onChangeTaskProvider={onChangeTaskProvider}
+            onOpenTeamBoard={onOpenTeamBoard}
+            onQuickApprove={onQuickApprove}
+            onQuickMerge={onQuickMerge}
+            onArchiveTask={onArchiveTask}
+            onUnarchiveTask={onUnarchiveTask}
+            onDeleteTask={onDeleteTask}
+            onQuoteToMaster={onQuoteTaskToMaster}
+          />
+        </Suspense>
+      )}
+
+      {previewFile && (
+        <Suspense fallback={null}>
+          <LazyFilePreviewDrawer
+            key={`${previewFile.path}::${previewFile.baseDir ?? ""}`}
+            target={previewFile}
+            onClose={() => appStoreActions.setPreviewFile(null)}
+          />
+        </Suspense>
+      )}
+
+      {editingProject && (
+        <ProjectSettingsModal
+          project={editingProject}
+          globalAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
+          onClose={onCloseEditingProject}
+        />
+      )}
+
+      {settingsOpen && (
+        <SettingsModal
+          settings={settings}
+          models={models}
+          providers={providers}
+          logFile={health?.logFile}
+          onRefreshModels={async () => {
+            const refreshed = await api.listAvailableModels(true);
+            appStoreActions.setAvailableModels(refreshed);
+            showToast(
+              "success",
+              t("common.toast.modelsRefreshed", { count: refreshed.length })
+            );
+          }}
+          onRefreshProviders={onRefreshProviders}
+          onClose={onCloseSettings}
+          onSaved={(s) => {
+            appStoreActions.setSettings(s);
+            if (s.language) onSyncBackendLocale(s.language);
+            api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
+            api
+              .detectProviders()
+              .then(appStoreActions.setProviders)
+              .catch(() => {});
+            showToast("success", t("common.toast.settingsSaved"));
+          }}
+          onResetMaster={onResetMaster}
+          onToast={showToast}
+        />
+      )}
+
+      <OnboardingTour
+        open={tourOpen}
+        stepIndex={tourStep}
+        onStepChange={onTourStepChange}
+        onClose={onCloseTour}
+        onComplete={onCompleteTour}
+      />
+
+      {toast && (
+        <button
+          type="button"
+          role="status"
+          aria-live="polite"
+          onClick={() => appStoreActions.dismissToast(toast.id)}
+          className={`fixed bottom-5 right-5 z-50 inline-flex items-center gap-2.5 px-4 py-2.5 rounded-xl text-[12.5px] font-medium shadow-xl border transition-all cursor-pointer hover:brightness-110 text-left max-w-[420px] ${
+            toast.type === "success"
+              ? "bg-emerald-950/95 text-emerald-200 border-emerald-500/35"
+              : toast.type === "error"
+              ? "bg-rose-950/95 text-rose-200 border-rose-500/35"
+              : "bg-elevated text-slate-200 border-indigo-400/30"
+          }`}
+        >
+          <span className="leading-snug">{toast.text}</span>
+          <span
+            aria-hidden="true"
+            className="text-[14px] leading-none opacity-60 hover:opacity-100 shrink-0"
+          >
+            ×
+          </span>
+        </button>
+      )}
+    </>
+  );
+};

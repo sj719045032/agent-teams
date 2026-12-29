@@ -1,0 +1,309 @@
+import React, { useMemo, useState } from "react";
+import { Bell, Code2, Cpu, RotateCw, Terminal } from "lucide-react";
+import type { AppSettings, ProviderBinaryStatus } from "../../types";
+import { api } from "../../lib/api";
+import { appStoreActions } from "../../store/appStore";
+import { useI18n } from "../../i18n";
+import {
+  BUILTIN_PROVIDERS,
+  normalizeProviderId,
+  resolveProviderStatuses,
+} from "../../providers";
+import {
+  TERMINAL_PRESETS,
+  getProviderPathInputValue,
+  isTerminalPresetActive,
+  patchProviderPath,
+} from "./preferencesHelpers";
+
+const PROVIDER_PLACEHOLDER_KEY = {
+  agy: "settings.provider.agy.pathPlaceholder",
+  codex: "settings.provider.codex.pathPlaceholder",
+  claude: "settings.provider.claude.pathPlaceholder",
+} as const;
+
+interface PreferencesToolsSectionProps {
+  form: AppSettings;
+  providers: ProviderBinaryStatus[];
+  onPatchForm: (updater: (prev: AppSettings) => AppSettings) => void;
+  renderGroupHeader: (label: string) => React.ReactNode;
+}
+
+export const PreferencesToolsSection: React.FC<
+  PreferencesToolsSectionProps
+> = ({ form, providers, onPatchForm, renderGroupHeader }) => {
+  const { t } = useI18n();
+  const [testingNotif, setTestingNotif] = useState(false);
+
+  const activeMasterProvider = normalizeProviderId(form.masterProvider);
+  const activeWorkerProvider = normalizeProviderId(form.defaultWorkerProvider);
+  const terminalValue = form.terminalCommand ?? "Terminal";
+
+  const providerStatusById = useMemo(() => {
+    const map = new Map<string, ProviderBinaryStatus>();
+    for (const status of resolveProviderStatuses(providers)) {
+      map.set(normalizeProviderId(status.providerId), status);
+    }
+    return map;
+  }, [providers]);
+
+  const handleTestNotification = async () => {
+    if (testingNotif) return;
+    setTestingNotif(true);
+    try {
+      await api.sendTestNotification();
+      appStoreActions.pushToast({
+        type: "success",
+        text: t("settings.notifications.testSentToast"),
+      });
+    } catch (err) {
+      appStoreActions.pushToast({
+        type: "error",
+        text: t("settings.notifications.testFailedToast", {
+          error: String(err),
+        }),
+      });
+    } finally {
+      setTestingNotif(false);
+    }
+  };
+
+  return (
+    <section data-testid="preferences-group-tools" className="space-y-3">
+      {renderGroupHeader(t("settings.preferencesGroups.tools"))}
+
+      {/* External IDE & Default External Terminal */}
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div>
+          <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
+            <Code2 className="w-3.5 h-3.5 text-sky-400" />
+            {t("settings.ide.label")}
+          </label>
+          <input
+            type="text"
+            value={form.ideCommand}
+            onChange={(e) =>
+              onPatchForm((prev) => ({ ...prev, ideCommand: e.target.value }))
+            }
+            placeholder={t("settings.ide.placeholder")}
+            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
+          />
+          <p className="text-[11px] text-slate-500 mt-1.5">
+            {t("settings.ide.hint")}
+          </p>
+        </div>
+
+        <div>
+          <label className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200 mb-1.5">
+            <Terminal className="w-3.5 h-3.5 text-emerald-400" />
+            {t("settings.terminal.label")}
+          </label>
+          <input
+            type="text"
+            value={terminalValue}
+            onChange={(e) =>
+              onPatchForm((prev) => ({
+                ...prev,
+                terminalCommand: e.target.value,
+              }))
+            }
+            placeholder={t("settings.terminal.placeholder")}
+            className="w-full h-9 bg-field text-slate-100 text-[12.5px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-emerald-500/60"
+          />
+          <div className="flex items-center flex-wrap gap-1.5 mt-2">
+            {TERMINAL_PRESETS.map((preset) => {
+              const active = isTerminalPresetActive(terminalValue, preset);
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() =>
+                    onPatchForm((prev) => ({
+                      ...prev,
+                      terminalCommand: preset.value,
+                    }))
+                  }
+                  className={`px-2 py-0.5 rounded-md text-[10.5px] font-mono transition-colors cursor-pointer border ${
+                    active
+                      ? "bg-emerald-500/20 text-emerald-200 border-emerald-400/40"
+                      : "bg-canvas text-slate-400 border-line-subtle hover:text-slate-200 hover:border-line"
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[11px] text-slate-500 mt-1.5">
+            {t("settings.terminal.hint")}
+          </p>
+        </div>
+      </div>
+
+      {/* Multi-Engine CLI Binary Paths (Optional Overrides) */}
+      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3">
+        <div>
+          <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-slate-200">
+            <Cpu className="w-3.5 h-3.5 text-violet-400" />
+            <span>{t("settings.cliPaths.sectionTitle")}</span>
+          </div>
+          <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+            {t("settings.cliPaths.sectionDesc")}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5">
+          {BUILTIN_PROVIDERS.map((provider) => {
+            const status = providerStatusById.get(provider.id);
+            const isMaster = activeMasterProvider === provider.id;
+            const isWorker = activeWorkerProvider === provider.id;
+            const inputValue = getProviderPathInputValue(form, provider.id);
+            const fallbackPlaceholderKey =
+              PROVIDER_PLACEHOLDER_KEY[
+                provider.id as keyof typeof PROVIDER_PLACEHOLDER_KEY
+              ];
+            const placeholder = status?.resolvedPath
+              ? t("settings.cliPaths.autoDetectedPlaceholder", {
+                  path: status.resolvedPath,
+                })
+              : fallbackPlaceholderKey
+              ? t(fallbackPlaceholderKey)
+              : t("settings.cliPaths.notDetectedHint");
+
+            return (
+              <div
+                key={provider.id}
+                className="grid grid-cols-1 sm:grid-cols-[175px_1fr] items-center gap-2"
+              >
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      status?.installed ? "bg-emerald-400" : "bg-slate-600"
+                    }`}
+                  />
+                  <span className="text-[12px] font-medium text-slate-200 truncate">
+                    {provider.shortName}
+                  </span>
+                  <span className="text-[10.5px] font-mono text-slate-500">
+                    {provider.id}
+                  </span>
+                  {isMaster && (
+                    <span className="px-1.5 py-0.2 rounded bg-indigo-500/20 text-indigo-200 text-[9.5px] font-medium">
+                      {t("settings.provider.masterBadge")}
+                    </span>
+                  )}
+                  {isWorker && (
+                    <span className="px-1.5 py-0.2 rounded bg-emerald-500/18 text-emerald-200 text-[9.5px] font-medium">
+                      {t("settings.provider.workerBadge")}
+                    </span>
+                  )}
+                </div>
+
+                <input
+                  type="text"
+                  aria-label={`${provider.shortName} (${provider.id})`}
+                  value={inputValue}
+                  onChange={(e) =>
+                    onPatchForm((prev) =>
+                      patchProviderPath(prev, provider.id, e.target.value)
+                    )
+                  }
+                  placeholder={placeholder}
+                  className="w-full h-8.5 bg-field text-slate-100 text-[12px] font-mono px-3 rounded-xl border border-line focus:outline-none focus:border-indigo-500/60"
+                />
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Auto-Resume Interrupted Work Toggle Switch */}
+      <button
+        type="button"
+        role="switch"
+        aria-checked={Boolean(form.autoResumeInterrupted)}
+        onClick={() =>
+          onPatchForm((prev) => ({
+            ...prev,
+            autoResumeInterrupted: !prev.autoResumeInterrupted,
+          }))
+        }
+        className="w-full text-left flex items-center justify-between gap-4 p-4 rounded-xl bg-tint-subtle hover:bg-tint border border-line-subtle transition-colors cursor-pointer"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <RotateCw className="w-4 h-4 text-emerald-400 shrink-0" />
+          <div>
+            <p className="text-[13px] font-medium text-slate-100">
+              {t("settings.autoResume.label")}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+              {t("settings.autoResume.desc")}
+            </p>
+          </div>
+        </div>
+        <span
+          className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+            form.autoResumeInterrupted ? "bg-emerald-500" : "bg-tint-strong"
+          }`}
+        >
+          <span
+            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+              form.autoResumeInterrupted
+                ? "translate-x-[18px]"
+                : "translate-x-[3px]"
+            }`}
+          />
+        </span>
+      </button>
+
+      {/* Native Notifications Row + Test Button */}
+      <div className="flex items-center justify-between gap-4 p-4 rounded-xl bg-tint-subtle border border-line-subtle">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          <Bell className="w-4 h-4 text-indigo-400 shrink-0" />
+          <div className="min-w-0">
+            <p className="text-[13px] font-medium text-slate-100">
+              {t("settings.notifications.label")}
+            </p>
+            <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">
+              {t("settings.notifications.desc")}
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-3 shrink-0">
+          <button
+            type="button"
+            disabled={testingNotif}
+            onClick={() => void handleTestNotification()}
+            className="px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line disabled:opacity-45 transition-colors cursor-pointer"
+          >
+            {t("settings.notifications.testBtn")}
+          </button>
+          <button
+            type="button"
+            role="switch"
+            aria-label={t("settings.notifications.label")}
+            aria-checked={form.notificationsEnabled}
+            onClick={() =>
+              onPatchForm((prev) => ({
+                ...prev,
+                notificationsEnabled: !prev.notificationsEnabled,
+              }))
+            }
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+              form.notificationsEnabled ? "bg-indigo-500" : "bg-tint-strong"
+            }`}
+          >
+            <span
+              className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                form.notificationsEnabled
+                  ? "translate-x-[18px]"
+                  : "translate-x-[3px]"
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+};
