@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef } from "react";
 import { api } from "../lib/api";
 import { appStore, type AppStore } from "../store/appStore";
 import type {
+  BacklogItem,
   PendingApproval,
+  PendingContinuation,
   Task,
   TaskEvent,
   UiActionEvent,
@@ -54,6 +56,10 @@ export type BackendBridgeApi = Pick<
       | "listWorkflowRuns"
       | "onTaskVerificationUpdated"
       | "onWorkflowRunUpdated"
+      | "listBacklogItems"
+      | "listPendingContinuations"
+      | "onBacklogUpdated"
+      | "onContinuationsUpdated"
     >
   >;
 
@@ -160,6 +166,8 @@ export function createBackendBridge(
     health: 0,
     teams: 0,
     skills: 0,
+    backlogItems: 0,
+    pendingContinuations: 0,
   };
 
   const fetchSkillsGuarded = () => {
@@ -267,6 +275,36 @@ export function createBackendBridge(
         });
     } else {
       activeWorkflowTrackers.delete(workflowDeltas);
+    }
+
+    if (bridgeApi.listBacklogItems) {
+      bridgeApi
+        .listBacklogItems(null, true)
+        .catch(() => [] as BacklogItem[])
+        .then((items) => {
+          if (
+            isCurrentEpoch() &&
+            sliceVersions.backlogItems === captured.backlogItems
+          ) {
+            store.setBacklogItems(items);
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (bridgeApi.listPendingContinuations) {
+      bridgeApi
+        .listPendingContinuations()
+        .catch(() => [] as PendingContinuation[])
+        .then((items) => {
+          if (
+            isCurrentEpoch() &&
+            sliceVersions.pendingContinuations === captured.pendingContinuations
+          ) {
+            store.setPendingContinuations(items);
+          }
+        })
+        .catch(() => {});
     }
 
     bridgeApi
@@ -507,6 +545,28 @@ export function createBackendBridge(
                     tracker.set(evt.workflowRun.id, evt.workflowRun);
                   }
                   store.upsertWorkflowRun(evt.workflowRun);
+                })
+              ),
+            ]
+          : []),
+        ...(bridgeApi.onBacklogUpdated
+          ? [
+              attach(
+                bridgeApi.onBacklogUpdated((items) => {
+                  if (cancelled) return;
+                  sliceVersions.backlogItems += 1;
+                  store.setBacklogItems(items);
+                })
+              ),
+            ]
+          : []),
+        ...(bridgeApi.onContinuationsUpdated
+          ? [
+              attach(
+                bridgeApi.onContinuationsUpdated((items) => {
+                  if (cancelled) return;
+                  sliceVersions.pendingContinuations += 1;
+                  store.setPendingContinuations(items);
                 })
               ),
             ]

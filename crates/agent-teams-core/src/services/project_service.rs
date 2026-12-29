@@ -532,6 +532,7 @@ impl Orchestrator {
 
         self.emit_projects_changed();
         self.emit_tasks_changed();
+        self.backlog_service.emit_backlog_changed();
         Ok(())
     }
 

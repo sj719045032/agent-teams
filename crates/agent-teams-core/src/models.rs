@@ -1202,6 +1202,219 @@ pub struct HealthStatus {
     pub warnings: Vec<String>,
 }
 
+/// First-class lifecycle status for a committed `BacklogItem` (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+impl BacklogStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InProgress => "in_progress",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "todo" | "open" => Some(Self::Pending),
+            "in_progress" | "in-progress" | "inprogress" | "doing" | "active" => {
+                Some(Self::InProgress)
+            }
+            "blocked" => Some(Self::Blocked),
+            "done" | "completed" => Some(Self::Done),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::from_str_opt(raw)
+    }
+
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Pending | Self::InProgress | Self::Blocked)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled)
+    }
+
+    /// Explicit first-class state transition guard:
+    /// - Open states (`Pending | InProgress | Blocked`) may transition to any state.
+    /// - `Done` may reopen to `Pending` or `InProgress` (cannot jump directly to `Cancelled`).
+    /// - `Cancelled` may reopen to `Pending` (cannot jump directly to `Done` or `InProgress`).
+    /// - Self-transition is always allowed as an idempotent no-op.
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        if self as u8 == next as u8 {
+            return true;
+        }
+        match self {
+            Self::Pending | Self::InProgress | Self::Blocked => true,
+            Self::Done => matches!(next, Self::Pending | Self::InProgress),
+            Self::Cancelled => matches!(next, Self::Pending),
+        }
+    }
+}
+
+/// First-class priority level for a committed `BacklogItem`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BacklogPriority {
+    P0,
+    #[default]
+    P1,
+    P2,
+}
+
+impl BacklogPriority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::P0 => "p0",
+            Self::P1 => "p1",
+            Self::P2 => "p2",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "p0" | "high" | "urgent" | "critical" => Some(Self::P0),
+            "p1" | "medium" | "normal" => Some(Self::P1),
+            "p2" | "low" => Some(Self::P2),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::from_str_opt(raw)
+    }
+
+    pub const fn rank(self) -> i64 {
+        match self {
+            Self::P0 => 0,
+            Self::P1 => 1,
+            Self::P2 => 2,
+        }
+    }
+}
+
+/// Project-scoped committed backlog item (Project Backlog ledger).
+///
+/// Anti-noise invariant: only explicitly user-committed items may be persisted here;
+/// speculative LLM suggestions or transient intermediate subtasks must NOT enter the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BacklogItem {
+    pub id: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub description: String,
+    pub status: BacklogStatus,
+    pub priority: BacklogPriority,
+    /// Concise commitment basis proving explicit user sign-off (anti-noise guard).
+    pub user_commitment: String,
+    #[serde(default)]
+    pub linked_task_id: Option<String>,
+    #[serde(default)]
+    pub linked_team_id: Option<String>,
+    #[serde(default)]
+    pub linked_workflow_run_id: Option<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default)]
+    pub completed_at: Option<i64>,
+}
+
+/// First-class lightweight continuation contract registered when Master dispatches an
+/// intermediate step (`dispatch_task` / `send_to_task` / `create_team` / `post_team_message`)
+/// or dynamically attaches/updates a follow-up goal while tasks/teams are running.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingContinuation {
+    pub id: String,
+    pub session_id: String,
+    /// Task IDs or `"team:<team_id>"` entities whose completion triggers this continuation.
+    pub trigger_ids: Vec<String>,
+    /// Concise natural-language description of what remains after the trigger finishes.
+    pub goal: String,
+    #[serde(default)]
+    pub backlog_item_id: Option<String>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Strategy when dynamically attaching a continuation goal to a trigger that already has one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ContinuationUpdateMode {
+    /// Append new goal instructions onto any existing pending continuation for the same triggers.
+    #[default]
+    Append,
+    /// Replace any existing pending continuation goal for the same triggers.
+    Replace,
+}
+
+impl ContinuationUpdateMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Replace => "replace",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "append" | "add" | "merge" => Some(Self::Append),
+            "replace" | "overwrite" | "set" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of dynamically attaching a continuation goal to running or settling tasks/teams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachContinuationOutcome {
+    /// Registered a new pending continuation bound to active or in-flight trigger(s).
+    Attached,
+    /// Updated (appended or replaced) an existing pending continuation for the same trigger(s).
+    Updated,
+    /// All target trigger(s) have already settled cleanly (no future callback will arrive).
+    AlreadySettled,
+}
+
+/// Structured result returned by `attach_continuation_goal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachContinuationResult {
+    pub outcome: AttachContinuationOutcome,
+    #[serde(default)]
+    pub continuation_id: Option<String>,
+    pub active_triggers: Vec<String>,
+    pub already_settled_triggers: Vec<String>,
+    pub goal: String,
+    #[serde(default)]
+    pub backlog_item_id: Option<String>,
+    /// True when the caller requested immediate wakeup for an already-settled target and
+    /// a synthetic callback was enqueued to Master.
+    #[serde(default)]
+    pub immediate_wakeup_dispatched: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

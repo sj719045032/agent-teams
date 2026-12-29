@@ -1176,6 +1176,149 @@ async fn restore_past_session(
 }
 
 #[tauri::command]
+fn list_backlog_items(
+    state: State<'_, AppState>,
+    project_id: Option<String>,
+    include_closed: Option<bool>,
+) -> Result<Vec<models::BacklogItem>, String> {
+    state
+        .orch
+        .list_backlog_items(
+            project_id.as_deref(),
+            None,
+            include_closed.unwrap_or(true),
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_backlog_item(
+    state: State<'_, AppState>,
+    project_id: String,
+    title: String,
+    description: Option<String>,
+    priority: Option<String>,
+    user_commitment: Option<String>,
+) -> Result<models::BacklogItem, String> {
+    let parsed_priority = match priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => models::BacklogPriority::from_str_opt(raw)
+            .ok_or_else(|| format!("不支持的优先级: {}", raw))?,
+        None => models::BacklogPriority::P1,
+    };
+    state
+        .orch
+        .create_backlog_item(
+            agent_teams_core::services::backlog_service::CreateBacklogRequest {
+                project: project_id,
+                title,
+                description: description.unwrap_or_default(),
+                priority: parsed_priority,
+                user_commitment: user_commitment.unwrap_or_default(),
+                sort_order: 0,
+            },
+            agent_teams_core::services::backlog_service::BacklogCreateSource::UserUi,
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn update_backlog_item(
+    state: State<'_, AppState>,
+    item_id: String,
+    title: Option<String>,
+    description: Option<String>,
+    status: Option<String>,
+    priority: Option<String>,
+    linked_task_id: Option<String>,
+    linked_team_id: Option<String>,
+) -> Result<models::BacklogItem, String> {
+    let parsed_status = match status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            models::BacklogStatus::from_str_opt(raw)
+                .ok_or_else(|| format!("不支持的待办状态: {}", raw))?,
+        ),
+        None => None,
+    };
+    let parsed_priority = match priority.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(
+            models::BacklogPriority::from_str_opt(raw)
+                .ok_or_else(|| format!("不支持的优先级: {}", raw))?,
+        ),
+        None => None,
+    };
+    state
+        .orch
+        .update_backlog_item(
+            &item_id,
+            agent_teams_core::services::backlog_service::UpdateBacklogRequest {
+                title,
+                description,
+                status: parsed_status,
+                priority: parsed_priority,
+                user_commitment: None,
+                linked_task_id: linked_task_id.map(|s| {
+                    let trimmed = s.trim().to_string();
+                    if trimmed.is_empty() { None } else { Some(trimmed) }
+                }),
+                linked_team_id: linked_team_id.map(|s| {
+                    let trimmed = s.trim().to_string();
+                    if trimmed.is_empty() { None } else { Some(trimmed) }
+                }),
+                linked_workflow_run_id: None,
+                sort_order: None,
+            },
+        )
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_backlog_item(state: State<'_, AppState>, item_id: String) -> Result<bool, String> {
+    state
+        .orch
+        .delete_backlog_item(&item_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_pending_continuations(
+    state: State<'_, AppState>,
+) -> Vec<models::PendingContinuation> {
+    state.orch.list_pending_continuations()
+}
+
+#[tauri::command]
+fn attach_continuation_goal(
+    state: State<'_, AppState>,
+    targets: Vec<String>,
+    goal: String,
+    mode: Option<String>,
+    backlog_item_id: Option<String>,
+) -> Result<models::AttachContinuationResult, String> {
+    let parsed_mode = match mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => models::ContinuationUpdateMode::from_str_opt(raw)
+            .ok_or_else(|| format!("不支持的续推更新模式: {}", raw))?,
+        None => models::ContinuationUpdateMode::Append,
+    };
+    state
+        .orch
+        .attach_continuation_goal(targets, goal, parsed_mode, backlog_item_id, true)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_continuation_goal(
+    state: State<'_, AppState>,
+    continuation_id: Option<String>,
+    target: Option<String>,
+) -> Result<usize, String> {
+    state
+        .orch
+        .clear_continuation_goal(continuation_id.as_deref(), target.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn run_worktree_gc(
     state: State<'_, AppState>,
     dry_run: Option<bool>,
@@ -1364,6 +1507,13 @@ pub fn run() {
             create_master_session,
             switch_master_session,
             restore_past_session,
+            list_backlog_items,
+            create_backlog_item,
+            update_backlog_item,
+            delete_backlog_item,
+            list_pending_continuations,
+            attach_continuation_goal,
+            clear_continuation_goal,
             run_worktree_gc,
         ])
         .build(tauri::generate_context!())

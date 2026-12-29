@@ -104,7 +104,7 @@ impl CallbackDispatchService {
         for group in flush_groups {
             for ev in group {
                 if let Some(existing) = batch.iter_mut().find(|e| e.task_id == ev.task_id) {
-                    *existing = ev;
+                    existing.replace_accumulating_refs(ev);
                 } else {
                     batch.push(ev);
                 }
@@ -133,7 +133,7 @@ impl CallbackDispatchService {
                         if let Some(existing) =
                             incoming_events.iter_mut().find(|e| e.task_id == ev.task_id)
                         {
-                            *existing = ev;
+                            existing.replace_accumulating_refs(ev);
                         } else {
                             incoming_events.push(ev);
                         }

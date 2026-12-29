@@ -1,6 +1,7 @@
 import { useCallback, useRef, useSyncExternalStore } from "react";
 import type {
   AppSettings,
+  BacklogItem,
   HealthStatus,
   MasterBusyEvent,
   MasterContextUsage,
@@ -9,6 +10,7 @@ import type {
   MasterTraceEvent,
   ModelInfo,
   PendingApproval,
+  PendingContinuation,
   Project,
   ProviderBinaryStatus,
   QueuedTaskFollowup,
@@ -45,6 +47,8 @@ export interface AppState {
   tasks: Task[];
   teams: TeamDetail[];
   workflowRuns: WorkflowRun[];
+  backlogItems: BacklogItem[];
+  pendingContinuations: PendingContinuation[];
   verificationsByTask: Record<string, VerificationReceipt[]>;
   pendingApprovals: PendingApproval[];
   masterMessages: MasterMessage[];
@@ -109,6 +113,8 @@ export function createInitialAppState(): AppState {
     tasks: [],
     teams: [],
     workflowRuns: [],
+    backlogItems: [],
+    pendingContinuations: [],
     verificationsByTask: {},
     pendingApprovals: [],
     masterMessages: [],
@@ -217,6 +223,10 @@ export interface AppStoreActions {
   setWorkflowRuns: (runs: WorkflowRun[]) => void;
   upsertWorkflowRun: (run: WorkflowRun) => void;
   removeWorkflowRun: (runId: string) => void;
+  setBacklogItems: (items: BacklogItem[]) => void;
+  upsertBacklogItem: (item: BacklogItem) => void;
+  removeBacklogItem: (itemId: string) => void;
+  setPendingContinuations: (items: PendingContinuation[]) => void;
   setTaskVerifications: (taskId: string, receipts: VerificationReceipt[]) => void;
   upsertVerificationReceipt: (receipt: VerificationReceipt) => void;
   setPendingApprovals: (approvals: PendingApproval[]) => void;
@@ -461,6 +471,46 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     });
   };
 
+  const setBacklogItems = (backlogItems: BacklogItem[]) => {
+    setState((prev) =>
+      Object.is(prev.backlogItems, backlogItems)
+        ? prev
+        : { ...prev, backlogItems }
+    );
+  };
+
+  const upsertBacklogItem = (item: BacklogItem) => {
+    setState((prev) => {
+      const idx = prev.backlogItems.findIndex((b) => b.id === item.id);
+      if (idx === -1) {
+        return { ...prev, backlogItems: [item, ...prev.backlogItems] };
+      }
+      const next = prev.backlogItems.slice();
+      next[idx] = item;
+      return { ...prev, backlogItems: next };
+    });
+  };
+
+  const removeBacklogItem = (itemId: string) => {
+    setState((prev) => {
+      if (!prev.backlogItems.some((b) => b.id === itemId)) return prev;
+      return {
+        ...prev,
+        backlogItems: prev.backlogItems.filter((b) => b.id !== itemId),
+      };
+    });
+  };
+
+  const setPendingContinuations = (
+    pendingContinuations: PendingContinuation[]
+  ) => {
+    setState((prev) =>
+      Object.is(prev.pendingContinuations, pendingContinuations)
+        ? prev
+        : { ...prev, pendingContinuations }
+    );
+  };
+
   const setTaskVerifications = (
     taskId: string,
     receipts: VerificationReceipt[]
@@ -658,6 +708,10 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setWorkflowRuns,
     upsertWorkflowRun,
     removeWorkflowRun,
+    setBacklogItems,
+    upsertBacklogItem,
+    removeBacklogItem,
+    setPendingContinuations,
     setTaskVerifications,
     upsertVerificationReceipt,
     setPendingApprovals,
@@ -697,6 +751,10 @@ export const appStoreActions: AppStoreActions = {
   setWorkflowRuns: appStore.setWorkflowRuns,
   upsertWorkflowRun: appStore.upsertWorkflowRun,
   removeWorkflowRun: appStore.removeWorkflowRun,
+  setBacklogItems: appStore.setBacklogItems,
+  upsertBacklogItem: appStore.upsertBacklogItem,
+  removeBacklogItem: appStore.removeBacklogItem,
+  setPendingContinuations: appStore.setPendingContinuations,
   setTaskVerifications: appStore.setTaskVerifications,
   upsertVerificationReceipt: appStore.upsertVerificationReceipt,
   setPendingApprovals: appStore.setPendingApprovals,
@@ -836,6 +894,59 @@ export function selectWorkflowRunById(
   id: string
 ): WorkflowRun | undefined {
   return runs.find((r) => r.id === id);
+}
+
+const BACKLOG_PRIORITY_RANK: Record<string, number> = {
+  p0: 0,
+  p1: 1,
+  p2: 2,
+};
+
+export function isBacklogItemOpen(item: Pick<BacklogItem, "status">): boolean {
+  return (
+    item.status === "pending" ||
+    item.status === "in_progress" ||
+    item.status === "blocked"
+  );
+}
+
+export function selectBacklogItems(
+  items: BacklogItem[],
+  projectId?: string | null,
+  includeClosed = false
+): BacklogItem[] {
+  const filtered = items.filter((item) => {
+    if (projectId && item.projectId !== projectId) return false;
+    if (!includeClosed && !isBacklogItemOpen(item)) return false;
+    return true;
+  });
+  return filtered.sort((a, b) => {
+    const openDiff =
+      (isBacklogItemOpen(a) ? 0 : 1) - (isBacklogItemOpen(b) ? 0 : 1);
+    if (openDiff !== 0) return openDiff;
+    const priDiff =
+      (BACKLOG_PRIORITY_RANK[a.priority] ?? 1) -
+      (BACKLOG_PRIORITY_RANK[b.priority] ?? 1);
+    if (priDiff !== 0) return priDiff;
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    return a.createdAt - b.createdAt;
+  });
+}
+
+export function selectOpenBacklogItems(
+  items: BacklogItem[],
+  projectId?: string | null
+): BacklogItem[] {
+  return selectBacklogItems(items, projectId, false);
+}
+
+export function selectContinuationsForTrigger(
+  continuations: PendingContinuation[],
+  triggerId: string
+): PendingContinuation[] {
+  const needle = triggerId.trim();
+  if (!needle) return [];
+  return continuations.filter((c) => c.triggerIds.includes(needle));
 }
 
 export function selectTaskVerifications(

@@ -101,6 +101,7 @@ impl Orchestrator {
         master::drop_warm_master(self).await;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
+        self.emit_continuations_changed();
         Ok(session)
     }
 
@@ -128,6 +129,7 @@ impl Orchestrator {
         master::drop_warm_master(self).await;
         self.emit_settings_changed();
         self.emit_master_messages_changed();
+        self.emit_continuations_changed();
         Ok(session)
     }
 

@@ -29,6 +29,10 @@ pub struct SystemCallbackEvent {
     pub workflow_step_id: Option<String>,
     pub has_auto_promoted_downstream: bool,
     pub post_task_outcome: Option<PostTaskOutcomeSummary>,
+    /// Exact number of `MasterContinuationEngine::begin_settlement_in_flight` references
+    /// owned by this callback event (0 for non-settlement events like `stalled`/`waiting_input`;
+    /// accumulated when coalesced/deduplicated so refcounts are never mis-decremented or leaked).
+    pub in_flight_settlement_refs: usize,
 }
 
 impl SystemCallbackEvent {
@@ -51,6 +55,7 @@ impl SystemCallbackEvent {
             workflow_step_id: None,
             has_auto_promoted_downstream: false,
             post_task_outcome: None,
+            in_flight_settlement_refs: 0,
         }
     }
 
@@ -88,6 +93,19 @@ impl SystemCallbackEvent {
     pub fn with_post_task_outcome(mut self, outcome: PostTaskOutcomeSummary) -> Self {
         self.post_task_outcome = Some(outcome);
         self
+    }
+
+    pub fn with_in_flight_settlement_refs(mut self, refs: usize) -> Self {
+        self.in_flight_settlement_refs = refs;
+        self
+    }
+
+    /// Replaces `self` with `newer` while preserving accumulated `in_flight_settlement_refs`.
+    pub fn replace_accumulating_refs(&mut self, mut newer: SystemCallbackEvent) {
+        newer.in_flight_settlement_refs = newer
+            .in_flight_settlement_refs
+            .saturating_add(self.in_flight_settlement_refs);
+        *self = newer;
     }
 }
 
@@ -219,17 +237,30 @@ impl ReportBatchTracker {
 
         if is_urgent {
             if let Some(batch) = self.batches.get_mut(&batch_id) {
-                batch.stashed.insert(event.task_id.clone(), event.clone());
+                let mut merged = event;
+                if let Some(prev) = batch.stashed.remove(&merged.task_id) {
+                    merged.in_flight_settlement_refs = merged
+                        .in_flight_settlement_refs
+                        .saturating_add(prev.in_flight_settlement_refs);
+                }
+                batch
+                    .stashed
+                    .insert(merged.task_id.clone(), merged.clone());
                 if Self::is_batch_ready(batch, live_statuses) {
                     return self.remove_and_drain_batch(batch_id);
                 }
-                batch.stashed.remove(&event.task_id);
+                batch.stashed.remove(&merged.task_id);
+                return vec![merged];
             }
             return vec![event];
         }
 
         if let Some(batch) = self.batches.get_mut(&batch_id) {
-            batch.stashed.insert(event.task_id.clone(), event);
+            if let Some(existing) = batch.stashed.get_mut(&event.task_id) {
+                existing.replace_accumulating_refs(event);
+            } else {
+                batch.stashed.insert(event.task_id.clone(), event);
+            }
             if Self::is_batch_ready(batch, live_statuses) {
                 return self.remove_and_drain_batch(batch_id);
             }

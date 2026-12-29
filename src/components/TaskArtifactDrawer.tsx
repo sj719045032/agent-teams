@@ -58,6 +58,7 @@ import {
   useAppStore,
 } from "../store/appStore";
 import { formatDuration } from "../lib/format";
+import { ContinuationBanner } from "./ContinuationBanner";
 import { useI18n } from "../i18n";
 import { MarkdownBlock } from "./MarkdownBlock";
 import { CopyButton } from "./CopyButton";
@@ -1567,6 +1568,16 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
         {/* Direct Worker Follow-up Input (zero Master-LLM roundtrip; queues safely while running) */}
         {!isArchived && (
           <div className="px-4 py-2.5 border-t border-line-subtle bg-panel shrink-0 space-y-2">
+            {!task.teamId && (
+              <ContinuationBanner
+                triggerId={task.id}
+                targetActive={
+                  isRunning ||
+                  task.status === "queued" ||
+                  task.status === "waiting_input"
+                }
+              />
+            )}
             {queuedFollowups.length > 0 && (
               <div
                 data-testid="queued-followups-panel"

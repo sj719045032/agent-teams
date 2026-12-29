@@ -12,9 +12,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
-pub const REGISTERED_WIDGET_TYPES: &[&str] =
-    &["tasks", "projects", "repos", "sessions", "workflows"];
-const SINGLETON_CARD_TYPES: &[&str] = &["tasks", "projects", "repos", "sessions", "workflows"];
+pub const REGISTERED_WIDGET_TYPES: &[&str] = &[
+    "tasks",
+    "projects",
+    "repos",
+    "sessions",
+    "workflows",
+    "backlog",
+];
+const SINGLETON_CARD_TYPES: &[&str] = &[
+    "tasks",
+    "projects",
+    "repos",
+    "sessions",
+    "workflows",
+    "backlog",
+];
 const MAX_NEXT_ACTIONS: usize = 4;
 
 fn default_true() -> bool {

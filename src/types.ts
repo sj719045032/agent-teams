@@ -49,6 +49,60 @@ export interface WorkflowRunUpdatedEvent {
   workflowRun: WorkflowRun;
 }
 
+export type BacklogStatus =
+  | "pending"
+  | "in_progress"
+  | "blocked"
+  | "done"
+  | "cancelled";
+
+export type BacklogPriority = "p0" | "p1" | "p2";
+
+export interface BacklogItem {
+  id: string;
+  projectId: string;
+  projectName: string;
+  title: string;
+  description: string;
+  status: BacklogStatus;
+  priority: BacklogPriority;
+  userCommitment: string;
+  linkedTaskId: string | null;
+  linkedTeamId: string | null;
+  linkedWorkflowRunId: string | null;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+}
+
+export type ContinuationUpdateMode = "append" | "replace";
+
+export type AttachContinuationOutcome =
+  | "attached"
+  | "updated"
+  | "already_settled";
+
+export interface PendingContinuation {
+  id: string;
+  sessionId: string;
+  triggerIds: string[];
+  goal: string;
+  backlogItemId: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AttachContinuationResult {
+  outcome: AttachContinuationOutcome;
+  continuationId: string | null;
+  activeTriggers: string[];
+  alreadySettledTriggers: string[];
+  goal: string;
+  backlogItemId: string | null;
+  immediateWakeupDispatched: boolean;
+}
+
 export type WorkflowRunStatus =
   | "running"
   | "verifying"

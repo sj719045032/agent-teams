@@ -1,4 +1,5 @@
 pub mod approval_service;
+pub mod backlog_service;
 pub mod callback_service;
 pub mod continuation_service;
 pub mod delivery_service;

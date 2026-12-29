@@ -483,6 +483,18 @@ impl WorkerEventService {
             }
         }
 
+        // Hold an overlap in-flight settlement reference BEFORE releasing the worker run slot
+        // so concurrent `attach_continuation_goal` calls never observe a race gap between
+        // `finish_run` and `spawn_post_task_governance_and_notify`.
+        let _settlement_handoff_guard = if status_updated
+            && new_status == TaskStatus::Done
+            && task_opt.as_ref().and_then(|t| t.team_id.as_ref()).is_none()
+        {
+            Some(orch.continuation.guard_settlement_in_flight(&task_id))
+        } else {
+            None
+        };
+
         // Release worker run slot ONLY AFTER all async git diff & DB writes complete.
         self.workers.finish_run(&task_id, run_id);
 

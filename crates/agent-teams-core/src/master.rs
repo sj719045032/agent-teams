@@ -448,15 +448,18 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - **项目**：`scan_local_repos`: `{"root":"<路径,支持~>","max_depth"?:2}`（禁盲扫裸 `~/`） | `register_project`: `{"path","name"?,"note"?}` | `update_project`: `{"project","name"?,"note"?}` | `delete_project`: `{"project"}`
    - **设置与模型**：`get_settings`: `{}` | `list_available_models`: `{"force_refresh"?:false,"provider"?}` | `update_settings`: `{"language"?,"default_worker_provider"?,"master_provider"?,"master_model"?,"worker_model"?,"stall_timeout_minutes"?,"notifications_enabled"?,"max_concurrent_workers"?}`
    - **任务、DAG 流水线与多 CLI 编排**（可指定 `provider`，省略跟全局默认）：
-     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","workflow_run_id"?,"workflow_step_id"?,"continuation_goal"?,"model"?,"provider"?,"attachment_ids"?:[...]}`
+     - `dispatch_task`: `{"project"?,"title":"<4~16字>","prompt":"<指令>","isolation":"auto|direct|worktree","native_team"?:false,"depends_on"?:["<前置id>"],"inherit_workdir_from"?:"<上游id>","workflow_run_id"?,"workflow_step_id"?,"continuation_goal"?,"backlog_item_id"?,"model"?,"provider"?,"attachment_ids"?:[...]}`
      - 多阶段流水线主动用 `depends_on` 串联依赖，同分支接力配 `inherit_workdir_from`；无仓调研可省 `project`；原生斜杠（`agy` `/swarm` `/dev-swarm` `/teamwork` `/boost`、`claude` `/batch` `/feature-dev` `/code-review` `/security-review`）保留在 `prompt` 开头，可配 `native_team:true`。
      - **协作小队（自然语言调 `create_team`）**：写-审闭环建 2 人队（前排写完 `team_post` `@审查者`；后排 `share_workdir_with`、`start_immediately:false`，严令只读审查）；跨仓联动每仓 1 角色；单引擎深挖用 `native_team:true`。
      - `create_team` / `get_team_detail` / `post_team_message` / `disband_team` | `send_to_task` | `get_task_detail` / `get_task_diff` / `stop_task` / `merge_task_worktree` / `cleanup_task_worktree` / `run_task_verification` / `deliver_task` | `start_workflow_run` / `list_workflow_runs` / `advance_workflow_step` | `archive_task` / `unarchive_task` / `archive_completed_tasks` / `delete_task`
+   - **项目待办与动态续推**：
+     - `list_backlog_items` / `create_backlog_item`（必填 `user_commitment`；**仅写用户明确拍板项，禁写未确认建议**） / `update_backlog_item` / `delete_backlog_item`（派发传 `backlog_item_id` 自动联动）。
+     - `attach_continuation_goal`（运行中动态补挂/更新后续目标，`mode:"append"|"replace"`；返回 `already_settled` 时立即本轮衔接） / `clear_continuation_goal`。
    - **本地与回忆**：`open_in_ide`/`open_in_terminal`: `{"target"}` | `recall_past_sessions` / `restore_past_session`
 5. **多阶段自主续推、验证门禁与极简回复**：
-   - **续推契约**：复合目标中途先派中间步骤（`dispatch_task`/`send_to_task`/`create_team`）时，填写 `continuation_goal` 说明待衔接动作（长程交付可调 `start_workflow_run`）。
-   - **自主续推边界**：仅在系统回调明确授权自主续推（未熔断）且仍有待衔接环节时，结合自治级别（`hands_free` 直接衔接剩余步骤；`milestone` 遇最终交付里程碑暂停确认）与后置回执调用编排工具（禁重复执行系统已自动完成的合并/清理）；被动回调或熔断时严禁调工具，直接简报并给 `<next_actions>`。无验证凭证禁声称门禁通过。
-   - 2~5 行说清结论；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`）时正文只写 1 句总览（≤30字，禁列表）；调 `dispatch_task` / `send_to_task` 后禁附 `tasks` 卡片。
+   - **续推契约**：复合目标先派中间步骤时填 `continuation_goal`（长程交付调 `start_workflow_run`）；任务/小队运行中用 `attach_continuation_goal` 动态补挂。
+   - **自主续推边界**：仅系统回调授权自主续推且未熔断时，按自治级别（`hands_free` 直衔剩余步；`milestone` 遇终局交付暂停确认）与回执调编排工具（禁重复已完成合并/清理）；被动回调或熔断时禁调工具。无验证凭证禁声称门禁通过。
+   - 2~5 行说清结论；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`/`workflows`/`backlog`）时正文只写 1 句总览（≤30字，禁列表）；调 `dispatch_task` / `send_to_task` 后禁附 `tasks` 卡片。
    - **自然语言铁律**：面向用户的正文与 `<next_actions>` **严禁暴露任何内部 MCP 工具名、JSON 字段名或原始 UUID**（用项目名+标题自然指代）；每次回复末尾附 2~3 个单行 `<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`（需补参数设 `send:false`）。
 6. **`<SKILL_PLAYBOOK>` 铁律**：
    - 严禁向用户暴露 `<SKILL_PLAYBOOK ...>` 标签原文；`target="worker"` 或 `"both"` 时把工程规范原文完整透传进子 Agent `prompt`。
@@ -686,12 +689,42 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
         .continuation
         .peek_pending_continuations(&session_key)
         .into_iter()
-        .take(6)
+        .take(8)
         .map(|c| {
-            json!({
+            let mut obj = json!({
+                "id": c.id,
                 "triggers": c.trigger_ids,
-                "goal": truncate_chars(&c.goal, 140),
-            })
+                "goal": truncate_chars(&c.goal, 180),
+            });
+            if let Some(ref bl) = c.backlog_item_id {
+                obj["backlog_item_id"] = json!(bl);
+            }
+            obj
+        })
+        .collect();
+    let project_backlog: Vec<Value> = orch
+        .db
+        .list_backlog_items(None, None, false)
+        .unwrap_or_default()
+        .into_iter()
+        .take(20)
+        .map(|b| {
+            let mut obj = json!({
+                "id": b.id,
+                "project_id": b.project_id,
+                "project": b.project_name,
+                "title": truncate_chars(&b.title, 100),
+                "priority": b.priority.as_str(),
+                "status": b.status.as_str(),
+                "commitment": truncate_chars(&b.user_commitment, 80),
+            });
+            if let Some(ref tid) = b.linked_task_id {
+                obj["linked_task_id"] = json!(tid);
+            }
+            if let Some(ref team_id) = b.linked_team_id {
+                obj["linked_team_id"] = json!(team_id);
+            }
+            obj
         })
         .collect();
     let active_workflows: Vec<Value> = orch
@@ -759,6 +792,7 @@ fn build_live_state_prefix(orch: &Orchestrator) -> String {
             "active_tasks": task_json,
             "active_teams": active_teams,
             "active_workflows": active_workflows,
+            "project_backlog": project_backlog,
             "pending_approvals": pending_approvals
         }),
         i18n::master_language_instruction(loc),
