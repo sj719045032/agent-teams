@@ -2367,7 +2367,7 @@ mod tests {
                 &[],
                 "",
                 false,
-                &[att.id.clone()],
+                std::slice::from_ref(&att.id),
             )
             .unwrap();
         assert!(!img_only.content.trim().is_empty());
@@ -2383,7 +2383,7 @@ mod tests {
                 &[],
                 "@ui-dev 请核对这张截图的间距",
                 false,
-                &[att.id.clone()],
+                std::slice::from_ref(&att.id),
             )
             .unwrap();
         assert_eq!(wake_msg.mentions, vec!["ui-dev".to_string()]);
@@ -2489,8 +2489,10 @@ done
         std::fs::set_permissions(&stub, perms).unwrap();
 
         let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
-        let mut settings = AppSettings::default();
-        settings.agy_path = stub.to_string_lossy().to_string();
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
 
         let orch = Orchestrator::new(

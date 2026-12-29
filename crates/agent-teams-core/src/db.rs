@@ -3895,12 +3895,14 @@ mod tests {
         assert!(db.update_team_status_if("team-1", "paused", "active").unwrap());
 
         // P1-7: save_settings + load_settings atomic roundtrip
-        let mut settings = AppSettings::default();
-        settings.master_provider = "claude".to_string();
-        settings.default_worker_mode = "auto".to_string();
-        settings.max_concurrent_workers_auto = false;
-        settings.max_concurrent_workers = 6;
-        settings.language = "en-US".to_string();
+        let settings = AppSettings {
+            master_provider: "claude".to_string(),
+            default_worker_mode: "auto".to_string(),
+            max_concurrent_workers_auto: false,
+            max_concurrent_workers: 6,
+            language: "en-US".to_string(),
+            ..AppSettings::default()
+        };
         db.save_settings(&settings).unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded.master_provider, "claude");

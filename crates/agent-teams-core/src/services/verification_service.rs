@@ -792,7 +792,9 @@ mod tests {
     use std::process::Command as StdCommand;
     use std::sync::{Arc, Mutex};
 
-    struct RecordingHost(Arc<Mutex<Vec<(String, serde_json::Value)>>>);
+    type RecordedEvents = Arc<Mutex<Vec<(String, serde_json::Value)>>>;
+
+    struct RecordingHost(RecordedEvents);
     impl HostBridge for RecordingHost {
         fn emit_event(&self, event: &str, payload: serde_json::Value) {
             self.0.lock().unwrap().push((event.to_string(), payload));
@@ -842,12 +844,7 @@ mod tests {
     fn setup_orch_with_task(
         repo: &TempRepo,
         verify_command: Option<&str>,
-    ) -> (
-        Arc<Orchestrator>,
-        Arc<Database>,
-        Arc<Mutex<Vec<(String, serde_json::Value)>>>,
-        String,
-    ) {
+    ) -> (Arc<Orchestrator>, Arc<Database>, RecordedEvents, String) {
         let db_path = repo.dir.join(".test-db").join("data.db");
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         // Keep test DB outside git tracking by adding to .git/info/exclude
