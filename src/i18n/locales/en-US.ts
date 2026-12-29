@@ -128,6 +128,20 @@ export const enUS = {
       mermaidFailed: "Failed to render Mermaid diagram",
       mermaidRendering: "Rendering Mermaid diagram...",
     },
+    runLocation: {
+      direct: "Main Dir",
+      worktree: "Worktree",
+      workspace: "Workspace",
+      sharedTag: "Shared",
+      tooltipDirect: "Location: Main directory (direct)",
+      tooltipWorktree: "Location: Isolated Worktree branch (worktree)",
+      tooltipWorkspace: "Location: General workspace",
+      tooltipSharedSuffix: " (shared workdir)",
+      tooltipBranch: "Branch: {branch}",
+      tooltipPath: "Workdir: {path}",
+      workdirLabel: "Workdir",
+      moreLocations: "+{count} more",
+    },
   },
 
   topBar: {

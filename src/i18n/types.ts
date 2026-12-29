@@ -139,6 +139,20 @@ export interface TranslationDict {
       mermaidFailed: string;
       mermaidRendering: string;
     };
+    runLocation: {
+      direct: string;
+      worktree: string;
+      workspace: string;
+      sharedTag: string;
+      tooltipDirect: string;
+      tooltipWorktree: string;
+      tooltipWorkspace: string;
+      tooltipSharedSuffix: string;
+      tooltipBranch: string;
+      tooltipPath: string;
+      workdirLabel: string;
+      moreLocations: string;
+    };
   };
 
   topBar: {

@@ -124,6 +124,20 @@ export const zhCN = {
       mermaidFailed: "Mermaid 图表渲染失败",
       mermaidRendering: "正在渲染 Mermaid 图表...",
     },
+    runLocation: {
+      direct: "主目录",
+      worktree: "Worktree",
+      workspace: "工作区",
+      sharedTag: "共享",
+      tooltipDirect: "运行位置：主目录（direct）",
+      tooltipWorktree: "运行位置：独立 Worktree 新分支（worktree）",
+      tooltipWorkspace: "运行位置：通用工作区",
+      tooltipSharedSuffix: "（共享工作目录）",
+      tooltipBranch: "分支：{branch}",
+      tooltipPath: "工作目录：{path}",
+      workdirLabel: "工作目录",
+      moreLocations: "+{count} 个位置",
+    },
   },
 
   topBar: {

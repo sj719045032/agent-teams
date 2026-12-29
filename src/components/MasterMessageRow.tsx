@@ -40,6 +40,7 @@ import { CollapsibleMarkdown } from "./CollapsibleMarkdown";
 import { CopyButton } from "./CopyButton";
 import { InlineTaskCard } from "./InlineTaskCard";
 import { TeamSummaryRow } from "./TeamSummaryRow";
+import { RunLocationBadge, TeamRunLocationBadges } from "./RunLocationBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { WidgetList, type WidgetContext } from "./widgets/WidgetRegistry";
 import { MentionChip } from "./composer/MentionChip";
@@ -824,6 +825,12 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                         >
                           {detail.team.title}
                         </button>
+                        <TeamRunLocationBadges
+                          members={detail.members}
+                          compact
+                          maxVisible={1}
+                          branchMaxWidthClass="max-w-[96px]"
+                        />
                         {hasTeamDiff && (
                           <button
                             type="button"
@@ -886,6 +893,11 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                         >
                           {task.title}
                         </button>
+                        <RunLocationBadge
+                          task={task}
+                          compact
+                          branchMaxWidthClass="max-w-[96px]"
+                        />
                         {hasDiff && (
                           <button
                             type="button"

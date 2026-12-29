@@ -43,6 +43,7 @@ import { ConfirmPopover } from "./ConfirmPopover";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
 import { BatonLogo } from "./BatonLogo";
 import { TeamSummaryRow } from "./TeamSummaryRow";
@@ -198,7 +199,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             (t) =>
               t.title.toLowerCase().includes(q) ||
               t.projectName.toLowerCase().includes(q) ||
-              t.latestStepText.toLowerCase().includes(q)
+              t.latestStepText.toLowerCase().includes(q) ||
+              (t.branchName ?? "").toLowerCase().includes(q) ||
+              t.workdir.toLowerCase().includes(q)
           )
         : base;
       const rank = (s: string) =>
@@ -486,7 +489,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                               </div>
 
                               <div className="mt-1 flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 min-w-0 text-[11px]">
+                                <div className="flex items-center gap-1.5 min-w-0 flex-wrap text-[11px]">
                                   <span
                                     className={`font-medium shrink-0 ${
                                       isWorkspaceTask(task)
@@ -500,6 +503,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                     )}
                                   </span>
                                   <ProviderBadge provider={task.provider} />
+                                  <RunLocationBadge
+                                    task={task}
+                                    compact
+                                    branchMaxWidthClass="max-w-[96px]"
+                                  />
                                   {hasDiff && (
                                     <span className="font-mono text-[10.5px] shrink-0">
                                       <span className="text-emerald-400">
@@ -508,28 +516,6 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                       <span className="text-rose-400">
                                         -{task.diffDeletions}
                                       </span>
-                                    </span>
-                                  )}
-                                  {(isRun || isWait || isErr) && (
-                                    <span className="inline-flex items-center gap-1 text-slate-400 min-w-0">
-                                      <span className="shrink-0">·</span>
-                                      <StepActivityText
-                                        text={
-                                          isErr
-                                            ? task.errorMessage ||
-                                              task.latestStepText
-                                            : isWait
-                                            ? task.waitingReason ||
-                                              task.latestStepText
-                                            : task.latestStepText
-                                        }
-                                        kind={
-                                          isErr || isWait
-                                            ? "step"
-                                            : task.latestStepKind
-                                        }
-                                        iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
-                                      />
                                     </span>
                                   )}
                                 </div>
@@ -642,6 +628,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                   )}
                                 </div>
                               </div>
+
+                              {(isRun || isWait || isErr) && (
+                                <div className="mt-1 pl-3.5 text-[11px] text-slate-400 flex items-center min-w-0">
+                                  <StepActivityText
+                                    text={
+                                      isErr
+                                        ? task.errorMessage ||
+                                          task.latestStepText
+                                        : isWait
+                                        ? task.waitingReason ||
+                                          task.latestStepText
+                                        : task.latestStepText
+                                    }
+                                    kind={
+                                      isErr || isWait
+                                        ? "step"
+                                        : task.latestStepKind
+                                    }
+                                    iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
+                                  />
+                                </div>
+                              )}
                             </div>
                           );
                         })

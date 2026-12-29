@@ -1,9 +1,14 @@
-import React from "react";
+import React, { useMemo } from "react";
 import { Play, Users } from "lucide-react";
 import type { TeamDetail } from "../types";
 import { useI18n } from "../i18n";
-import { isTeamRunning } from "../store/appStore";
+import { isTeamRunning, useAppStore } from "../store/appStore";
 import { ProviderBadge } from "./ProviderBadge";
+import {
+  TeamRunLocationBadges,
+  buildRunLocationTooltip,
+  resolveTaskRunLocation,
+} from "./RunLocationBadge";
 import { ConfirmPopover } from "./ConfirmPopover";
 import { StepActivityText } from "./StepActivityText";
 
@@ -22,7 +27,26 @@ interface TeamSummaryRowProps {
 export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
   ({ detail, density = "inline", onOpenTeamBoard, onResumeTeam, onDisbandTeam }) => {
     const { t, formatRelativeTime } = useI18n();
+    const projects = useAppStore((s) => s.projects);
     const { team, members } = detail;
+    const projectPathById = useMemo(() => {
+      const m = new Map<string, string>();
+      for (const p of projects) {
+        if (p.path) m.set(p.id, p.path);
+      }
+      return m;
+    }, [projects]);
+    const memberTooltip = (m: (typeof members)[number]) => {
+      const loc = resolveTaskRunLocation(m, {
+        projectPath: projectPathById.get(m.projectId),
+        peerTasks: members,
+      });
+      return buildRunLocationTooltip(
+        loc,
+        t,
+        `@${m.memberName || m.id.slice(0, 6)}`
+      );
+    };
     const running = isTeamRunning(detail);
     const hasResumableMember = members.some(
       (m) => m.status === "stopped" || m.status === "error" || m.status === "standby"
@@ -96,10 +120,16 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 {statusMeta.label}
               </span>
+              <TeamRunLocationBadges
+                members={members}
+                compact
+                branchMaxWidthClass="max-w-[120px]"
+              />
               <div className="flex items-center gap-1 flex-wrap">
                 {members.map((m) => (
                   <span
                     key={m.id}
+                    title={memberTooltip(m)}
                     className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-tint border border-line-subtle text-[10.5px] text-slate-300"
                   >
                     <span className="font-mono text-indigo-200">
@@ -198,9 +228,15 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
 
         <div className="mt-1.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+            <TeamRunLocationBadges
+              members={members}
+              compact
+              branchMaxWidthClass="max-w-[100px]"
+            />
             {members.map((m) => (
               <span
                 key={m.id}
+                title={memberTooltip(m)}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-tint border border-line-subtle text-[10.5px] text-slate-300"
               >
                 <span className="font-mono text-indigo-200">

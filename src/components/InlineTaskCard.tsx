@@ -8,7 +8,6 @@ import {
   ExternalLink,
   Eye,
   FileDiff,
-  GitBranch,
   GitPullRequest,
   PauseCircle,
   Play,
@@ -23,6 +22,7 @@ import { useI18n } from "../i18n";
 import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
 
 interface InlineTaskCardProps {
@@ -150,12 +150,11 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               {displayTitle}
             </span>
 
-            {task.isolationType === "worktree" && task.branchName && (
-              <span className="hidden sm:inline-flex items-center gap-0.5 text-[10.5px] font-mono text-violet-300/90 shrink-0">
-                <GitBranch className="w-2.5 h-2.5" />
-                <span className="max-w-[110px] truncate">{task.branchName}</span>
-              </span>
-            )}
+            <RunLocationBadge
+              task={task}
+              compact
+              branchMaxWidthClass="max-w-[120px]"
+            />
 
             {hasDiff && (
               <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums shrink-0">
