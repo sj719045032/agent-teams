@@ -1,0 +1,836 @@
+//! Remote URL parsing, Git host PR link generation, multi-account GitHub auth, and Git context inspection.
+
+use super::{
+    current_branch, detect_default_base_branch, git_cmd, is_dirty, is_git_repo,
+    run_cmd_with_timeout, GH_AUTH_TIMEOUT, GH_CLI_TIMEOUT, GIT_PUSH_TIMEOUT,
+};
+use crate::models::{PushBranchResult, TaskGitContext};
+use anyhow::{anyhow, Result};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitHostKind {
+    GitHub,
+    GitLab,
+    Bitbucket,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedGitRemote {
+    pub(super) scheme: String,
+    pub(super) host: String,
+    pub(super) authority: String,
+    pub(super) repo_path: String,
+    pub(super) kind: GitHostKind,
+}
+
+fn classify_git_host(host: &str) -> GitHostKind {
+    let lower = host.to_ascii_lowercase();
+    if lower == "github.com" || lower.ends_with(".github.com") || lower.contains("github") {
+        GitHostKind::GitHub
+    } else if lower == "gitlab.com" || lower.ends_with(".gitlab.com") || lower.contains("gitlab") {
+        GitHostKind::GitLab
+    } else if lower == "bitbucket.org"
+        || lower.ends_with(".bitbucket.org")
+        || lower.contains("bitbucket")
+    {
+        GitHostKind::Bitbucket
+    } else {
+        GitHostKind::Other
+    }
+}
+
+fn normalize_repo_path(raw_path: &str) -> Option<String> {
+    let mut path = raw_path.trim().trim_matches('/');
+    if let Some(stripped) = path.strip_suffix(".git") {
+        path = stripped.trim_end_matches('/');
+    }
+    if path.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = path.split('/').collect();
+    if segments.len() < 2
+        || segments.iter().any(|s| {
+            s.is_empty()
+                || *s == "."
+                || *s == ".."
+                || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+    {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+pub(super) fn parse_git_remote(remote_url: &str) -> Option<ParsedGitRemote> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+
+    let (scheme, raw_authority, raw_path, keep_port) =
+        if let Some(rest) = trimmed.strip_prefix("https://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("https", auth, path, true)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("http", auth, path, true)
+        } else if let Some(rest) = trimmed.strip_prefix("ssh://") {
+            let (auth, path) = rest.split_once('/')?;
+            ("https", auth, path, false)
+        } else if !trimmed.contains("://") {
+            // SCP-style SSH: e.g. git@github.com:org/repo.git
+            let (user_host, path) = trimmed.split_once(':')?;
+            if !user_host.contains('@') || user_host.contains('/') {
+                return None;
+            }
+            ("https", user_host, path, false)
+        } else {
+            return None;
+        };
+
+    // Strip any embedded credentials (`user:token@`) so secrets are never leaked into browser URLs
+    let host_and_port = match raw_authority.rsplit_once('@') {
+        Some((_, after_at)) => after_at,
+        None => raw_authority,
+    };
+    if host_and_port.is_empty() {
+        return None;
+    }
+
+    let (host, port_opt) = match host_and_port.split_once(':') {
+        Some((h, p)) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h, Some(p))
+        }
+        None => (host_and_port, None),
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return None;
+    }
+
+    let authority = match (keep_port, port_opt) {
+        (true, Some(port)) => format!("{}:{}", host, port),
+        _ => host.to_string(),
+    };
+    let repo_path = normalize_repo_path(raw_path)?;
+    let kind = classify_git_host(host);
+
+    Some(ParsedGitRemote {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        authority,
+        repo_path,
+        kind,
+    })
+}
+
+fn percent_encode(input: &str, preserve_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let is_unreserved =
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved || (preserve_slash && b == b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Builds a browser PR / MR creation URL for GitHub, GitLab, or Bitbucket remotes
+/// (supporting both SSH `git@host:org/repo.git` / `ssh://...` and HTTPS/HTTP remotes).
+pub fn build_web_pr_url(
+    remote_url: &str,
+    base_branch: &str,
+    branch_name: &str,
+    title: &str,
+) -> Option<String> {
+    let base = base_branch.trim();
+    let branch = branch_name.trim();
+    if base.is_empty() || branch.is_empty() {
+        return None;
+    }
+    let parsed = parse_git_remote(remote_url)?;
+    let title_trimmed = title.trim();
+    let enc_title = percent_encode(title_trimmed, false);
+
+    match parsed.kind {
+        GitHostKind::GitHub => {
+            let enc_base = percent_encode(base, true);
+            let enc_branch = percent_encode(branch, true);
+            let mut url = format!(
+                "{}://{}/{}/compare/{}...{}?expand=1",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_base, enc_branch
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&title=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::GitLab => {
+            let enc_base = percent_encode(base, false);
+            let enc_branch = percent_encode(branch, false);
+            let mut url = format!(
+                "{}://{}/{}/-/merge_requests/new?merge_request%5Bsource_branch%5D={}&merge_request%5Btarget_branch%5D={}",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_branch, enc_base
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&merge_request%5Btitle%5D=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::Bitbucket => {
+            let enc_base = percent_encode(base, false);
+            let enc_branch = percent_encode(branch, false);
+            let mut url = format!(
+                "{}://{}/{}/pull-requests/new?source={}&dest={}&t=1",
+                parsed.scheme, parsed.authority, parsed.repo_path, enc_branch, enc_base
+            );
+            if !enc_title.is_empty() {
+                url.push_str("&title=");
+                url.push_str(&enc_title);
+            }
+            Some(url)
+        }
+        GitHostKind::Other => None,
+    }
+}
+
+pub(super) fn sanitize_remote_for_display(remote_url: &str) -> String {
+    if let Some(parsed) = parse_git_remote(remote_url) {
+        format!("{}://{}/{}", parsed.scheme, parsed.authority, parsed.repo_path)
+    } else {
+        remote_url.trim().to_string()
+    }
+}
+
+pub(super) fn count_commits_ahead(worktree_dir: &str, base_branch: &str) -> Option<u64> {
+    let candidates = [
+        format!("{}..HEAD", base_branch),
+        format!("origin/{}..HEAD", base_branch),
+    ];
+    for range in &candidates {
+        if let Ok(out) = git_cmd(worktree_dir, &["rev-list", "--count", range]) {
+            if out.status.success() {
+                if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_github_owner(remote_url: &str) -> Option<(String, String)> {
+    let parsed = parse_git_remote(remote_url)?;
+    if parsed.kind != GitHostKind::GitHub {
+        return None;
+    }
+    let owner = parsed
+        .repo_path
+        .split('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if !owner
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    Some((parsed.host, owner.to_string()))
+}
+
+/// Read-only lookup of a matching `gh` token for the remote's GitHub owner.
+/// NEVER runs `gh auth switch` or mutates global `gh` active account state.
+pub(super) fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) -> Option<String> {
+    let (host, owner) = extract_github_owner(remote_url)?;
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token", "--hostname", &host, "--user", &owner])
+        .current_dir(repo_dir)
+        .env("PATH", crate::worker::enriched_path_env());
+    let out = run_cmd_with_timeout(cmd, GH_AUTH_TIMEOUT, "gh auth token").ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
+}
+
+/// Runs `git push` with per-subprocess GitHub token injection when the repo owner
+/// matches a locally authenticated `gh` user (token lives ONLY in child env, never argv/logs).
+pub(super) fn git_push_with_auto_auth(
+    repo_dir: &str,
+    args: &[&str],
+    remote_url: &str,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(repo_dir)
+        .env("PATH", crate::worker::enriched_path_env())
+        .env("GIT_TERMINAL_PROMPT", "0");
+
+    if let Some(token) = resolve_github_token_for_remote(repo_dir, remote_url) {
+        cmd.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", "credential.helper")
+            .env("GIT_CONFIG_VALUE_0", "")
+            .env("GIT_CONFIG_KEY_1", "credential.helper")
+            .env(
+                "GIT_CONFIG_VALUE_1",
+                "!f() { [ \"$1\" = get ] && printf \"username=x-access-token\\npassword=%s\\n\" \"$AT_GH_PUSH_TOKEN\"; }; f",
+            )
+            .env("AT_GH_PUSH_TOKEN", token);
+    }
+
+    run_cmd_with_timeout(cmd, GIT_PUSH_TIMEOUT, "git push")
+}
+
+pub(super) fn run_gh_cmd(
+    worktree_dir: &str,
+    args: &[&str],
+    gh_token: Option<&str>,
+) -> std::io::Result<std::process::Output> {
+    let mut cmd = Command::new("gh");
+    cmd.args(args)
+        .current_dir(worktree_dir)
+        .env("PATH", crate::worker::enriched_path_env());
+    if let Some(token) = gh_token {
+        cmd.env("GH_TOKEN", token);
+    }
+    run_cmd_with_timeout(cmd, GH_CLI_TIMEOUT, "gh")
+}
+
+/// Result of fast local git validation/commit before releasing `project_git_lock` for network push.
+pub struct PreparedBranchPush {
+    pub branch: String,
+    pub remote_url: String,
+    pub ahead: Option<u64>,
+}
+
+/// Local validation before network `git push` on `repo_dir` (safe to run under short `project_git_lock`).
+pub fn prepare_current_branch_push(repo_dir: &str) -> Result<PreparedBranchPush> {
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return Err(anyhow!("目标目录不存在或不是有效的 Git 仓库。"));
+    }
+    let branch = current_branch(repo_dir)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        .ok_or_else(|| anyhow!("当前处于游离 HEAD 状态，无法直接推送分支。"))?;
+
+    if is_dirty(repo_dir) {
+        return Err(anyhow!(
+            "当前工作区存在未提交改动，请先提交后再推送分支 '{}'。",
+            branch
+        ));
+    }
+
+    let remote_out = git_cmd(repo_dir, &["remote", "get-url", "origin"])?;
+    if !remote_out.status.success() {
+        let stderr = String::from_utf8_lossy(&remote_out.stderr).trim().to_string();
+        return Err(anyhow!("未配置 origin 远程仓库: {}", stderr));
+    }
+    let remote_url = String::from_utf8_lossy(&remote_out.stdout).trim().to_string();
+
+    let ahead = git_cmd(repo_dir, &["rev-list", "--count", "@{u}..HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
+
+    Ok(PreparedBranchPush {
+        branch,
+        remote_url,
+        ahead,
+    })
+}
+
+/// Network push step for `push_current_branch` (runs WITHOUT holding `project_git_lock`).
+pub fn execute_current_branch_push(
+    repo_dir: &str,
+    prepared: PreparedBranchPush,
+) -> Result<PushBranchResult> {
+    let PreparedBranchPush {
+        branch,
+        remote_url,
+        ahead,
+    } = prepared;
+
+    if ahead == Some(0) {
+        return Ok(PushBranchResult {
+            branch_name: branch.clone(),
+            remote_name: "origin".to_string(),
+            pushed_commits: 0,
+            message: format!("分支 {} 已与远端 origin 同步，无需重复推送。", branch),
+        });
+    }
+
+    let push = git_push_with_auto_auth(repo_dir, &["push", "-u", "origin", &branch], &remote_url)?;
+    if !push.status.success() {
+        let stderr = String::from_utf8_lossy(&push.stderr).trim().to_string();
+        return Err(anyhow!("推送分支 '{}' 到 origin 失败: {}", branch, stderr));
+    }
+
+    let count = ahead.unwrap_or(1);
+    let message = match ahead {
+        Some(n) => format!("已将分支 {} 推送至 origin（{} 个提交）。", branch, n),
+        None => format!("已将新分支 {} 推送至 origin。", branch),
+    };
+    Ok(PushBranchResult {
+        branch_name: branch,
+        remote_name: "origin".to_string(),
+        pushed_commits: count,
+        message,
+    })
+}
+
+/// Pushes the currently checked-out branch of `repo_dir` to `origin` without `--force`.
+/// Auto-matches local `gh` multi-account tokens per-subprocess without mutating global `gh` state.
+pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
+    let prepared = prepare_current_branch_push(repo_dir)?;
+    execute_current_branch_push(repo_dir, prepared)
+}
+
+pub(super) fn extract_http_url_from_text(text: &str) -> Option<String> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .map(str::to_string)
+}
+
+fn parse_gh_pr_state_json(stdout: &[u8]) -> Option<String> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let raw = val.get("state").and_then(|v| v.as_str())?.trim();
+    match raw.to_ascii_uppercase().as_str() {
+        "OPEN" => Some("open".to_string()),
+        "MERGED" => Some("merged".to_string()),
+        "CLOSED" => Some("closed".to_string()),
+        _ => None,
+    }
+}
+
+fn is_priority_target_branch(name: &str) -> bool {
+    matches!(
+        name,
+        "main" | "master" | "develop" | "dev" | "trunk" | "staging" | "production"
+    ) || name.starts_with("release/")
+}
+
+/// Inspects a repository's Git context for the PR Lifecycle UI:
+/// - Whether `origin` remote is configured (`has_remote`)
+/// - Real `default_base_branch` (never hardcoded `"main"`)
+/// - Deduplicated `target_branches` (capped at 15, excluding `HEAD`, current feature `branch_name`,
+///   and any legacy `agent/*` branches)
+/// - Read-only GitHub PR state (`open` | `merged` | `closed`) when `pr_url` is set on a GitHub repo.
+pub fn inspect_git_context(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    base_branch: Option<&str>,
+    pr_url: Option<&str>,
+) -> TaskGitContext {
+    let fallback_base = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+        .to_string();
+
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return TaskGitContext {
+            has_remote: false,
+            default_base_branch: fallback_base,
+            target_branches: vec![],
+            pr_state: None,
+        };
+    }
+
+    let remote_url = git_cmd(repo_dir, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let has_remote = remote_url.is_some();
+
+    let excluded_branch = branch_name.map(str::trim).filter(|s| !s.is_empty());
+    let mut default_base_branch = detect_default_base_branch(repo_dir);
+    if excluded_branch == Some(default_base_branch.as_str()) {
+        // Avoid treating the task's own feature branch (e.g. when `repo_dir` is a worktree
+        // and `origin/HEAD` is unset) as the repository's default base branch.
+        if let Some(base) = base_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && excluded_branch != Some(*s))
+        {
+            default_base_branch = base.to_string();
+        } else {
+            default_base_branch = ["main", "master"]
+                .into_iter()
+                .find(|candidate| {
+                    let ref_name = format!("refs/heads/{}", candidate);
+                    git_cmd(repo_dir, &["rev-parse", "--verify", &ref_name])
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
+                .unwrap_or("main")
+                .to_string();
+        }
+    }
+
+    let mut target_branches: Vec<String> = Vec::new();
+    let mut push_branch = |raw: &str| {
+        if target_branches.len() >= 15 {
+            return;
+        }
+        let name = raw.trim();
+        if name.is_empty()
+            || name == "HEAD"
+            || name == "origin"
+            || name.contains("->")
+            || name.starts_with("agent/")
+        {
+            return;
+        }
+        if excluded_branch == Some(name) {
+            return;
+        }
+        if !target_branches.iter().any(|existing| existing == name) {
+            target_branches.push(name.to_string());
+        }
+    };
+
+    if let Some(base) = base_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        push_branch(base);
+    }
+    push_branch(&default_base_branch);
+
+    let mut collected_candidates: Vec<String> = Vec::new();
+    if let Ok(out) = git_cmd(
+        repo_dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"],
+    ) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let trimmed = line.trim();
+                if let Some(stripped) = trimmed.strip_prefix("origin/") {
+                    collected_candidates.push(stripped.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(out) = git_cmd(
+        repo_dir,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    ) {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                collected_candidates.push(line.trim().to_string());
+            }
+        }
+    }
+
+    // Prioritize standard integration/release branches before other branches so the 15-item cap
+    // always keeps real target branches (`main`/`master`/`develop`/`release/*`).
+    for candidate in &collected_candidates {
+        if is_priority_target_branch(candidate) {
+            push_branch(candidate);
+        }
+    }
+    for candidate in &collected_candidates {
+        if !is_priority_target_branch(candidate) {
+            push_branch(candidate);
+        }
+    }
+
+    let pr_state = match (
+        remote_url.as_deref(),
+        pr_url.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(url), Some(pr_ref)) => {
+            let is_github = parse_git_remote(url)
+                .map(|p| p.kind == GitHostKind::GitHub)
+                .unwrap_or(false);
+            if is_github {
+                let target = excluded_branch.unwrap_or(pr_ref);
+                let token = resolve_github_token_for_remote(repo_dir, url);
+                run_gh_cmd(
+                    repo_dir,
+                    &["pr", "view", target, "--json", "state"],
+                    token.as_deref(),
+                )
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_gh_pr_state_json(&o.stdout))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    TaskGitContext {
+        has_remote,
+        default_base_branch,
+        target_branches,
+        pr_state,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::init_temp_repo;
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_build_web_pr_url_github_gitlab_bitbucket_ssh_and_https() {
+        // GitHub SSH & HTTPS
+        assert_eq!(
+            build_web_pr_url(
+                "git@github.com:acme/agent-teams.git",
+                "main",
+                "agent/fix-auth-1234",
+                "Fix auth & login"
+            )
+            .as_deref(),
+            Some("https://github.com/acme/agent-teams/compare/main...agent/fix-auth-1234?expand=1&title=Fix%20auth%20%26%20login")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://ghp_secret@github.com/acme/agent-teams.git/",
+                "main",
+                "agent/pr-flow",
+                "一键 PR"
+            )
+            .as_deref(),
+            Some("https://github.com/acme/agent-teams/compare/main...agent/pr-flow?expand=1&title=%E4%B8%80%E9%94%AE%20PR")
+        );
+        // Credential must never leak
+        let gh_url = build_web_pr_url(
+            "https://user:supersecret@github.com/acme/repo.git",
+            "main",
+            "agent/x",
+            "t",
+        )
+        .unwrap();
+        assert!(!gh_url.contains("supersecret"));
+
+        // GitLab SSH (nested group) & HTTPS with custom port
+        assert_eq!(
+            build_web_pr_url(
+                "git@gitlab.com:org/sub/service.git",
+                "develop",
+                "agent/add-cache",
+                "Add cache"
+            )
+            .as_deref(),
+            Some("https://gitlab.com/org/sub/service/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Fadd-cache&merge_request%5Btarget_branch%5D=develop&merge_request%5Btitle%5D=Add%20cache")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://gitlab.corp.internal:8443/team/api.git",
+                "main",
+                "agent/feat",
+                ""
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal:8443/team/api/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Ffeat&merge_request%5Btarget_branch%5D=main")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "ssh://git@gitlab.corp.internal:2222/team/api.git",
+                "main",
+                "agent/feat",
+                "Title"
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal/team/api/-/merge_requests/new?merge_request%5Bsource_branch%5D=agent%2Ffeat&merge_request%5Btarget_branch%5D=main&merge_request%5Btitle%5D=Title")
+        );
+
+        // Bitbucket SSH & HTTPS
+        assert_eq!(
+            build_web_pr_url(
+                "git@bitbucket.org:workspace/mobile-app.git",
+                "main",
+                "agent/ui-polish",
+                "UI polish?"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/workspace/mobile-app/pull-requests/new?source=agent%2Fui-polish&dest=main&t=1&title=UI%20polish%3F")
+        );
+        assert_eq!(
+            build_web_pr_url(
+                "https://alice@bitbucket.org/workspace/mobile-app.git",
+                "main",
+                "agent/ui-polish",
+                "Fix"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/workspace/mobile-app/pull-requests/new?source=agent%2Fui-polish&dest=main&t=1&title=Fix")
+        );
+
+        // Invalid / unsupported remotes or empty branches return None
+        assert!(build_web_pr_url(
+            "https://git.example.org/org/repo.git",
+            "main",
+            "agent/a",
+            "t"
+        )
+        .is_none());
+        assert!(build_web_pr_url("/local/bare/repo.git", "main", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("file:///tmp/repo", "main", "agent/a", "t").is_none());
+        assert!(build_web_pr_url("git@github.com:acme/repo.git", "", "agent/a", "t").is_none());
+        assert!(
+            build_web_pr_url("git@github.com:acme/repo.git", "main", "   ", "t").is_none()
+        );
+    }
+
+    #[test]
+    fn test_extract_github_owner_and_push_current_branch_to_local_bare_remote() {
+        assert_eq!(
+            extract_github_owner("https://github.com/sj719045032/agent-teams.git"),
+            Some(("github.com".to_string(), "sj719045032".to_string()))
+        );
+        assert_eq!(
+            extract_github_owner("git@github.com:tinystone007/demo.git"),
+            Some(("github.com".to_string(), "tinystone007".to_string()))
+        );
+        assert_eq!(
+            extract_github_owner("https://gitlab.com/team/repo.git"),
+            None
+        );
+
+        let repo = init_temp_repo("agent-teams-push-local");
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-push-bare-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        assert!(Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(&bare)
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let repo_str = repo.to_string_lossy().to_string();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+
+        // Dirty repo must be rejected safely without silent auto-commit
+        fs::write(repo.join("untracked.txt"), "dirty").unwrap();
+        assert!(push_current_branch(&repo_str).is_err());
+        fs::remove_file(repo.join("untracked.txt")).unwrap();
+
+        // Clean repo pushes cleanly and second call detects already synced (0 commits)
+        let first = push_current_branch(&repo_str).unwrap();
+        assert_eq!(first.remote_name, "origin");
+        assert!(first.pushed_commits >= 1);
+
+        let second = push_current_branch(&repo_str).unwrap();
+        assert_eq!(second.pushed_commits, 0);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_detect_default_base_branch_and_inspect_git_context() {
+        // 1. Repo with `master` as sole branch (no remote) -> detects `master`
+        let repo =
+            std::env::temp_dir().join(format!("agent-teams-master-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().to_string();
+        assert!(git_cmd(&repo_str, &["init", "-b", "master"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["config", "user.email", "test@local"])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["config", "user.name", "Test"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "init"]).unwrap().status.success());
+
+        assert_eq!(detect_default_base_branch(&repo_str), "master");
+
+        // Local-only repo context: has_remote = false, default_base_branch = master
+        let local_ctx =
+            inspect_git_context(&repo_str, Some("feat/my-task-1234"), Some("master"), None);
+        assert!(!local_ctx.has_remote);
+        assert_eq!(local_ctx.default_base_branch, "master");
+        assert_eq!(local_ctx.target_branches, vec!["master".to_string()]);
+        assert_eq!(local_ctx.pr_state, None);
+
+        // 2. Add bare remote with `origin/HEAD -> origin/develop` + extra branches + legacy agent/*
+        let bare = std::env::temp_dir()
+            .join(format!("agent-teams-ctx-bare-{}.git", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["branch", "develop"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "release/v1"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "agent/legacy-1234"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["branch", "feat/current-ab12"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["push", "origin", "master", "develop", "release/v1"])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(
+            &repo_str,
+            &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop"]
+        )
+        .unwrap()
+        .status
+        .success());
+
+        // origin/HEAD wins over current branch `master`
+        assert_eq!(detect_default_base_branch(&repo_str), "develop");
+
+        let ctx = inspect_git_context(&repo_str, Some("feat/current-ab12"), Some("master"), None);
+        assert!(ctx.has_remote);
+        assert_eq!(ctx.default_base_branch, "develop");
+        assert_eq!(ctx.target_branches[0], "master");
+        assert_eq!(ctx.target_branches[1], "develop");
+        assert!(ctx.target_branches.contains(&"release/v1".to_string()));
+        assert!(!ctx.target_branches.contains(&"feat/current-ab12".to_string()));
+        assert!(!ctx.target_branches.contains(&"agent/legacy-1234".to_string()));
+        assert!(!ctx.target_branches.contains(&"HEAD".to_string()));
+        assert!(ctx.target_branches.len() <= 15);
+
+        // PR state JSON parsing helper
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"OPEN"}"#).as_deref(), Some("open"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"MERGED"}"#).as_deref(), Some("merged"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"CLOSED"}"#).as_deref(), Some("closed"));
+        assert_eq!(parse_gh_pr_state_json(br#"{"state":"UNKNOWN"}"#), None);
+        assert_eq!(parse_gh_pr_state_json(b"not-json"), None);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+}

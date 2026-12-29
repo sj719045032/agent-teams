@@ -1,0 +1,217 @@
+//! Master MCP handlers for Agent Team creation, inspection, messaging, and safe disbandment.
+
+use crate::mcp::result::ToolExecResult;
+use crate::models::{normalize_provider_id, CreateTeamInput, CreateTeamMemberInput};
+use crate::orchestrator::Orchestrator;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub(super) fn execute(
+    orch: &Arc<Orchestrator>,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<ToolExecResult> {
+    match name {
+        "create_team" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 title"))?
+                .to_string();
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let max_handoff_rounds = args.get("max_handoff_rounds").and_then(|v| v.as_i64());
+            let raw_members = args
+                .get("members")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow::anyhow!("缺少 members 成员列表"))?;
+            let mut members = Vec::with_capacity(raw_members.len());
+            for item in raw_members {
+                let member_name = item
+                    .get("member_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("成员缺少 member_name"))?
+                    .to_string();
+                let project = item
+                    .get("project")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let prompt = item
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("成员 {} 缺少 prompt", member_name))?
+                    .to_string();
+                let title_opt = item.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                let provider = item
+                    .get("provider")
+                    .and_then(|v| v.as_str())
+                    .map(normalize_provider_id);
+                let model = item.get("model").and_then(|v| v.as_str()).map(str::to_string);
+                let isolation = item
+                    .get("isolation")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let share_workdir_with = item
+                    .get("share_workdir_with")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let native_team = item
+                    .get("native_team")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let start_immediately = item
+                    .get("start_immediately")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let depends_on_members: Vec<String> = item
+                    .get("depends_on_members")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                members.push(CreateTeamMemberInput {
+                    member_name,
+                    project,
+                    title: title_opt,
+                    prompt,
+                    provider,
+                    model,
+                    isolation,
+                    share_workdir_with,
+                    native_team,
+                    start_immediately,
+                    depends_on_members,
+                });
+            }
+
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let backlog_item_id = match args
+                .get("backlog_item_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_bl) => Some(orch.backlog_service.resolve_item_id(raw_bl)?),
+                None => None,
+            };
+            let detail = orch.create_team(CreateTeamInput {
+                title,
+                goal,
+                max_handoff_rounds,
+                members,
+            })?;
+            let team_entity_id = format!("team:{}", detail.team.id);
+            let linked_backlog_item_id = if let Some(ref bl_id) = backlog_item_id {
+                Some(
+                    orch.backlog_service
+                        .link_execution_and_start(bl_id, None, Some(&detail.team.id), None)?
+                        .id,
+                )
+            } else {
+                None
+            };
+            if let Some(goal_text) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![team_entity_id.clone()],
+                    goal_text,
+                );
+                orch.emit_continuations_changed();
+            }
+            let res = ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+                "team_id": detail.team.id,
+                "title": detail.team.title,
+                "status": detail.team.status,
+                "max_handoff_rounds": detail.team.max_handoff_rounds,
+                "linked_backlog_item_id": linked_backlog_item_id,
+                "members": detail.members.iter().map(|m| json!({
+                    "task_id": m.id,
+                    "member_name": m.member_name,
+                    "project": m.project_name,
+                    "provider": m.provider,
+                    "mode": m.mode,
+                    "status": m.status,
+                    "workdir": m.workdir,
+                    "isolation_type": m.isolation_type
+                })).collect::<Vec<_>>()
+            }))?)
+            .with_dispatched_task(team_entity_id);
+            Ok(res)
+        }
+        "get_team_detail" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let detail = orch.get_team_detail(team_id)?;
+            Ok(ToolExecResult::query(serde_json::to_string_pretty(&detail)?))
+        }
+        "post_team_message" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 content"))?;
+            let mentions: Vec<String> = args
+                .get("mentions")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let continuation_goal = args
+                .get("continuation_goal")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let msg =
+                orch.post_team_message(team_id, None, "master", &mentions, content, false, &[])?;
+            let team_entity_id = format!("team:{}", team_id);
+            if let Some(goal_text) = continuation_goal {
+                let session_key = orch.active_master_session_key();
+                orch.continuation.register_continuation_intent(
+                    &session_key,
+                    vec![team_entity_id.clone()],
+                    goal_text,
+                );
+                orch.emit_continuations_changed();
+            }
+            let res = ToolExecResult::mutation(serde_json::to_string_pretty(&msg)?);
+            if !msg.mentions.is_empty() {
+                Ok(res.with_dispatched_task(team_entity_id))
+            } else {
+                Ok(res.with_touched_task(team_entity_id))
+            }
+        }
+        "disband_team" => {
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let team = orch.disband_team(team_id)?;
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?))
+        }
+        other => Err(anyhow::anyhow!("未知小队工具: {}", other)),
+    }
+}
