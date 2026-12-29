@@ -9,11 +9,15 @@ use crate::master::{
     MasterTraceEvent, PersistentMasterAcp, TaskStreamEvent,
 };
 use crate::models::{
-    MasterMessage, ModelInfo, Project, QueuedTaskFollowup, Task, Team, UiActionEvent,
-    WorkflowGateDecision,
+    MasterMessage, ModelInfo, Project, QueuedTaskFollowup, Task, TaskStatus, Team, TeamStatus,
+    UiActionEvent, WorkflowGateDecision, WorkflowRunStatus,
 };
 use crate::scheduler::{SchedulerConfig, TaskScheduler};
 use crate::services::continuation_service::MasterContinuationEngine;
+pub use crate::services::recovery_service::{
+    ResumeInterruptedResult, StartupRecoveryReport, StartupRecoveryService, StartupRecoveryState,
+    WorktreeConsistencyOutcome,
+};
 use crate::services::report_batch::ReportBatchTracker;
 pub use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
 use crate::worker::approval::{ApprovalBroker, ApprovalDecision, PendingApproval};
@@ -29,24 +33,6 @@ use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use uuid::Uuid;
 
 pub use crate::services::project_service::{build_terminal_open_command, parse_ide_command};
-
-/// Interrupted tasks & teams detected at application startup that can be resumed in one click
-/// (or automatically when `AppSettings::auto_resume_interrupted` is enabled).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StartupRecoveryState {
-    pub standalone_task_ids: Vec<String>,
-    pub team_ids: Vec<String>,
-}
-
-/// Summary returned after resuming interrupted tasks & teams from startup recovery.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ResumeInterruptedResult {
-    pub resumed_tasks: usize,
-    pub resumed_teams: usize,
-    pub failed: usize,
-}
 
 #[derive(Debug, Clone)]
 pub(crate) struct QueuedLaunchSpec {
@@ -122,7 +108,7 @@ pub struct Orchestrator {
     pub(crate) task_started_at: Mutex<HashMap<String, i64>>,
     pub(crate) queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
     pub(crate) queued_followups: Mutex<HashMap<String, Vec<QueuedTaskFollowup>>>,
-    startup_recovery: Mutex<Option<StartupRecoveryState>>,
+    pub recovery: StartupRecoveryService,
     worktrees_root: PathBuf,
 }
 
@@ -135,28 +121,7 @@ impl Orchestrator {
         let (worker_event_tx, worker_event_rx) = mpsc::unbounded_channel();
         let (system_callback_tx, system_callback_rx) = mpsc::unbounded_channel();
 
-        // 1. Crash recovery: converge any leftover running/queued tasks & active teams from an unexpected exit
-        let initial_recovery = match db.reconcile_interrupted_tasks(&HashSet::new()) {
-            Ok(report) => {
-                logging::info("recovery", &report.summary);
-                if report.recovered_standalone_task_ids.is_empty()
-                    && report.recovered_paused_team_ids.is_empty()
-                {
-                    None
-                } else {
-                    Some(StartupRecoveryState {
-                        standalone_task_ids: report.recovered_standalone_task_ids,
-                        team_ids: report.recovered_paused_team_ids,
-                    })
-                }
-            }
-            Err(e) => {
-                logging::warn("recovery", &format!("启动任务崩溃恢复巡检失败: {}", e));
-                None
-            }
-        };
-
-        // 2. Initialize concurrency scheduler from persisted settings
+        // 1. Initialize concurrency scheduler from persisted settings
         let max_workers = db
             .load_settings()
             .map(|s| s.max_concurrent_workers)
@@ -170,11 +135,18 @@ impl Orchestrator {
 
         let worktrees_root = db.worktrees_root().to_path_buf();
         let enable_startup_gc = db.uses_primary_data_dir();
+        let approvals = Arc::new(ApprovalBroker::new());
+        let recovery = StartupRecoveryService::new(
+            Arc::clone(&db),
+            Arc::clone(&approvals),
+            Arc::clone(&host),
+            worktrees_root.clone(),
+        );
 
         let orch = Arc::new(Self {
             db,
             workers: Arc::new(WorkerPool::new()),
-            approvals: Arc::new(ApprovalBroker::new()),
+            approvals,
             scheduler,
             continuation: MasterContinuationEngine::new(),
             provider_registry: Arc::new(ProviderRegistry::with_builtin_providers()),
@@ -205,9 +177,16 @@ impl Orchestrator {
             task_started_at: Mutex::new(HashMap::new()),
             queued_launches: Mutex::new(HashMap::new()),
             queued_followups: Mutex::new(HashMap::new()),
-            startup_recovery: Mutex::new(initial_recovery),
+            recovery,
             worktrees_root,
         });
+
+        // 2. Production startup crash recovery: reconcile interrupted tasks/teams, validate &
+        // repair interrupted worktrees, recover interrupted workflows & re-hydrate AwaitingGate
+        // approval cards BEFORE exposing the orchestrator to UI/MCP/background loops.
+        if let Err(e) = orch.run_startup_recovery() {
+            logging::warn("recovery", &format!("启动断点恢复巡检失败: {}", e));
+        }
 
         {
             let orch_clone = Arc::clone(&orch);
@@ -442,80 +421,62 @@ impl Orchestrator {
         *guard = url;
     }
 
-    /// Returns any pending interrupted standalone tasks & paused teams from startup recovery.
+    /// Runs the full idempotent startup crash-recovery pipeline against the current DB state
+    /// while skipping any tasks currently live in `self.workers`.
+    pub fn run_startup_recovery(&self) -> Result<StartupRecoveryReport> {
+        let active_ids = self.workers.active_task_ids();
+        self.recovery.run_startup_recovery(&active_ids)
+    }
+
+    /// Returns the most recent `StartupRecoveryReport` captured during startup recovery.
+    pub fn last_startup_recovery_report(&self) -> Option<StartupRecoveryReport> {
+        self.recovery.last_report()
+    }
+
+    /// Returns any pending interrupted standalone tasks, paused teams & paused workflows from
+    /// startup recovery after verifying live DB state.
     pub fn get_startup_recovery(&self) -> Option<StartupRecoveryState> {
-        let guard = self
-            .startup_recovery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let state = guard.as_ref()?;
-        let standalone_task_ids: Vec<String> = state
-            .standalone_task_ids
-            .iter()
-            .filter(|id| {
-                self.db
-                    .get_task(id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.status == "stopped")
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        let team_ids: Vec<String> = state
-            .team_ids
-            .iter()
-            .filter(|id| {
-                self.db
-                    .get_team(id)
-                    .ok()
-                    .flatten()
-                    .map(|t| t.status == "paused")
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        if standalone_task_ids.is_empty() && team_ids.is_empty() {
-            None
-        } else {
-            Some(StartupRecoveryState {
-                standalone_task_ids,
-                team_ids,
-            })
-        }
+        self.recovery.get_pending_recovery()
     }
 
     pub fn dismiss_startup_recovery(&self) {
-        if let Ok(mut guard) = self.startup_recovery.lock() {
-            *guard = None;
-        }
-        self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+        self.recovery.dismiss();
     }
 
-    /// Resumes all startup-interrupted standalone tasks AND paused teams atomically.
+    /// Resumes all startup-interrupted standalone tasks, paused teams & paused workflows
+    /// atomically and idempotently:
+    /// - Completed (`done`), `archived`, or already-running tasks are never re-dispatched.
+    /// - Completed or `disbanded` teams are never re-activated.
+    /// - `Completed`, `Cancelled`, or `AwaitingGate` workflows are never bypassed or re-dispatched.
+    /// - Tasks linked to a recovered workflow are deduplicated against standalone/team resumes.
     pub fn resume_interrupted_work(&self) -> Result<ResumeInterruptedResult> {
-        let pending = {
-            let mut guard = self
-                .startup_recovery
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        let Some(state) = pending else {
-            self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+        let Some(state) = self.recovery.take_pending_recovery() else {
+            self.emit_event(
+                "startup-recovery-changed",
+                Option::<StartupRecoveryState>::None,
+            );
             return Ok(ResumeInterruptedResult::default());
         };
 
         let mut result = ResumeInterruptedResult::default();
+        let mut resumed_task_ids: HashSet<String> = HashSet::new();
+        let mut resumed_team_ids: HashSet<String> = HashSet::new();
+
         for task_id in &state.standalone_task_ids {
-            let still_stopped = self
-                .db
-                .get_task(task_id)
-                .ok()
-                .flatten()
-                .map(|t| t.status == "stopped")
-                .unwrap_or(false);
-            if !still_stopped {
+            let Ok(Some(task)) = self.db.get_task(task_id) else {
+                continue;
+            };
+            if TaskStatus::from_str_opt(&task.status) != Some(TaskStatus::Stopped) {
+                continue;
+            }
+            if let WorktreeConsistencyOutcome::Blocked { reason } =
+                self.recovery.validate_and_repair_task_worktree(&task)
+            {
+                logging::warn(
+                    "recovery",
+                    &format!("跳过工作区异常的中断任务 {}: {}", task_id, reason),
+                );
+                result.failed += 1;
                 continue;
             }
             match self.send_to_task(
@@ -527,7 +488,10 @@ impl Orchestrator {
                 false,
                 vec![],
             ) {
-                Ok(_) => result.resumed_tasks += 1,
+                Ok(_) => {
+                    result.resumed_tasks += 1;
+                    resumed_task_ids.insert(task_id.clone());
+                }
                 Err(e) => {
                     logging::warn(
                         "recovery",
@@ -544,13 +508,23 @@ impl Orchestrator {
                 .get_team(team_id)
                 .ok()
                 .flatten()
-                .map(|t| t.status == "paused")
-                .unwrap_or(false);
+                .and_then(|t| TeamStatus::from_str_opt(&t.status))
+                == Some(TeamStatus::Paused);
             if !still_paused {
                 continue;
             }
             match self.resume_team(team_id) {
-                Ok(_) => result.resumed_teams += 1,
+                Ok(detail) => {
+                    result.resumed_teams += 1;
+                    resumed_team_ids.insert(team_id.clone());
+                    for member in detail.members {
+                        if TaskStatus::from_str_opt(&member.status)
+                            .is_some_and(TaskStatus::is_live)
+                        {
+                            resumed_task_ids.insert(member.id);
+                        }
+                    }
+                }
                 Err(e) => {
                     logging::warn(
                         "recovery",
@@ -561,7 +535,117 @@ impl Orchestrator {
             }
         }
 
-        self.emit_event("startup-recovery-changed", Option::<StartupRecoveryState>::None);
+        for wf_id in &state.workflow_run_ids {
+            let Ok(Some(run)) = self.db.get_workflow_run(wf_id) else {
+                continue;
+            };
+            if run.status != WorkflowRunStatus::Paused {
+                continue;
+            }
+            match self.resume_workflow_run(wf_id) {
+                Ok(updated_run) => {
+                    if !updated_run.status.is_active() {
+                        continue;
+                    }
+                    result.resumed_workflows += 1;
+
+                    let step_idx = updated_run.current_step_index.max(0) as usize;
+                    let Some(current_step) = updated_run.steps.get(step_idx) else {
+                        continue;
+                    };
+
+                    if let Some(ref linked_task_id) = current_step.linked_task_id {
+                        if !resumed_task_ids.contains(linked_task_id) {
+                            if let Ok(Some(task)) = self.db.get_task(linked_task_id) {
+                                if TaskStatus::from_str_opt(&task.status)
+                                    == Some(TaskStatus::Stopped)
+                                {
+                                    match self.recovery.validate_and_repair_task_worktree(&task) {
+                                        WorktreeConsistencyOutcome::Blocked { reason } => {
+                                            logging::warn(
+                                                "recovery",
+                                                &format!(
+                                                    "工作流 {} 关联任务 {} 工作区异常，跳过自动续跑: {}",
+                                                    wf_id, linked_task_id, reason
+                                                ),
+                                            );
+                                            result.failed += 1;
+                                        }
+                                        WorktreeConsistencyOutcome::Healthy
+                                        | WorktreeConsistencyOutcome::Repaired { .. } => {
+                                            match self.send_to_task(
+                                                linked_task_id,
+                                                "上次运行因应用重启被中断，工作流已恢复，请从断点继续完成当前步骤。".to_string(),
+                                                None,
+                                                None,
+                                                None,
+                                                false,
+                                                vec![],
+                                            ) {
+                                                Ok(_) => {
+                                                    result.resumed_tasks += 1;
+                                                    resumed_task_ids.insert(linked_task_id.clone());
+                                                }
+                                                Err(e) => {
+                                                    logging::warn(
+                                                        "recovery",
+                                                        &format!(
+                                                            "恢复工作流 {} 关联任务 {} 失败: {}",
+                                                            wf_id, linked_task_id, e
+                                                        ),
+                                                    );
+                                                    result.failed += 1;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ref linked_team_id) = current_step.linked_team_id {
+                        if !resumed_team_ids.contains(linked_team_id) {
+                            let is_paused = self
+                                .db
+                                .get_team(linked_team_id)
+                                .ok()
+                                .flatten()
+                                .and_then(|t| TeamStatus::from_str_opt(&t.status))
+                                == Some(TeamStatus::Paused);
+                            if is_paused {
+                                match self.resume_team(linked_team_id) {
+                                    Ok(_) => {
+                                        result.resumed_teams += 1;
+                                        resumed_team_ids.insert(linked_team_id.clone());
+                                    }
+                                    Err(e) => {
+                                        logging::warn(
+                                            "recovery",
+                                            &format!(
+                                                "恢复工作流 {} 关联小队 {} 失败: {}",
+                                                wf_id, linked_team_id, e
+                                            ),
+                                        );
+                                        result.failed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    logging::warn(
+                        "recovery",
+                        &format!("自动/批量恢复中断工作流 {} 失败: {}", wf_id, e),
+                    );
+                    result.failed += 1;
+                }
+            }
+        }
+
+        self.emit_event(
+            "startup-recovery-changed",
+            Option::<StartupRecoveryState>::None,
+        );
         self.emit_tasks_changed();
         self.emit_teams_changed();
         Ok(result)
@@ -569,7 +653,7 @@ impl Orchestrator {
 
     /// Triggered once right after the embedded MCP server finishes binding:
     /// if `AppSettings::auto_resume_interrupted` is enabled, automatically resumes all
-    /// interrupted standalone tasks & teams from the prior session.
+    /// interrupted standalone tasks, paused teams & paused workflows from the prior session.
     pub fn maybe_auto_resume_interrupted(&self) {
         let auto_resume = self
             .db
@@ -586,12 +670,16 @@ impl Orchestrator {
             return;
         }
         match self.resume_interrupted_work() {
-            Ok(res) if res.resumed_tasks > 0 || res.resumed_teams > 0 => {
+            Ok(res)
+                if res.resumed_tasks > 0
+                    || res.resumed_teams > 0
+                    || res.resumed_workflows > 0 =>
+            {
                 logging::info(
                     "recovery",
                     &format!(
-                        "启动自动恢复完成：续跑 {} 个独立任务、{} 个协作小队（失败 {}）",
-                        res.resumed_tasks, res.resumed_teams, res.failed
+                        "启动自动恢复完成：续跑 {} 个独立任务、{} 个协作小队、{} 条工作流（失败 {}）",
+                        res.resumed_tasks, res.resumed_teams, res.resumed_workflows, res.failed
                     ),
                 );
                 self.emit_event("startup-recovery-auto-resumed", res);

@@ -316,6 +316,11 @@ impl WorkerPool {
         }
     }
 
+    /// Returns a snapshot of all task IDs that currently have an active in-memory worker run.
+    pub fn active_task_ids(&self) -> std::collections::HashSet<String> {
+        self.lock_entries().keys().cloned().collect()
+    }
+
     /// Stops a running task while keeping its run_id registered until Stopped event arrives.
     pub fn stop(&self, task_id: &str) -> bool {
         let mut map = self.lock_entries();

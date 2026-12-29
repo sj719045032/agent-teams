@@ -100,6 +100,138 @@ pub fn is_git_repo(path: &str) -> bool {
         .unwrap_or(false)
 }
 
+pub fn branch_exists(project_path: &str, branch_name: &str) -> bool {
+    let trimmed = branch_name.trim();
+    if trimmed.is_empty() || !is_git_repo(project_path) {
+        return false;
+    }
+    let ref_name = format!("refs/heads/{}", trimmed);
+    git_cmd(project_path, &["rev-parse", "--verify", &ref_name])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Prunes stale git worktree administrative metadata in `project_path` (no-op if not a git repo).
+pub fn prune_worktrees(project_path: &str) -> Result<()> {
+    if !Path::new(project_path).exists() || !is_git_repo(project_path) {
+        return Ok(());
+    }
+    let out = git_cmd(project_path, &["worktree", "prune"])?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!("清理过期 Worktree 元数据失败: {}", stderr));
+    }
+    Ok(())
+}
+
+/// Outcome of validating or repairing an interrupted task's git worktree on startup recovery.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeRepairOutcome {
+    /// Existing worktree directory is present and a valid git working tree.
+    Healthy,
+    /// Missing/empty worktree was re-materialized onto its existing branch (preserving commits).
+    ReattachedExistingBranch { branch: String },
+    /// Missing/empty worktree was freshly created on its planned branch from `HEAD`.
+    CreatedFreshBranch { branch: String },
+}
+
+/// Safely validates or repairs a `worktree`-isolated task directory after an unexpected restart.
+///
+/// Guarantees:
+/// - Never deletes non-empty directories (prevents any risk of losing uncommitted user files).
+/// - Runs `git worktree prune` before re-attaching so stale `.git/worktrees/*` records never block repair.
+/// - Re-attaches an existing branch if present (preserving prior commits), otherwise creates the
+///   planned branch from `HEAD` (handling crashes during async worktree materialization).
+pub fn repair_missing_worktree(
+    project_path: &str,
+    workdir: &str,
+    branch_name: Option<&str>,
+    worktrees_root: &Path,
+) -> Result<WorktreeRepairOutcome> {
+    let wt_path = Path::new(workdir);
+    if wt_path.is_dir() && wt_path.join(".git").exists() && is_git_repo(workdir) {
+        return Ok(WorktreeRepairOutcome::Healthy);
+    }
+
+    if !Path::new(project_path).is_dir() || !is_git_repo(project_path) {
+        return Err(anyhow!(
+            "主仓库目录不存在或不是有效的 Git 仓库: {}",
+            project_path
+        ));
+    }
+
+    // Refuse to delete any non-empty corrupted directory so user files are never lost.
+    if wt_path.exists() {
+        let meta = std::fs::symlink_metadata(wt_path)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(anyhow!(
+                "工作区路径不是有效目录（已保留现场以防数据损坏）: {}",
+                workdir
+            ));
+        }
+        let is_empty = std::fs::read_dir(wt_path)?.next().is_none();
+        if !is_empty {
+            return Err(anyhow!(
+                "Worktree 目录缺少有效 .git 元数据且非空，已保留现场待人工核查: {}",
+                workdir
+            ));
+        }
+        // Only remove an empty broken placeholder directory if strictly contained inside worktrees_root.
+        let root_canon = std::fs::canonicalize(worktrees_root).ok();
+        let wt_canon = std::fs::canonicalize(wt_path).ok();
+        let inside_root = match (root_canon, wt_canon) {
+            (Some(root), Some(wt)) => wt.starts_with(&root) && wt != root,
+            _ => false,
+        };
+        if !inside_root {
+            return Err(anyhow!(
+                "异常 Worktree 目录位于受管 worktrees 根目录之外，拒绝自动重建: {}",
+                workdir
+            ));
+        }
+        std::fs::remove_dir(wt_path)?;
+    }
+
+    let branch = branch_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("中断任务的 Worktree 缺少分支名，无法自动重建"))?;
+
+    prune_worktrees(project_path)?;
+
+    if let Some(parent) = wt_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if branch_exists(project_path, branch) {
+        let out = git_cmd(project_path, &["worktree", "add", workdir, branch])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "按已有分支 {} 重挂 Worktree 失败: {}",
+                branch,
+                stderr
+            ));
+        }
+        Ok(WorktreeRepairOutcome::ReattachedExistingBranch {
+            branch: branch.to_string(),
+        })
+    } else {
+        let out = git_cmd(project_path, &["worktree", "add", "-b", branch, workdir, "HEAD"])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow!(
+                "重建缺失 Worktree 分支 {} 失败: {}",
+                branch,
+                stderr
+            ));
+        }
+        Ok(WorktreeRepairOutcome::CreatedFreshBranch {
+            branch: branch.to_string(),
+        })
+    }
+}
+
 pub fn current_branch(path: &str) -> Option<String> {
     let out = git_cmd(path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     if !out.status.success() {

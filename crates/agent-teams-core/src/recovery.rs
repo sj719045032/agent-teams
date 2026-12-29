@@ -1,3 +1,4 @@
+use crate::models::{TaskStatus, TeamStatus};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use rusqlite::{params, Connection};
@@ -138,9 +139,11 @@ pub fn reconcile_interrupted_tasks(
                     continue;
                 }
 
-                match prev_status.as_str() {
-                    "running" | "waiting_input" => recovered_from_running += 1,
-                    "queued" => recovered_from_queued += 1,
+                match TaskStatus::from_str_opt(prev_status) {
+                    Some(TaskStatus::Running | TaskStatus::WaitingInput) => {
+                        recovered_from_running += 1
+                    }
+                    Some(TaskStatus::Queued) => recovered_from_queued += 1,
                     _ => {}
                 }
 
@@ -229,18 +232,24 @@ pub fn reconcile_interrupted_tasks(
                 }
                 let has_live_member = statuses
                     .iter()
-                    .any(|s| matches!(s.as_str(), "running" | "queued" | "waiting_input"));
+                    .filter_map(|s| TaskStatus::from_str_opt(s))
+                    .any(TaskStatus::is_live);
                 if has_live_member {
                     continue;
                 }
-                let all_done = statuses
-                    .iter()
-                    .all(|s| matches!(s.as_str(), "done" | "archived"));
-                let next_status = if all_done { "completed" } else { "paused" };
-                let changed = update_team_stmt.execute(params![next_status, now, team_id])?;
+                let all_done = statuses.iter().all(|s| {
+                    TaskStatus::from_str_opt(s)
+                        .is_some_and(TaskStatus::is_completed_or_archived)
+                });
+                let next_status = if all_done {
+                    TeamStatus::Completed
+                } else {
+                    TeamStatus::Paused
+                };
+                let changed = update_team_stmt.execute(params![next_status.as_str(), now, team_id])?;
                 if changed > 0 {
                     recovered_team_ids.push(team_id.clone());
-                    if next_status == "paused" {
+                    if next_status == TeamStatus::Paused {
                         recovered_paused_team_ids.push(team_id.clone());
                     }
                 }

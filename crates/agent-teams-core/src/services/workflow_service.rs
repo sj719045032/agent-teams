@@ -10,17 +10,18 @@
 //!   `WorkflowRunStatus::AwaitingGate` and registers a `workflow_gate` approval card, even
 //!   when `AutonomyLevel::HandsFree` AND `PermissionMode::Turbo` are active.
 
+use crate::db::Database;
 use crate::git;
 use crate::guardrails::GuardrailDecision;
+use crate::host::{emit_serialized, HostBridge};
 use crate::i18n;
-use crate::logging;
 use crate::models::{
     Project, ProjectRunbook, RunbookCommitStep, RunbookPrepareStep, WorkflowFailurePolicy,
     WorkflowGateDecision, WorkflowRun, WorkflowRunStatus, WorkflowStep, WorkflowStepKind,
     WorkflowStepStatus,
 };
 use crate::orchestrator::Orchestrator;
-use crate::worker::approval::{PendingApproval, WorkflowGateRequest};
+use crate::worker::approval::{ApprovalBroker, PendingApproval, WorkflowGateRequest};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -159,7 +160,7 @@ fn cancel_all_gate_waiters_for_run(run_id: &str) {
     }
 }
 
-fn step_requires_irreversible_gate(step: &WorkflowStep) -> bool {
+pub(crate) fn step_requires_irreversible_gate(step: &WorkflowStep) -> bool {
     step.kind == WorkflowStepKind::ReleaseCheckpoint || step.irreversible
 }
 
@@ -307,6 +308,92 @@ async fn run_shell_command_captured(
     })
 }
 
+/// Shared helper that registers a `workflow_gate` checkpoint card in `ApprovalBroker`,
+/// emits `"approval-requested"`, and sends a native notification when enabled.
+/// Used by both live workflow transitions and startup crash-recovery gate re-hydration.
+pub(crate) fn register_workflow_gate_card(
+    db: &Database,
+    approvals: &ApprovalBroker,
+    host: &dyn HostBridge,
+    run: &WorkflowRun,
+    step: &WorkflowStep,
+    summary: &str,
+    metadata: Value,
+) -> PendingApproval {
+    let project_name = db
+        .get_project(&run.project_id)
+        .ok()
+        .flatten()
+        .map(|p| p.name)
+        .unwrap_or_else(|| run.project_id.clone());
+    let settings = db.load_settings().unwrap_or_default();
+    let locale = i18n::normalize_locale(&settings.language);
+    let title = match locale {
+        i18n::Locale::EnUs => format!("Workflow Gate · {}", step.name),
+        i18n::Locale::ZhCn => format!("工作流确认闸门 · {}", step.name),
+    };
+    let detail = if summary.trim().is_empty() {
+        step.command
+            .as_deref()
+            .map(|c| format!("即将执行不可逆操作：{}", c))
+            .unwrap_or_else(|| format!("等待确认执行步骤《{}》", step.name))
+    } else {
+        summary.trim().to_string()
+    };
+
+    let request = WorkflowGateRequest {
+        workflow_run_id: run.id.clone(),
+        workflow_step_id: step.id.clone(),
+        project_id: run.project_id.clone(),
+        command: step.command.clone(),
+        irreversible: step_requires_irreversible_gate(step),
+        metadata,
+    };
+
+    let (pending, replaced) = approvals.register_workflow_gate(
+        step.linked_task_id
+            .clone()
+            .unwrap_or_else(|| format!("workflow:{}", run.id)),
+        project_name.clone(),
+        run.goal.clone(),
+        settings.master_provider.clone(),
+        title,
+        detail,
+        request,
+    );
+
+    for old in replaced {
+        emit_serialized(
+            host,
+            "approval-resolved",
+            &json!({
+                "approvalId": old.approval_id,
+                "taskId": old.task_id,
+                "workflowRunId": old.workflow_run_id,
+                "workflowStepId": old.workflow_step_id,
+                "allowed": false,
+                "allowTask": false,
+            }),
+        );
+    }
+
+    emit_serialized(host, "approval-requested", &pending);
+    if settings.notifications_enabled {
+        let (notif_title, notif_body) = match locale {
+            i18n::Locale::EnUs => (
+                format!("Confirmation Required · {}", project_name),
+                format!("\"{}\" paused at gate: {}", run.goal, step.name),
+            ),
+            i18n::Locale::ZhCn => (
+                format!("需要确认放行 · {}", project_name),
+                format!("《{}》已停在闸门「{}」，等待你确认", run.goal, step.name),
+            ),
+        };
+        host.notify(&notif_title, &notif_body);
+    }
+    pending
+}
+
 impl Orchestrator {
     fn emit_workflow_run_updated(&self, run: &WorkflowRun) {
         self.emit_event("workflow-run-updated", json!({ "workflowRun": run }));
@@ -326,76 +413,15 @@ impl Orchestrator {
         summary: &str,
         metadata: Value,
     ) -> PendingApproval {
-        let project_name = self
-            .db
-            .get_project(&run.project_id)
-            .ok()
-            .flatten()
-            .map(|p| p.name)
-            .unwrap_or_else(|| run.project_id.clone());
-        let settings = self.db.load_settings().unwrap_or_default();
-        let locale = i18n::normalize_locale(&settings.language);
-        let title = match locale {
-            i18n::Locale::EnUs => format!("Workflow Gate · {}", step.name),
-            i18n::Locale::ZhCn => format!("工作流确认闸门 · {}", step.name),
-        };
-        let detail = if summary.trim().is_empty() {
-            step.command
-                .as_deref()
-                .map(|c| format!("即将执行不可逆操作：{}", c))
-                .unwrap_or_else(|| format!("等待确认执行步骤《{}》", step.name))
-        } else {
-            summary.trim().to_string()
-        };
-
-        let request = WorkflowGateRequest {
-            workflow_run_id: run.id.clone(),
-            workflow_step_id: step.id.clone(),
-            project_id: run.project_id.clone(),
-            command: step.command.clone(),
-            irreversible: step_requires_irreversible_gate(step),
+        register_workflow_gate_card(
+            &self.db,
+            &self.approvals,
+            self.host.as_ref(),
+            run,
+            step,
+            summary,
             metadata,
-        };
-
-        let (pending, replaced) = self.approvals.register_workflow_gate(
-            step.linked_task_id
-                .clone()
-                .unwrap_or_else(|| format!("workflow:{}", run.id)),
-            project_name.clone(),
-            run.goal.clone(),
-            settings.master_provider.clone(),
-            title,
-            detail.clone(),
-            request,
-        );
-
-        for old in replaced {
-            self.emit_event(
-                "approval-resolved",
-                json!({
-                    "approvalId": old.approval_id,
-                    "taskId": old.task_id,
-                    "workflowRunId": old.workflow_run_id,
-                    "workflowStepId": old.workflow_step_id,
-                    "allowed": false,
-                    "allowTask": false,
-                }),
-            );
-        }
-
-        self.emit_event("approval-requested", &pending);
-        let (notif_title, notif_body) = match locale {
-            i18n::Locale::EnUs => (
-                format!("Confirmation Required · {}", project_name),
-                format!("\"{}\" paused at gate: {}", run.goal, step.name),
-            ),
-            i18n::Locale::ZhCn => (
-                format!("需要确认放行 · {}", project_name),
-                format!("《{}》已停在闸门「{}」，等待你确认", run.goal, step.name),
-            ),
-        };
-        self.send_native_notification(&notif_title, &notif_body);
-        pending
+        )
     }
 
     /// Creates and persists a new multi-stage `WorkflowRun` with its ordered `WorkflowStep`s.
@@ -1242,94 +1268,11 @@ impl Orchestrator {
         Ok(run)
     }
 
-    /// Crash-safe startup recovery: scans persisted SQLite `WorkflowRun`s that were active
-    /// (`Running | Verifying | Delivering`) when the app exited unexpectedly and converges
-    /// them safely to `Paused` (or `AwaitingGate` for irreversible checkpoints) from the last
-    /// checkpointed step without losing already-passed steps.
+    /// Crash-safe startup recovery: delegates to `StartupRecoveryService` to scan persisted
+    /// SQLite `WorkflowRun`s (`Running | Verifying | Delivering` and `AwaitingGate`) and converge
+    /// them idempotently without losing passed steps or bypassing irreversible gates.
     pub fn recover_interrupted_workflows(&self) -> Result<Vec<WorkflowRun>, String> {
-        let all_runs = self
-            .db
-            .list_workflow_runs(None)
-            .map_err(|e| format!("扫描中断工作流失败: {}", e))?;
-
-        let now = Utc::now().timestamp_millis();
-        let mut recovered = Vec::new();
-
-        for mut run in all_runs {
-            if !matches!(
-                run.status,
-                WorkflowRunStatus::Running
-                    | WorkflowRunStatus::Verifying
-                    | WorkflowRunStatus::Delivering
-            ) {
-                continue;
-            }
-
-            let idx = run.current_step_index.max(0) as usize;
-            let mut register_gate = false;
-            if idx < run.steps.len() {
-                if step_requires_irreversible_gate(&run.steps[idx]) {
-                    run.steps[idx].status = WorkflowStepStatus::AwaitingGate;
-                    run.status = WorkflowRunStatus::AwaitingGate;
-                    register_gate = true;
-                } else {
-                    if run.steps[idx].status == WorkflowStepStatus::Running {
-                        run.steps[idx].status = WorkflowStepStatus::Pending;
-                    }
-                    run.status = WorkflowRunStatus::Paused;
-                }
-                run.steps[idx].updated_at = now;
-                self.db
-                    .update_workflow_step(&run.steps[idx])
-                    .map_err(|e| format!("恢复工作流步骤失败: {}", e))?;
-            } else {
-                run.status = WorkflowRunStatus::Paused;
-            }
-
-            run.updated_at = now;
-            self.db
-                .update_workflow_run(&run)
-                .map_err(|e| format!("恢复工作流状态失败: {}", e))?;
-
-            let _ = self.db.record_audit_log(
-                None,
-                "workflow_recovered",
-                &run.id,
-                run.status.as_str(),
-                &format!("recovered at step_index={}", run.current_step_index),
-            );
-            self.emit_workflow_run_updated(&run);
-
-            if register_gate && idx < run.steps.len() {
-                let step = &run.steps[idx];
-                let meta = json!({
-                    "workflowRunId": run.id,
-                    "workflowStepId": step.id,
-                    "stepName": step.name,
-                    "stepKind": step.kind,
-                    "command": step.command,
-                    "irreversible": true,
-                    "recoveredAfterRestart": true,
-                });
-                self.register_workflow_gate_card_internal(
-                    &run,
-                    step,
-                    "应用重启后恢复到不可逆确认闸门，请确认后继续",
-                    meta,
-                );
-            }
-
-            recovered.push(run);
-        }
-
-        if !recovered.is_empty() {
-            logging::info(
-                "workflow-recovery",
-                &format!("启动恢复了 {} 个中断的工作流管道", recovered.len()),
-            );
-        }
-
-        Ok(recovered)
+        self.recovery.recover_interrupted_workflows()
     }
 
     // =========================================================================

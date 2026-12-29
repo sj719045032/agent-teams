@@ -1,0 +1,954 @@
+//! Dedicated startup crash-recovery & consistency verification service (`AGENTS.md §1.2, §1.8`).
+//!
+//! Coordinates the full restart recovery pipeline with explicit dependency injection:
+//! 1. Reconciles interrupted tasks (`running | queued | waiting_input` -> `stopped`) and stale
+//!    `active` teams (`completed` / `paused`) via `recovery::reconcile_interrupted_tasks`.
+//! 2. Validates and safely repairs interrupted tasks' Git worktrees / workdirs (never deleting
+//!    non-empty directories and never touching `done` or `archived` tasks).
+//! 3. Scans and reconciles interrupted `WorkflowRun`s (`Running | Verifying | Delivering` ->
+//!    `Paused` / `AwaitingGate` / `Completed`), cleans dangling `Running` steps on `Paused` runs,
+//!    and idempotently re-hydrates lost in-memory `workflow_gate` approval cards for `AwaitingGate`
+//!    runs after restart.
+//! 4. Exposes live-filtered `StartupRecoveryState` so one-click or automatic resume is strictly
+//!    idempotent and never re-dispatches completed, archived, or worktree-blocked tasks.
+
+use crate::db::Database;
+use crate::git::{self, WorktreeRepairOutcome};
+use crate::host::{emit_serialized, HostBridge};
+use crate::logging;
+use crate::models::{
+    Task, TaskStatus, TeamStatus, WorkflowRun, WorkflowRunStatus, WorkflowStepStatus,
+};
+use crate::recovery::{RecoveryReport, RECOVERY_EVENT_TYPE};
+use crate::services::workflow_service::{
+    register_workflow_gate_card, step_requires_irreversible_gate,
+};
+use crate::worker::approval::ApprovalBroker;
+use anyhow::Result;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Interrupted tasks, teams & workflows detected at application startup that can be resumed in
+/// one click (or automatically when `AppSettings::auto_resume_interrupted` is enabled).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupRecoveryState {
+    pub standalone_task_ids: Vec<String>,
+    pub team_ids: Vec<String>,
+    #[serde(default)]
+    pub workflow_run_ids: Vec<String>,
+    #[serde(default)]
+    pub awaiting_gate_workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub repaired_worktree_task_ids: Vec<String>,
+    #[serde(default)]
+    pub blocked_worktree_task_ids: Vec<String>,
+}
+
+/// Summary returned after resuming interrupted tasks, teams & workflows from startup recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeInterruptedResult {
+    pub resumed_tasks: usize,
+    pub resumed_teams: usize,
+    #[serde(default)]
+    pub resumed_workflows: usize,
+    pub failed: usize,
+}
+
+/// Outcome of checking / repairing an interrupted task's worktree or workdir consistency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeConsistencyOutcome {
+    Healthy,
+    Repaired { detail: String },
+    Blocked { reason: String },
+}
+
+/// Structured audit report returned by `StartupRecoveryService::run_startup_recovery`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartupRecoveryReport {
+    pub task_report: RecoveryReport,
+    pub recovered_workflow_ids: Vec<String>,
+    pub awaiting_gate_workflow_ids: Vec<String>,
+    pub converged_completed_workflow_ids: Vec<String>,
+    pub repaired_worktree_task_ids: Vec<String>,
+    pub blocked_worktree_task_ids: Vec<String>,
+}
+
+struct WorkflowRecoveryDetails {
+    recovered_runs: Vec<WorkflowRun>,
+    resumable_paused_ids: Vec<String>,
+    awaiting_gate_ids: Vec<String>,
+    converged_completed_ids: Vec<String>,
+}
+
+/// Standalone crash-recovery service wired into `Orchestrator` at startup.
+pub struct StartupRecoveryService {
+    db: Arc<Database>,
+    approvals: Arc<ApprovalBroker>,
+    host: Arc<dyn HostBridge>,
+    worktrees_root: PathBuf,
+    pending_state: Mutex<Option<StartupRecoveryState>>,
+    last_report: Mutex<Option<StartupRecoveryReport>>,
+}
+
+impl StartupRecoveryService {
+    pub fn new(
+        db: Arc<Database>,
+        approvals: Arc<ApprovalBroker>,
+        host: Arc<dyn HostBridge>,
+        worktrees_root: PathBuf,
+    ) -> Self {
+        Self {
+            db,
+            approvals,
+            host,
+            worktrees_root,
+            pending_state: Mutex::new(None),
+            last_report: Mutex::new(None),
+        }
+    }
+
+    /// Executes the full idempotent startup crash-recovery pipeline:
+    /// 1. Reconciles interrupted tasks & teams not present in `active_task_ids`.
+    /// 2. Validates & safely repairs worktrees for newly recovered interrupted tasks.
+    /// 3. Recovers interrupted workflows & re-hydrates missing `AwaitingGate` approval cards.
+    /// 4. Updates pending `StartupRecoveryState` & diagnostic `StartupRecoveryReport`.
+    pub fn run_startup_recovery(
+        &self,
+        active_task_ids: &HashSet<String>,
+    ) -> Result<StartupRecoveryReport> {
+        // Phase A: Reconcile interrupted tasks & stale active teams
+        let task_report = self.db.reconcile_interrupted_tasks(active_task_ids)?;
+        logging::info("recovery", &task_report.summary);
+
+        // Phase B: Worktree consistency check & safe repair for recovered interrupted tasks
+        let (repaired_worktree_task_ids, blocked_worktree_task_ids) =
+            self.validate_and_repair_interrupted_worktrees(&task_report.recovered_task_ids);
+        let blocked_set: HashSet<&str> = blocked_worktree_task_ids
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        // Phase C: Reconcile interrupted workflows & re-hydrate AwaitingGate cards
+        let wf_details = self
+            .recover_interrupted_workflows_internal(&blocked_set)
+            .map_err(|e| anyhow::anyhow!(e))?;
+
+        let recovered_workflow_ids: Vec<String> = wf_details
+            .recovered_runs
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+
+        // Phase D: Build resumable StartupRecoveryState (excluding worktree-blocked items)
+        let standalone_task_ids: Vec<String> = task_report
+            .recovered_standalone_task_ids
+            .iter()
+            .filter(|id| !blocked_set.contains(id.as_str()))
+            .cloned()
+            .collect();
+
+        let team_ids: Vec<String> = task_report
+            .recovered_paused_team_ids
+            .iter()
+            .filter(|tid| self.team_has_resumable_unblocked_member(tid, &blocked_set))
+            .cloned()
+            .collect();
+
+        let workflow_run_ids = wf_details.resumable_paused_ids;
+        let awaiting_gate_workflow_ids = wf_details.awaiting_gate_ids;
+
+        if !standalone_task_ids.is_empty()
+            || !team_ids.is_empty()
+            || !workflow_run_ids.is_empty()
+        {
+            let mut guard = self
+                .pending_state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let entry = guard.get_or_insert_with(StartupRecoveryState::default);
+            extend_unique(&mut entry.standalone_task_ids, &standalone_task_ids);
+            extend_unique(&mut entry.team_ids, &team_ids);
+            extend_unique(&mut entry.workflow_run_ids, &workflow_run_ids);
+            extend_unique(
+                &mut entry.awaiting_gate_workflow_ids,
+                &awaiting_gate_workflow_ids,
+            );
+            extend_unique(
+                &mut entry.repaired_worktree_task_ids,
+                &repaired_worktree_task_ids,
+            );
+            extend_unique(
+                &mut entry.blocked_worktree_task_ids,
+                &blocked_worktree_task_ids,
+            );
+        }
+
+        let report = StartupRecoveryReport {
+            task_report,
+            recovered_workflow_ids,
+            awaiting_gate_workflow_ids,
+            converged_completed_workflow_ids: wf_details.converged_completed_ids,
+            repaired_worktree_task_ids,
+            blocked_worktree_task_ids,
+        };
+
+        if let Ok(mut guard) = self.last_report.lock() {
+            *guard = Some(report.clone());
+        }
+
+        Ok(report)
+    }
+
+    /// Scans persisted SQLite `WorkflowRun`s and safely recovers interrupted pipelines:
+    /// - `Completed | Cancelled`: strictly untouched (never re-dispatched).
+    /// - `Running | Verifying | Delivering`: reconciles dangling steps and safely converges to
+    ///   `Paused`, `AwaitingGate` (for irreversible checkpoints, registering a gate card), or
+    ///   `Completed` (when `current_step_index` already passed all `Passed | Skipped` steps).
+    /// - `AwaitingGate`: idempotently re-hydrates its in-memory `workflow_gate` approval card if
+    ///   missing from `ApprovalBroker` after a restart.
+    /// - `Paused`: reconciles any inconsistent dangling `Running` step to `Pending` without
+    ///   re-queuing a user-paused workflow.
+    pub fn recover_interrupted_workflows(&self) -> Result<Vec<WorkflowRun>, String> {
+        let empty_blocked = HashSet::new();
+        self.recover_interrupted_workflows_internal(&empty_blocked)
+            .map(|d| d.recovered_runs)
+    }
+
+    fn recover_interrupted_workflows_internal(
+        &self,
+        blocked_worktree_task_ids: &HashSet<&str>,
+    ) -> Result<WorkflowRecoveryDetails, String> {
+        let all_runs = self
+            .db
+            .list_workflow_runs(None)
+            .map_err(|e| format!("扫描中断工作流失败: {}", e))?;
+
+        let now = Utc::now().timestamp_millis();
+        let mut recovered_runs = Vec::new();
+        let mut resumable_paused_ids = Vec::new();
+        let mut awaiting_gate_ids = Vec::new();
+        let mut converged_completed_ids = Vec::new();
+
+        for mut run in all_runs {
+            if run.status.is_terminal() {
+                continue;
+            }
+
+            let idx = run.current_step_index.max(0) as usize;
+
+            if run.status == WorkflowRunStatus::Paused {
+                // Consistency hygiene: a Paused workflow must not keep dangling Running steps.
+                let mut repaired_any = false;
+                for step in &mut run.steps {
+                    if step.status == WorkflowStepStatus::Running {
+                        step.status = WorkflowStepStatus::Pending;
+                        step.updated_at = now;
+                        self.db
+                            .update_workflow_step(step)
+                            .map_err(|e| format!("清理暂停工作流残留运行步骤失败: {}", e))?;
+                        repaired_any = true;
+                    }
+                }
+                if repaired_any {
+                    emit_serialized(
+                        self.host.as_ref(),
+                        "workflow-run-updated",
+                        &json!({ "workflowRun": &run }),
+                    );
+                }
+                continue;
+            }
+
+            if run.status == WorkflowRunStatus::AwaitingGate {
+                // Clean up any stray Running step outside the active gate step.
+                for (i, step) in run.steps.iter_mut().enumerate() {
+                    if i != idx && step.status == WorkflowStepStatus::Running {
+                        step.status = WorkflowStepStatus::Pending;
+                        step.updated_at = now;
+                        self.db
+                            .update_workflow_step(step)
+                            .map_err(|e| format!("清理闸门工作流残留步骤失败: {}", e))?;
+                    }
+                }
+
+                if idx < run.steps.len() {
+                    if run.steps[idx].status != WorkflowStepStatus::AwaitingGate {
+                        run.steps[idx].status = WorkflowStepStatus::AwaitingGate;
+                        run.steps[idx].updated_at = now;
+                        self.db
+                            .update_workflow_step(&run.steps[idx])
+                            .map_err(|e| format!("修复工作流闸门步骤状态失败: {}", e))?;
+                    }
+                    let step = &run.steps[idx];
+                    if !self.approvals.has_workflow_gate(&run.id, &step.id) {
+                        let meta = json!({
+                            "workflowRunId": run.id,
+                            "workflowStepId": step.id,
+                            "stepName": step.name,
+                            "stepKind": step.kind,
+                            "command": step.command,
+                            "irreversible": true,
+                            "recoveredAfterRestart": true,
+                        });
+                        register_workflow_gate_card(
+                            &self.db,
+                            &self.approvals,
+                            self.host.as_ref(),
+                            &run,
+                            step,
+                            "应用重启后已恢复等待确认的不可逆闸门，请确认后继续",
+                            meta,
+                        );
+                        let _ = self.db.record_audit_log(
+                            step.linked_task_id.as_deref(),
+                            "workflow_gate_rehydrated",
+                            &run.id,
+                            run.status.as_str(),
+                            &format!("rehydrated gate step_index={}", idx),
+                        );
+                        awaiting_gate_ids.push(run.id.clone());
+                        recovered_runs.push(run);
+                    }
+                }
+                continue;
+            }
+
+            // Active workflow interrupted by unexpected exit: Running | Verifying | Delivering
+            if !run.status.is_active() {
+                continue;
+            }
+
+            // Reconcile any stray Running steps outside current_step_index while preserving Passed/Skipped.
+            for (i, step) in run.steps.iter_mut().enumerate() {
+                if i != idx && step.status == WorkflowStepStatus::Running {
+                    step.status = WorkflowStepStatus::Pending;
+                    step.updated_at = now;
+                    self.db
+                        .update_workflow_step(step)
+                        .map_err(|e| format!("清理中断工作流残留运行步骤失败: {}", e))?;
+                }
+            }
+
+            let mut register_gate = false;
+            let mut linked_task_blocked = false;
+            let mut linked_task_note = String::new();
+
+            if idx >= run.steps.len() {
+                let all_settled_ok = !run.steps.is_empty()
+                    && run.steps.iter().all(|s| {
+                        matches!(
+                            s.status,
+                            WorkflowStepStatus::Passed | WorkflowStepStatus::Skipped
+                        )
+                    });
+                if all_settled_ok {
+                    run.status = WorkflowRunStatus::Completed;
+                    converged_completed_ids.push(run.id.clone());
+                } else {
+                    run.status = WorkflowRunStatus::Paused;
+                }
+            } else {
+                if let Some(ref tid) = run.steps[idx].linked_task_id {
+                    if blocked_worktree_task_ids.contains(tid.as_str()) {
+                        linked_task_blocked = true;
+                        linked_task_note = format!(" linked_task_worktree_blocked={}", tid);
+                    } else if let Ok(Some(task)) = self.db.get_task(tid) {
+                        if let Some(st) = TaskStatus::from_str_opt(&task.status) {
+                            if st.is_completed_or_archived() {
+                                linked_task_note = format!(
+                                    " linked_task_settled={}({})",
+                                    tid,
+                                    st.as_str()
+                                );
+                            }
+                        }
+                    }
+                }
+
+                if step_requires_irreversible_gate(&run.steps[idx]) {
+                    run.steps[idx].status = WorkflowStepStatus::AwaitingGate;
+                    run.status = WorkflowRunStatus::AwaitingGate;
+                    register_gate = true;
+                } else {
+                    if run.steps[idx].status == WorkflowStepStatus::Running {
+                        run.steps[idx].status = WorkflowStepStatus::Pending;
+                    }
+                    run.status = WorkflowRunStatus::Paused;
+                }
+                run.steps[idx].updated_at = now;
+                self.db
+                    .update_workflow_step(&run.steps[idx])
+                    .map_err(|e| format!("恢复工作流步骤失败: {}", e))?;
+            }
+
+            run.updated_at = now;
+            self.db
+                .update_workflow_run(&run)
+                .map_err(|e| format!("恢复工作流状态失败: {}", e))?;
+
+            let _ = self.db.record_audit_log(
+                run.steps.get(idx).and_then(|s| s.linked_task_id.as_deref()),
+                "workflow_recovered",
+                &run.id,
+                run.status.as_str(),
+                &format!(
+                    "recovered at step_index={}{}",
+                    run.current_step_index, linked_task_note
+                ),
+            );
+            emit_serialized(
+                self.host.as_ref(),
+                "workflow-run-updated",
+                &json!({ "workflowRun": &run }),
+            );
+
+            if register_gate && idx < run.steps.len() {
+                let step = &run.steps[idx];
+                if !self.approvals.has_workflow_gate(&run.id, &step.id) {
+                    let meta = json!({
+                        "workflowRunId": run.id,
+                        "workflowStepId": step.id,
+                        "stepName": step.name,
+                        "stepKind": step.kind,
+                        "command": step.command,
+                        "irreversible": true,
+                        "recoveredAfterRestart": true,
+                    });
+                    register_workflow_gate_card(
+                        &self.db,
+                        &self.approvals,
+                        self.host.as_ref(),
+                        &run,
+                        step,
+                        "应用重启后恢复到不可逆确认闸门，请确认后继续",
+                        meta,
+                    );
+                }
+                awaiting_gate_ids.push(run.id.clone());
+            } else if run.status == WorkflowRunStatus::Paused && !linked_task_blocked {
+                resumable_paused_ids.push(run.id.clone());
+            }
+
+            recovered_runs.push(run);
+        }
+
+        if !recovered_runs.is_empty() {
+            logging::info(
+                "workflow-recovery",
+                &format!(
+                    "启动恢复了 {} 个工作流（可续跑暂停 {}，待确认闸门 {}，已收敛完成 {}）",
+                    recovered_runs.len(),
+                    resumable_paused_ids.len(),
+                    awaiting_gate_ids.len(),
+                    converged_completed_ids.len()
+                ),
+            );
+        }
+
+        Ok(WorkflowRecoveryDetails {
+            recovered_runs,
+            resumable_paused_ids,
+            awaiting_gate_ids,
+            converged_completed_ids,
+        })
+    }
+
+    /// Validates and safely repairs a single task's worktree or working directory.
+    ///
+    /// Guarantees:
+    /// - Completed or archived tasks are never modified or repaired.
+    /// - Non-empty corrupted directories are never deleted.
+    pub fn validate_and_repair_task_worktree(&self, task: &Task) -> WorktreeConsistencyOutcome {
+        if TaskStatus::from_str_opt(&task.status).is_some_and(TaskStatus::is_completed_or_archived) {
+            return WorktreeConsistencyOutcome::Healthy;
+        }
+
+        let workdir = task.workdir.trim();
+        if workdir.is_empty() {
+            return WorktreeConsistencyOutcome::Blocked {
+                reason: "任务工作目录为空，无法恢复执行".to_string(),
+            };
+        }
+
+        let project = self.db.get_project(&task.project_id).ok().flatten();
+
+        match task.isolation_type.as_str() {
+            "worktree" => {
+                let wt_path = Path::new(workdir);
+                if wt_path.is_dir() && wt_path.join(".git").exists() && git::is_git_repo(workdir) {
+                    return WorktreeConsistencyOutcome::Healthy;
+                }
+                let Some(proj) = project else {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: format!(
+                            "任务所属项目 {} 不存在，无法校验或恢复 Worktree",
+                            task.project_id
+                        ),
+                    };
+                };
+                match git::repair_missing_worktree(
+                    &proj.path,
+                    workdir,
+                    task.branch_name.as_deref(),
+                    &self.worktrees_root,
+                ) {
+                    Ok(WorktreeRepairOutcome::Healthy) => WorktreeConsistencyOutcome::Healthy,
+                    Ok(WorktreeRepairOutcome::ReattachedExistingBranch { branch }) => {
+                        WorktreeConsistencyOutcome::Repaired {
+                            detail: format!(
+                                "检测到 Worktree 缺失，已按已有分支 {} 自动重挂恢复工作区: {}",
+                                branch, workdir
+                            ),
+                        }
+                    }
+                    Ok(WorktreeRepairOutcome::CreatedFreshBranch { branch }) => {
+                        WorktreeConsistencyOutcome::Repaired {
+                            detail: format!(
+                                "检测到中断时 Worktree 未完成创建，已重建分支 {} 工作区: {}",
+                                branch, workdir
+                            ),
+                        }
+                    }
+                    Err(err) => WorktreeConsistencyOutcome::Blocked {
+                        reason: err.to_string(),
+                    },
+                }
+            }
+            "shared" => {
+                if Path::new(workdir).is_dir() {
+                    return WorktreeConsistencyOutcome::Healthy;
+                }
+                if let Some(ref owner_id) = task.inherit_workdir_from {
+                    if let Ok(Some(owner)) = self.db.get_task(owner_id) {
+                        if Path::new(&owner.workdir).is_dir() {
+                            let _ = self.db.update_task_workdir_and_isolation(
+                                &task.id,
+                                "shared",
+                                &owner.workdir,
+                                owner.branch_name.as_deref().or(task.base_branch.as_deref()),
+                            );
+                            return WorktreeConsistencyOutcome::Repaired {
+                                detail: format!(
+                                    "已重新对齐共享工作目录至上游任务 {} 的目录: {}",
+                                    owner_id, owner.workdir
+                                ),
+                            };
+                        }
+                    }
+                }
+                WorktreeConsistencyOutcome::Blocked {
+                    reason: format!("共享工作区目录不存在: {}", workdir),
+                }
+            }
+            _ => {
+                if Path::new(workdir).is_dir() {
+                    return WorktreeConsistencyOutcome::Healthy;
+                }
+                if let Some(ref proj) = project {
+                    if proj.is_builtin_workspace() {
+                        let proj_root = Path::new(&proj.path);
+                        if Path::new(workdir).starts_with(proj_root)
+                            && std::fs::create_dir_all(workdir).is_ok()
+                        {
+                            return WorktreeConsistencyOutcome::Repaired {
+                                detail: format!("已自动重建通用工作区子目录: {}", workdir),
+                            };
+                        }
+                    }
+                }
+                WorktreeConsistencyOutcome::Blocked {
+                    reason: format!("工作目录不存在: {}", workdir),
+                }
+            }
+        }
+    }
+
+    fn validate_and_repair_interrupted_worktrees(
+        &self,
+        recovered_task_ids: &[String],
+    ) -> (Vec<String>, Vec<String>) {
+        if recovered_task_ids.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let mut tasks: Vec<Task> = recovered_task_ids
+            .iter()
+            .filter_map(|id| self.db.get_task(id).ok().flatten())
+            .collect();
+
+        // Repair worktree owners BEFORE shared-workdir dependents so dependents see repaired dirs.
+        tasks.sort_by_key(|t| match t.isolation_type.as_str() {
+            "worktree" => 0u8,
+            "direct" => 1u8,
+            _ => 2u8,
+        });
+
+        let mut repaired = Vec::new();
+        let mut blocked = Vec::new();
+
+        for task in &tasks {
+            match self.validate_and_repair_task_worktree(task) {
+                WorktreeConsistencyOutcome::Healthy => {}
+                WorktreeConsistencyOutcome::Repaired { detail } => {
+                    logging::info(
+                        "recovery",
+                        &format!("任务 {} 工作区一致性修复完成: {}", task.id, detail),
+                    );
+                    let _ = self.db.append_task_event(
+                        &task.id,
+                        RECOVERY_EVENT_TYPE,
+                        None,
+                        Some("worktree_repair"),
+                        &detail,
+                    );
+                    let _ = self.db.record_audit_log(
+                        Some(&task.id),
+                        "worktree_repaired",
+                        &task.workdir,
+                        "repaired",
+                        &detail,
+                    );
+                    repaired.push(task.id.clone());
+                }
+                WorktreeConsistencyOutcome::Blocked { reason } => {
+                    logging::warn(
+                        "recovery",
+                        &format!("任务 {} 工作区一致性校验未通过（已跳过自动续跑）: {}", task.id, reason),
+                    );
+                    let step_note = format!("启动恢复检测到工作区异常，请人工核查：{}", reason);
+                    let _ = self.db.update_task_status_if(
+                        &task.id,
+                        &[TaskStatus::Stopped.as_str()],
+                        TaskStatus::Stopped.as_str(),
+                        Some(&step_note),
+                        None,
+                        None,
+                        None,
+                    );
+                    let _ = self.db.append_task_event(
+                        &task.id,
+                        RECOVERY_EVENT_TYPE,
+                        None,
+                        Some("worktree_blocked"),
+                        &step_note,
+                    );
+                    let _ = self.db.record_audit_log(
+                        Some(&task.id),
+                        "worktree_recovery_blocked",
+                        &task.workdir,
+                        "blocked",
+                        &reason,
+                    );
+                    blocked.push(task.id.clone());
+                }
+            }
+        }
+
+        (repaired, blocked)
+    }
+
+    fn team_has_resumable_unblocked_member(
+        &self,
+        team_id: &str,
+        blocked_set: &HashSet<&str>,
+    ) -> bool {
+        let Ok(members) = self.db.list_tasks_for_team(team_id) else {
+            return false;
+        };
+        let has_stopped_unblocked = members.iter().any(|m| {
+            matches!(
+                TaskStatus::from_str_opt(&m.status),
+                Some(TaskStatus::Stopped | TaskStatus::Error)
+            ) && !blocked_set.contains(m.id.as_str())
+        });
+        if has_stopped_unblocked {
+            return true;
+        }
+        let has_any_stopped = members.iter().any(|m| {
+            matches!(
+                TaskStatus::from_str_opt(&m.status),
+                Some(TaskStatus::Stopped | TaskStatus::Error)
+            )
+        });
+        // If no stopped/error members exist, fall back to whether a standby member is waiting.
+        !has_any_stopped
+            && members.iter().any(|m| {
+                TaskStatus::from_str_opt(&m.status) == Some(TaskStatus::Standby)
+                    && !blocked_set.contains(m.id.as_str())
+            })
+    }
+
+    /// Returns any currently pending startup recovery items after re-verifying live DB status.
+    /// Returns `None` once no resumable standalone tasks, teams, or workflows remain.
+    pub fn get_pending_recovery(&self) -> Option<StartupRecoveryState> {
+        let guard = self
+            .pending_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let state = guard.as_ref()?;
+
+        let standalone_task_ids: Vec<String> = state
+            .standalone_task_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_task(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| TaskStatus::from_str_opt(&t.status))
+                    == Some(TaskStatus::Stopped)
+            })
+            .cloned()
+            .collect();
+
+        let team_ids: Vec<String> = state
+            .team_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_team(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| TeamStatus::from_str_opt(&t.status))
+                    == Some(TeamStatus::Paused)
+            })
+            .cloned()
+            .collect();
+
+        let workflow_run_ids: Vec<String> = state
+            .workflow_run_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_workflow_run(id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.status == WorkflowRunStatus::Paused)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        let awaiting_gate_workflow_ids: Vec<String> = state
+            .awaiting_gate_workflow_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_workflow_run(id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.status == WorkflowRunStatus::AwaitingGate)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        let blocked_worktree_task_ids: Vec<String> = state
+            .blocked_worktree_task_ids
+            .iter()
+            .filter(|id| {
+                self.db
+                    .get_task(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| TaskStatus::from_str_opt(&t.status))
+                    == Some(TaskStatus::Stopped)
+            })
+            .cloned()
+            .collect();
+
+        if standalone_task_ids.is_empty()
+            && team_ids.is_empty()
+            && workflow_run_ids.is_empty()
+        {
+            None
+        } else {
+            Some(StartupRecoveryState {
+                standalone_task_ids,
+                team_ids,
+                workflow_run_ids,
+                awaiting_gate_workflow_ids,
+                repaired_worktree_task_ids: state.repaired_worktree_task_ids.clone(),
+                blocked_worktree_task_ids,
+            })
+        }
+    }
+
+    pub fn last_report(&self) -> Option<StartupRecoveryReport> {
+        self.last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Atomically takes and clears pending startup recovery state (ensures idempotent resume).
+    pub fn take_pending_recovery(&self) -> Option<StartupRecoveryState> {
+        let mut guard = self
+            .pending_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
+    pub fn dismiss(&self) {
+        if let Ok(mut guard) = self.pending_state.lock() {
+            *guard = None;
+        }
+        emit_serialized(
+            self.host.as_ref(),
+            "startup-recovery-changed",
+            &Option::<StartupRecoveryState>::None,
+        );
+    }
+}
+
+fn extend_unique(target: &mut Vec<String>, items: &[String]) {
+    for item in items {
+        if !target.iter().any(|existing| existing == item) {
+            target.push(item.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::NoopHostBridge;
+    use crate::models::{
+        AutonomyLevel, DeliveryPolicy, Project, WorkflowFailurePolicy, WorkflowStep,
+        WorkflowStepKind,
+    };
+    use uuid::Uuid;
+
+    #[test]
+    fn test_task_and_team_status_enum_helpers() {
+        assert_eq!(TaskStatus::from_str_opt("running"), Some(TaskStatus::Running));
+        assert_eq!(TaskStatus::from_str_opt("DONE"), Some(TaskStatus::Done));
+        assert_eq!(TaskStatus::from_str_opt("unknown"), None);
+
+        assert!(TaskStatus::Running.is_live());
+        assert!(TaskStatus::Queued.is_live());
+        assert!(TaskStatus::WaitingInput.is_live());
+        assert!(!TaskStatus::Stopped.is_live());
+        assert!(!TaskStatus::Done.is_live());
+        assert!(!TaskStatus::Archived.is_live());
+
+        assert!(TaskStatus::Done.is_completed_or_archived());
+        assert!(TaskStatus::Archived.is_completed_or_archived());
+        assert!(!TaskStatus::Stopped.is_completed_or_archived());
+
+        assert_eq!(TeamStatus::from_str_opt("paused"), Some(TeamStatus::Paused));
+        assert!(TeamStatus::Completed.is_terminal());
+        assert!(TeamStatus::Disbanded.is_terminal());
+        assert!(!TeamStatus::Paused.is_terminal());
+        assert!(!TeamStatus::Active.is_terminal());
+    }
+
+    #[test]
+    fn test_paused_workflow_cleans_dangling_running_step_without_queueing_for_resume() {
+        let dir = std::env::temp_dir().join(format!("baton-rec-unit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let host: Arc<dyn HostBridge> = Arc::new(NoopHostBridge);
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&Project {
+            id: "p1".into(),
+            name: "P1".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // User-paused workflow with an inconsistent dangling Running step
+        db.create_workflow_run(&WorkflowRun {
+            id: "wf-user-paused".into(),
+            project_id: "p1".into(),
+            session_id: None,
+            goal: "Paused by user".into(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Paused,
+            current_step_index: 1,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".into(),
+            runbook_id: None,
+            created_at: now,
+            updated_at: now,
+            steps: vec![
+                WorkflowStep {
+                    id: "s0".into(),
+                    workflow_run_id: "wf-user-paused".into(),
+                    step_index: 0,
+                    name: "Step 0".into(),
+                    kind: WorkflowStepKind::Research,
+                    status: WorkflowStepStatus::Passed,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    verification_receipt_id: None,
+                    on_failure: WorkflowFailurePolicy::Pause,
+                    retries_used: 0,
+                    max_retries: 0,
+                    command: None,
+                    irreversible: false,
+                    summary: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+                WorkflowStep {
+                    id: "s1".into(),
+                    workflow_run_id: "wf-user-paused".into(),
+                    step_index: 1,
+                    name: "Step 1".into(),
+                    kind: WorkflowStepKind::Implement,
+                    status: WorkflowStepStatus::Running,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    verification_receipt_id: None,
+                    on_failure: WorkflowFailurePolicy::Pause,
+                    retries_used: 0,
+                    max_retries: 0,
+                    command: None,
+                    irreversible: false,
+                    summary: None,
+                    created_at: now,
+                    updated_at: now,
+                },
+            ],
+        })
+        .unwrap();
+
+        let svc = StartupRecoveryService::new(
+            Arc::clone(&db),
+            approvals,
+            host,
+            db.worktrees_root().to_path_buf(),
+        );
+        let report = svc.run_startup_recovery(&HashSet::new()).unwrap();
+        assert!(report.recovered_workflow_ids.is_empty());
+        assert!(svc.get_pending_recovery().is_none());
+
+        let reloaded = db.get_workflow_run("wf-user-paused").unwrap().unwrap();
+        assert_eq!(reloaded.status, WorkflowRunStatus::Paused);
+        assert_eq!(reloaded.steps[0].status, WorkflowStepStatus::Passed);
+        assert_eq!(reloaded.steps[1].status, WorkflowStepStatus::Pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

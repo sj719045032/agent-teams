@@ -357,6 +357,17 @@ impl ApprovalBroker {
         }
     }
 
+    /// Returns `true` if a pending `workflow_gate` checkpoint is already registered
+    /// for `(workflow_run_id, workflow_step_id)`.
+    pub fn has_workflow_gate(&self, workflow_run_id: &str, workflow_step_id: &str) -> bool {
+        let guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        guard.values().any(|entry| {
+            entry.info.workflow_run_id.as_deref() == Some(workflow_run_id)
+                && entry.info.workflow_step_id.as_deref() == Some(workflow_step_id)
+                && matches!(entry.channel, ApprovalChannel::WorkflowGate(_))
+        })
+    }
+
     /// Non-destructively peeks a pending `workflow_gate` checkpoint by ID so callers can
     /// validate and apply decisions before removing the card from the broker.
     pub fn peek_workflow_gate(
