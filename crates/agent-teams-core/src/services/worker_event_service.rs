@@ -455,11 +455,7 @@ impl WorkerEventService {
             .db
             .update_task_status_if(
                 &task_id,
-                &[
-                    TaskStatus::Running.as_str(),
-                    TaskStatus::WaitingInput.as_str(),
-                    TaskStatus::Queued.as_str(),
-                ],
+                TaskStatus::LIVE_STATUS_STRS,
                 status_str,
                 Some(step_text),
                 Some(full_summary),
@@ -606,11 +602,7 @@ impl WorkerEventService {
             .db
             .update_task_status_if(
                 task_id,
-                &[
-                    TaskStatus::Running.as_str(),
-                    TaskStatus::WaitingInput.as_str(),
-                    TaskStatus::Queued.as_str(),
-                ],
+                TaskStatus::LIVE_STATUS_STRS,
                 TaskStatus::Error.as_str(),
                 Some("执行出错，请查看详情"),
                 None,
@@ -619,10 +611,13 @@ impl WorkerEventService {
             )
             .unwrap_or(false);
         if status_updated {
-            if let Ok(ev) = self
-                .db
-                .append_task_event(task_id, "error", None, None, &message)
-            {
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                TaskStatus::Error.as_str(),
+                None,
+                None,
+                &message,
+            ) {
                 emit_serialized(self.host.as_ref(), "task-event", &ev);
             }
         }
@@ -687,11 +682,7 @@ impl WorkerEventService {
             .db
             .update_task_status_if(
                 task_id,
-                &[
-                    TaskStatus::Running.as_str(),
-                    TaskStatus::WaitingInput.as_str(),
-                    TaskStatus::Queued.as_str(),
-                ],
+                TaskStatus::LIVE_STATUS_STRS,
                 TaskStatus::Stopped.as_str(),
                 Some("已停止（可随时续跑）"),
                 None,
@@ -700,10 +691,13 @@ impl WorkerEventService {
             )
             .unwrap_or(false);
         if status_updated {
-            if let Ok(ev) = self
-                .db
-                .append_task_event(task_id, "stopped", None, None, "进程已中止")
-            {
+            if let Ok(ev) = self.db.append_task_event(
+                task_id,
+                TaskStatus::Stopped.as_str(),
+                None,
+                None,
+                "进程已中止",
+            ) {
                 emit_serialized(self.host.as_ref(), "task-event", &ev);
             }
         }

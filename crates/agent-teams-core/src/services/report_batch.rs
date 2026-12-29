@@ -1,6 +1,7 @@
 //! Coalesced background completion reporting (`ReportBatchTracker`) for parallel tasks
 //! dispatched in the same Master orchestrator turn.
 
+use crate::models::{TaskStatus, TeamStatus};
 use std::collections::HashMap;
 
 /// Structured summary of deterministic post-task governance actions (verification gate,
@@ -188,7 +189,10 @@ impl ReportBatchTracker {
     }
 
     fn is_task_still_active(status: Option<&str>) -> bool {
-        matches!(status, Some("running" | "queued" | "waiting_input" | "active"))
+        status.is_some_and(|raw| {
+            TaskStatus::parse(raw).is_some_and(TaskStatus::is_live)
+                || TeamStatus::parse(raw).is_some_and(TeamStatus::is_active)
+        })
     }
 
     fn is_batch_ready(batch: &ReportBatch, live_statuses: &HashMap<String, String>) -> bool {

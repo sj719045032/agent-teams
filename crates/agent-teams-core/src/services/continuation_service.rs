@@ -1885,7 +1885,7 @@ impl ContinuationService {
             delivery_policy,
             has_code_changes,
             has_verify_command: verify_cmd.is_some(),
-            task_failed_or_stopped: task.status != "done",
+            task_failed_or_stopped: !task.has_status(TaskStatus::Done),
             fresh_receipt: initial_fresh,
             verify_retries_used: task.verify_retries_used.clamp(0, u8::MAX as i64) as u8,
             max_auto_verify_retries: settings.max_auto_verify_retries,
@@ -1897,8 +1897,8 @@ impl ContinuationService {
         if directive == PostTaskDirective::RunVerification {
             let _ = self.db.update_task_status_if(
                 &task.id,
-                &["done"],
-                "done",
+                &[TaskStatus::Done.as_str()],
+                TaskStatus::Done.as_str(),
                 Some("正在执行确定性验证门禁..."),
                 None,
                 None,
@@ -1915,7 +1915,7 @@ impl ContinuationService {
                         .ok()
                         .flatten()
                         .map(|cur| {
-                            cur.status == "done"
+                            cur.has_status(TaskStatus::Done)
                                 && self.workers.runtime_activity(&task.id).is_none()
                         })
                         .unwrap_or(false);
@@ -1966,7 +1966,7 @@ impl ContinuationService {
                         task.id,
                         task.project_name,
                         task.title,
-                        "done",
+                        TaskStatus::Done.as_str(),
                         base_detail,
                     )
                     .with_project_id(task.project_id)
@@ -2025,8 +2025,8 @@ impl ContinuationService {
             PostTaskDirective::PauseVerificationExhausted { failure_tail } => {
                 let _ = self.db.update_task_status_if(
                     &task.id,
-                    &["done"],
-                    "done",
+                    &[TaskStatus::Done.as_str()],
+                    TaskStatus::Done.as_str(),
                     Some("验证门禁未通过（重试耗尽，待人工处理）"),
                     None,
                     None,
@@ -2126,7 +2126,7 @@ impl ContinuationService {
                                 task.id,
                                 task.project_name,
                                 task.title,
-                                "done",
+                                TaskStatus::Done.as_str(),
                                 detail,
                             )
                             .with_project_id(task.project_id)
@@ -2170,8 +2170,8 @@ impl ContinuationService {
                 if receipt_id.is_some() {
                     let _ = self.db.update_task_status_if(
                         &task.id,
-                        &["done"],
-                        "done",
+                        &[TaskStatus::Done.as_str()],
+                        TaskStatus::Done.as_str(),
                         Some("验证门禁已通过，待交付验收"),
                         None,
                         None,
@@ -2191,7 +2191,7 @@ impl ContinuationService {
                         task.id,
                         task.project_name,
                         task.title,
-                        "done",
+                        TaskStatus::Done.as_str(),
                         base_detail,
                     )
                     .with_project_id(task.project_id)
@@ -2209,7 +2209,7 @@ impl ContinuationService {
                         task.id,
                         task.project_name,
                         task.title,
-                        "done",
+                        TaskStatus::Done.as_str(),
                         base_detail,
                     )
                     .with_project_id(task.project_id)
@@ -2263,7 +2263,7 @@ impl ContinuationService {
 
         let writable_members: Vec<&Task> = members
             .iter()
-            .filter(|m| m.status == "done" && task_has_code_changes(m))
+            .filter(|m| m.has_status(TaskStatus::Done) && task_has_code_changes(m))
             .collect();
 
         let mut delivered_notes: Vec<String> = Vec::new();
@@ -2332,7 +2332,7 @@ impl ContinuationService {
                             .get_team(&team.id)
                             .ok()
                             .flatten()
-                            .map(|cur| cur.status == TeamStatus::Completed.as_str())
+                            .map(|cur| cur.has_status(TeamStatus::Completed))
                             .unwrap_or(false);
                         if !still_completed {
                             self.continuation
@@ -2368,7 +2368,11 @@ impl ContinuationService {
                         let t_lock = self.team_locks.get(&team.id);
                         let _g = t_lock.lock().unwrap_or_else(|e| e.into_inner());
                         self.db
-                            .update_team_status_if(&team.id, "completed", "active")
+                            .update_team_status_if(
+                                &team.id,
+                                TeamStatus::Completed.as_str(),
+                                TeamStatus::Active.as_str(),
+                            )
                             .unwrap_or(false)
                     };
                     if reactivated {
@@ -2767,7 +2771,7 @@ impl ContinuationService {
                             task.id,
                             task.project_name,
                             task.title,
-                            "done",
+                            TaskStatus::Done.as_str(),
                             format!("任务已完成，触发用户动态补挂续推目标：{}", result.goal),
                         )
                         .with_project_id(task.project_id)

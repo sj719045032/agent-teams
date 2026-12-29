@@ -566,7 +566,7 @@ impl ProjectService {
         let mut map = HashMap::new();
         if let Ok(tasks) = self.db.list_tasks(false) {
             for t in tasks {
-                if t.status == "running" || t.status == "queued" || t.status == "waiting_input" {
+                if t.is_live() {
                     *map.entry(t.project_id).or_insert(0) += 1;
                 }
             }

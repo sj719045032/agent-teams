@@ -1475,3 +1475,170 @@ fn invariant_services_are_decoupled_di_structs_without_scattered_impl_orchestrat
         checked_files
     );
 }
+
+#[test]
+fn invariant_no_bare_task_or_team_status_strings_in_core_production_code() {
+    const STATUS_LITERALS: &[&str] = &[
+        "\"queued\"",
+        "\"running\"",
+        "\"standby\"",
+        "\"waiting_input\"",
+        "\"done\"",
+        "\"error\"",
+        "\"stopped\"",
+        "\"archived\"",
+        "\"active\"",
+        "\"paused\"",
+        "\"completed\"",
+        "\"disbanded\"",
+    ];
+    const ENTITY_STATUS_PREFIXES: &[&str] = &[
+        "task.status ",
+        "team.status ",
+        "member.status ",
+        "prev.status ",
+        "prev_task.status ",
+        "upstream.status ",
+        "downstream_task.status ",
+        "cur.status ",
+        "other.status ",
+        "t.status ",
+        "m.status ",
+        "task_status ",
+    ];
+
+    fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    collect_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+
+    fn contains_ident_prefix(line: &str, prefix: &str) -> bool {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = line[search_from..].find(prefix) {
+            let abs_idx = search_from + rel_idx;
+            let prev_char = line[..abs_idx].chars().next_back();
+            let boundary_ok =
+                prev_char.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if boundary_ok {
+                return true;
+            }
+            search_from = abs_idx + 1;
+        }
+        false
+    }
+
+    fn is_cfg_test_module(lines: &[&str], idx: usize) -> bool {
+        let mut next = idx + 1;
+        while let Some(raw) = lines.get(next) {
+            let t = raw.trim();
+            if t.is_empty() || t.starts_with("//") || t.starts_with("#[") {
+                next += 1;
+                continue;
+            }
+            return t.starts_with("mod ")
+                || t.starts_with("pub mod ")
+                || t.starts_with("pub(crate) mod ");
+        }
+        false
+    }
+
+    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&src_root, &mut files);
+    files.sort();
+    assert!(files.len() >= 20, "expected core src files, found {}", files.len());
+
+    let mut violations: Vec<String> = Vec::new();
+    for path in files {
+        let rel = path
+            .strip_prefix(&src_root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        // `models.rs` owns canonical `as_str()` / `from_str_opt()` definitions.
+        if rel == "models.rs" {
+            continue;
+        }
+        let content = std::fs::read_to_string(&path).expect("read core source file");
+        let lines: Vec<&str> = content.lines().collect();
+
+        let mut in_db_status_call = 0usize;
+        let mut in_matches_parens = 0usize;
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("#[cfg(test)]") && is_cfg_test_module(&lines, idx) {
+                break;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+
+            if let Some((_, after_matches)) = trimmed.split_once("matches!(") {
+                if trimmed.contains("status.as_str()") {
+                    violations.push(format!("{}:{} -> {}", rel, idx + 1, trimmed));
+                }
+                in_matches_parens = 1;
+                for ch in after_matches.chars() {
+                    match ch {
+                        '(' => in_matches_parens += 1,
+                        ')' => in_matches_parens = in_matches_parens.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            } else if in_matches_parens > 0 {
+                if trimmed.contains("status.as_str()") {
+                    violations.push(format!("{}:{} -> {}", rel, idx + 1, trimmed));
+                }
+                for ch in trimmed.chars() {
+                    match ch {
+                        '(' => in_matches_parens += 1,
+                        ')' => in_matches_parens = in_matches_parens.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+            }
+
+            for prefix in ENTITY_STATUS_PREFIXES {
+                if contains_ident_prefix(trimmed, prefix)
+                    && (trimmed.contains("== \"") || trimmed.contains("!= \""))
+                    && STATUS_LITERALS.iter().any(|lit| trimmed.contains(lit))
+                {
+                    violations.push(format!("{}:{} -> {}", rel, idx + 1, trimmed));
+                }
+            }
+
+            if rel != "db.rs"
+                && (trimmed.contains("update_task_status_if(")
+                    || trimmed.contains("update_task_status(")
+                    || trimmed.contains("update_team_status_if(")
+                    || trimmed.contains("update_team_status("))
+            {
+                in_db_status_call = 6;
+            }
+            if in_db_status_call > 0 {
+                if STATUS_LITERALS.iter().any(|lit| trimmed.contains(lit)) {
+                    violations.push(format!("{}:{} -> {}", rel, idx + 1, trimmed));
+                }
+                if trimmed.contains(';') {
+                    in_db_status_call = 0;
+                } else {
+                    in_db_status_call -= 1;
+                }
+            }
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "AGENTS.md §1.2 violation: bare TaskStatus/TeamStatus string literals found in production code:\n{}",
+        violations.join("\n")
+    );
+}

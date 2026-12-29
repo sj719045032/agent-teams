@@ -64,7 +64,7 @@ pub(crate) fn execute_team_worker_tool(
         .db
         .get_team(team_id)?
         .ok_or_else(|| anyhow::anyhow!("找不到协作小队: {}", team_id))?;
-    if team.status == "disbanded" {
+    if team.is_disbanded() {
         return Err(anyhow::anyhow!("该协作小队已解散，无法继续访问留言板或花名册"));
     }
     let sender_name = if task.member_name.trim().is_empty() {

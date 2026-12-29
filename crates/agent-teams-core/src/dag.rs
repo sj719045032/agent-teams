@@ -1,4 +1,4 @@
-use crate::models::WorkflowStepKind;
+use crate::models::{TaskStatus, WorkflowStepKind};
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -476,22 +476,21 @@ impl TaskDag {
     }
 }
 
-fn normalize_status(status: &str) -> String {
-    status.trim().to_ascii_lowercase()
-}
-
 fn is_queued_status(status: &str) -> bool {
-    normalize_status(status) == "queued"
+    TaskStatus::parse(status) == Some(TaskStatus::Queued)
 }
 
 fn is_done_status(status: &str) -> bool {
-    normalize_status(status) == "done"
+    TaskStatus::parse(status) == Some(TaskStatus::Done)
 }
 
 fn is_blocking_failure_status(status: &str) -> bool {
+    if let Some(parsed) = TaskStatus::parse(status) {
+        return parsed.is_stopped_or_error();
+    }
     matches!(
-        normalize_status(status).as_str(),
-        "error" | "failed" | "stopped" | "cancelled" | "canceled" | "aborted"
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "cancelled" | "canceled" | "aborted"
     )
 }
 
