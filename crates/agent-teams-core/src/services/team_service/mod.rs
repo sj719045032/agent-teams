@@ -1,0 +1,144 @@
+//! Multi-agent team collaboration bus, `@mention` wakeup, lifecycle convergence, and safe
+//! disbandment service (`TeamService`).
+
+mod board;
+mod creation;
+mod disband;
+mod helpers;
+mod lifecycle;
+
+pub use helpers::{
+    derive_team_mcp_url, extract_mentions, sanitize_member_name, DEFAULT_MAX_HANDOFF_ROUNDS,
+    MAX_MEMBERS_PER_TEAM,
+};
+pub(crate) use helpers::{
+    build_team_member_preamble_for_db, build_team_peer_extra_dirs_for_db,
+    emit_teams_changed_for_db, list_team_details_for_db,
+};
+
+use crate::db::Database;
+use crate::host::HostBridge;
+use crate::models::TeamDetail;
+use crate::scheduler::TaskScheduler;
+use crate::services::approval_service::ApprovalService;
+use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
+use crate::services::git_service::GitService;
+use crate::services::report_batch::CallbackSignal;
+use crate::services::task_service::TaskService;
+use crate::services::KeyedLockMap;
+use anyhow::{anyhow, Result};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// Explicit dependency bundle for constructing [`TeamService`].
+pub struct TeamServiceDeps {
+    pub db: Arc<Database>,
+    pub host: Arc<dyn HostBridge>,
+    pub scheduler: Arc<TaskScheduler>,
+    pub continuation: Arc<MasterContinuationEngine>,
+    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub mcp_url: Arc<Mutex<String>>,
+    pub team_mcp_secret: Arc<Mutex<String>>,
+    pub project_git_locks: Arc<KeyedLockMap>,
+    pub team_locks: Arc<KeyedLockMap>,
+    pub system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    pub approval_service: Arc<ApprovalService>,
+    pub task_service: Arc<TaskService>,
+    pub git_service: Arc<GitService>,
+    pub continuation_service: Arc<ContinuationService>,
+}
+
+/// Multi-agent team collaboration bus, `@mention` wakeup, lifecycle convergence, and safe
+/// disbandment service (`TeamService`).
+pub struct TeamService {
+    db: Arc<Database>,
+    host: Arc<dyn HostBridge>,
+    scheduler: Arc<TaskScheduler>,
+    continuation: Arc<MasterContinuationEngine>,
+    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    mcp_url: Arc<Mutex<String>>,
+    team_mcp_secret: Arc<Mutex<String>>,
+    project_git_locks: Arc<KeyedLockMap>,
+    team_locks: Arc<KeyedLockMap>,
+    system_callback_tx: mpsc::UnboundedSender<CallbackSignal>,
+    approval_service: Arc<ApprovalService>,
+    task_service: Arc<TaskService>,
+    git_service: Arc<GitService>,
+    continuation_service: Arc<ContinuationService>,
+}
+
+impl TeamService {
+    pub fn new(deps: TeamServiceDeps) -> Self {
+        Self {
+            db: deps.db,
+            host: deps.host,
+            scheduler: deps.scheduler,
+            continuation: deps.continuation,
+            stalled_notified: deps.stalled_notified,
+            mcp_url: deps.mcp_url,
+            team_mcp_secret: deps.team_mcp_secret,
+            project_git_locks: deps.project_git_locks,
+            team_locks: deps.team_locks,
+            system_callback_tx: deps.system_callback_tx,
+            approval_service: deps.approval_service,
+            task_service: deps.task_service,
+            git_service: deps.git_service,
+            continuation_service: deps.continuation_service,
+        }
+    }
+
+    pub fn emit_teams_changed(&self) {
+        emit_teams_changed_for_db(&self.db, self.host.as_ref());
+    }
+
+    pub fn team_mcp_url_for_task(&self, team_id: &str, task_id: &str) -> Option<String> {
+        let base = self
+            .mcp_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let secret = self
+            .team_mcp_secret
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        derive_team_mcp_url(&base, &secret, team_id, task_id)
+    }
+
+    pub fn build_team_peer_extra_dirs(
+        &self,
+        team_id: &str,
+        self_task_id: &str,
+        self_workdir: &str,
+    ) -> Vec<String> {
+        build_team_peer_extra_dirs_for_db(&self.db, team_id, self_task_id, self_workdir)
+    }
+
+    pub fn build_team_member_preamble(
+        &self,
+        team_id: &str,
+        self_task_id: &str,
+        member_name: &str,
+    ) -> String {
+        build_team_member_preamble_for_db(&self.db, team_id, self_task_id, member_name)
+    }
+
+    pub fn list_team_details(&self) -> Result<Vec<TeamDetail>> {
+        list_team_details_for_db(&self.db)
+    }
+
+    pub fn get_team_detail(&self, team_id: &str) -> Result<TeamDetail> {
+        let team = self
+            .db
+            .get_team(team_id)?
+            .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+        let members = self.db.list_tasks_for_team(&team.id)?;
+        let messages = self.db.list_team_messages(&team.id, None, 200)?;
+        Ok(TeamDetail {
+            team,
+            members,
+            messages,
+        })
+    }
+}

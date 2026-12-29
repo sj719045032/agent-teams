@@ -1,0 +1,698 @@
+//! Atomic team creation with member pre-validation, workdir sharing/DAG wiring, and rollback.
+
+use super::{
+    sanitize_member_name, TeamService, DEFAULT_MAX_HANDOFF_ROUNDS, MAX_MEMBERS_PER_TEAM,
+};
+use crate::git;
+use crate::models::{
+    CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput, Task, Team, TeamDetail, TeamStatus,
+};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+impl TeamService {
+    pub fn create_team(&self, input: CreateTeamInput) -> Result<TeamDetail> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(anyhow!("小队标题不能为空"));
+        }
+        if input.members.is_empty() {
+            return Err(anyhow!("协作小队至少需要 1 名成员"));
+        }
+        if input.members.len() > MAX_MEMBERS_PER_TEAM {
+            return Err(anyhow!(
+                "单个协作小队最多支持 {} 名成员",
+                MAX_MEMBERS_PER_TEAM
+            ));
+        }
+
+        let normalized_names = self.normalize_and_validate_team_members(&input.members)?;
+
+        let now = Utc::now().timestamp_millis();
+        let team = Team {
+            id: Uuid::new_v4().to_string(),
+            title: title.clone(),
+            goal: input.goal.trim().to_string(),
+            status: TeamStatus::Active.as_str().to_string(),
+            max_handoff_rounds: input
+                .max_handoff_rounds
+                .unwrap_or(DEFAULT_MAX_HANDOFF_ROUNDS)
+                .clamp(1, 30),
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        self.db.insert_team(&team)?;
+
+        let roster_summary: Vec<String> = input
+            .members
+            .iter()
+            .zip(normalized_names.iter())
+            .map(|(m, name)| {
+                let prov = m.provider.as_deref().unwrap_or("default");
+                format!("@{} ({})", name, prov)
+            })
+            .collect();
+        let _ = self.db.append_team_message(
+            &team.id,
+            None,
+            "system",
+            &[],
+            &format!(
+                "小队「{}」已成立（互唤上限 {} 轮）\n成员：{}\n目标：{}",
+                team.title,
+                team.max_handoff_rounds,
+                roster_summary.join("、"),
+                if team.goal.is_empty() {
+                    &team.title
+                } else {
+                    &team.goal
+                }
+            ),
+            "",
+        );
+
+        let mut name_to_task_id: HashMap<String, String> = HashMap::new();
+        let mut created_tasks: Vec<Task> = Vec::with_capacity(input.members.len());
+
+        for (member, norm_name) in input.members.into_iter().zip(normalized_names) {
+            let share_task_id = member.share_workdir_with.as_deref().and_then(|target| {
+                let key = sanitize_member_name(target);
+                name_to_task_id.get(&key).cloned()
+            });
+            let mut dep_ids = Vec::new();
+            for dep_name in &member.depends_on_members {
+                let key = sanitize_member_name(dep_name);
+                if let Some(tid) = name_to_task_id.get(&key) {
+                    dep_ids.push(tid.clone());
+                }
+            }
+
+            let task_title = member
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| title.clone());
+
+            match self.task_service.dispatch_task(DispatchTaskInput {
+                project_id: member.project,
+                title: task_title,
+                prompt: member.prompt,
+                isolation: member.isolation,
+                mode: None,
+                model: member.model,
+                provider: member.provider,
+                attachment_ids: vec![],
+                depends_on: dep_ids,
+                allow_mode_escalation: false,
+                native_team: member.native_team,
+                team_id: Some(team.id.clone()),
+                member_name: Some(norm_name.clone()),
+                share_workdir_from_task_id: share_task_id,
+                extra_dirs: vec![],
+                start_immediately: member.start_immediately,
+            }) {
+                Ok(task) => {
+                    name_to_task_id.insert(norm_name, task.id.clone());
+                    created_tasks.push(task);
+                }
+                Err(e) => {
+                    self.rollback_failed_team_creation(&team.id, &created_tasks);
+                    return Err(anyhow!("创建协作小队失败（已回滚已建成员）: {}", e));
+                }
+            }
+        }
+
+        self.emit_teams_changed();
+        let messages = self.db.list_team_messages(&team.id, None, 200)?;
+        Ok(TeamDetail {
+            team,
+            members: created_tasks,
+            messages,
+        })
+    }
+
+    fn normalize_and_validate_team_members(
+        &self,
+        members: &[CreateTeamMemberInput],
+    ) -> Result<Vec<String>> {
+        // Deduplicate member names while preserving order
+        let mut used_names: HashSet<String> = HashSet::new();
+        let mut normalized_names: Vec<String> = Vec::with_capacity(members.len());
+        for m in members {
+            let base = sanitize_member_name(&m.member_name);
+            let mut candidate = base.clone();
+            let mut suffix = 2usize;
+            while !used_names.insert(candidate.clone()) {
+                candidate = format!("{}-{}", base, suffix);
+                suffix += 1;
+            }
+            normalized_names.push(candidate);
+        }
+
+        // Pre-validate ALL members BEFORE inserting the team or dispatching any worker
+        // so invalid projects / empty prompts / invalid references fail fast with zero partial state.
+        let mut seen_prior_names: HashSet<String> = HashSet::new();
+        for (idx, (m, norm_name)) in members.iter().zip(normalized_names.iter()).enumerate() {
+            if m.prompt.trim().is_empty() {
+                return Err(anyhow!(
+                    "成员 @{} (第 {} 位) 的任务指令不能为空",
+                    norm_name,
+                    idx + 1
+                ));
+            }
+            let project = self
+                .db
+                .resolve_project_or_workspace(&m.project)?
+                .ok_or_else(|| anyhow!("成员 @{} 指定的项目不存在: {}", norm_name, m.project))?;
+            if !std::path::Path::new(&project.path).exists() {
+                return Err(anyhow!(
+                    "成员 @{} 指定的项目目录不存在: {}",
+                    norm_name,
+                    project.path
+                ));
+            }
+            if let Some(target) = m
+                .share_workdir_with
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = sanitize_member_name(target);
+                if !seen_prior_names.contains(&key) {
+                    return Err(anyhow!(
+                        "成员 @{} 的 share_workdir_with 引用的前置成员 '{}' 不存在或排序在其后",
+                        norm_name,
+                        target
+                    ));
+                }
+            }
+            for dep in &m.depends_on_members {
+                let dep_trim = dep.trim();
+                if dep_trim.is_empty() {
+                    continue;
+                }
+                let key = sanitize_member_name(dep_trim);
+                if !seen_prior_names.contains(&key) {
+                    return Err(anyhow!(
+                        "成员 @{} 的 depends_on_members 引用的前置成员 '{}' 不存在或排序在其后",
+                        norm_name,
+                        dep_trim
+                    ));
+                }
+            }
+            seen_prior_names.insert(norm_name.clone());
+        }
+
+        Ok(normalized_names)
+    }
+
+    /// Rolls back all already-created member tasks & the team row so no orphan state remains,
+    /// while promoting any unrelated queued tasks that acquired freed scheduler slots.
+    fn rollback_failed_team_creation(&self, team_id: &str, created_tasks: &[Task]) {
+        let created_ids: HashSet<String> = created_tasks.iter().map(|t| t.id.clone()).collect();
+        let mut promoted_other: Vec<String> = Vec::new();
+        let mut seen_promoted: HashSet<String> = HashSet::new();
+
+        for created in created_tasks.iter().rev() {
+            self.approval_service.cancel_for_task(&created.id);
+            self.task_service.detach_and_stop_task_worker(&created.id);
+            self.task_service.remove_queued_launch(&created.id);
+            let cancel_res = self.scheduler.cancel(&created.id);
+            for promoted in cancel_res.promoted {
+                if !created_ids.contains(&promoted.task_id)
+                    && seen_promoted.insert(promoted.task_id.clone())
+                {
+                    promoted_other.push(promoted.task_id);
+                }
+            }
+            if created.isolation_type == "worktree" {
+                let git_lock = self.project_git_locks.get(&created.project_id);
+                let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(Some(proj)) = self.db.get_project(&created.project_id) {
+                    let _ = git::cleanup_worktree(
+                        &proj.path,
+                        &created.workdir,
+                        created.branch_name.as_deref(),
+                        true,
+                    );
+                }
+            }
+            let _ = self.db.delete_task(&created.id);
+        }
+        let _ = self.db.delete_team(team_id);
+        for promoted_id in promoted_other {
+            self.task_service.launch_promoted_task(&promoted_id);
+        }
+        self.task_service.emit_tasks_changed();
+        self.emit_teams_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Database;
+    use crate::host::HostBridge;
+    use crate::models::{AppSettings, Project};
+    use crate::orchestrator::Orchestrator;
+    use std::sync::Arc;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_create_team_shared_workdir_awaits_owner_async_worktree_and_syncs_standby_reviewer(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir =
+            std::env::temp_dir().join(format!("agent-teams-team-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let aux_dir =
+            std::env::temp_dir().join(format!("agent-teams-team-wt-aux-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let log_file = aux_dir.join("team-cli.log");
+        let stub = aux_dir.join("mock-team-agy.sh");
+        let body = format!(
+            r#"#!/bin/sh
+LOG_FILE="{}"
+HAS_READY="no"
+if [ -f "$PWD/init_ready.txt" ]; then
+  HAS_READY="yes"
+fi
+printf '%s|%s\n' "$PWD" "$HAS_READY" >> "$LOG_FILE"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"team-mock-sess"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            log_file.to_string_lossy()
+        );
+        std::fs::write(&stub, body).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-team-wt".into(),
+            name: "team-wt-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some("sleep 0.35 && echo ok > init_ready.txt".into()),
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let create_start = Instant::now();
+        let detail = orch
+            .create_team(CreateTeamInput {
+                title: "异步共享工作区小队".into(),
+                goal: "验证共享工作区等待与同步".into(),
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "dev".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("实现功能".into()),
+                        prompt: "write feature".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: Some("worktree".into()),
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: true,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "live-peer".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("并行检查".into()),
+                        prompt: "inspect live worktree".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: Some("dev".into()),
+                        native_team: false,
+                        start_immediately: true,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "standby-reviewer".into(),
+                        project: "proj-team-wt".into(),
+                        title: Some("待命审查".into()),
+                        prompt: "review code".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: Some("dev".into()),
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        let create_elapsed = create_start.elapsed();
+        assert!(
+            create_elapsed < Duration::from_millis(300),
+            "create_team must return immediately without blocking on init_script (took {:?})",
+            create_elapsed
+        );
+        assert_eq!(detail.members.len(), 3);
+        let dev_id = detail.members[0].id.clone();
+        let peer_id = detail.members[1].id.clone();
+        let reviewer_id = detail.members[2].id.clone();
+        assert_eq!(detail.members[0].isolation_type, "worktree");
+        assert_eq!(detail.members[1].isolation_type, "shared");
+        assert_eq!(detail.members[2].isolation_type, "shared");
+        assert_eq!(detail.members[2].status, "standby");
+
+        // Wait for both `dev` and concurrent `live-peer` to finish
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let d = db.get_task(&dev_id).unwrap().unwrap();
+            let p = db.get_task(&peer_id).unwrap().unwrap();
+            if d.status == "done" && p.status == "done" {
+                break;
+            }
+            assert_ne!(d.status, "error", "dev failed: {:?}", d.error_message);
+            assert_ne!(
+                p.status, "error",
+                "live-peer failed: {:?}",
+                p.error_message
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let dev_done = db.get_task(&dev_id).unwrap().unwrap();
+        let peer_done = db.get_task(&peer_id).unwrap().unwrap();
+        assert_eq!(dev_done.status, "done");
+        assert_eq!(peer_done.status, "done");
+        assert_eq!(peer_done.workdir, dev_done.workdir);
+        assert_eq!(peer_done.branch_name, dev_done.branch_name);
+        assert_eq!(peer_done.base_branch, dev_done.base_branch);
+        assert!(Path::new(&dev_done.workdir).join("init_ready.txt").exists());
+
+        // Phase 1 deterministic auto-handoff automatically wakes `standby-reviewer` once
+        // writable `dev` and `live-peer` settle, launching it inside `dev`'s materialized worktree.
+        let reviewer_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < reviewer_deadline {
+            let r = db.get_task(&reviewer_id).unwrap().unwrap();
+            if r.status == "done" {
+                break;
+            }
+            assert_ne!(r.status, "error", "reviewer failed: {:?}", r.error_message);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let reviewer_done = db.get_task(&reviewer_id).unwrap().unwrap();
+        assert_eq!(reviewer_done.status, "done");
+        assert_eq!(reviewer_done.workdir, dev_done.workdir);
+        assert_eq!(reviewer_done.branch_name, dev_done.branch_name);
+
+        let expected_pwd = std::fs::canonicalize(&dev_done.workdir)
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let log_lines: Vec<String> = std::fs::read_to_string(&log_file)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            log_lines.len(),
+            3,
+            "all 3 members must have launched CLI in materialized worktree: {:?}",
+            log_lines
+        );
+        for line in &log_lines {
+            assert_eq!(
+                line,
+                &format!("{}|yes", expected_pwd),
+                "every member must launch inside {} AFTER init_ready.txt exists",
+                expected_pwd
+            );
+        }
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &dev_done.workdir,
+            dev_done.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[tokio::test]
+    async fn test_audit_fixes_team_prevalidation_disbanded_token_archived_guard_and_preview_auth() {
+        struct AuditNoopHost;
+        impl HostBridge for AuditNoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("agent-teams-audit-e2e-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside_dir =
+            std::env::temp_dir().join(format!("agent-teams-outside-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_file = outside_dir.join("secret_notes.md");
+        std::fs::write(&outside_file, "outside secret").unwrap();
+        let inside_file = dir.join("README.md");
+        std::fs::write(&inside_file, "# Authorized\n").unwrap();
+
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(AuditNoopHost),
+            tokio::runtime::Handle::current(),
+        );
+
+        let proj = Project {
+            id: "proj-e2e".to_string(),
+            name: "e2e-proj".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        // P1-2: read_authorized_file_preview allows registered project file and rejects unauthorized outside file
+        assert!(orch
+            .read_authorized_file_preview(&inside_file.to_string_lossy(), None)
+            .is_ok());
+        assert!(orch
+            .read_authorized_file_preview(&outside_file.to_string_lossy(), None)
+            .is_err());
+
+        // Authorized local image preview allows images inside registered project (absolute, file://, sibling relative)
+        // and rejects outside images.
+        let docs_dir = dir.join("docs");
+        let assets_dir = dir.join("assets");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let png_bytes = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00];
+        let inside_img = assets_dir.join("board.png");
+        let outside_img = outside_dir.join("outside.png");
+        std::fs::write(&inside_img, png_bytes).unwrap();
+        std::fs::write(&outside_img, png_bytes).unwrap();
+
+        let img_abs = orch
+            .read_authorized_image_data_url(&inside_img.to_string_lossy(), None)
+            .unwrap();
+        assert!(img_abs.starts_with("data:image/png;base64,"));
+        let img_file_url = orch
+            .read_authorized_image_data_url(&format!("file://{}", inside_img.display()), None)
+            .unwrap();
+        assert_eq!(img_file_url, img_abs);
+        let img_rel = orch
+            .read_authorized_image_data_url(
+                "../assets/board.png",
+                Some(&docs_dir.to_string_lossy()),
+            )
+            .unwrap();
+        assert_eq!(img_rel, img_abs);
+        assert!(orch
+            .read_authorized_image_data_url(&outside_img.to_string_lossy(), None)
+            .is_err());
+
+        // P1-5: create_team pre-validation fails cleanly with zero orphan team rows when a member project is invalid
+        let bad_team = orch.create_team(CreateTeamInput {
+            title: "Bad Team".to_string(),
+            goal: "Should fail before insert".to_string(),
+            max_handoff_rounds: Some(4),
+            members: vec![
+                CreateTeamMemberInput {
+                    member_name: "coder".to_string(),
+                    project: "proj-e2e".to_string(),
+                    title: None,
+                    prompt: "do work".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                },
+                CreateTeamMemberInput {
+                    member_name: "reviewer".to_string(),
+                    project: "nonexistent-project-xyz".to_string(),
+                    title: None,
+                    prompt: "review".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                },
+            ],
+        });
+        assert!(bad_team.is_err());
+        assert!(db.list_teams(20).unwrap().is_empty());
+        assert!(db.list_tasks(true).unwrap().is_empty());
+
+        // P1-5 + P1-4 + P2-8: create standby team, disband -> team_roster/team_read rejected, archived task rejected
+        let created = orch
+            .create_team(CreateTeamInput {
+                title: "Good Team".to_string(),
+                goal: "Verify disband".to_string(),
+                max_handoff_rounds: Some(4),
+                members: vec![CreateTeamMemberInput {
+                    member_name: "coder".to_string(),
+                    project: "proj-e2e".to_string(),
+                    title: None,
+                    prompt: "do work".to_string(),
+                    provider: Some("agy".to_string()),
+                    model: None,
+                    isolation: Some("direct".to_string()),
+                    native_team: false,
+                    share_workdir_with: None,
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                }],
+            })
+            .unwrap();
+        let tid = created.team.id.clone();
+        let mid = created.members[0].id.clone();
+
+        // Register a pending approval on member task and verify archive_task cancels it (P2-8)
+        let (pending, _rx) = orch.approvals.register(
+            mid.clone(),
+            "e2e-proj".into(),
+            "Good Team".into(),
+            "agy".into(),
+            "accept-edits".into(),
+            "Bash".into(),
+            "command".into(),
+            "ls".into(),
+            "ls".into(),
+        );
+        assert_eq!(orch.approvals.list_pending().len(), 1);
+        assert_eq!(pending.task_id, mid);
+        orch.archive_task(&mid).unwrap();
+        assert!(orch.approvals.list_pending().is_empty());
+
+        // P1-4: archived task rejected by send_to_task, resume_task, and wake_task_for_team_handoff
+        assert!(orch
+            .send_to_task(&mid, "hi".into(), None, None, None, false, vec![])
+            .is_err());
+        assert!(orch.resume_task(&mid, None, None, None).is_err());
+        assert!(orch
+            .wake_task_for_team_handoff(&mid, "msg".into(), "msg".into())
+            .is_err());
+
+        // P1-5: disband team -> team_roster and team_read both rejected
+        orch.disband_team(&tid).unwrap();
+        assert!(crate::mcp::team_tools::execute_team_worker_tool(
+            &orch,
+            &tid,
+            &mid,
+            "team_roster",
+            &serde_json::json!({})
+        )
+        .is_err());
+        assert!(crate::mcp::team_tools::execute_team_worker_tool(
+            &orch,
+            &tid,
+            &mid,
+            "team_read",
+            &serde_json::json!({})
+        )
+        .is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+}
