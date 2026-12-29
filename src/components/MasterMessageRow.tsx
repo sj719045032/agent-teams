@@ -60,6 +60,7 @@ import {
 import { AttachmentGallery } from "./AttachmentStrip";
 import {
   resolveMasterMessageTemplate,
+  resolveSystemReportHeaderKey,
   type SystemReportTone,
 } from "./masterMessageTemplates";
 
@@ -620,15 +621,12 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
     const systemToneStyle = SYSTEM_REPORT_TONE_STYLES[systemTone];
 
     const headerLabel = isSystem
-      ? systemTone === "error"
-        ? t("masterChat.templates.reportError")
-        : systemTone === "attention"
-        ? t("masterChat.templates.reportAttention")
-        : systemTone === "team"
-        ? t("masterChat.templates.reportTeam")
-        : systemTone === "done"
-        ? t("masterChat.templates.reportDone")
-        : t("masterChat.roleSystem")
+      ? t(
+          resolveSystemReportHeaderKey(
+            systemTone,
+            template.reportSource ?? "task"
+          )
+        )
       : isError
       ? t("masterChat.templates.assistantError")
       : t("masterChat.roleMaster");
@@ -1110,7 +1108,9 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       if (!nextIsOwner) {
         return (
           prevTask?.title === nextTask?.title &&
-          prevTask?.projectName === nextTask?.projectName
+          prevTask?.projectName === nextTask?.projectName &&
+          (prev.msg.role !== "system_event" ||
+            prevTask?.status === nextTask?.status)
         );
       }
       return prevTask === nextTask;

@@ -222,7 +222,7 @@ export const zhCN = {
     starterOverviewPrompt:
       "[/status] 巡检当前全部活跃任务、协作小队进度与待审批事项",
     roleMaster: "总控大管家",
-    roleSystem: "后台任务自动汇报",
+    roleSystem: "任务进度汇报",
     roleUser: "我",
     quoteReply: "引用",
     quoteReplyTitle: "引用此条消息继续指挥（划选文字后点击可仅引用选中片段）",
@@ -257,6 +257,7 @@ export const zhCN = {
       compactionExpand: "查看压缩摘要",
       compactionCollapse: "收起压缩摘要",
       reportTeam: "协作小队汇报",
+      reportTask: "任务进度汇报",
       reportError: "任务执行异常",
       reportAttention: "需要你的处理",
       reportDone: "后台任务完成",

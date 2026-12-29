@@ -7,7 +7,15 @@ import {
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
 
 export type SystemReportTone = "error" | "attention" | "team" | "done" | "info";
+export type SystemReportSource = "team" | "task";
 export type DispatchScope = "team" | "tasks" | "mixed";
+
+export type SystemReportHeaderKey =
+  | "masterChat.templates.reportError"
+  | "masterChat.templates.reportAttention"
+  | "masterChat.templates.reportTeam"
+  | "masterChat.templates.reportDone"
+  | "masterChat.templates.reportTask";
 
 export interface CompactionDividerContent {
   header: string;
@@ -29,6 +37,7 @@ export interface ResolvedMasterMessageTemplate {
   collapsedCardProse: { lead: string; hasLead: boolean } | null;
   compaction?: CompactionDividerContent;
   reportTone?: SystemReportTone;
+  reportSource?: SystemReportSource;
   dispatchScope?: DispatchScope;
 }
 
@@ -37,6 +46,8 @@ const ASSISTANT_ERROR_PREFIX_RE =
   /^(?:总控执行出错|Master execution error|Master error)[：:]\s*/i;
 const ASSISTANT_CANCELLED_RE =
   /^(?:已手动取消本轮请求[。.]?|Cancelled this Master turn\.?)$/i;
+const HISTORICAL_TEAM_REPORT_RE =
+  /(?:^|[\n\r]\s*(?:[•*-]\s*)?)(?:\[?协作小队\]?|\b(?:collaboration\s+)?team\s+(?:["“«]|(?:has\s+)?(?:completed|finished|paused|converged|disbanded)\b))|(?:^|[\s[【•·])(?:协作小队|小队)(?:[「《"“\]】]|已(?:完成|暂停|收敛|解散|恢复)|成员)/i;
 
 /**
  * Splits a `📦 ...` session compaction divider message into its 1-line title header
@@ -56,14 +67,81 @@ export function parseCompactionDividerContent(
 }
 
 /**
+ * Determines whether a `system_event` auto-report originates from a collaboration team
+ * or from standalone task execution, preferring structured entity / ID references over
+ * text heuristics.
+ */
+export function classifySystemReportSource(
+  cleanText: string,
+  relatedTeams: ReadonlyArray<TeamDetail>,
+  relatedTasks: ReadonlyArray<Task>,
+  relatedTaskIds?: ReadonlyArray<string>
+): SystemReportSource {
+  if (relatedTeams.length > 0) {
+    return "team";
+  }
+
+  const hasExplicitTeamRef = Boolean(
+    relatedTaskIds?.some((id) => id.startsWith("team:"))
+  );
+  if (hasExplicitTeamRef) {
+    return "team";
+  }
+
+  if (relatedTasks.length > 0) {
+    return "task";
+  }
+
+  if (relatedTaskIds && relatedTaskIds.length > 0) {
+    return "task";
+  }
+
+  // Fallback for legacy entity-less historical system_event records
+  const head = cleanText.slice(0, 260);
+  if (HISTORICAL_TEAM_REPORT_RE.test(head)) {
+    return "team";
+  }
+
+  return "task";
+}
+
+/**
+ * Resolves the localized sender header i18n key for a `system_report` message.
+ * Guarantees `"masterChat.templates.reportTeam"` is only emitted when the callback
+ * actually belongs to a collaboration team.
+ */
+export function resolveSystemReportHeaderKey(
+  tone: SystemReportTone,
+  source: SystemReportSource = "task"
+): SystemReportHeaderKey {
+  switch (tone) {
+    case "error":
+      return "masterChat.templates.reportError";
+    case "attention":
+      return "masterChat.templates.reportAttention";
+    case "team":
+      return source === "team"
+        ? "masterChat.templates.reportTeam"
+        : "masterChat.templates.reportTask";
+    case "done":
+      return "masterChat.templates.reportDone";
+    default:
+      return source === "team"
+        ? "masterChat.templates.reportTeam"
+        : "masterChat.templates.reportTask";
+  }
+}
+
+/**
  * Infers semantic tone for a `system_event` auto-report from live entities,
- * falling back to clean content classification for historical messages whose
+ * falling back to clean content classification ONLY for historical messages whose
  * tasks/teams were later deleted.
  */
 export function classifySystemReportTone(
   cleanText: string,
   relatedTeams: ReadonlyArray<TeamDetail>,
-  relatedTasks: ReadonlyArray<Task>
+  relatedTasks: ReadonlyArray<Task>,
+  relatedTaskIds?: ReadonlyArray<string>
 ): SystemReportTone {
   const hasErrorTask = relatedTasks.some((t) => t.status === "error");
   const hasErrorTeamMember = relatedTeams.some((d) =>
@@ -83,12 +161,27 @@ export function classifySystemReportTone(
     return "attention";
   }
 
+  const source = classifySystemReportSource(
+    cleanText,
+    relatedTeams,
+    relatedTasks,
+    relatedTaskIds
+  );
+
   if (relatedTeams.length > 0) {
     return "team";
   }
 
-  if (relatedTasks.length > 0 && relatedTasks.every((t) => t.status === "done")) {
-    return "done";
+  if (relatedTasks.length > 0) {
+    if (source === "team") {
+      return "team";
+    }
+    if (
+      relatedTasks.every((t) => t.status === "done" || t.status === "archived")
+    ) {
+      return "done";
+    }
+    return "info";
   }
 
   // Fallback for historical system_event messages whose entities were deleted
@@ -96,10 +189,14 @@ export function classifySystemReportTone(
   if (/(报错|失败|出错|异常|\berror\b|\bfailed\b)/i.test(head)) {
     return "error";
   }
-  if (/(待审批|待确认|待处理|等待.*(?:审批|授权|确认)|已暂停|卡住|waiting_input|approval|paused|stalled)/i.test(head)) {
+  if (
+    /(待审批|待确认|待处理|等待.*(?:审批|授权|确认)|已暂停|卡住|waiting_input|approval|paused|stalled)/i.test(
+      head
+    )
+  ) {
     return "attention";
   }
-  if (/(协作小队|小队|team\b)/i.test(head)) {
+  if (source === "team") {
     return "team";
   }
   if (/(已完成|全部完成|完成|completed|finished|done)/i.test(head)) {
@@ -149,13 +246,25 @@ export function resolveMasterMessageTemplate(params: {
       };
     }
 
+    const reportSource = classifySystemReportSource(
+      cleanText,
+      relatedTeams,
+      relatedTasks,
+      msg.relatedTaskIds
+    );
     return {
       kind: "system_report",
       cleanText,
       renderableCards,
       hasTasksCard,
       collapsedCardProse,
-      reportTone: classifySystemReportTone(cleanText, relatedTeams, relatedTasks),
+      reportSource,
+      reportTone: classifySystemReportTone(
+        cleanText,
+        relatedTeams,
+        relatedTasks,
+        msg.relatedTaskIds
+      ),
     };
   }
 
