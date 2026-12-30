@@ -33,10 +33,16 @@ import {
   parseClipboardSegments,
   patchMentionChipsInDom,
   readEditorDomState,
+  reconcileTrailingSentinelBr,
   setEditorDomSelection,
   writeEditorDomState,
   type InlineChipLabels,
 } from "../components/composer/inlineEditorDom";
+import {
+  POST_COMPOSITION_ENTER_WINDOW_MS,
+  classifyImeKeyDown,
+  shouldClearPendingCompositionEndOnKeyUp,
+} from "../components/composer/imeEnterGuard";
 import {
   extractRelatedEntityIds,
   mentionKey,
@@ -1022,6 +1028,144 @@ describe("inlineEditorDom bridge", () => {
       start: 3,
       end: 3,
     });
+  });
+
+  it("deduplicates browser trailing placeholder <br> at root and reconciles sentinel <br> in place", () => {
+    const doc = new FakeDocument();
+    const root = doc.createElement("div") as unknown as HTMLElement;
+    const rawRoot = root as unknown as FakeElement;
+
+    // Browser native Shift+Enter at root end inserts `[Text, <br>, <br>]` (second <br> is placeholder)
+    rawRoot.replaceChildren(
+      doc.createTextNode("第一行"),
+      doc.createElement("br"),
+      doc.createElement("br")
+    );
+    const singleBreak = readEditorDomState(root, new Map());
+    expect(singleBreak.segments).toEqual([{ kind: "text", text: "第一行\n" }]);
+    for (let offset = 0; offset <= 4; offset++) {
+      setEditorDomSelection(root, { start: offset, end: offset });
+      expect(readEditorDomState(root, new Map()).selection).toEqual({
+        start: offset,
+        end: offset,
+      });
+    }
+
+    // Two native newlines (`[Text, <br>, <br>, <br>]`) read as `\n\n`, not `\n\n\n`
+    rawRoot.replaceChildren(
+      doc.createTextNode("第一行"),
+      doc.createElement("br"),
+      doc.createElement("br"),
+      doc.createElement("br")
+    );
+    expect(readEditorDomState(root, new Map()).segments).toEqual([
+      { kind: "text", text: "第一行\n\n" },
+    ]);
+
+    // Non-sentinel trailing `<br>` after a `\n` text node also collapses to one newline
+    rawRoot.replaceChildren(
+      doc.createTextNode("第一行\n"),
+      doc.createElement("br")
+    );
+    expect(readEditorDomState(root, new Map()).segments).toEqual([
+      { kind: "text", text: "第一行\n" },
+    ]);
+
+    // Typing on line 2 after Shift+Enter makes the trailing sentinel <br> stale;
+    // reconcileTrailingSentinelBr removes it in place without replacing the text node.
+    writeEditorDomState(
+      root,
+      [{ kind: "text", text: "hello\n" }],
+      { start: 6, end: 6 },
+      CHIP_LABELS
+    );
+    expect(hasNonCanonicalDomNodes(root)).toBe(false);
+    const textNode = rawRoot.childNodes[0] as FakeTextNode;
+    textNode.data = "hello\nx";
+    expect(hasNonCanonicalDomNodes(root)).toBe(true);
+
+    reconcileTrailingSentinelBr(root);
+    expect(rawRoot.childNodes.length).toBe(1);
+    expect(rawRoot.childNodes[0]).toBe(textNode);
+    expect(hasNonCanonicalDomNodes(root)).toBe(false);
+
+    // Deleting "x" back to "hello\n" restores the trailing sentinel <br> in place
+    textNode.data = "hello\n";
+    reconcileTrailingSentinelBr(root);
+    expect(rawRoot.childNodes.length).toBe(2);
+    expect(rawRoot.childNodes[0]).toBe(textNode);
+    expect((rawRoot.childNodes[1] as FakeElement).dataset.editorSentinel).toBe("true");
+    expect(hasNonCanonicalDomNodes(root)).toBe(false);
+
+    // Deleting "\n" back to "hello" removes the sentinel <br> cleanly
+    textNode.data = "hello";
+    reconcileTrailingSentinelBr(root);
+    expect(rawRoot.childNodes.length).toBe(1);
+    expect(hasNonCanonicalDomNodes(root)).toBe(false);
+  });
+});
+
+describe("imeEnterGuard", () => {
+  const baseKey = {
+    key: "Enter",
+    keyCode: 13,
+    shiftKey: false,
+    metaKey: false,
+    ctrlKey: false,
+    altKey: false,
+    nativeIsComposing: false,
+    isComposingRef: false,
+    pendingCompositionEndAt: 0,
+    now: 1000,
+  };
+
+  it("distinguishes active composition, WebKit post-composition trailing Enter, Shift+Enter, and normal Enter", () => {
+    // Active composition passes through to IME
+    expect(
+      classifyImeKeyDown({ ...baseKey, nativeIsComposing: true })
+    ).toBe("pass_to_ime");
+    expect(
+      classifyImeKeyDown({ ...baseKey, isComposingRef: true })
+    ).toBe("pass_to_ime");
+    expect(
+      classifyImeKeyDown({ ...baseKey, keyCode: 229 })
+    ).toBe("pass_to_ime");
+
+    // WebKit same-keystroke trailing plain Enter right after compositionend must be swallowed
+    // (caller calls preventDefault so contentEditable never inserts a stray newline)
+    expect(
+      classifyImeKeyDown({
+        ...baseKey,
+        pendingCompositionEndAt: 1000,
+        now: 1000 + POST_COMPOSITION_ENTER_WINDOW_MS - 1,
+      })
+    ).toBe("swallow_enter");
+
+    // Plain Enter once window expires sends normally
+    expect(
+      classifyImeKeyDown({
+        ...baseKey,
+        pendingCompositionEndAt: 1000,
+        now: 1000 + POST_COMPOSITION_ENTER_WINDOW_MS,
+      })
+    ).toBe("allow_editor");
+
+    // Shift+Enter immediately after compositionend is NEVER hijacked by the IME window
+    expect(
+      classifyImeKeyDown({
+        ...baseKey,
+        shiftKey: true,
+        pendingCompositionEndAt: 1000,
+        now: 1001,
+      })
+    ).toBe("allow_editor");
+
+    // Space/digit keyup invalidates the post-composition guard immediately
+    expect(shouldClearPendingCompositionEndOnKeyUp(" ")).toBe(true);
+    expect(shouldClearPendingCompositionEndOnKeyUp("1")).toBe(true);
+    expect(shouldClearPendingCompositionEndOnKeyUp("Enter")).toBe(false);
+    expect(shouldClearPendingCompositionEndOnKeyUp("Shift")).toBe(false);
+    expect(shouldClearPendingCompositionEndOnKeyUp("Process")).toBe(false);
   });
 });
 

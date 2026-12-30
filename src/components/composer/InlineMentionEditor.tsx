@@ -31,10 +31,12 @@ import {
   parseClipboardSegments,
   patchMentionChipsInDom,
   readEditorDomState,
+  reconcileTrailingSentinelBr,
   setEditorDomSelection,
   writeEditorDomState,
   type InlineChipLabels,
 } from "./inlineEditorDom";
+import { useImeEnterGuard } from "./imeEnterGuard";
 import { mentionKey, type ComposerMention } from "./mentionTypes";
 
 const useIsomorphicLayoutEffect =
@@ -95,8 +97,7 @@ export const InlineMentionEditor = forwardRef<
   const editorRef = useRef<HTMLDivElement>(null);
   const [isComposing, setIsComposing] = useState(false);
 
-  const isComposingRef = useRef(false);
-  const compositionEndedAtRef = useRef(0);
+  const imeGuard = useImeEnterGuard();
   const segmentsRef = useRef(segments);
   segmentsRef.current = segments;
   const selectionRef = useRef(selection);
@@ -139,10 +140,10 @@ export const InlineMentionEditor = forwardRef<
 
     // Live entity rename or locale change while editing: patch chips in place
     // without touching text nodes, caret, or active IME composition.
-    if (!isComposingRef.current) {
+    if (!imeGuard.isComposingRef.current) {
       patchMentionChipsInDom(el, segments, chipLabels);
     }
-  }, [domSyncVersion, segments, selection, chipLabels]);
+  }, [domSyncVersion, segments, selection, chipLabels, imeGuard.isComposingRef]);
 
   const readCurrentSelection = useCallback((): ComposerSelection => {
     const el = editorRef.current;
@@ -208,7 +209,11 @@ export const InlineMentionEditor = forwardRef<
   useEffect(() => {
     const handleSelectionChange = () => {
       const el = editorRef.current;
-      if (!el || isComposingRef.current || document.activeElement !== el) {
+      if (
+        !el ||
+        imeGuard.isComposingRef.current ||
+        document.activeElement !== el
+      ) {
         return;
       }
       const { selection: liveSel } = readEditorDomState(
@@ -227,7 +232,7 @@ export const InlineMentionEditor = forwardRef<
     document.addEventListener("selectionchange", handleSelectionChange);
     return () =>
       document.removeEventListener("selectionchange", handleSelectionChange);
-  }, [onSelectionChange]);
+  }, [imeGuard.isComposingRef, onSelectionChange]);
 
   const syncModelFromDom = useCallback(() => {
     const el = editorRef.current;
@@ -237,35 +242,40 @@ export const InlineMentionEditor = forwardRef<
       mentionRegistryRef.current,
       selectionRef.current
     );
+    if (!imeGuard.isComposingRef.current) {
+      reconcileTrailingSentinelBr(el);
+    }
     const needsCanonicalSync =
-      !isComposingRef.current && hasNonCanonicalDomNodes(el);
+      !imeGuard.isComposingRef.current && hasNonCanonicalDomNodes(el);
     selectionRef.current = nextSel;
     onDocumentChange(nextSegments, nextSel, { syncDom: needsCanonicalSync });
-  }, [onDocumentChange]);
+  }, [imeGuard.isComposingRef, onDocumentChange]);
 
-  const isImeComposing = (e: React.KeyboardEvent<HTMLDivElement>): boolean => {
-    if (e.nativeEvent.isComposing || isComposingRef.current) return true;
-    if (e.keyCode === 229) return true;
-    // WebKit (macOS WKWebView) fires `compositionend` immediately before `keydown(Enter)`
-    // on the same keystroke when confirming IME pinyin input. Keep a 100ms guard window
-    // (refreshed after syncModelFromDom) so React discrete-event re-renders never leak Enter.
-    if (e.key === "Enter" && Date.now() - compositionEndedAtRef.current < 100) {
-      return true;
-    }
-    return false;
-  };
+  const insertNewlineAtSelection = useCallback(
+    (sel: ComposerSelection) => {
+      const res = insertTextAtRange(
+        segmentsRef.current,
+        sel.start,
+        sel.end,
+        "\n"
+      );
+      const nextSel = { start: res.cursor, end: res.cursor };
+      selectionRef.current = nextSel;
+      onDocumentChange(res.segments, nextSel, { syncDom: true });
+    },
+    [onDocumentChange]
+  );
 
   const handleCompositionStart = () => {
-    isComposingRef.current = true;
+    imeGuard.markCompositionStart();
     setIsComposing(true);
   };
 
   const handleCompositionEnd = () => {
-    isComposingRef.current = false;
-    compositionEndedAtRef.current = Date.now();
+    imeGuard.markCompositionEnd();
     setIsComposing(false);
     syncModelFromDom();
-    compositionEndedAtRef.current = Date.now();
+    imeGuard.refreshCompositionEndTimestamp();
   };
 
   const handleBeforeInput = (e: React.FormEvent<HTMLDivElement>) => {
@@ -274,16 +284,34 @@ export const InlineMentionEditor = forwardRef<
     // so the inline editor never accumulates styling elements like `<b>`/`<i>`/`<u>`/`<font>`.
     if (inputType.startsWith("format")) {
       e.preventDefault();
+      return;
+    }
+    // Never let contentEditable inject native `<div>`/`<br>` line breaks directly.
+    // Enter (send) and Shift+Enter (controlled `\n`) are handled in `handleKeyDown`;
+    // route OS/soft-keyboard `insertLineBreak` through the canonical `\n` path.
+    if (inputType === "insertParagraph" || inputType === "insertLineBreak") {
+      e.preventDefault();
+      if (inputType === "insertLineBreak" && !imeGuard.isComposingRef.current) {
+        insertNewlineAtSelection(readCurrentSelection());
+      }
     }
   };
 
   const handleInput = () => {
-    if (isComposingRef.current) return;
+    if (imeGuard.isComposingRef.current) return;
     syncModelFromDom();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    const composing = isImeComposing(e);
+    const imeDecision = imeGuard.evaluateKeyDown(e);
+    if (imeDecision === "swallow_enter") {
+      // WebKit emitted a trailing Enter right after `compositionend`: preventDefault()
+      // so contentEditable never inserts a stray newline AND never triggers send.
+      e.preventDefault();
+      return;
+    }
+
+    const composing = imeDecision === "pass_to_ime";
     const liveSel = composing ? selectionRef.current : readCurrentSelection();
     selectionRef.current = liveSel;
 
@@ -307,15 +335,7 @@ export const InlineMentionEditor = forwardRef<
     // Shift+Enter inserts a clean `\n` into the segment model
     if (e.key === "Enter" && e.shiftKey) {
       e.preventDefault();
-      const res = insertTextAtRange(
-        segmentsRef.current,
-        liveSel.start,
-        liveSel.end,
-        "\n"
-      );
-      const nextSel = { start: res.cursor, end: res.cursor };
-      selectionRef.current = nextSel;
-      onDocumentChange(res.segments, nextSel, { syncDom: true });
+      insertNewlineAtSelection(liveSel);
       return;
     }
 
@@ -517,6 +537,7 @@ export const InlineMentionEditor = forwardRef<
         onBeforeInput={handleBeforeInput}
         onInput={handleInput}
         onKeyDown={handleKeyDown}
+        onKeyUp={imeGuard.handleKeyUp}
         onPaste={handlePaste}
         onDrop={handleDrop}
         onCopy={(e) => handleCopyOrCut(e, false)}

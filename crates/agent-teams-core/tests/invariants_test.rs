@@ -1444,9 +1444,10 @@ fn invariant_services_are_decoupled_di_structs_without_scattered_impl_orchestrat
         }
     }
 
-    let services_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("services");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let services_dir = manifest_dir.join("src").join("services");
     let mut service_files = Vec::new();
     collect_service_rs_files(&services_dir, &mut service_files);
 
@@ -1566,7 +1567,10 @@ fn invariant_no_bare_task_or_team_status_strings_in_core_production_code() {
         false
     }
 
-    let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let src_root = manifest_dir.join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
     files.sort();

@@ -351,7 +351,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_repo_baton_runbooks_json_discovers_cleanly_and_passes_guardrails() {
-        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let repo_root = manifest_dir
             .parent()
             .and_then(|p| p.parent())
             .expect("workspace root")
