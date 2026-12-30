@@ -26,6 +26,7 @@ pub(super) fn execute(
             )?;
             let project = args
                 .get("project")
+                .or_else(|| args.get("project_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .trim()
@@ -102,14 +103,22 @@ pub(super) fn execute(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let backlog_item_id = match args
+            let (backlog_item_id, backlog_project_id) = match args
                 .get("backlog_item_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(raw_bl) => Some(orch.backlog_service.resolve_item_id(raw_bl)?),
-                None => None,
+                Some(raw_bl) => {
+                    let bl_id = orch.backlog_service.resolve_item_id(raw_bl)?;
+                    let bl_proj = orch
+                        .db
+                        .get_backlog_item(&bl_id)?
+                        .map(|b| b.project_id)
+                        .filter(|p| !p.trim().is_empty());
+                    (Some(bl_id), bl_proj)
+                }
+                None => (None, None),
             };
 
             let task = orch.dispatch_task_with_options(
@@ -135,6 +144,10 @@ pub(super) fn execute(
                     inherit_workdir_from,
                     workflow_run_id,
                     workflow_step_id,
+                    inherited_project_id: backlog_project_id,
+                    inherited_project_source: backlog_item_id
+                        .as_ref()
+                        .map(|_| "backlog_item_id".to_string()),
                     transient_handoff_prefix: None,
                 },
             )?;
@@ -818,6 +831,7 @@ mod tests {
             .create_team(CreateTeamInput {
                 title: "方案调研与复核".to_string(),
                 goal: "对比方案并复核".to_string(),
+                project: None,
                 max_handoff_rounds: Some(4),
                 members: vec![
                     CreateTeamMemberInput {

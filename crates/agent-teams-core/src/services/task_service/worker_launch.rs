@@ -12,7 +12,7 @@ use crate::host::{emit_serialized, HostBridge};
 use crate::models::{normalize_provider_id, AppSettings, Task};
 use crate::services::team_service::build_team_peer_extra_dirs_for_db;
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
-use crate::worker::permission::PermissionMode;
+use crate::worker::permission::{PermissionMode, WorkspaceWritePolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
@@ -121,6 +121,23 @@ impl TaskService {
             (None, vec![])
         };
 
+        let bound_project = self.db.get_project(&task.project_id).ok().flatten();
+        let registered_projects = self.db.list_projects().unwrap_or_default();
+        let write_policy = WorkspaceWritePolicy::for_task(
+            task,
+            bound_project.as_ref(),
+            &registered_projects,
+        );
+        let runtime_prompt = if let Some(guidance) = write_policy.transient_runtime_guidance() {
+            if prompt.trim_start().starts_with('/') {
+                format!("{}\n\n{}", prompt, guidance)
+            } else {
+                format!("{}\n\n{}", guidance, prompt)
+            }
+        } else {
+            prompt
+        };
+
         let mut interactive_req = InteractiveWorkerRequest {
             task_id: task.id.clone(),
             run_id,
@@ -129,7 +146,7 @@ impl TaskService {
             provider_id,
             binary_path,
             workdir: task.workdir.clone(),
-            prompt,
+            prompt: runtime_prompt,
             mode: effective_perm_mode,
             model: effective_model,
             session_id: task.agy_conversation_id.clone(),
@@ -137,6 +154,7 @@ impl TaskService {
             extra_dirs: team_extra_dirs,
             mcp_url: team_mcp_url,
             native_team,
+            write_policy,
         };
         let approvals = Arc::clone(&self.approvals);
         let db = Arc::clone(&self.db);
@@ -208,6 +226,7 @@ async fn prepare_worker_workspace_before_launch(
             else {
                 return false;
             };
+            interactive_req.write_policy.update_workdir(&ready_workdir);
             interactive_req.workdir = ready_workdir;
             let _ = tx.send(WorkerEvent::Preview {
                 task_id: interactive_req.task_id.clone(),
@@ -239,6 +258,7 @@ async fn prepare_worker_workspace_before_launch(
             else {
                 return false;
             };
+            interactive_req.write_policy.update_workdir(&ready_workdir);
             interactive_req.workdir = ready_workdir.clone();
             interactive_req.extra_dirs.retain(|d| {
                 git::normalize_workdir_key(d) != git::normalize_workdir_key(&ready_workdir)
@@ -322,6 +342,7 @@ async fn wait_for_worktree_ready(
                 if let Ok(Some(updated)) = db.get_task(&interactive_req.task_id) {
                     emit_serialized(host.as_ref(), "task-updated", &updated);
                 }
+                interactive_req.write_policy.update_workdir(&workdir);
                 interactive_req.workdir = workdir.clone();
                 interactive_req.extra_dirs.retain(|d| {
                     git::normalize_workdir_key(d) != git::normalize_workdir_key(&workdir)
@@ -368,6 +389,7 @@ async fn wait_for_worktree_ready(
                     if let Ok(Some(updated)) = db.get_task(&interactive_req.task_id) {
                         emit_serialized(host.as_ref(), "task-updated", &updated);
                     }
+                    interactive_req.write_policy.update_workdir(&owner.workdir);
                     interactive_req.workdir = owner.workdir;
                     return true;
                 }
@@ -394,6 +416,7 @@ async fn wait_for_worktree_ready(
                         else {
                             return false;
                         };
+                        interactive_req.write_policy.update_workdir(&ready_workdir);
                         interactive_req.workdir = ready_workdir;
                         return true;
                     }
@@ -433,6 +456,7 @@ async fn wait_for_worktree_ready(
                                 if let Ok(Some(updated)) = db.get_task(&interactive_req.task_id) {
                                     emit_serialized(host.as_ref(), "task-updated", &updated);
                                 }
+                                interactive_req.write_policy.update_workdir(&owner.workdir);
                                 interactive_req.workdir = owner.workdir;
                                 return true;
                             }

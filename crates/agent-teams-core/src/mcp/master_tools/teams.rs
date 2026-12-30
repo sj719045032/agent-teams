@@ -23,6 +23,13 @@ pub(super) fn execute(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let raw_team_project = args
+                .get("project")
+                .or_else(|| args.get("project_id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let max_handoff_rounds = args.get("max_handoff_rounds").and_then(|v| v.as_i64());
             let raw_members = args
                 .get("members")
@@ -37,6 +44,7 @@ pub(super) fn execute(
                     .to_string();
                 let project = item
                     .get("project")
+                    .or_else(|| item.get("project_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .trim()
@@ -99,18 +107,40 @@ pub(super) fn execute(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            let backlog_item_id = match args
+            let (backlog_item_id, backlog_project_id) = match args
                 .get("backlog_item_id")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                Some(raw_bl) => Some(orch.backlog_service.resolve_item_id(raw_bl)?),
-                None => None,
+                Some(raw_bl) => {
+                    let bl_id = orch.backlog_service.resolve_item_id(raw_bl)?;
+                    let bl_proj = orch
+                        .db
+                        .get_backlog_item(&bl_id)?
+                        .map(|b| b.project_id)
+                        .filter(|p| !p.trim().is_empty());
+                    (Some(bl_id), bl_proj)
+                }
+                None => (None, None),
+            };
+            let team_project = match (raw_team_project, backlog_project_id) {
+                (Some(explicit), Some(bl_proj))
+                    if crate::db::Database::is_explicit_general_workspace_alias(&explicit)
+                        && !crate::models::is_builtin_workspace_id(&bl_proj) =>
+                {
+                    return Err(anyhow::anyhow!(
+                        "关联待办项属于具体代码仓库项目，禁止将小队绑定到 General 通用工作区"
+                    ));
+                }
+                (Some(explicit), _) => Some(explicit),
+                (None, Some(bl_proj)) => Some(bl_proj),
+                (None, None) => None,
             };
             let detail = orch.create_team(CreateTeamInput {
                 title,
                 goal,
+                project: team_project,
                 max_handoff_rounds,
                 members,
             })?;

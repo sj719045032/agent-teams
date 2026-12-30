@@ -37,7 +37,13 @@ impl WorkflowService {
             return Err("工作流至少需要包含 1 个步骤".to_string());
         }
 
-        let project = self.resolve_project_for_workflow(project_id)?;
+        let mut wf_context_texts: Vec<&str> = Vec::with_capacity(steps.len() + 1);
+        wf_context_texts.push(trimmed_goal);
+        for spec in &steps {
+            wf_context_texts.push(spec.name.as_str());
+        }
+        let project =
+            self.resolve_project_for_workflow_with_context(project_id, &wf_context_texts)?;
         let settings = self.db.load_settings().unwrap_or_default();
         let autonomy_level = project
             .autonomy_override

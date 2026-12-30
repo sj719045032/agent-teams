@@ -147,10 +147,24 @@ impl WorkflowService {
     }
 
     fn resolve_project_for_workflow(&self, project_id: &str) -> Result<Project, String> {
-        self.db
-            .resolve_project_or_workspace(project_id)
-            .map_err(|e| format!("读取项目失败: {}", e))?
-            .ok_or_else(|| format!("找不到项目: {}", project_id))
+        self.resolve_project_for_workflow_with_context(project_id, &[])
+    }
+
+    fn resolve_project_for_workflow_with_context(
+        &self,
+        project_id: &str,
+        context_texts: &[&str],
+    ) -> Result<Project, String> {
+        crate::services::project_binding::resolve_project_binding(
+            &self.db,
+            &crate::services::project_binding::ProjectBindingRequest {
+                raw_project: project_id,
+                context_texts: context_texts.to_vec(),
+                require_explicit_project: true,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| e.to_string())
     }
 }
 

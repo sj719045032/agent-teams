@@ -539,7 +539,8 @@ pub(super) async fn run_claude_interactive_worker(
     };
     let effective_prompt =
         append_image_attachment_instructions(&base_prompt, &req.attachment_paths, "Read");
-    let claude_perm_mode = PermissionPolicy::claude_interactive_permission_mode(req.mode);
+    let claude_perm_mode =
+        PermissionPolicy::claude_interactive_permission_mode_for_policy(req.mode, &req.write_policy);
 
     let mut args = vec![
         "-p".to_string(),
@@ -811,6 +812,7 @@ pub(super) async fn run_claude_interactive_worker(
                                     title,
                                     detail,
                                     raw_cmd,
+                                    Some(&original_input),
                                 )
                                 .await
                                 else {
@@ -1405,6 +1407,10 @@ mod tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                std::env::temp_dir(),
+                vec![],
+            ),
         };
 
         run_claude_interactive_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1486,6 +1492,10 @@ mod protocol_runner_tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                workdir,
+                vec![],
+            ),
         }
     }
 

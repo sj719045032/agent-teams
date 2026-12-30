@@ -13,6 +13,7 @@ use crate::guardrails::GuardrailDecision;
 use crate::logging;
 use crate::models::{normalize_provider_id, DispatchTaskInput, Project, Task, TaskStatus};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
+use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
 use crate::services::team_service::build_team_member_preamble_for_db;
 use crate::worker::permission::PermissionPolicy;
 use anyhow::{anyhow, Result};
@@ -32,6 +33,11 @@ pub struct TaskDispatchOptions {
     pub workflow_run_id: Option<String>,
     /// Parent `WorkflowStep` ID inside `workflow_run_id`.
     pub workflow_step_id: Option<String>,
+    /// Optional inherited project ID (e.g. from a linked `backlog_item_id`) so dispatching
+    /// without repeating `project` binds to the concrete project rather than General.
+    pub inherited_project_id: Option<String>,
+    /// Human-readable source label for `inherited_project_id`.
+    pub inherited_project_source: Option<String>,
     /// Transient handoff prompt prefix injected only at CLI invocation time (Events != Prompts).
     pub transient_handoff_prefix: Option<String>,
 }
@@ -119,10 +125,60 @@ impl TaskService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let project = self
-            .db
-            .resolve_project_or_workspace(&input.project_id)?
-            .ok_or_else(|| anyhow!("找不到项目: {}", input.project_id))?;
+
+        // Derive any concrete inherited project binding from shared workdir, upstream workdir
+        // inheritance, linked workflow run, or caller-supplied inherited project (e.g. backlog item).
+        let (inherited_proj_id, inherited_source, enforce_inherited_match) = if let Some(share_tid) =
+            input
+                .share_workdir_from_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let owner = self
+                .db
+                .get_task(share_tid)?
+                .ok_or_else(|| anyhow!("共享工作目录的目标任务不存在: {}", share_tid))?;
+            (Some(owner.project_id), Some("share_workdir_from_task_id"), true)
+        } else if let Some(ref inherit_tid) = inherit_workdir_from {
+            let upstream = self
+                .db
+                .get_task(inherit_tid)?
+                .ok_or_else(|| anyhow!("继承工作区的上游任务不存在: {}", inherit_tid))?;
+            (Some(upstream.project_id), Some("inherit_workdir_from"), true)
+        } else if let Some(ref wf_id) = workflow_run_id {
+            let wf_proj = self
+                .db
+                .get_workflow_run(wf_id)?
+                .map(|r| r.project_id);
+            (wf_proj, Some("workflow_run_id"), false)
+        } else if let Some(inh_id) = options
+            .inherited_project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (
+                Some(inh_id.to_string()),
+                options.inherited_project_source.as_deref(),
+                false,
+            )
+        } else {
+            (None, None, false)
+        };
+
+        let project = resolve_project_binding(
+            &self.db,
+            &ProjectBindingRequest {
+                raw_project: &input.project_id,
+                inherited_project_id: inherited_proj_id.as_deref(),
+                inherited_source,
+                enforce_inherited_match,
+                requested_isolation: input.isolation.as_deref(),
+                context_texts: vec![input.title.as_str(), input.prompt.as_str()],
+                require_explicit_project: false,
+            },
+        )?;
 
         let settings = self.db.load_settings().unwrap_or_default();
         let task_id = Uuid::new_v4().to_string();
@@ -976,6 +1032,8 @@ mod tests {
                     inherit_workdir_from: Some("task-stage1".into()),
                     workflow_run_id: Some(wf.id.clone()),
                     workflow_step_id: Some(step_id.clone()),
+                    inherited_project_id: None,
+                    inherited_project_source: None,
                     transient_handoff_prefix: None,
                 },
             )
@@ -1039,6 +1097,8 @@ mod tests {
                     inherit_workdir_from: Some("task-stage1".into()),
                     workflow_run_id: None,
                     workflow_step_id: None,
+                    inherited_project_id: None,
+                    inherited_project_source: None,
                     transient_handoff_prefix: None,
                 },
             )

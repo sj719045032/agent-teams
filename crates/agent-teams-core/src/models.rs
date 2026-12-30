@@ -1040,6 +1040,10 @@ pub struct CreateTeamInput {
     pub title: String,
     #[serde(default)]
     pub goal: String,
+    /// Optional team-level default project (ID, name, or local path). Inherited by members
+    /// that omit `project` so code-repository teams never silently fall back to General.
+    #[serde(default)]
+    pub project: Option<String>,
     #[serde(default)]
     pub max_handoff_rounds: Option<i64>,
     pub members: Vec<CreateTeamMemberInput>,

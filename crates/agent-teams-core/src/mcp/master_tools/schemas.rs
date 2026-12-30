@@ -12,6 +12,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "title": { "type": "string", "description": "小队名称（4~20字）" },
                     "goal": { "type": "string", "description": "小队共同目标与验收标准" },
+                    "project": { "type": "string", "description": "可选：小队默认绑定的项目 ID/名称/路径（当涉及具体代码仓库时必须显式提供小队级或成员级 project，禁止静默回退到 General 通用工作区）" },
                     "max_handoff_rounds": { "type": "integer", "description": "最大自动互唤轮次上限（默认 8，范围 1~30）" },
                     "continuation_goal": { "type": "string", "description": "可选：小队收敛后仍需总控自动衔接的后续目标（例如合并、清理并构建新包）" },
                     "backlog_item_id": { "type": "string", "description": "可选：关联的项目待办项 ID（创建小队后自动标记该待办进入 in_progress 并绑定小队）" },
@@ -22,7 +23,7 @@ fn team_master_tool_definitions() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "member_name": { "type": "string", "description": "成员角色名，如 backend-codex、reviewer-claude、frontend-agy" },
-                                "project": { "type": "string", "description": "可选：项目 ID 或名称；不涉及特定本地代码仓库的通用调研/评审小队可省略，系统自动分配独立工作目录" },
+                                "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库或 worktree 隔离时必填，或通过小队级 project / share_workdir_with 继承；仅纯无仓库通用调研可省略）" },
                                 "title": { "type": "string", "description": "可选任务标题" },
                                 "prompt": { "type": "string", "description": "成员职责说明（提醒其在节点完成后用 team_post @队友）" },
                                 "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定该成员使用的 CLI 引擎" },
@@ -377,7 +378,7 @@ pub(crate) fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "可选：项目 ID 或项目名称；不涉及特定本地代码仓库的通用调研/方案任务可省略，系统将自动分配独立工作目录" },
+                    "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库或 worktree 隔离时必填，禁止静默回退到 General；仅纯无仓库通用调研/方案任务可省略）" },
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
                     "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },

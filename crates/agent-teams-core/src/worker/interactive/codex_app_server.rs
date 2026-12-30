@@ -805,7 +805,8 @@ pub(super) async fn run_codex_app_server_worker(
         }
     }
 
-    let (approval_policy, sandbox_mode, reviewer) = PermissionPolicy::codex_app_server_policy(req.mode);
+    let (approval_policy, sandbox_mode, reviewer) =
+        PermissionPolicy::codex_app_server_policy_for_policy(req.mode, &req.write_policy);
     let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
 
     // 2. thread/resume or thread/start
@@ -1048,6 +1049,7 @@ pub(super) async fn run_codex_app_server_worker(
                             elicitation.title,
                             elicitation.detail,
                             None,
+                            Some(&params),
                         )
                         .await
                         else {
@@ -1108,6 +1110,7 @@ pub(super) async fn run_codex_app_server_worker(
                             parsed.title,
                             parsed.detail,
                             parsed.shell_command.as_deref(),
+                            Some(&params),
                         )
                         .await
                         else {
@@ -1753,6 +1756,10 @@ mod handshake_cancel_tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         let start = std::time::Instant::now();
@@ -2002,6 +2009,10 @@ mod unit_tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                std::env::temp_dir(),
+                vec![],
+            ),
         };
 
         run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2084,6 +2095,10 @@ mod protocol_runner_tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                workdir,
+                vec![],
+            ),
         }
     }
 
