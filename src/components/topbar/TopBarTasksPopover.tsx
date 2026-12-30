@@ -5,12 +5,14 @@ import {
   ArchiveRestore,
   CheckCircle2,
   ChevronDown,
+  Code2,
   CornerDownLeft,
   FileDiff,
   GitMerge,
   PauseCircle,
   Play,
   Radar,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -19,6 +21,7 @@ import {
   XCircle,
 } from "lucide-react";
 import type { Task } from "../../types";
+import { api } from "../../lib/api";
 import { formatDuration } from "../../lib/format";
 import {
   getTaskSortRank,
@@ -31,6 +34,7 @@ import {
   assessTaskArchiveSafety,
   partitionBatchArchiveCandidates,
 } from "../../utils/closureSafety";
+import { resolveTaskCardCapabilities } from "../../utils/cardQuickActions";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
@@ -41,8 +45,10 @@ import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge } from "../RunLocationBadge";
 import { StepActivityText } from "../StepActivityText";
 import {
+  appStoreActions,
   formatTaskProjectLabel,
   isWorkspaceTask,
+  selectLatestVerification,
   useAppStore,
 } from "../../store/appStore";
 
@@ -58,7 +64,8 @@ interface TopBarTasksPopoverProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge: (taskId: string) => void;
+  onQuickMerge: (taskId: string) => Promise<void> | void;
+  onRunTaskVerification?: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string, force?: boolean) => void;
   onArchiveAllDone: (doneTasks: Task[]) => void;
   onUnarchiveTask: (taskId: string) => void;
@@ -79,6 +86,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
   onResumeTask,
   onQuickApprove,
   onQuickMerge,
+  onRunTaskVerification,
   onArchiveTask,
   onArchiveAllDone,
   onUnarchiveTask,
@@ -86,12 +94,21 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
   onQuoteTaskToMaster,
 }) => {
   const { t, formatRelativeTime } = useI18n();
+  const projects = useAppStore((s) => s.projects);
+  const verificationsByTask = useAppStore((s) => s.verificationsByTask);
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
   const [taskSearch, setTaskSearch] = useState("");
   const [nowTs, setNowTs] = useState(() => Date.now());
+  const [verifyingTaskId, setVerifyingTaskId] = useState<string | null>(null);
+
+  const projectById = useMemo(() => {
+    const map = new Map<string, (typeof projects)[number]>();
+    for (const p of projects) map.set(p.id, p);
+    return map;
+  }, [projects]);
 
   const safetyCtx = useMemo(
     () => ({ workflowRuns, pendingContinuations, pendingApprovals }),
@@ -293,10 +310,14 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                   isStopped: isStop,
                   isArchived: isArch,
                 } = getTaskStatusFlags(task);
-                const hasDiff =
-                  task.diffFilesCount > 0 ||
-                  task.diffAdditions > 0 ||
-                  task.diffDeletions > 0;
+                const caps = resolveTaskCardCapabilities(task, {
+                  project: projectById.get(task.projectId) ?? null,
+                  latestVerification: selectLatestVerification(
+                    verificationsByTask,
+                    task.id
+                  ),
+                });
+                const hasDiff = caps.hasDiff;
                 const preflight = assessTaskArchiveSafety(task, safetyCtx);
 
                 return (
@@ -429,17 +450,71 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                             <FileDiff className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {isDone &&
-                          task.isolationType === "worktree" &&
-                          hasDiff && (
+                        {caps.canRunVerify && onRunTaskVerification && (
+                          <button
+                            type="button"
+                            data-testid={`topbar-verify-task-${task.id}`}
+                            disabled={verifyingTaskId === task.id}
+                            onClick={async () => {
+                              setVerifyingTaskId(task.id);
+                              try {
+                                await onRunTaskVerification(task.id);
+                              } finally {
+                                setVerifyingTaskId((cur) =>
+                                  cur === task.id ? null : cur
+                                );
+                              }
+                            }}
+                            title={t("masterChat.inlineCard.verifyNowTitle")}
+                            className="p-1 rounded text-amber-300 hover:bg-amber-500/20 cursor-pointer disabled:opacity-45"
+                          >
+                            <RefreshCw
+                              className={`w-3.5 h-3.5 ${
+                                verifyingTaskId === task.id
+                                  ? "animate-spin"
+                                  : ""
+                              }`}
+                            />
+                          </button>
+                        )}
+                        {caps.canQuickMerge && (
+                          <ConfirmPopover
+                            title={t("topBar.tasks.mergeTitle")}
+                            description={t(
+                              "masterChat.inlineCard.mergeConfirmDesc"
+                            )}
+                            okText={t("common.actions.confirm")}
+                            cancelText={t("common.actions.cancel")}
+                            onConfirm={() => onQuickMerge(task.id)}
+                          >
                             <button
-                              onClick={() => onQuickMerge(task.id)}
+                              type="button"
                               title={t("topBar.tasks.mergeTitle")}
                               className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
                             >
                               <GitMerge className="w-3.5 h-3.5" />
                             </button>
-                          )}
+                          </ConfirmPopover>
+                        )}
+                        {caps.canOpenIde && (
+                          <button
+                            type="button"
+                            data-testid={`topbar-ide-task-${task.id}`}
+                            onClick={() =>
+                              void api.openInIde(task.workdir).catch((err) => {
+                                appStoreActions.pushToast({
+                                  type: "error",
+                                  text: String(err),
+                                });
+                              })
+                            }
+                            title={t("common.actions.openInIde")}
+                            aria-label={t("common.actions.openInIde")}
+                            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+                          >
+                            <Code2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           onClick={() => {
                             onClose();

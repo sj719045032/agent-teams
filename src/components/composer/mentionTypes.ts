@@ -12,10 +12,16 @@ export interface ComposerMention {
   subtitle?: string;
 }
 
-/** Structured prefill payload passed from UI triggers (e.g. "Quote task/project to Master") without string round-tripping. */
+/** Structured prefill payload passed from UI triggers (e.g. "Quote task/project to Master", prompt templates) without string round-tripping. */
 export interface ComposerPrefill {
   text?: string;
   mentions?: ComposerMention[];
+  /** Optional structured skill ID (e.g. `"team"`, `"audit"`) matched against loaded skills. */
+  skillId?: string | null;
+  /** When true, explicitly clears or replaces existing textarea input even if `text` is empty. */
+  replaceInput?: boolean;
+  /** When true, replaces any existing `kind === "project"` mentions instead of appending to them. */
+  replaceProjectMentions?: boolean;
 }
 
 export interface ResolvedComposerPrefill {

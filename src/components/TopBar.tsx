@@ -8,12 +8,14 @@ import {
   Moon,
   Settings,
   Sun,
+  Zap,
 } from "lucide-react";
 import type { AttentionCounts, Project, Task, TeamDetail } from "../types";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
+import type { ComposerPrefill } from "./composer/mentionHelpers";
 import { BatonLogo } from "./BatonLogo";
 import {
   EMPTY_ATTENTION_COUNTS,
@@ -33,6 +35,7 @@ interface TopBarProps {
   attentionCounts?: AttentionCounts;
   attentionDrawerOpen?: boolean;
   onToggleAttentionInbox?: () => void;
+  onOpenQuickActions?: () => void;
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
@@ -45,13 +48,16 @@ interface TopBarProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge: (taskId: string) => void;
+  onQuickMerge: (taskId: string) => Promise<void> | void;
+  onRunTaskVerification?: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string, force?: boolean) => void;
   onArchiveAllDone: (doneTasks: Task[]) => void;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
+  onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onQuoteProjectToMaster: (project: Project) => void;
+  onApplyComposerPrefill?: (prefill: ComposerPrefill) => void;
   onConfigureProject?: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
@@ -67,6 +73,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     attentionCounts = EMPTY_ATTENTION_COUNTS,
     attentionDrawerOpen = false,
     onToggleAttentionInbox,
+    onOpenQuickActions,
     compact,
     onToggleCompact,
     onOpenSettings,
@@ -80,12 +87,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onResumeTask,
     onQuickApprove,
     onQuickMerge,
+    onRunTaskVerification,
     onArchiveTask,
     onArchiveAllDone,
     onUnarchiveTask,
     onDeleteTask,
     onQuoteTaskToMaster,
+    onQuoteTeamToMaster,
     onQuoteProjectToMaster,
+    onApplyComposerPrefill,
     onConfigureProject,
     onDeleteProject,
     onPromptMaster,
@@ -180,6 +190,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             onResumeTask={onResumeTask}
             onQuickApprove={onQuickApprove}
             onQuickMerge={onQuickMerge}
+            onRunTaskVerification={onRunTaskVerification}
             onArchiveTask={onArchiveTask}
             onArchiveAllDone={onArchiveAllDone}
             onUnarchiveTask={onUnarchiveTask}
@@ -196,6 +207,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               }
               onClose={() => setOpenMenu(null)}
               onOpenTeamBoard={onOpenTeamBoard}
+              onInspectTask={onInspectTask}
+              onQuoteTeamToMaster={onQuoteTeamToMaster}
               onResumeTeam={onResumeTeam}
               onDisbandTeam={onDisbandTeam}
               onDisbandCompletedTeams={onDisbandCompletedTeams}
@@ -267,6 +280,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               }
               onClose={() => setOpenMenu(null)}
               onQuoteProjectToMaster={onQuoteProjectToMaster}
+              onApplyComposerPrefill={onApplyComposerPrefill}
               onConfigureProject={onConfigureProject}
               onDeleteProject={onDeleteProject}
               onPromptMaster={onPromptMaster}
@@ -279,6 +293,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           data-tauri-drag-region="false"
           className="flex items-center gap-1.5 shrink-0"
         >
+          {onOpenQuickActions && (
+            <button
+              type="button"
+              data-testid="topbar-quick-actions-trigger"
+              onClick={() => {
+                setOpenMenu(null);
+                onOpenQuickActions();
+              }}
+              title={t("topBar.quickActions.title")}
+              aria-label={t("topBar.quickActions.title")}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium text-indigo-200 bg-indigo-500/14 hover:bg-indigo-500/24 border border-indigo-400/30 transition-colors cursor-pointer shrink-0"
+            >
+              <Zap className="w-3 h-3 text-indigo-300 shrink-0" />
+              {!compact && <span>{t("topBar.quickActions.label")}</span>}
+              {!compact && (
+                <kbd className="hidden md:inline-flex items-center px-1 py-0.2 rounded bg-canvas/70 border border-indigo-400/25 font-mono text-[9.5px] leading-none text-indigo-200/80">
+                  ⌘K
+                </kbd>
+              )}
+            </button>
+          )}
+
           <UpdateBadge />
 
           <button

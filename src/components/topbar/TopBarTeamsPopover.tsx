@@ -16,6 +16,7 @@ import {
 import { partitionBatchDisbandTeams } from "../../utils/closureSafety";
 import { useI18n } from "../../i18n";
 import { TeamSummaryRow } from "../TeamSummaryRow";
+import type { ArtifactTab } from "../TaskArtifactDrawer";
 import {
   isTeamRunning,
   selectActiveTeams,
@@ -29,6 +30,8 @@ interface TopBarTeamsPopoverProps {
   onToggle: () => void;
   onClose: () => void;
   onOpenTeamBoard: (teamId?: string) => void;
+  onInspectTask?: (taskId: string, tab?: ArtifactTab) => void;
+  onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onResumeTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string, force?: boolean) => void;
   onDisbandCompletedTeams?: (completedTeams: TeamDetail[]) => void;
@@ -40,6 +43,8 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
   onToggle,
   onClose,
   onOpenTeamBoard,
+  onInspectTask,
+  onQuoteTeamToMaster,
   onResumeTeam,
   onDisbandTeam,
   onDisbandCompletedTeams,
@@ -221,6 +226,22 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
                     onClose();
                     onOpenTeamBoard(teamId);
                   }}
+                  onInspectTask={
+                    onInspectTask
+                      ? (taskId, tab) => {
+                          onClose();
+                          onInspectTask(taskId, tab);
+                        }
+                      : undefined
+                  }
+                  onQuoteTeamToMaster={
+                    onQuoteTeamToMaster
+                      ? (detail) => {
+                          onClose();
+                          onQuoteTeamToMaster(detail);
+                        }
+                      : undefined
+                  }
                   onResumeTeam={onResumeTeam}
                   onDisbandTeam={onDisbandTeam}
                 />

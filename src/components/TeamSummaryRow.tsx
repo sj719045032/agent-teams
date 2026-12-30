@@ -1,11 +1,11 @@
 import React, { useMemo } from "react";
-import { Play, Users } from "lucide-react";
+import { Code2, CornerDownLeft, FileDiff, Play, Users } from "lucide-react";
 import type { TeamDetail } from "../types";
+import { api } from "../lib/api";
 import { useI18n } from "../i18n";
-import { isTeamRunning, useAppStore } from "../store/appStore";
+import { appStoreActions, useAppStore } from "../store/appStore";
 import {
   isTaskLive,
-  isTaskResumableMember,
   isTaskStoppedOrError,
   isTeamCompleted,
   isTeamDisbanded,
@@ -13,6 +13,8 @@ import {
   isTeamPaused,
 } from "../utils/status";
 import { assessTeamDisbandSafety } from "../utils/closureSafety";
+import { resolveTeamCardCapabilities } from "../utils/cardQuickActions";
+import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import {
   TeamRunLocationBadges,
@@ -27,6 +29,8 @@ interface TeamSummaryRowProps {
   detail: TeamDetail;
   density?: "popover" | "inline";
   onOpenTeamBoard: (teamId: string) => void;
+  onInspectTask?: (taskId: string, tab?: ArtifactTab) => void;
+  onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onResumeTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string, force?: boolean) => void;
 }
@@ -36,7 +40,15 @@ interface TeamSummaryRowProps {
  * `TopBar` (Teams popover), `TasksWidget` (inline chat overview), and `MasterMessageRow`.
  */
 export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
-  ({ detail, density = "inline", onOpenTeamBoard, onResumeTeam, onDisbandTeam }) => {
+  ({
+    detail,
+    density = "inline",
+    onOpenTeamBoard,
+    onInspectTask,
+    onQuoteTeamToMaster,
+    onResumeTeam,
+    onDisbandTeam,
+  }) => {
     const { t, formatRelativeTime } = useI18n();
     const projects = useAppStore((s) => s.projects);
     const workflowRuns = useAppStore((s) => s.workflowRuns);
@@ -52,6 +64,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
         }),
       [detail, workflowRuns, pendingContinuations, pendingApprovals]
     );
+    const caps = useMemo(() => resolveTeamCardCapabilities(detail), [detail]);
     const projectPathById = useMemo(() => {
       const m = new Map<string, string>();
       for (const p of projects) {
@@ -70,13 +83,8 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
         `@${m.memberName || m.id.slice(0, 6)}`
       );
     };
-    const running = isTeamRunning(detail);
-    const hasResumableMember = members.some(isTaskResumableMember);
-    const canResume =
-      isTeamNotDisbanded(team) &&
-      !running &&
-      hasResumableMember &&
-      (isTeamPaused(team) || members.some(isTaskStoppedOrError));
+
+    const { running, canResume } = caps;
 
     const statusMeta = isTeamPaused(team)
       ? {
@@ -107,6 +115,21 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
       ? members.find(isTaskStoppedOrError)
       : undefined;
     const statusLineMember = activeMember ?? pausedMember;
+
+    const handleOpenIde = () => {
+      if (!caps.primaryWorkdir) return;
+      void api.openInIde(caps.primaryWorkdir).catch((err) => {
+        appStoreActions.pushToast({ type: "error", text: String(err) });
+      });
+    };
+
+    const handleOpenDiff = () => {
+      if (caps.primaryDiffTaskId && onInspectTask) {
+        onInspectTask(caps.primaryDiffTaskId, "diff");
+      } else {
+        onOpenTeamBoard(team.id);
+      }
+    };
 
     if (density === "inline") {
       return (
@@ -157,9 +180,22 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             </div>
 
             <div
-              className="flex items-center gap-1.5 shrink-0"
+              className="flex items-center gap-1 shrink-0"
               onClick={(e) => e.stopPropagation()}
             >
+              {caps.hasTeamDiff && (
+                <button
+                  type="button"
+                  data-testid={`team-diff-btn-${team.id}`}
+                  onClick={handleOpenDiff}
+                  title={t("common.actions.viewDiff")}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono tabular-nums text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 transition-colors cursor-pointer"
+                >
+                  <FileDiff className="w-3 h-3" />
+                  <span className="text-emerald-400">+{caps.totalAdditions}</span>
+                  <span className="text-rose-400">-{caps.totalDeletions}</span>
+                </button>
+              )}
               {canResume && onResumeTeam && (
                 <button
                   type="button"
@@ -177,6 +213,30 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 {t("team.openBoard")}
               </button>
+              {caps.primaryWorkdir && !isTeamDisbanded(team) && (
+                <button
+                  type="button"
+                  data-testid={`team-ide-btn-${team.id}`}
+                  onClick={handleOpenIde}
+                  title={t("common.actions.openInIde")}
+                  aria-label={t("common.actions.openInIde")}
+                  className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+              {onQuoteTeamToMaster && (
+                <button
+                  type="button"
+                  data-testid={`team-quote-btn-${team.id}`}
+                  onClick={() => onQuoteTeamToMaster(detail)}
+                  title={t("masterChat.inlineCard.quoteTeamTitle")}
+                  aria-label={t("masterChat.inlineCard.quoteTeamTitle")}
+                  className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-tint-strong transition-colors cursor-pointer"
+                >
+                  <CornerDownLeft className="w-3.5 h-3.5" />
+                </button>
+              )}
               {isTeamNotDisbanded(team) && onDisbandTeam && (
                 <TeamDisbandAction
                   preflight={disbandPreflight}
@@ -269,6 +329,18 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             className="flex items-center gap-1 shrink-0"
             onClick={(e) => e.stopPropagation()}
           >
+            {caps.hasTeamDiff && (
+              <button
+                type="button"
+                data-testid={`team-diff-btn-${team.id}`}
+                onClick={handleOpenDiff}
+                title={t("common.actions.viewDiff")}
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10.5px] font-mono tabular-nums text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 cursor-pointer"
+              >
+                <span className="text-emerald-400">+{caps.totalAdditions}</span>
+                <span className="text-rose-400">-{caps.totalDeletions}</span>
+              </button>
+            )}
             {canResume && onResumeTeam && (
               <button
                 type="button"
@@ -277,6 +349,30 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 <Play className="w-2.5 h-2.5 fill-current" />
                 <span>{t("team.resume")}</span>
+              </button>
+            )}
+            {caps.primaryWorkdir && !isTeamDisbanded(team) && (
+              <button
+                type="button"
+                data-testid={`team-ide-btn-${team.id}`}
+                onClick={handleOpenIde}
+                title={t("common.actions.openInIde")}
+                aria-label={t("common.actions.openInIde")}
+                className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {onQuoteTeamToMaster && (
+              <button
+                type="button"
+                data-testid={`team-quote-btn-${team.id}`}
+                onClick={() => onQuoteTeamToMaster(detail)}
+                title={t("masterChat.inlineCard.quoteTeamTitle")}
+                aria-label={t("masterChat.inlineCard.quoteTeamTitle")}
+                className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
+              >
+                <CornerDownLeft className="w-3.5 h-3.5" />
               </button>
             )}
             {isTeamNotDisbanded(team) && onDisbandTeam && (

@@ -526,8 +526,11 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                   onResumeTask={onResumeTask}
                   onQuickApprove={onQuickApprove}
                   onQuickMerge={onQuickMerge}
+                  onRunTaskVerification={widgetContext.onRunTaskVerification}
                   onArchiveTask={onArchiveTask}
+                  onUnarchiveTask={widgetContext.onUnarchiveTask}
                   onQuoteTaskToMaster={onQuoteTaskToMaster}
+                  onQuoteTeamToMaster={widgetContext.onQuoteTeamToMaster}
                 />
               )}
           </div>

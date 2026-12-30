@@ -122,15 +122,27 @@ export function resolveComposerPrefill(
 ): ResolvedComposerPrefill {
   if (typeof prefill !== "string") {
     const incomingMentions = prefill.mentions ?? [];
+    const baseMentions = prefill.replaceProjectMentions
+      ? currentMentions.filter((m) => m.kind !== "project")
+      : currentMentions;
     const nextMentions = incomingMentions.reduce(
       (acc, item) => addMentionUnique(acc, item),
-      currentMentions
+      baseMentions
     );
     const trimmedText = prefill.text?.trim() ?? "";
+    const matchedSkill = prefill.skillId
+      ? skills.find(
+          (s) => s.id.toLowerCase() === prefill.skillId!.toLowerCase()
+        ) ?? null
+      : null;
     return {
       mentions: nextMentions,
-      nextInput: trimmedText ? trimmedText : null,
-      matchedSkillId: null,
+      nextInput: prefill.replaceInput
+        ? prefill.text ?? ""
+        : trimmedText
+        ? trimmedText
+        : null,
+      matchedSkillId: matchedSkill?.id ?? null,
     };
   }
 

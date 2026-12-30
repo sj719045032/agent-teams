@@ -29,6 +29,7 @@ import {
   serializeQuotedUserMessage,
   type ComposerQuote,
 } from "./messageQuote";
+import type { AppliedTemplatePlan } from "../../utils/promptTemplates";
 
 interface UseMasterComposerControllerParams {
   projects: Project[];
@@ -219,17 +220,6 @@ export function useMasterComposerController({
   }, [onReset]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        focusComposer();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [focusComposer]);
-
-  useEffect(() => {
     if (!prefillInput) return;
     const resolved = resolveComposerPrefill(
       prefillInput,
@@ -237,7 +227,11 @@ export function useMasterComposerController({
       { projects, teams: activeTeams, tasks: activeTasks },
       skills
     );
-    if (resolved.matchedSkillId) setSelectedSkillId(resolved.matchedSkillId);
+    if (typeof prefillInput !== "string" && prefillInput.replaceInput) {
+      setSelectedSkillId(resolved.matchedSkillId);
+    } else if (resolved.matchedSkillId) {
+      setSelectedSkillId(resolved.matchedSkillId);
+    }
     if (resolved.mentions !== mentionsRef.current) {
       setMentions(resolved.mentions);
     }
@@ -306,9 +300,18 @@ export function useMasterComposerController({
   );
 
   const handleSubmit = useCallback(
-    async (val?: string, explicitSkillId?: string | null) => {
+    async (
+      val?: string,
+      explicitSkillId?: string | null,
+      explicitMentions?: ComposerMention[]
+    ) => {
       const rawText = (val ?? inputRef.current).trim();
-      const activeMentions = val === undefined ? mentionsRef.current : [];
+      const activeMentions =
+        explicitMentions !== undefined
+          ? explicitMentions
+          : val === undefined
+          ? mentionsRef.current
+          : [];
       const activeSkill =
         explicitSkillId !== undefined
           ? skills.find((s) => s.id === explicitSkillId) ?? null
@@ -545,6 +548,21 @@ export function useMasterComposerController({
     focusComposer();
   };
 
+  const handleApplyTemplate = useCallback(
+    (plan: AppliedTemplatePlan) => {
+      setPaletteDismissedFor(null);
+      if (plan.mode === "send") {
+        void handleSubmit(plan.text, plan.skillId, plan.mentions);
+        return;
+      }
+      setMentions(plan.mentions);
+      setSelectedSkillId(plan.skillId);
+      setInput(plan.text);
+      focusComposer();
+    },
+    [focusComposer, handleSubmit, setPaletteDismissedFor]
+  );
+
   const canSend = Boolean(
     input.trim() ||
       attachments.length > 0 ||
@@ -555,6 +573,7 @@ export function useMasterComposerController({
     ...palette,
     input,
     setInput,
+    skills,
     selectedSkill,
     clearSelectedSkill: () => {
       setSelectedSkillId(null);
@@ -584,5 +603,6 @@ export function useMasterComposerController({
     handleKeyDown,
     handlePaste,
     insertTrigger,
+    handleApplyTemplate,
   };
 }

@@ -6,15 +6,21 @@ import {
   FolderPlus,
   Search,
   SlidersHorizontal,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
-import { selectProjectActiveWorkMap, useAppStore } from "../../store/appStore";
+import {
+  appStoreActions,
+  selectProjectActiveWorkMap,
+  useAppStore,
+} from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectActiveBadge } from "../ProjectActiveBadge";
+import { ProjectQuickDispatchMenu } from "../ProjectQuickDispatchMenu";
 import { ProjectAutonomySection } from "../settings/ProjectAutonomySection";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
@@ -151,6 +157,12 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                         {t("autonomy.project.configureBtn")}
                       </span>
                     </button>
+                    {ctx.onApplyComposerPrefill && (
+                      <ProjectQuickDispatchMenu
+                        project={p}
+                        onDispatch={ctx.onApplyComposerPrefill}
+                      />
+                    )}
                     <button
                       type="button"
                       onClick={() => ctx.onQuoteProjectToMaster(p)}
@@ -162,7 +174,14 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                     </button>
                     <button
                       type="button"
-                      onClick={() => void api.openInIde(p.path)}
+                      onClick={() =>
+                        void api.openInIde(p.path).catch((err) => {
+                          appStoreActions.pushToast({
+                            type: "error",
+                            text: String(err),
+                          });
+                        })
+                      }
                       title={t("topBar.projects.openIde")}
                       className="inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-slate-300 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                     >
@@ -170,6 +189,23 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                       <span className="hidden sm:inline">
                         {t("widgets.projects.openIde")}
                       </span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`project-terminal-btn-${p.id}`}
+                      onClick={() =>
+                        void api.openInTerminal(p.path).catch((err) => {
+                          appStoreActions.pushToast({
+                            type: "error",
+                            text: String(err),
+                          });
+                        })
+                      }
+                      title={t("topBar.projects.openTerminal")}
+                      aria-label={t("topBar.projects.openTerminal")}
+                      className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+                    >
+                      <Terminal className="w-3.5 h-3.5" />
                     </button>
                     <ConfirmPopover
                       title={t("common.confirm.removeProjectTitle", {
