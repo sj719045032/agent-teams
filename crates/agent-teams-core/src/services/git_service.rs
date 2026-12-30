@@ -925,7 +925,49 @@ impl GitService {
                 }
             }
         }
+        if !dry_run {
+            match self.run_build_cache_gc(false, min_age_secs) {
+                Ok(cache_report) => {
+                    if !cache_report.removed_paths.is_empty() {
+                        crate::logging::info(
+                            "worktree-cache-gc",
+                            &format!(
+                                "孤儿编译缓存 GC 完成：清理 {} 个缓存目录（回收 {} bytes）",
+                                cache_report.removed_paths.len(),
+                                cache_report.reclaimed_bytes
+                            ),
+                        );
+                    }
+                }
+                Err(e) => {
+                    crate::logging::warn(
+                        "worktree-cache-gc",
+                        &format!("孤儿编译缓存 GC 失败: {}", e),
+                    );
+                }
+            }
+        }
         Ok(report)
+    }
+
+    pub fn run_build_cache_gc(
+        &self,
+        dry_run: bool,
+        min_age_secs: u64,
+    ) -> Result<git::BuildCacheGcReport> {
+        let active_project_paths: std::collections::HashSet<PathBuf> = self
+            .db
+            .list_projects()?
+            .into_iter()
+            .filter(|p| !p.is_builtin_workspace() && !p.path.trim().is_empty())
+            .map(|p| PathBuf::from(p.path))
+            .collect();
+        git::scan_and_gc_orphan_build_caches(
+            self.db.caches_root(),
+            &active_project_paths,
+            dry_run,
+            min_age_secs,
+        )
     }
 }
 

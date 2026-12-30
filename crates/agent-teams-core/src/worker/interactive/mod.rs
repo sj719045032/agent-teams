@@ -18,6 +18,7 @@ use crate::worker::provider::AgentCliKind;
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::Result;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -67,6 +68,9 @@ pub struct InteractiveWorkerRequest {
     pub native_team: bool,
     /// Authoritative workspace write lock & cross-directory write protection policy.
     pub write_policy: WorkspaceWritePolicy,
+    /// Worktree-scoped build cache environment overrides (e.g. `CARGO_TARGET_DIR`, `REPO_ROOT`,
+    /// `BATON_WORKTREE_CACHE_DIR`) injected at CLI spawn time without mutating process env.
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// Detects whether a prompt explicitly invokes a native slash orchestration command.
@@ -84,6 +88,20 @@ pub(crate) fn prompt_starts_with_native_team_slash(prompt: &str) -> bool {
         || lower.starts_with("/batch ")
         || lower == "/batch"
         || lower.starts_with("/feature-dev")
+}
+
+/// Returns the external `CARGO_TARGET_DIR` build-cache path that should be granted directory
+/// access (`--add-dir` for AGY/Claude, `sandbox_workspace_write.writable_roots` for Codex)
+/// for non-locked, project-bound isolated worktree runs.
+pub(super) fn worktree_writable_cargo_target_dir(req: &InteractiveWorkerRequest) -> Option<&str> {
+    if req.write_policy.is_read_only_locked() || req.write_policy.is_unbound_workspace {
+        return None;
+    }
+    req.extra_env
+        .get("CARGO_TARGET_DIR")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Prepares the prompt for `agy acp`: if `native_team` is enabled and no explicit `/`
@@ -1088,6 +1106,7 @@ mod tests {
             mcp_url: None,
             native_team: false,
             write_policy: WorkspaceWritePolicy::scoped_to_workdir("/tmp", vec![]),
+            extra_env: BTreeMap::new(),
         };
 
         let desc = ToolDescriptor::normalize("Bash", None, None);
@@ -1154,6 +1173,7 @@ mod tests {
             mcp_url: None,
             native_team: false,
             write_policy: WorkspaceWritePolicy::scoped_to_workdir("/tmp", vec![]),
+            extra_env: BTreeMap::new(),
         };
 
         let _ = cancel_tx.send(());
@@ -1219,6 +1239,7 @@ mod tests {
             mcp_url: None,
             native_team: false,
             write_policy: WorkspaceWritePolicy::scoped_to_workdir("/tmp", vec![]),
+            extra_env: BTreeMap::new(),
         };
 
         let params = json!({
@@ -1283,6 +1304,7 @@ mod tests {
             mcp_url: None,
             native_team: false,
             write_policy: WorkspaceWritePolicy::scoped_to_workdir("/tmp", vec![]),
+            extra_env: BTreeMap::new(),
         };
 
         // 1. Read-only permission request auto-allows without prompting user
@@ -1407,6 +1429,7 @@ mod tests {
                 vec![main_repo.clone()],
                 "direct 模式写锁定",
             ),
+            extra_env: BTreeMap::new(),
         };
 
         let edit_desc = ToolDescriptor::normalize("edit_file", None, None);
@@ -1483,6 +1506,7 @@ mod tests {
                 &gen_ws,
                 vec![main_repo.clone()],
             ),
+            extra_env: BTreeMap::new(),
         };
 
         let inside_input = json!({ "file_path": gen_ws.join("notes.md") });
@@ -1554,5 +1578,49 @@ mod tests {
         assert!(matches!(cwd_dec, Some(ApprovalDecision::Deny { .. })));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_worktree_writable_cargo_target_dir_respects_write_policy_boundaries() {
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            "/tmp/baton-caches/demo-123/cargo-target".to_string(),
+        );
+        let make_req = |write_policy: WorkspaceWritePolicy| InteractiveWorkerRequest {
+            task_id: "t-cargo-dir".into(),
+            run_id: 1,
+            project_name: "demo".into(),
+            task_title: "build".into(),
+            provider_id: "agy".into(),
+            binary_path: "agy".into(),
+            workdir: "/tmp/wt".into(),
+            prompt: "test".into(),
+            mode: PermissionMode::Auto,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+            write_policy,
+            extra_env: extra_env.clone(),
+        };
+
+        let wt_req = make_req(WorkspaceWritePolicy::scoped_to_workdir("/tmp/wt", vec![]));
+        assert_eq!(
+            worktree_writable_cargo_target_dir(&wt_req),
+            Some("/tmp/baton-caches/demo-123/cargo-target")
+        );
+
+        let ro_req = make_req(WorkspaceWritePolicy::read_only_locked(
+            "/tmp/main",
+            vec![],
+            "read-only",
+        ));
+        assert_eq!(worktree_writable_cargo_target_dir(&ro_req), None);
+
+        let unbound_req = make_req(WorkspaceWritePolicy::unbound_workspace("/tmp/ws", vec![]));
+        assert_eq!(worktree_writable_cargo_target_dir(&unbound_req), None);
     }
 }

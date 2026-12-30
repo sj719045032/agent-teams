@@ -2,8 +2,8 @@
 
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
-    write_json_line, InteractiveWorkerRequest, StreamThrottle, RPC_HANDSHAKE_TIMEOUT,
-    STREAM_THROTTLE,
+    worktree_writable_cargo_target_dir, write_json_line, InteractiveWorkerRequest, StreamThrottle,
+    RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
 };
 use crate::logging;
 use crate::worker::approval::{
@@ -606,7 +606,16 @@ pub(super) async fn run_codex_app_server_worker(
     if req.native_team {
         cmd.args(["-c", "features.multi_agent_v2=true"]);
     }
+    if let Some(cargo_target) = worktree_writable_cargo_target_dir(&req) {
+        if let Ok(roots_toml) = serde_json::to_string(&[cargo_target]) {
+            cmd.arg("-c")
+                .arg(format!("sandbox_workspace_write.writable_roots={}", roots_toml));
+        }
+    }
     let mut extra_env = default_provider_env();
+    for (k, v) in &req.extra_env {
+        extra_env.insert(k.clone(), v.clone());
+    }
     if let Some(url) = req
         .mcp_url
         .as_deref()
@@ -1760,6 +1769,7 @@ mod handshake_cancel_tests {
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         let start = std::time::Instant::now();
@@ -2013,6 +2023,7 @@ mod unit_tests {
                 std::env::temp_dir(),
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_codex_app_server_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2099,6 +2110,7 @@ mod protocol_runner_tests {
                 workdir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         }
     }
 

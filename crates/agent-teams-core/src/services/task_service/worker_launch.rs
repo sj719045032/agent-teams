@@ -16,6 +16,7 @@ use crate::worker::permission::{PermissionMode, WorkspaceWritePolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
 use crate::worker::{WorkerEvent, WorkerPool};
 use anyhow::{anyhow, Result};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -155,7 +156,12 @@ impl TaskService {
             mcp_url: team_mcp_url,
             native_team,
             write_policy,
+            extra_env: BTreeMap::new(),
         };
+        let cache_project_path = bound_project
+            .as_ref()
+            .filter(|p| !p.is_builtin_workspace() && !p.path.trim().is_empty())
+            .map(|p| p.path.clone());
         let approvals = Arc::clone(&self.approvals);
         let db = Arc::clone(&self.db);
         let host = Arc::clone(&self.host);
@@ -178,6 +184,25 @@ impl TaskService {
             .await;
             if !ready {
                 return;
+            }
+            if !interactive_req.write_policy.is_read_only_locked() {
+                if let Some(proj_path) = cache_project_path.clone() {
+                    let resolved_shell = crate::shell_env::resolved_shell_env_async().await;
+                    let workdir_owned = interactive_req.workdir.clone();
+                    let caches_root_owned = db.caches_root().to_path_buf();
+                    let shell_extra_env = resolved_shell.extra_env.clone();
+                    let cache_env = tokio::task::spawn_blocking(move || {
+                        git::build_worktree_build_env(
+                            Path::new(&proj_path),
+                            Path::new(&workdir_owned),
+                            &caches_root_owned,
+                            Some(&shell_extra_env),
+                        )
+                    })
+                    .await
+                    .unwrap_or_default();
+                    interactive_req.extra_env.extend(cache_env);
+                }
             }
             if !capture_task_workspace_baseline_if_absent(
                 &db,

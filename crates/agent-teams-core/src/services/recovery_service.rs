@@ -501,6 +501,12 @@ impl StartupRecoveryService {
                 ) {
                     Ok(WorktreeRepairOutcome::Healthy) => WorktreeConsistencyOutcome::Healthy,
                     Ok(WorktreeRepairOutcome::ReattachedExistingBranch { branch }) => {
+                        let _ = git::prepare_worktree_shared_caches(
+                            &proj.path,
+                            workdir,
+                            self.db.caches_root(),
+                            None,
+                        );
                         WorktreeConsistencyOutcome::Repaired {
                             detail: format!(
                                 "检测到 Worktree 缺失，已按已有分支 {} 自动重挂恢复工作区: {}",
@@ -509,6 +515,12 @@ impl StartupRecoveryService {
                         }
                     }
                     Ok(WorktreeRepairOutcome::CreatedFreshBranch { branch }) => {
+                        let _ = git::prepare_worktree_shared_caches(
+                            &proj.path,
+                            workdir,
+                            self.db.caches_root(),
+                            None,
+                        );
                         WorktreeConsistencyOutcome::Repaired {
                             detail: format!(
                                 "检测到中断时 Worktree 未完成创建，已重建分支 {} 工作区: {}",

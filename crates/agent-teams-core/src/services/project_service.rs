@@ -550,6 +550,30 @@ impl ProjectService {
             }
 
             self.db.delete_project(id)?;
+
+            if let Some(ref proj) = proj_opt {
+                let deleted_key = git::normalize_workdir_key(&proj.path);
+                let still_referenced = self
+                    .db
+                    .list_projects()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|other| {
+                        !other.is_builtin_workspace()
+                            && git::normalize_workdir_key(&other.path) == deleted_key
+                    });
+                if !still_referenced && !proj.path.trim().is_empty() {
+                    if let Err(e) = git::cleanup_project_build_cache(
+                        self.db.caches_root(),
+                        Path::new(&proj.path),
+                    ) {
+                        crate::logging::warn(
+                            "worktree-cache",
+                            &format!("删除项目 {} 的共享编译缓存失败: {}", proj.name, e),
+                        );
+                    }
+                }
+            }
         }
 
         for task_id in promoted_other_projects {

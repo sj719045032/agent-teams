@@ -28,6 +28,7 @@ pub struct Database {
     conn: Mutex<Connection>,
     workspace_root: PathBuf,
     worktrees_root: PathBuf,
+    caches_root: PathBuf,
     uses_primary_data_dir: bool,
 }
 
@@ -51,12 +52,17 @@ impl Database {
         let uses_primary_data_dir = db_parent_canon.as_deref() == Some(app_data_canon.as_path())
             && db_path.file_name().and_then(|n| n.to_str()) == Some("data.db");
 
-        let (workspace_root, worktrees_root) = if uses_primary_data_dir {
-            (builtin_workspace_root(), app_data.join("worktrees"))
+        let (workspace_root, worktrees_root, caches_root) = if uses_primary_data_dir {
+            (
+                builtin_workspace_root(),
+                app_data.join("worktrees"),
+                app_data.join("caches"),
+            )
         } else {
             (
                 db_path.with_extension("workspace"),
                 db_path.with_extension("worktrees"),
+                db_path.with_extension("caches"),
             )
         };
         let conn = Connection::open(db_path)?;
@@ -76,6 +82,7 @@ impl Database {
             conn: Mutex::new(conn),
             workspace_root,
             worktrees_root,
+            caches_root,
             uses_primary_data_dir,
         })
     }
@@ -86,6 +93,10 @@ impl Database {
 
     pub fn worktrees_root(&self) -> &Path {
         &self.worktrees_root
+    }
+
+    pub fn caches_root(&self) -> &Path {
+        &self.caches_root
     }
 
     pub fn uses_primary_data_dir(&self) -> bool {

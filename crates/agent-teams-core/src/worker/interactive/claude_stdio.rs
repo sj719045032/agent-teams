@@ -3,8 +3,8 @@
 
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
-    prompt_starts_with_native_team_slash, write_json_line, InteractiveWorkerRequest,
-    StreamThrottle, STREAM_THROTTLE,
+    prompt_starts_with_native_team_slash, worktree_writable_cargo_target_dir, write_json_line,
+    InteractiveWorkerRequest, StreamThrottle, STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -617,11 +617,18 @@ pub(super) async fn run_claude_interactive_worker(
             args.push(trimmed.to_string());
         }
     }
+    if let Some(cargo_target) = worktree_writable_cargo_target_dir(&req) {
+        if added_dirs.insert(cargo_target.to_string()) {
+            args.push("--add-dir".to_string());
+            args.push(cargo_target.to_string());
+        }
+    }
 
     let mut cmd = Command::new(&req.binary_path);
     cmd.current_dir(&req.workdir)
         .args(&args)
         .envs(default_provider_env())
+        .envs(&req.extra_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1411,6 +1418,7 @@ mod tests {
                 std::env::temp_dir(),
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_claude_interactive_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1496,6 +1504,7 @@ mod protocol_runner_tests {
                 workdir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -2048,6 +2057,63 @@ sleep 30
         assert!(saw_stopped);
         assert!(!saw_error);
         assert!(approvals_wait.list_pending().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_claude_passes_add_dir_for_worktree_cargo_target_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "baton-claude-cargo-adddir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cargo_target = dir.join("shared-cargo-target");
+        std::fs::create_dir_all(&cargo_target).unwrap();
+        let args_log = dir.join("args.log");
+        let stub = dir.join("fake-claude-adddir.sh");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args_log}"
+printf '{{"type":"system","subtype":"init","session_id":"claude-adddir-sess"}}\n'
+printf '{{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"claude-adddir-sess"}}\n'
+"#,
+            args_log = args_log.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-claude-adddir".into(), oneshot::channel().0);
+
+        let cargo_target_str = cargo_target.to_string_lossy().to_string();
+        let mut req = make_req("t-claude-adddir", run_id, &stub, &dir, PermissionMode::Auto);
+        req.extra_env
+            .insert("CARGO_TARGET_DIR".to_string(), cargo_target_str.clone());
+
+        run_claude_interactive_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let launched_args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let has_add_dir = launched_args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == cargo_target_str);
+        assert!(
+            has_add_dir,
+            "claude worker must pass --add-dir for CARGO_TARGET_DIR, got args: {:?}",
+            launched_args
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

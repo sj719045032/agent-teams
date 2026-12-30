@@ -1,11 +1,20 @@
 //! Git repository helpers, worktree lifecycle management, diffs, remote auth, and PR flows.
 
+mod cache;
 mod diff;
 mod naming;
 mod pr;
 mod remote;
 mod worktree;
 
+pub use cache::{
+    build_worktree_build_env, caches_root_for_worktrees_root, cleanup_project_build_cache,
+    cleanup_worktree_shared_links, default_caches_root, detect_rust_cargo_project,
+    is_isolated_worktree_dir, prepare_worktree_shared_caches, project_cache_dir,
+    project_cache_key, project_cargo_target_dir, scan_and_gc_orphan_build_caches,
+    BuildCacheGcReport, BuildCacheSkipReason, DepLinkStrategy, SharedDepLink, SkippedBuildCache,
+    SkippedDepLink, WorktreeCacheReport,
+};
 pub use diff::{get_diff, get_diff_since_baseline, truncate_utf8_safely, TaskDiffOutcome};
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{
@@ -26,7 +35,8 @@ pub use worktree::{
     normalize_workdir_key, plan_workdir_with_prompt, plan_workdir_with_prompt_in_root,
     prepare_workdir, prepare_workdir_in_root, prepare_workdir_with_prompt, prune_worktrees,
     recreate_worktree_from_base_in_root, repair_missing_worktree, run_worktree_init_script,
-    worktree_has_unmerged_changes, PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
+    run_worktree_init_script_with_env, worktree_has_unmerged_changes, PreparedWorkdir,
+    WorkdirPlan, WorktreeRepairOutcome,
 };
 
 use anyhow::{Context, Result};

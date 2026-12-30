@@ -223,6 +223,8 @@ pub(super) fn create_worktree_from_upstream_branch(
             stderr.trim()
         ));
     }
+    let caches_root = git::caches_root_for_worktrees_root(worktrees_root);
+    let _ = git::prepare_worktree_shared_caches(project_path, &plan.workdir, &caches_root, None);
     Ok((plan.workdir, new_branch))
 }
 
@@ -258,6 +260,13 @@ impl TaskService {
             )?
         };
 
+        let cache_report = git::prepare_worktree_shared_caches(
+            &project.path,
+            &prepared.workdir,
+            self.db.caches_root(),
+            None,
+        );
+
         if let Some(script) = project
             .init_script
             .as_deref()
@@ -275,12 +284,13 @@ impl TaskService {
                 GuardrailDecision::Allow
             );
             if allowed {
-                if let Some(warn_msg) = git::run_worktree_init_script(
+                if let Some(warn_msg) = git::run_worktree_init_script_with_env(
                     script,
                     &prepared.workdir,
                     &project.path,
                     Duration::from_secs(60),
                     None,
+                    Some(&cache_report.injected_env),
                 ) {
                     logging::warn(
                         "worktree-restore",
@@ -625,6 +635,7 @@ pub(super) async fn run_async_worktree_materialization(
     let git_lock_bg = Arc::clone(&git_lock);
     let cancel_flag_bg = Arc::clone(&cancel_flag);
     let created_new_bg = Arc::clone(&created_new_dir);
+    let caches_root_bg = db.caches_root().to_path_buf();
 
     let mut blocking_handle = tokio::task::spawn_blocking(move || -> Result<git::PreparedWorkdir> {
         let mut prepared = {
@@ -644,13 +655,25 @@ pub(super) async fn run_async_worktree_materialization(
             return Err(anyhow!("__WORKTREE_PREP_CANCELLED__"));
         }
 
+        let cache_report = git::prepare_worktree_shared_caches(
+            &spec_bg.project_path,
+            &prepared.workdir,
+            &caches_root_bg,
+            Some(&cancel_flag_bg),
+        );
+
+        if cancel_flag_bg.load(Ordering::SeqCst) {
+            return Err(anyhow!("__WORKTREE_PREP_CANCELLED__"));
+        }
+
         if let Some(ref script) = spec_bg.init_script {
-            prepared.init_warning = git::run_worktree_init_script(
+            prepared.init_warning = git::run_worktree_init_script_with_env(
                 script,
                 &prepared.workdir,
                 &spec_bg.project_path,
                 Duration::from_secs(60),
                 Some(&cancel_flag_bg),
+                Some(&cache_report.injected_env),
             );
         }
         Ok(prepared)
@@ -1551,6 +1574,202 @@ done
             owner_after.branch_name.as_deref(),
             true,
         );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+        let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_async_worktree_hydrates_node_modules_and_injects_shared_cargo_target_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::time::Instant;
+
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = init_temp_git_repo("agent-teams-wt-cache-e2e");
+        let aux_dir = std::env::temp_dir().join(format!(
+            "agent-teams-wt-cache-e2e-aux-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        // Turn temp git repo into a Rust + Node project with gitignored node_modules
+        std::fs::write(repo_dir.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        std::fs::write(repo_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            repo_dir.join("package.json"),
+            r#"{"name":"demo","dependencies":{"tiny":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(repo_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "add rust and node manifests"]);
+
+        // Populate untracked main-repo node_modules
+        std::fs::create_dir_all(repo_dir.join("node_modules/tiny")).unwrap();
+        std::fs::write(
+            repo_dir.join("node_modules/tiny/index.js"),
+            "export const ok = true;\n",
+        )
+        .unwrap();
+
+        // Stub agy ACP binary that records CARGO_TARGET_DIR, BATON_WORKTREE_CACHE_DIR, and node_modules presence
+        let env_log = aux_dir.join("worker_env.log");
+        let stub = aux_dir.join("mock-agy-cache.sh");
+        let body = format!(
+            r#"#!/bin/sh
+LOG="{}"
+HAS_NM="no"
+if [ -f "$PWD/node_modules/tiny/index.js" ]; then
+  HAS_NM="yes"
+fi
+printf '%s|%s|%s|%s\n' "$PWD" "$HAS_NM" "$CARGO_TARGET_DIR" "$BATON_WORKTREE_CACHE_DIR" >> "$LOG"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"mock-cache-sess"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            env_log.to_string_lossy()
+        );
+        std::fs::write(&stub, body).unwrap();
+        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub, perms).unwrap();
+
+        let db = Arc::new(Database::open(aux_dir.join("test.db")).unwrap());
+        let settings = AppSettings {
+            agy_path: stub.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let init_env_log = aux_dir.join("init_env.log");
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-wt-cache".into(),
+            name: "wt-cache-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: Some(format!(
+                "printf '%s' \"$CARGO_TARGET_DIR\" > '{}'",
+                init_env_log.to_string_lossy()
+            )),
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let task = orch
+            .dispatch_task(DispatchTaskInput {
+                project_id: "proj-wt-cache".into(),
+                title: "Cache hydration test".into(),
+                prompt: "verify shared caches".into(),
+                isolation: Some("worktree".into()),
+                mode: Some("turbo".into()),
+                model: None,
+                provider: Some("agy".into()),
+                attachment_ids: vec![],
+                depends_on: vec![],
+                allow_mode_escalation: false,
+                native_team: false,
+                team_id: None,
+                member_name: None,
+                share_workdir_from_task_id: None,
+                extra_dirs: vec![],
+                start_immediately: true,
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut final_task = task.clone();
+        while Instant::now() < deadline {
+            if let Ok(Some(cur)) = db.get_task(&task.id) {
+                final_task = cur;
+                if final_task.status == "done" || final_task.status == "error" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+
+        assert_eq!(
+            final_task.status, "done",
+            "expected done, got status={} err={:?}",
+            final_task.status, final_task.error_message
+        );
+
+        let expected_cargo_target = git::project_cargo_target_dir(db.caches_root(), &repo_dir);
+        let expected_cache_dir = git::project_cache_dir(db.caches_root(), &repo_dir);
+        let log_text = std::fs::read_to_string(&env_log).unwrap();
+        let parts: Vec<&str> = log_text.trim().split('|').collect();
+        assert_eq!(parts.len(), 4, "unexpected worker env log: {}", log_text);
+        assert_eq!(parts[1], "yes", "worktree must have hydrated node_modules");
+        // Respect ambient CARGO_TARGET_DIR if set in test runner env; otherwise must match shared dir
+        if std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            assert_eq!(PathBuf::from(parts[2]), expected_cargo_target);
+            assert_eq!(
+                PathBuf::from(std::fs::read_to_string(&init_env_log).unwrap().trim()),
+                expected_cargo_target
+            );
+        }
+        assert_eq!(PathBuf::from(parts[3]), expected_cache_dir);
+        assert!(
+            !git::is_dirty(&final_task.workdir),
+            "hydrated node_modules must never dirty git status"
+        );
+
+        // Deleting the project cleans up both the clean worktree and its shared build cache dir
+        orch.delete_project("proj-wt-cache").unwrap();
+        assert!(
+            !expected_cache_dir.exists(),
+            "deleting project must reclaim its per-project build cache directory"
+        );
+        // Main repo node_modules MUST remain intact!
+        assert!(repo_dir.join("node_modules/tiny/index.js").is_file());
+
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&aux_dir);
     }

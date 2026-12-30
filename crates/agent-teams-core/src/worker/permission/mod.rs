@@ -17,6 +17,7 @@ mod tool_descriptor;
 mod workspace_lock;
 
 pub use tool_descriptor::{canonical_tool_label, ToolDescriptor, ToolTrustTier};
+pub(crate) use workspace_lock::resolve_path_best_effort;
 pub use workspace_lock::{WorkspaceWriteMode, WorkspaceWritePolicy, WriteLockViolation};
 
 use crate::i18n::{normalize_locale, Locale};

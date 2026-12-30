@@ -8,6 +8,7 @@ use crate::logging;
 use crate::models::{Project, Task, VerificationReceipt};
 use crate::shell_env::{self, ResolvedShellEnv};
 use chrono::Utc;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -106,23 +107,28 @@ async fn drain_tail_stream<R: tokio::io::AsyncRead + Unpin>(mut reader: R) -> Ve
     buf
 }
 
-async fn execute_shell_command_with_timeout(
-    command: &str,
-    workdir: &Path,
-    timeout: Duration,
-) -> Result<ShellExecOutput, String> {
-    let env = shell_env::resolved_shell_env_async().await;
-    execute_shell_command_with_env(command, workdir, timeout, env).await
-}
-
+#[cfg(test)]
 async fn execute_shell_command_with_env(
     command: &str,
     workdir: &Path,
     timeout: Duration,
     env: &ResolvedShellEnv,
 ) -> Result<ShellExecOutput, String> {
+    execute_shell_command_with_env_and_extra(command, workdir, timeout, env, None).await
+}
+
+async fn execute_shell_command_with_env_and_extra(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+    env: &ResolvedShellEnv,
+    extra_env: Option<&BTreeMap<String, String>>,
+) -> Result<ShellExecOutput, String> {
     let start = Instant::now();
     let mut cmd = shell_env::build_tokio_shell_command_with_env(command, workdir, env);
+    if let Some(overrides) = extra_env {
+        cmd.envs(overrides);
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     #[cfg(unix)]
@@ -330,8 +336,37 @@ impl VerificationService {
             ],
         );
 
-        let exec =
-            execute_shell_command_with_timeout(&verify_command, workdir_path, timeout).await?;
+        let resolved_env = shell_env::resolved_shell_env_async().await;
+        let worktree_env = if !project.is_builtin_workspace() {
+            let proj_path = project.path.clone();
+            let wd_owned = effective_workdir.clone();
+            let caches_root_owned = self.db.caches_root().to_path_buf();
+            let shell_extra_env = resolved_env.extra_env.clone();
+            tokio::task::spawn_blocking(move || {
+                git::build_worktree_build_env(
+                    Path::new(&proj_path),
+                    Path::new(&wd_owned),
+                    &caches_root_owned,
+                    Some(&shell_extra_env),
+                )
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let exec = execute_shell_command_with_env_and_extra(
+            &verify_command,
+            workdir_path,
+            timeout,
+            resolved_env,
+            if worktree_env.is_empty() {
+                None
+            } else {
+                Some(&worktree_env)
+            },
+        )
+        .await?;
 
         // Snapshot exact Git HEAD commit SHA & working-tree hash AFTER verification finishes
         // so any legitimate tool artifacts match what DeliveryService inspects next.
@@ -1331,5 +1366,193 @@ mod tests {
             orch.verification_service.task_has_code_changes(&task),
             "missing baseline must fall back Fail-Closed when diff stats are non-zero"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_verification_injects_shared_cargo_target_dir_for_worktree_but_not_direct() {
+        let repo = TempRepo::new("baton-ver-cache");
+        let aux_dir = std::env::temp_dir().join(format!("baton-ver-cache-db-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&aux_dir).unwrap();
+        std::fs::write(repo.dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo.dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["add", "Cargo.toml"]);
+        run_git(&["commit", "-m", "add cargo manifest"]);
+
+        let db = Arc::new(Database::open(aux_dir.join("data.db")).unwrap());
+        let events: RecordedEvents = Arc::new(Mutex::new(Vec::new()));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost(Arc::clone(&events))),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        let repo_str = repo.dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-ver".into(),
+            name: "ver-repo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some(
+                "printf 'CTD=%s|CACHE=%s' \"$CARGO_TARGET_DIR\" \"$BATON_WORKTREE_CACHE_DIR\""
+                    .into(),
+            ),
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let direct_task_id = "task-direct-ver".to_string();
+        let direct_task = Task {
+            id: direct_task_id.clone(),
+            project_id: "proj-ver".into(),
+            project_name: "ver-repo".into(),
+            title: "direct verify".into(),
+            prompt: "verify".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&direct_task).unwrap();
+
+        // 1. Direct task MUST NOT receive worktree cache env overrides
+        let direct_receipt = orch
+            .verification_service
+            .run_task_verification(&direct_task_id)
+            .await
+            .expect("direct verification should pass");
+        assert!(direct_receipt.passed);
+        assert!(
+            direct_receipt.output_tail.contains("CACHE="),
+            "expected output marker: {}",
+            direct_receipt.output_tail
+        );
+        assert!(
+            !direct_receipt
+                .output_tail
+                .contains(&db.caches_root().to_string_lossy().to_string()),
+            "direct task verification must not point into worktree caches_root: {}",
+            direct_receipt.output_tail
+        );
+
+        // 2. Worktree task MUST receive isolated per-project CARGO_TARGET_DIR & BATON_WORKTREE_CACHE_DIR
+        let wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "ver-repo",
+            "wt-ver-1111",
+            "verify worktree cache",
+            "worktree",
+            0,
+            None,
+            db.worktrees_root(),
+        )
+        .unwrap();
+
+        let wt_task = Task {
+            id: "wt-ver-1111".into(),
+            project_id: "proj-ver".into(),
+            project_name: "ver-repo".into(),
+            title: "verify worktree cache".into(),
+            prompt: "verify".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&wt_task).unwrap();
+
+        let wt_receipt = orch
+            .verification_service
+            .run_task_verification(&wt_task.id)
+            .await
+            .expect("worktree verification should pass");
+        assert!(wt_receipt.passed);
+        let expected_cache_dir = git::project_cache_dir(db.caches_root(), &repo.dir);
+        assert!(
+            wt_receipt
+                .output_tail
+                .contains(&format!("CACHE={}", expected_cache_dir.display())),
+            "worktree verification must receive BATON_WORKTREE_CACHE_DIR, got: {}",
+            wt_receipt.output_tail
+        );
+        if std::env::var("CARGO_TARGET_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .is_none()
+        {
+            let expected_cargo_target = git::project_cargo_target_dir(db.caches_root(), &repo.dir);
+            assert!(
+                wt_receipt
+                    .output_tail
+                    .contains(&format!("CTD={}", expected_cargo_target.display())),
+                "worktree verification must receive shared CARGO_TARGET_DIR, got: {}",
+                wt_receipt.output_tail
+            );
+        }
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&aux_dir);
     }
 }
