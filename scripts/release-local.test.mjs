@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   buildReleaseAssetNames,
+  buildReleasePlan,
   buildUpdaterManifest,
   extractCargoPackageVersion,
   formatDefaultReleaseNotes,
   parseArgs,
   parseGitHubRepoFromRemote,
+  parseGitHubRepoFromUpdaterEndpoint,
   resolveTargetSpecs,
+  validateReleaseBranch,
   validateVersions,
 } from "./release-local.mjs";
 
@@ -180,5 +183,82 @@ serde = { version = "1.0" }
     expect(parsed.ghUser).toBe("sj719045032");
     expect(parsed.installTargets).toBe(true);
     expect(parsed.dryRun).toBe(true);
+  });
+
+  it("supports --push-main, --branch, --skip-push-main, --plan, and branch guard", () => {
+    const publishOpts = parseArgs([
+      "--push-main",
+      "--create-tag",
+      "--branch",
+      "main",
+      "--plan",
+      "--skip-clippy",
+    ]);
+    expect(publishOpts.pushMain).toBe(true);
+    expect(publishOpts.createTag).toBe(true);
+    expect(publishOpts.branch).toBe("main");
+    expect(publishOpts.plan).toBe(true);
+    expect(publishOpts.dryRun).toBe(true);
+    expect(publishOpts.skipClippy).toBe(true);
+
+    const overridden = parseArgs(["--push-main", "--skip-push-main"]);
+    expect(overridden.pushMain).toBe(false);
+
+    expect(
+      validateReleaseBranch({ currentBranch: "main", expectedBranch: "main" }),
+    ).toBe("main");
+    expect(() =>
+      validateReleaseBranch({
+        currentBranch: "feat/foo",
+        expectedBranch: "main",
+      }),
+    ).toThrow(/expected "main"/);
+    expect(() =>
+      validateReleaseBranch({ currentBranch: "HEAD", expectedBranch: "main" }),
+    ).toThrow(/detached HEAD/);
+  });
+
+  it("infers GitHub repo from updater endpoint and generates full online release plan", () => {
+    expect(
+      parseGitHubRepoFromUpdaterEndpoint({
+        plugins: {
+          updater: {
+            endpoints: [
+              "https://github.com/sj719045032/agent-teams/releases/latest/download/latest.json",
+            ],
+          },
+        },
+      }),
+    ).toEqual({
+      owner: "sj719045032",
+      repo: "agent-teams",
+      slug: "sj719045032/agent-teams",
+    });
+
+    const plan = buildReleasePlan({
+      opts: parseArgs(["--push-main", "--create-tag", "--plan"]),
+      repoInfo: {
+        owner: "sj719045032",
+        repo: "agent-teams",
+        slug: "sj719045032/agent-teams",
+      },
+      productName: "Baton",
+      version: "0.1.4",
+      tag: "v0.1.4",
+      targetSpecs: resolveTargetSpecs("host", "arm64"),
+      preferredGhUser: "sj719045032",
+      updaterEnabled: true,
+    });
+
+    expect(plan.map((s) => s.title)).toEqual([
+      "Verification gate",
+      "Git branch & tag sync (isolated credentials)",
+      "Signed macOS build (updater enabled)",
+      "Artifact staging & updater manifest",
+      "GitHub Release (Publish Latest)",
+    ]);
+    expect(plan[1].commands.join("\n")).toContain("gh auth token --user sj719045032");
+    expect(plan[1].commands.join("\n")).toContain("push origin main:main");
+    expect(plan[3].commands).toContain("stage latest.json");
   });
 });

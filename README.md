@@ -185,39 +185,72 @@ agent-teams/
 - **Node.js 22+** 与 **pnpm**
 - **Rust stable** 工具链与 Tauri v2 系统依赖（macOS 需安装 Xcode Command Line Tools）
 
-### 开发与打包命令
+### 开发与一键脚本
+
+#### 1. 日常开发
 ```bash
-# 1. 安装前端依赖
+# 安装前端依赖
 pnpm install
 
-# 2. 启动桌面端开发模式（Vite 热更新 + Rust 后端）
+# 启动桌面端开发模式（Vite 热更新 + Rust 后端）
 pnpm tauri dev
 
-# 3. 本地打包 macOS 原生 .app 与 .dmg（无需更新签名私钥）
-pnpm run tauri:build:local
-
-# 4. 默认发布链路：一键本地构建、签名、生成 latest.json 并发布到 GitHub Release
-# （默认自动使用 ~/.tauri/agent-teams.key 与仓库 owner 对应的 gh 凭据，不修改全局活跃 gh 账号）
-pnpm run release:local
-
-# 双架构发布（Apple Silicon + Intel，自动补装缺失 Rust target）
-pnpm run release:local:all -- --install-targets
-
-# 本地试跑（仅构建并生成暂存产物与 latest.json，不改动 GitHub Release）
-pnpm run release:local:dry-run
+# 一键运行完整提交前验证门禁（tsc + vitest + i18n + build + cargo test + clippy）
+pnpm run verify
 ```
 
-打包产物位于：`target/<target>/release/bundle/macos/Baton.app`、`target/<target>/release/bundle/dmg/`，本地发布暂存清单位于 `target/release-staging/<tag>/`。
+#### 2. 本机测试构建并重启 App（`scripts/local-app.mjs`）
+串联 **前后端测试/类型检查门禁 → 本地无签名构建 `.app` → 完整性校验（`plutil` + 可执行文件）→ 优雅退出旧进程并原子替换 `/Applications/Baton.app`（失败自动回滚）→ `xattr -cr` 解除隔离 → 优雅重启 App**：
+```bash
+# 一键完成：完整门禁 → 本地打包 → 替换安装 /Applications/Baton.app → 优雅重启
+pnpm run app:local
 
-> **发布 CI 说明**：`.github/workflows/release.yml` 已调整为仅手动触发（`workflow_dispatch`）的兜底通道，推送 `v*` tag 不再自动拉起 GitHub Actions macOS 构建，避免云端 runner 排队卡死；日常发版统一走本地 `pnpm run release:local`。
+# 试跑（校验配置与产物路径并打印完整执行计划，不停止/不修改已安装 App）
+pnpm run app:local:dry-run
+
+# 跳过测试门禁，快速本地构建并替换重启（适合高频微调）
+pnpm run app:local:fast
+
+# 常用扩展参数示例：仅安装不重启 / 指定安装路径 / 复用已有产物
+pnpm run app:local -- --no-restart
+pnpm run app:local -- --skip-build --install-path "/Applications/Baton.app"
+```
+
+#### 3. 一键线上发版（`scripts/release-local.mjs`）
+串联 **四处版本号一致性与分支校验 → 完整门禁校验 → 使用 `sj719045032`（或仓库 owner）独立 `gh` 凭据推送 `main` 与 `vX.Y.Z` Tag（子进程 `GH_TOKEN` + 隔离 Git `credential.helper`，绝不切换全局活跃 `gh` 账号）→ 签名构建（`~/.tauri/agent-teams.key`）并生成 `latest.json` → 发布 GitHub Release**：
+```bash
+# 一键线上发版（本机架构）：门禁 → 推 main → 打/推 tag → 签名构建 → 发布 Latest Release
+pnpm run release:publish
+
+# 双架构线上发版（Apple Silicon + Intel，自动补装缺失 Rust target）
+pnpm run release:publish:all
+
+# 线上发版全链路计划试跑（零构建、零推送、零 GitHub 副作用）
+pnpm run release:publish:dry-run
+
+# 仅执行本地签名构建与 GitHub Release（不推 main，保留原有入口）
+pnpm run release:local -- --create-tag
+pnpm run release:local:all -- --install-targets --create-tag
+pnpm run release:local:dry-run
+
+# 仅本地打包 macOS 原生 .app 与 .dmg（不安装、不签名）
+pnpm run tauri:build:local
+```
+
+打包产物位于：`target/[<target>/]release/bundle/macos/Baton.app`、`target/[<target>/]release/bundle/dmg/`，本地发布暂存清单位于 `target/release-staging/<tag>/`。
+
+> **发布 CI 说明**：`.github/workflows/release.yml` 已调整为仅手动触发（`workflow_dispatch`）的兜底通道，推送 `v*` tag 不再自动拉起 GitHub Actions macOS 构建，避免云端 runner 排队卡死；日常发版统一走本地 `pnpm run release:publish`（或 `pnpm run release:local`）。
 
 ### 提交前验证门禁
 ```bash
+pnpm run verify
+# 等价于：
 pnpm exec tsc --noEmit
 pnpm test
 node src/i18n/verify.ts
 pnpm build
 RUSTFLAGS="-D warnings" cargo test --workspace
+cargo clippy --workspace
 ```
 
 ---
