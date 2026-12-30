@@ -197,6 +197,10 @@ export interface TranslationDict {
       activeBreakdownBoth: string;
       activeBreakdownTasks: string;
       activeBreakdownTeams: string;
+      activeWorkflowTooltip: string;
+      activeWorkflowTooltipMulti: string;
+      activeWorkflowCapsuleTooltip: string;
+      activeWorkflowCapsuleTooltipMulti: string;
       scanRepos: string;
       pickFolder: string;
       openIde: string;

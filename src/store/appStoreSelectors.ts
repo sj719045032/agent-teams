@@ -6,6 +6,7 @@ import type {
   TeamDetail,
   VerificationReceipt,
   WorkflowRun,
+  WorkflowStep,
 } from "../types";
 import {
   TaskStatus,
@@ -20,6 +21,9 @@ import {
   isTeamDisbanded,
   isTeamNotDisbanded,
   isTeamPaused,
+  isWorkflowRunActive,
+  isWorkflowRunAwaitingGate,
+  isWorkflowRunPaused,
   isWorkflowRunTerminal,
 } from "../utils/status";
 import type { AppState, EqualityFn } from "./appStoreTypes";
@@ -266,6 +270,118 @@ export function selectWorkflowRunById(
   id: string
 ): WorkflowRun | undefined {
   return runs.find((r) => r.id === id);
+}
+
+export interface WorkflowRunProgress {
+  /** 1-based current step number (clamped to `[1, totalSteps]`, or `0` when `steps` is empty). */
+  currentStepNumber: number;
+  /** Total number of steps in the workflow run. */
+  totalSteps: number;
+  /** Resolved current step object, or `null` when `steps` is empty. */
+  currentStep: WorkflowStep | null;
+}
+
+export interface ProjectActiveWorkflowSummary extends WorkflowRunProgress {
+  /** Highest-priority active (non-terminal) workflow run for the project. */
+  run: WorkflowRun;
+  /** Total number of active (non-terminal) workflow runs on the project. */
+  activeWorkflowCount: number;
+}
+
+function getActiveWorkflowPriorityRank(run: WorkflowRun): number {
+  if (isWorkflowRunAwaitingGate(run)) return 0;
+  if (isWorkflowRunActive(run)) return 1;
+  if (isWorkflowRunPaused(run)) return 2;
+  return 3;
+}
+
+function compareActiveWorkflowRuns(a: WorkflowRun, b: WorkflowRun): number {
+  const rankDiff =
+    getActiveWorkflowPriorityRank(a) - getActiveWorkflowPriorityRank(b);
+  if (rankDiff !== 0) return rankDiff;
+  return b.updatedAt - a.updatedAt;
+}
+
+/**
+ * Resolves 1-based step progress (`currentStepNumber / totalSteps`) and the active step
+ * for a `WorkflowRun`, sorting steps by `stepIndex` and defensively clamping out-of-range indices.
+ */
+export function summarizeWorkflowRunProgress(
+  run: Pick<WorkflowRun, "steps" | "currentStepIndex">
+): WorkflowRunProgress {
+  if (!run.steps || run.steps.length === 0) {
+    return {
+      currentStepNumber: 0,
+      totalSteps: 0,
+      currentStep: null,
+    };
+  }
+  const sortedSteps = [...run.steps].sort((a, b) => a.stepIndex - b.stepIndex);
+  const exactIdx = sortedSteps.findIndex(
+    (s) => s.stepIndex === run.currentStepIndex
+  );
+  const clampedPos =
+    exactIdx >= 0
+      ? exactIdx
+      : Math.max(0, Math.min(run.currentStepIndex, sortedSteps.length - 1));
+  return {
+    currentStepNumber: clampedPos + 1,
+    totalSteps: sortedSteps.length,
+    currentStep: sortedSteps[clampedPos] ?? null,
+  };
+}
+
+/**
+ * Canonical per-project active workflow progress selector (`AGENTS.md` §1.6).
+ *
+ * Includes only non-terminal runs (`!isWorkflowRunTerminal`), prioritizes
+ * `awaiting_gate < running/verifying/delivering < paused` (then `updatedAt DESC`),
+ * and keeps the top run per `projectId` along with total active workflow count.
+ */
+export function selectProjectActiveWorkflowMap(
+  runs: WorkflowRun[]
+): Map<string, ProjectActiveWorkflowSummary> {
+  const activeRuns = selectActiveWorkflowRuns(runs).sort(
+    compareActiveWorkflowRuns
+  );
+  const map = new Map<string, ProjectActiveWorkflowSummary>();
+
+  for (const run of activeRuns) {
+    if (!run.projectId) continue;
+    const existing = map.get(run.projectId);
+    if (existing) {
+      existing.activeWorkflowCount += 1;
+      continue;
+    }
+    const progress = summarizeWorkflowRunProgress(run);
+    map.set(run.projectId, {
+      run,
+      ...progress,
+      activeWorkflowCount: 1,
+    });
+  }
+
+  return map;
+}
+
+/**
+ * Picks the single highest-priority active workflow across the specified project IDs
+ * (or across all projects when `projectIds` is omitted), for compact header summaries.
+ */
+export function selectPrimaryActiveWorkflow(
+  runs: WorkflowRun[],
+  projectIds?: ReadonlySet<string>
+): ProjectActiveWorkflowSummary | null {
+  const activeRuns = selectActiveWorkflowRuns(runs)
+    .filter((r) => Boolean(r.projectId) && (!projectIds || projectIds.has(r.projectId)))
+    .sort(compareActiveWorkflowRuns);
+  if (activeRuns.length === 0) return null;
+  const primary = activeRuns[0];
+  return {
+    run: primary,
+    ...summarizeWorkflowRunProgress(primary),
+    activeWorkflowCount: activeRuns.length,
+  };
 }
 
 const BACKLOG_PRIORITY_RANK: Record<string, number> = {

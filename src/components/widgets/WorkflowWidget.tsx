@@ -12,11 +12,7 @@ import {
   Workflow,
   XCircle,
 } from "lucide-react";
-import type {
-  WorkflowRun,
-  WorkflowStep,
-  WorkflowStepKind,
-} from "../../types";
+import type { WorkflowRun, WorkflowStep } from "../../types";
 import { api } from "../../lib/api";
 import {
   appStoreActions,
@@ -31,6 +27,10 @@ import {
   isWorkflowRunTerminal,
 } from "../../utils/status";
 import { useI18n } from "../../i18n";
+import {
+  getWorkflowRunStatusKey,
+  getWorkflowStepKindKey,
+} from "../../utils/workflowDisplay";
 import { getAutonomyLevelLabelKey } from "../settings/AutonomySettingsSection";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
@@ -49,42 +49,6 @@ function getRunStatusStyle(status: WorkflowRunStatus): string {
       return "bg-emerald-500/15 text-emerald-300 border-emerald-400/30";
     case WorkflowRunStatus.Cancelled:
       return "bg-tint text-slate-400 border-line-subtle";
-  }
-}
-
-function getRunStatusKey(status: WorkflowRunStatus) {
-  switch (status) {
-    case WorkflowRunStatus.Running:
-      return "widgets.workflow.statusRunning" as const;
-    case WorkflowRunStatus.Verifying:
-      return "widgets.workflow.statusVerifying" as const;
-    case WorkflowRunStatus.AwaitingGate:
-      return "widgets.workflow.statusAwaitingGate" as const;
-    case WorkflowRunStatus.Delivering:
-      return "widgets.workflow.statusDelivering" as const;
-    case WorkflowRunStatus.Paused:
-      return "widgets.workflow.statusPaused" as const;
-    case WorkflowRunStatus.Completed:
-      return "widgets.workflow.statusCompleted" as const;
-    case WorkflowRunStatus.Cancelled:
-      return "widgets.workflow.statusCancelled" as const;
-  }
-}
-
-function getStepKindKey(kind: WorkflowStepKind) {
-  switch (kind) {
-    case "research":
-      return "widgets.workflow.stepKindResearch" as const;
-    case "implement":
-      return "widgets.workflow.stepKindImplement" as const;
-    case "team_review":
-      return "widgets.workflow.stepKindTeamReview" as const;
-    case "verify_gate":
-      return "widgets.workflow.stepKindVerifyGate" as const;
-    case "deliver":
-      return "widgets.workflow.stepKindDeliver" as const;
-    case "release_checkpoint":
-      return "widgets.workflow.stepKindReleaseCheckpoint" as const;
   }
 }
 
@@ -215,7 +179,7 @@ export const WorkflowWidget: WidgetRenderer = ({ card, ctx }) => {
                         run.status
                       )}`}
                     >
-                      {t(getRunStatusKey(run.status))}
+                      {t(getWorkflowRunStatusKey(run.status))}
                     </span>
                     <span className="text-[12.5px] font-medium text-slate-100 truncate">
                       {run.goal}
@@ -276,7 +240,7 @@ export const WorkflowWidget: WidgetRenderer = ({ card, ctx }) => {
                         step.linkedTeamId || step.linkedTaskId
                       );
                       const label =
-                        step.name.trim() || t(getStepKindKey(step.kind));
+                        step.name.trim() || t(getWorkflowStepKindKey(step.kind));
                       const chipTitle = step.linkedTeamId
                         ? `${label} · ${t("widgets.workflow.openLinkedTeam")}`
                         : step.linkedTaskId

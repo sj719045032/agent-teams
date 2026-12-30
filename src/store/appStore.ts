@@ -33,7 +33,9 @@ import {
   selectFilteredTeams,
   selectLatestVerification,
   selectOpenBacklogItems,
+  selectPrimaryActiveWorkflow,
   selectProjectActiveWorkMap,
+  selectProjectActiveWorkflowMap,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   selectTaskCiState,
@@ -41,8 +43,11 @@ import {
   selectWorkflowRunById,
   selectWorkflowRuns,
   shallowEqual,
+  summarizeWorkflowRunProgress,
   teamMatchesFilter,
   type ProjectActiveWorkSummary,
+  type ProjectActiveWorkflowSummary,
+  type WorkflowRunProgress,
 } from "./appStoreSelectors";
 import {
   AttentionApprovalKind,
@@ -108,7 +113,9 @@ export {
   selectHasUrgentAttention,
   selectLatestVerification,
   selectOpenBacklogItems,
+  selectPrimaryActiveWorkflow,
   selectProjectActiveWorkMap,
+  selectProjectActiveWorkflowMap,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   selectTaskCiState,
@@ -116,6 +123,7 @@ export {
   selectWorkflowRunById,
   selectWorkflowRuns,
   shallowEqual,
+  summarizeWorkflowRunProgress,
   teamMatchesFilter,
   type AppState,
   type AppStore,
@@ -126,11 +134,13 @@ export {
   type GroupedAttentionItems,
   type PreviewFileTarget,
   type ProjectActiveWorkSummary,
+  type ProjectActiveWorkflowSummary,
   type PushToastInput,
   type StoreListener,
   type TaskArchivePreflightCacheMeta,
   type TaskArchivePreflightUpsertInput,
   type ToastType,
+  type WorkflowRunProgress,
 };
 
 export const appStore: AppStore = createAppStore();

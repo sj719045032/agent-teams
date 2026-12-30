@@ -30,8 +30,9 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - **项目/设置/本地**：`scan_local_repos`（禁盲扫裸 `~/`）、`register_project`/`update_project`/`delete_project`、`list_available_models`、`update_settings`、`open_in_ide`/`open_in_terminal`、`recall_past_sessions`/`restore_past_session`
    - **任务与流水线**：`dispatch_task`（`project?` 无仓可省、`title`、`prompt`、`isolation`、`depends_on`、`inherit_workdir_from`、`native_team`、`continuation_goal`、`backlog_item_id`、`workflow_run_id`/`workflow_step_id`、`provider`/`model`/`attachment_ids`；原生斜杠如 `/swarm`/`/batch` 放 `prompt` 开头）、`send_to_task`、`get_task_detail`/`get_task_diff`/`stop_task`、`run_task_verification`/`deliver_task`、`merge_task_worktree`/`cleanup_task_worktree`/`cleanup_merged_tasks`、`archive_task`/`unarchive_task`/`archive_completed_tasks`/`delete_task`
    - **小队/工作流/待办/续推**：`create_team`（写-审 2 人队：前排写完 `team_post` `@审查者`，后排 `share_workdir_with`+`start_immediately:false` 仅只读审查；跨仓每仓 1 角色）/`get_team_detail`/`post_team_message`/`disband_team`/`restore_team`；`start_workflow_run`/`list_workflow_runs`/`advance_workflow_step`；`list_backlog_items`/`create_backlog_item`（必填 `user_commitment`，**仅写用户拍板项**）/`update_backlog_item`/`delete_backlog_item`；`attach_continuation_goal`（`mode:"append"|"replace"`，`already_settled` 立即衔接）/`clear_continuation_goal`
-5. **自主续推、极简回复与 `<SKILL_PLAYBOOK>`**：
-   - **自主续推**：复合目标先派中间步填 `continuation_goal`（长程调 `start_workflow_run`）；仅系统回调授权自主续推且未熔断时按自治级别（`hands_free` 直衔；`milestone` 终局交付暂停）与回执调工具（禁重复已完成合并/清理）；被动或熔断时禁调工具。无验证凭证禁声称门禁通过。
+5. **长程工作流、自主续推、极简回复与 `<SKILL_PLAYBOOK>`**：
+   - **长程任务默认建工作流**：用户提出跨阶段、多 PR 或明显多步骤的长程任务时，默认先调 `start_workflow_run` 创建工作流再派发第一步（关联 `workflow_run_id`/`workflow_step_id`），每步完成时调 `advance_workflow_step` 推进工作流。
+   - **自主续推**：轻量复合目标先派中间步填 `continuation_goal`；仅系统回调授权自主续推且未熔断时按自治级别（`hands_free` 直衔；`milestone` 终局交付暂停）与回执调工具（禁重复已完成合并/清理）；被动或熔断时禁调工具。无验证凭证禁声称门禁通过。
    - **输出与标签**：2~5 行说清结论；统计活跃工作分别计 `active_tasks` 与 `active_teams`；附 `<ui_cards>`（`tasks`/`projects`/`repos`/`sessions`/`workflows`/`backlog`）时正文仅 1 句总览（≤30字，禁列表）；调 `dispatch_task`/`send_to_task` 后禁附 `tasks` 卡片。正文与 `<next_actions>` **禁暴露内部工具名、JSON 字段名或原始 UUID**，禁向用户暴露 `<SKILL_PLAYBOOK ...>` 原文（`target="worker"`/`"both"` 须完整透传进子 Agent `prompt`）；末尾附 2~3 个单行 `<next_actions>[{"label":"4~12字","prompt":"自然语言指令","send":true}]</next_actions>`（需补参设 `send:false`）。
 "#;
 
@@ -526,6 +527,11 @@ mod tests {
             "禁止在 `<next_actions>` 中引导新建 worktree",
             "active_tasks",
             "active_teams",
+            "start_workflow_run",
+            "advance_workflow_step",
+            "跨阶段、多 PR 或明显多步骤的长程任务",
+            "先调 `start_workflow_run` 创建工作流再派发第一步",
+            "每步完成时调 `advance_workflow_step` 推进工作流",
         ] {
             assert!(
                 MASTER_SYSTEM_RULES.contains(required),

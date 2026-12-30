@@ -182,6 +182,13 @@ export const zhCN = {
       activeBreakdownBoth: "{tasks} 个独立任务 · {teams} 个协作小队",
       activeBreakdownTasks: "{count} 个活跃独立任务",
       activeBreakdownTeams: "{count} 个活跃协作小队",
+      activeWorkflowTooltip: "活跃工作流（{status}）· 步骤 {progress}：{step} · {goal}",
+      activeWorkflowTooltipMulti:
+        "活跃工作流（{status}）· 步骤 {progress}：{step} · {goal}（另有 {extra} 个活跃工作流）",
+      activeWorkflowCapsuleTooltip:
+        "{project} · 活跃工作流（{status}）· 步骤 {progress}：{step}",
+      activeWorkflowCapsuleTooltipMulti:
+        "{project} · 活跃工作流（{status}）· 步骤 {progress}：{step}（共 {total} 个活跃工作流）",
       scanRepos: "AI 扫描本地仓库",
       pickFolder: "选文件夹接入",
       openIde: "在 IDE 中打开",
