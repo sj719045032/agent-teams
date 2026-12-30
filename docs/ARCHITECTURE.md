@@ -325,15 +325,21 @@ flowchart TB
 
 ---
 
-## 7. 发布与自动更新参考（Tauri v2 macOS）
+## 7. 本机测试构建与线上发版链路（Tauri v2 macOS）
 
-默认发布链路采用**本地构建并发布**（`scripts/release-local.mjs` / `pnpm run release:local`），`.github/workflows/release.yml` 仅保留为 `workflow_dispatch` 手动触发的云端兜底通道（已移除 `push: tags: v*` 自动触发，避免 GitHub Actions macOS runner 资源排队卡死）。
+### 7.1 本机测试构建并重启 App（`scripts/local-app.mjs`）
+- 入口命令：`pnpm run app:local`（快速跳过门禁：`pnpm run app:local:fast`；计划试跑：`pnpm run app:local:dry-run`）。
+- 执行阶段：完整验证门禁（`scripts/lib/workflow-utils.mjs`）→ 本地无签名构建 macOS `.app` → `plutil -lint` 与可执行文件校验 → 通过 AppleScript 优雅退出运行中的 `com.tinystone.baton`（超时降级 `SIGTERM`/`SIGKILL`）→ 暂存拷贝 + 失败自动回滚的原子替换 `/Applications/Baton.app` + `xattr -cr` → `open -a` 重启并确认进程就绪。
 
-本地发布流程：
+### 7.2 线上发版与自动更新链路（`scripts/release-local.mjs`）
+默认发布链路采用**本地构建并发布**（`scripts/release-local.mjs` / `pnpm run release:publish`），`.github/workflows/release.yml` 仅保留为 `workflow_dispatch` 手动触发的云端兜底通道（已移除 `push: tags: v*` 自动触发，避免 GitHub Actions macOS runner 资源排队卡死）。
+
+标准线上发版流程：
 1. 生成或准备签名密钥对：`pnpm tauri signer generate -w ~/.tauri/agent-teams.key`（公钥配置于 `src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`）
 2. 同步四处版本号：`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`crates/agent-teams-core/Cargo.toml`
-3. 一键本地构建、签名、生成 `latest.json` 并上传发布：
-   - 本机架构发布：`pnpm run release:local -- --create-tag`
-   - 双架构交叉发布（Apple Silicon + Intel）：`pnpm run release:local:all -- --install-targets --create-tag`
-   - 仅本地构建与清单预览（不上传 GitHub）：`pnpm run release:local:dry-run`
-4. 脚本会自动匹配仓库 owner 对应的 `gh` 账号凭据（通过子进程 `GH_TOKEN` 注入，绝不切换全局活跃 `gh` 账号），上传 `.dmg`、`.app.tar.gz`、`.app.tar.gz.sig` 与 `latest.json`，校验无误后发布正式 Release。
+3. 一键线上发版（门禁 → 推送 `main` → 打并推 Tag → 签名构建与 `latest.json` → 发布 GitHub Release）：
+   - 本机架构一键发版：`pnpm run release:publish`
+   - 双架构交叉发版（Apple Silicon + Intel）：`pnpm run release:publish:all`
+   - 全链路计划试跑（零构建、零 Git/GitHub 副作用）：`pnpm run release:publish:dry-run`
+   - 仅本地构建与产物暂存预览（不推送、不上传 GitHub）：`pnpm run release:local:dry-run`
+4. 凭据隔离保证：脚本自动解析仓库 owner（如 `sj719045032`）对应的 `gh` 凭据并通过子进程 `GH_TOKEN` + 清除继承 `credential.helper` + 内存态 SSH→HTTPS 映射执行 `git push` 与 `gh release`，**绝不切换全局活跃 `gh` 账号或修改 `~/.gitconfig`**。

@@ -1,20 +1,35 @@
 #!/usr/bin/env node
 
-import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { pathToFileURL } from "node:url";
+import {
+  DEFAULT_REPO_ROOT,
+  buildGitWithTokenArgs,
+  buildVerificationGateSteps,
+  extractCargoPackageVersion,
+  formatCommand,
+  getCargoTargetDirectory,
+  parseGitHubRepoFromRemote,
+  readWorkspaceMetadata,
+  resolveGitHubEnv,
+  resolvePreferredGhUser,
+  runCommand,
+  runGitWithToken,
+  runVerificationGate,
+  tryCapture,
+} from "./lib/workflow-utils.mjs";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const DEFAULT_REPO_ROOT = path.resolve(__dirname, "..");
+export { extractCargoPackageVersion, parseGitHubRepoFromRemote };
 
 export const DEFAULT_SIGNING_KEY_PATH = path.join(
   os.homedir(),
   ".tauri",
   "agent-teams.key",
 );
+
+export const DEFAULT_RELEASE_BRANCH = "main";
 
 export const PLACEHOLDER_RELEASE_BODIES = new Set([
   "",
@@ -87,60 +102,6 @@ export function resolveTargetSpecs(targetsArg = "host", arch = process.arch) {
   return specs;
 }
 
-export function parseGitHubRepoFromRemote(remoteUrl) {
-  const trimmed = String(remoteUrl || "").trim();
-  const httpsMatch = trimmed.match(
-    /^https?:\/\/(?:[^@]+@)?github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
-  );
-  if (httpsMatch) {
-    return {
-      owner: httpsMatch[1],
-      repo: httpsMatch[2],
-      slug: `${httpsMatch[1]}/${httpsMatch[2]}`,
-    };
-  }
-  const sshMatch = trimmed.match(
-    /^git@github\.com:([^/]+)\/([^/]+?)(?:\.git)?$/i,
-  );
-  if (sshMatch) {
-    return {
-      owner: sshMatch[1],
-      repo: sshMatch[2],
-      slug: `${sshMatch[1]}/${sshMatch[2]}`,
-    };
-  }
-  const sshUrlMatch = trimmed.match(
-    /^ssh:\/\/git@github\.com\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/i,
-  );
-  if (sshUrlMatch) {
-    return {
-      owner: sshUrlMatch[1],
-      repo: sshUrlMatch[2],
-      slug: `${sshUrlMatch[1]}/${sshUrlMatch[2]}`,
-    };
-  }
-  throw new Error(
-    `Cannot parse GitHub owner/repo from git remote URL: "${trimmed}"`,
-  );
-}
-
-export function extractCargoPackageVersion(cargoTomlContent) {
-  const lines = String(cargoTomlContent || "").split(/\r?\n/);
-  let inPackage = false;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (/^\[.+\]$/.test(trimmed)) {
-      inPackage = trimmed === "[package]";
-      continue;
-    }
-    if (inPackage) {
-      const m = trimmed.match(/^version\s*=\s*"([^"]+)"/);
-      if (m) return m[1];
-    }
-  }
-  return null;
-}
-
 export function validateVersions({
   packageVersion,
   tauriVersion,
@@ -173,6 +134,43 @@ export function validateVersions({
     );
   }
   return { version, tag: resolvedTag };
+}
+
+export function validateReleaseBranch({
+  currentBranch,
+  expectedBranch = DEFAULT_RELEASE_BRANCH,
+}) {
+  const actual = String(currentBranch || "").trim();
+  const expected = String(expectedBranch || DEFAULT_RELEASE_BRANCH).trim();
+  if (!actual || actual === "HEAD") {
+    throw new Error(
+      `Cannot push release branch from detached HEAD. Checkout "${expected}" first or pass --skip-push-main.`,
+    );
+  }
+  if (actual !== expected) {
+    throw new Error(
+      `Current git branch is "${actual}", expected "${expected}" for --push-main. Checkout "${expected}", pass --branch ${actual}, or pass --skip-push-main.`,
+    );
+  }
+  return actual;
+}
+
+export function parseGitHubRepoFromUpdaterEndpoint(tauriConf) {
+  const endpoints = tauriConf?.plugins?.updater?.endpoints;
+  if (!Array.isArray(endpoints)) return null;
+  for (const endpoint of endpoints) {
+    const m = String(endpoint || "").match(
+      /^https?:\/\/github\.com\/([^/]+)\/([^/]+)\/releases\//i,
+    );
+    if (m) {
+      return {
+        owner: m[1],
+        repo: m[2],
+        slug: `${m[1]}/${m[2]}`,
+      };
+    }
+  }
+  return null;
 }
 
 export function buildReleaseAssetNames(productName, version, targetSpec) {
@@ -234,13 +232,18 @@ export function parseArgs(argv) {
     tag: "",
     repo: "",
     ghUser: "",
+    branch: DEFAULT_RELEASE_BRANCH,
+    pushMain: false,
     title: "",
     notes: "",
     notesFile: "",
     signingKey: "",
     draft: false,
     dryRun: false,
+    plan: false,
+    runChecks: false,
     skipChecks: false,
+    skipClippy: false,
     skipBuild: false,
     noUpdater: false,
     createTag: false,
@@ -281,6 +284,16 @@ export function parseArgs(argv) {
         opts.ghUser = requireValue(arg, i);
         i += 1;
         break;
+      case "--branch":
+        opts.branch = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--push-main":
+        opts.pushMain = true;
+        break;
+      case "--skip-push-main":
+        opts.pushMain = false;
+        break;
       case "--title":
         opts.title = requireValue(arg, i);
         i += 1;
@@ -303,8 +316,18 @@ export function parseArgs(argv) {
       case "--dry-run":
         opts.dryRun = true;
         break;
+      case "--plan":
+        opts.plan = true;
+        opts.dryRun = true;
+        break;
+      case "--run-checks":
+        opts.runChecks = true;
+        break;
       case "--skip-checks":
         opts.skipChecks = true;
+        break;
+      case "--skip-clippy":
+        opts.skipClippy = true;
         break;
       case "--skip-build":
         opts.skipBuild = true;
@@ -332,21 +355,34 @@ export function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`Baton Local macOS Release Script
+  console.log(`Baton Online / Local macOS Release Script
 
 Usage:
   node scripts/release-local.mjs [options]
+  pnpm run release:publish -- [options]
   pnpm run release:local -- [options]
+
+Workflow:
+  1. Pre-flight validation (4-file version parity, git status/branch, signing key, gh token)
+  2. Full verification gate (tsc, vitest, i18n, frontend build, cargo test, clippy)
+  3. Push release branch (when --push-main) & create/push tag using isolated gh token
+     (e.g. sj719045032; never switches global active gh account)
+  4. Signed Tauri macOS build & artifact staging (.dmg, .app.tar.gz, .sig, latest.json)
+  5. Create/update & publish GitHub Release
 
 Options:
   --targets <spec>        Build targets: host (default), all, aarch64-apple-darwin,
                           x86_64-apple-darwin, or comma-separated list
   --install-targets       Auto-run \`rustup target add\` for missing Rust targets
+  --push-main             Verify current branch matches --branch and push to origin
+                          using isolated repo-owner/gh-user token before tagging & releasing
+  --skip-push-main        Disable --push-main (useful when overriding preset npm scripts)
+  --branch <name>         Release branch name for --push-main (default: main)
   --tag <vX.Y.Z>          Release tag (default: v<version> from tauri.conf.json)
   --create-tag            Create annotated git tag & push to origin if missing
   --repo <owner/repo>     Override GitHub repository (default: parsed from origin)
   --gh-user <username>    GitHub CLI account for token lookup without changing active gh user
-                          (default: auto-matched to repo owner)
+                          (default: auto-matched to repo owner, e.g. sj719045032)
   --title <title>         Release title (default: "Baton <tag>")
   --notes <markdown>      Release notes body
   --notes-file <path>     Read release notes from file
@@ -354,7 +390,11 @@ Options:
   --no-updater            Build without updater artifacts or latest.json
   --draft                 Upload assets and keep GitHub Release in draft state
   --dry-run               Build & stage artifacts + latest.json locally without touching GitHub
-  --skip-checks           Skip pre-flight typecheck/test/i18n/cargo test gate
+  --plan                  Fast preflight dry-run: validate versions & print full pipeline plan
+                          without building binaries or touching GitHub
+  --run-checks            Execute read-only verification gate during --plan
+  --skip-checks           Skip pre-flight verification gate
+  --skip-clippy           Skip \`cargo clippy --workspace\` in verification gate
   --skip-build            Reuse existing bundles in target/<triple>/release/bundle/
   --allow-dirty           Allow running with uncommitted git changes
   --allow-tag-mismatch    Allow --tag different from v<version>
@@ -362,94 +402,10 @@ Options:
 `);
 }
 
-function runCommand(cmd, args, { cwd = DEFAULT_REPO_ROOT, env = process.env, capture = false } = {}) {
-  if (capture) {
-    return execFileSync(cmd, args, {
-      cwd,
-      env,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  }
-  const res = spawnSync(cmd, args, {
-    cwd,
-    env,
-    stdio: "inherit",
-  });
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`Command failed (${res.status}): ${cmd} ${args.join(" ")}`);
-  }
-  return "";
-}
-
-function tryCapture(cmd, args, { cwd = DEFAULT_REPO_ROOT, env = process.env } = {}) {
-  const res = spawnSync(cmd, args, {
-    cwd,
-    env,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (res.error || res.status !== 0) {
-    return null;
-  }
-  return res.stdout;
-}
-
-function resolveGitHubEnv(repoInfo, explicitGhUser) {
-  if (process.env.GH_TOKEN) {
-    console.log("🔑 Using GH_TOKEN from environment (global gh account untouched).");
-    return { ...process.env };
-  }
-  if (process.env.GITHUB_TOKEN) {
-    console.log("🔑 Using GITHUB_TOKEN from environment (global gh account untouched).");
-    return { ...process.env, GH_TOKEN: process.env.GITHUB_TOKEN };
-  }
-
-  const preferredUser =
-    explicitGhUser || process.env.RELEASE_GH_USER || repoInfo.owner;
-
-  if (preferredUser) {
-    const token = tryCapture("gh", ["auth", "token", "--user", preferredUser]);
-    if (token && token.trim()) {
-      console.log(
-        `🔑 Resolved GitHub token for account "${preferredUser}" (without switching active gh account).`,
-      );
-      return { ...process.env, GH_TOKEN: token.trim() };
-    }
-    if (explicitGhUser) {
-      throw new Error(
-        `Failed to obtain gh token for specified user "${explicitGhUser}". Check \`gh auth status\`.`,
-      );
-    }
-    console.warn(
-      `⚠️  No gh keyring token found for repo owner "${preferredUser}"; falling back to active gh account.`,
-    );
-  }
-
-  const activeToken = tryCapture("gh", ["auth", "token"]);
-  if (!activeToken || !activeToken.trim()) {
-    throw new Error(
-      "Unable to resolve GitHub token. Login via `gh auth login` or pass GH_TOKEN.",
-    );
-  }
-  console.log("🔑 Using active gh account token.");
-  return { ...process.env, GH_TOKEN: activeToken.trim() };
-}
-
-function runGitWithToken(args, { cwd = DEFAULT_REPO_ROOT, ghEnv, capture = false } = {}) {
-  const fullArgs = [
-    "-c",
-    'credential.helper=!f() { echo username=x-access-token; echo password="$GH_TOKEN"; }; f',
-    ...args,
-  ];
-  return runCommand("git", fullArgs, { cwd, env: ghEnv, capture });
-}
-
-function resolveSigningConfig(opts, tauriConf) {
+function inspectSigningConfig(opts, tauriConf, { strict = true } = {}) {
   if (opts.noUpdater) {
     console.log("ℹ️  --no-updater enabled: skipping updater signature & latest.json.");
-    return { enabled: false, envOverrides: {} };
+    return { enabled: false, envOverrides: {}, source: "disabled" };
   }
 
   const password = process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD ?? "";
@@ -462,6 +418,7 @@ function resolveSigningConfig(opts, tauriConf) {
         TAURI_SIGNING_PRIVATE_KEY: process.env.TAURI_SIGNING_PRIVATE_KEY,
         TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
       },
+      source: "env:TAURI_SIGNING_PRIVATE_KEY",
     };
   }
 
@@ -470,14 +427,47 @@ function resolveSigningConfig(opts, tauriConf) {
     process.env.TAURI_SIGNING_PRIVATE_KEY_PATH ||
     DEFAULT_SIGNING_KEY_PATH;
 
-  if (!fs.existsSync(candidatePath)) {
+  let keyExists = false;
+  try {
+    keyExists = fs.existsSync(candidatePath);
+  } catch {
+    keyExists = false;
+  }
+
+  if (!keyExists) {
+    if (!strict) {
+      console.log(
+        `⚠️  Signing key not accessible at "${candidatePath}" (plan mode continues; required for real signed release unless --no-updater).`,
+      );
+      return {
+        enabled: true,
+        envOverrides: {},
+        source: `missing:${candidatePath}`,
+      };
+    }
     throw new Error(
       `Tauri updater signing key not found at "${candidatePath}".\n` +
         `Provide --signing-key <path>, set TAURI_SIGNING_PRIVATE_KEY, or pass --no-updater to build without auto-update manifests.`,
     );
   }
 
-  const keyContent = fs.readFileSync(candidatePath, "utf8").trim();
+  let keyContent = "";
+  try {
+    keyContent = fs.readFileSync(candidatePath, "utf8").trim();
+  } catch (err) {
+    if (!strict) {
+      console.log(
+        `⚠️  Signing key at "${candidatePath}" is not readable in current environment (plan mode continues).`,
+      );
+      return {
+        enabled: true,
+        envOverrides: {},
+        source: `unreadable:${candidatePath}`,
+      };
+    }
+    throw err;
+  }
+
   if (!keyContent) {
     throw new Error(`Signing key file is empty: ${candidatePath}`);
   }
@@ -493,7 +483,9 @@ function resolveSigningConfig(opts, tauriConf) {
           `  ${pubPath} does not match plugins.updater.pubkey in src-tauri/tauri.conf.json.`,
       );
     }
-    console.log(`🔐 Verified signing keypair (${candidatePath}) matches tauri.conf.json pubkey.`);
+    console.log(
+      `🔐 Verified signing keypair (${candidatePath}) matches tauri.conf.json pubkey.`,
+    );
   } else {
     console.log(`🔐 Using signing key file: ${candidatePath}`);
   }
@@ -504,16 +496,8 @@ function resolveSigningConfig(opts, tauriConf) {
       TAURI_SIGNING_PRIVATE_KEY: keyContent,
       TAURI_SIGNING_PRIVATE_KEY_PASSWORD: password,
     },
+    source: candidatePath,
   };
-}
-
-function getCargoTargetDirectory(repoRoot) {
-  const raw = runCommand("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
-    cwd: repoRoot,
-    capture: true,
-  });
-  const parsed = JSON.parse(raw);
-  return parsed.target_directory;
 }
 
 function ensureRustTargetsInstalled(targetSpecs, installTargets) {
@@ -541,7 +525,14 @@ function ensureRustTargetsInstalled(targetSpecs, installTargets) {
   }
 }
 
-function resolveReleaseNotes({ opts, productName, tag, targetSpecs, existingBody, repoRoot }) {
+function resolveReleaseNotes({
+  opts,
+  productName,
+  tag,
+  targetSpecs,
+  existingBody,
+  repoRoot,
+}) {
   if (opts.notesFile) {
     return fs.readFileSync(path.resolve(opts.notesFile), "utf8").trim();
   }
@@ -564,9 +555,11 @@ function resolveReleaseNotes({ opts, productName, tag, targetSpecs, existingBody
     .map((s) => s.trim())
     .filter(Boolean);
   const prevTag = allTags.find((t) => t !== tag);
-  const targetRef = tryCapture("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`], {
-    cwd: repoRoot,
-  })
+  const targetRef = tryCapture(
+    "git",
+    ["rev-parse", "-q", "--verify", `refs/tags/${tag}`],
+    { cwd: repoRoot },
+  )
     ? tag
     : "HEAD";
   const range = prevTag ? `${prevTag}..${targetRef}` : targetRef;
@@ -585,7 +578,9 @@ function resolveReleaseNotes({ opts, productName, tag, targetSpecs, existingBody
 
 function findSingleFile(dir, matcher, description) {
   if (!fs.existsSync(dir)) {
-    throw new Error(`Expected output directory does not exist for ${description}: ${dir}`);
+    throw new Error(
+      `Expected output directory does not exist for ${description}: ${dir}`,
+    );
   }
   const matches = fs
     .readdirSync(dir)
@@ -595,7 +590,9 @@ function findSingleFile(dir, matcher, description) {
     throw new Error(`Could not find ${description} in ${dir}`);
   }
   if (matches.length > 1) {
-    throw new Error(`Found multiple candidates for ${description} in ${dir}: ${matches.join(", ")}`);
+    throw new Error(
+      `Found multiple candidates for ${description} in ${dir}: ${matches.join(", ")}`,
+    );
   }
   return matches[0];
 }
@@ -663,6 +660,113 @@ function collectAndStageArtifacts({
   return { stagingDir, uploadedFiles, updaterEntries };
 }
 
+export function buildReleasePlan({
+  opts,
+  repoInfo,
+  productName,
+  version,
+  tag,
+  targetSpecs,
+  preferredGhUser,
+  updaterEnabled,
+}) {
+  const sections = [];
+
+  if (!opts.skipChecks) {
+    const gateSteps = buildVerificationGateSteps({
+      includeBuild: true,
+      includeClippy: !opts.skipClippy,
+    });
+    sections.push({
+      title: "Verification gate",
+      commands: gateSteps.map((s) =>
+        formatCommand(s.cmd, s.args, s.envOverrides),
+      ),
+    });
+  } else {
+    sections.push({
+      title: "Verification gate",
+      commands: ["(skipped via --skip-checks)"],
+    });
+  }
+
+  const gitSteps = [
+    `resolve isolated GH_TOKEN via \`gh auth token --user ${preferredGhUser}\` (global active gh account untouched)`,
+  ];
+  if (opts.pushMain) {
+    gitSteps.push(
+      `verify current branch === "${opts.branch}"`,
+      formatCommand(
+        "git",
+        buildGitWithTokenArgs(["push", "origin", `${opts.branch}:${opts.branch}`]),
+      ),
+    );
+  } else {
+    gitSteps.push(`(branch push skipped; pass --push-main to push "${opts.branch}")`);
+  }
+  if (opts.createTag) {
+    gitSteps.push(
+      `ensure annotated tag ${tag} and push to origin via isolated GH_TOKEN`,
+    );
+  } else {
+    gitSteps.push(`verify tag ${tag} exists locally and on origin`);
+  }
+  sections.push({
+    title: "Git branch & tag sync (isolated credentials)",
+    commands: gitSteps,
+  });
+
+  if (!opts.skipBuild) {
+    const buildCommands = targetSpecs.map((spec) => {
+      const args = ["tauri", "build", "--target", spec.triple];
+      if (!updaterEnabled) {
+        args.push(
+          "--config",
+          JSON.stringify({ bundle: { createUpdaterArtifacts: false } }),
+        );
+      }
+      return formatCommand("pnpm", args);
+    });
+    sections.push({
+      title: `Signed macOS build (${updaterEnabled ? "updater enabled" : "no-updater"})`,
+      commands: buildCommands,
+    });
+  } else {
+    sections.push({
+      title: "Signed macOS build",
+      commands: ["(skipped via --skip-build; reusing existing bundle outputs)"],
+    });
+  }
+
+  const expectedAssets = [];
+  for (const spec of targetSpecs) {
+    const names = buildReleaseAssetNames(productName, version, spec);
+    expectedAssets.push(names.dmgName);
+    if (updaterEnabled) {
+      expectedAssets.push(names.tarName, names.sigName);
+    }
+  }
+  if (updaterEnabled) {
+    expectedAssets.push("latest.json");
+  }
+  sections.push({
+    title: "Artifact staging & updater manifest",
+    commands: expectedAssets.map((name) => `stage ${name}`),
+  });
+
+  sections.push({
+    title: `GitHub Release (${opts.draft ? "Draft" : "Publish Latest"})`,
+    commands: [
+      `gh release create/upload ${tag} --repo ${repoInfo.slug} --clobber (${expectedAssets.length} asset(s))`,
+      opts.draft
+        ? `gh release edit ${tag} --repo ${repoInfo.slug} (keep Draft)`
+        : `gh release edit ${tag} --repo ${repoInfo.slug} --draft=false --latest`,
+    ],
+  });
+
+  return sections;
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
@@ -677,104 +781,146 @@ function main() {
   }
 
   const repoRoot = DEFAULT_REPO_ROOT;
-  const packageJson = JSON.parse(
-    fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"),
-  );
-  const tauriConf = JSON.parse(
-    fs.readFileSync(path.join(repoRoot, "src-tauri/tauri.conf.json"), "utf8"),
-  );
-  const tauriCargoVersion = extractCargoPackageVersion(
-    fs.readFileSync(path.join(repoRoot, "src-tauri/Cargo.toml"), "utf8"),
-  );
-  const coreCargoVersion = extractCargoPackageVersion(
-    fs.readFileSync(
-      path.join(repoRoot, "crates/agent-teams-core/Cargo.toml"),
-      "utf8",
-    ),
-  );
-
+  const metadata = readWorkspaceMetadata(repoRoot);
   const { version, tag } = validateVersions({
-    packageVersion: packageJson.version,
-    tauriVersion: tauriConf.version,
-    tauriCargoVersion,
-    coreCargoVersion,
+    packageVersion: metadata.packageVersion,
+    tauriVersion: metadata.tauriVersion,
+    tauriCargoVersion: metadata.tauriCargoVersion,
+    coreCargoVersion: metadata.coreCargoVersion,
     tag: opts.tag,
     allowTagMismatch: opts.allowTagMismatch,
   });
 
-  const productName = tauriConf.productName || "Baton";
+  const productName = metadata.productName;
   const targetSpecs = resolveTargetSpecs(opts.targets);
 
-  const remoteUrl = opts.repo
-    ? `https://github.com/${opts.repo}.git`
-    : runCommand("git", ["remote", "get-url", "origin"], {
+  let repoInfo;
+  if (opts.repo) {
+    repoInfo = parseGitHubRepoFromRemote(`https://github.com/${opts.repo}.git`);
+  } else {
+    const originUrl = tryCapture("git", ["remote", "get-url", "origin"], {
+      cwd: repoRoot,
+    })?.trim();
+    if (originUrl) {
+      repoInfo = parseGitHubRepoFromRemote(originUrl);
+    } else if (opts.plan) {
+      repoInfo = parseGitHubRepoFromUpdaterEndpoint(metadata.tauriConf);
+      if (!repoInfo) {
+        throw new Error(
+          "Unable to resolve GitHub repository from git origin or tauri.conf.json. Pass --repo <owner/repo>.",
+        );
+      }
+      console.log(
+        `ℹ️  Git origin unavailable in current environment; inferred repo ${repoInfo.slug} from tauri.conf.json (plan mode).`,
+      );
+    } else {
+      const remoteUrl = runCommand("git", ["remote", "get-url", "origin"], {
         cwd: repoRoot,
         capture: true,
       }).trim();
-  const repoInfo = parseGitHubRepoFromRemote(remoteUrl);
+      repoInfo = parseGitHubRepoFromRemote(remoteUrl);
+    }
+  }
 
-  console.log(`\n🚀 Baton Local Release`);
-  console.log(`   Repo:    ${repoInfo.slug}`);
-  console.log(`   Version: ${version} (tag: ${tag})`);
+  const preferredGhUser = resolvePreferredGhUser(repoInfo, opts.ghUser);
+
+  console.log(`\n🚀 ${productName} Release Pipeline`);
+  console.log(`   Repo:      ${repoInfo.slug}`);
+  console.log(`   GH User:   ${preferredGhUser} (isolated token; global active gh untouched)`);
+  console.log(`   Version:   ${version} (tag: ${tag})`);
   console.log(
-    `   Targets: ${targetSpecs.map((t) => `${t.triple} [${t.label}]`).join(", ")}`,
+    `   Push Main: ${opts.pushMain ? `yes (branch: ${opts.branch})` : "no"}`,
   );
-  console.log(`   Mode:    ${opts.dryRun ? "DRY RUN (no GitHub changes)" : opts.draft ? "DRAFT" : "PUBLISH LATEST"}\n`);
+  console.log(
+    `   Targets:   ${targetSpecs.map((t) => `${t.triple} [${t.label}]`).join(", ")}`,
+  );
+  console.log(
+    `   Mode:      ${opts.plan ? "PLAN DRY RUN (no build, no git/GitHub mutations)" : opts.dryRun ? "LOCAL BUILD DRY RUN (no git/GitHub mutations)" : opts.draft ? "DRAFT RELEASE" : "PUBLISH LATEST"}\n`,
+  );
 
-  if (!opts.allowDirty) {
-    const dirty = runCommand("git", ["status", "--porcelain"], {
-      cwd: repoRoot,
-      capture: true,
-    }).trim();
-    if (dirty) {
+  // Git working tree & branch pre-flight
+  const gitStatusRaw = tryCapture("git", ["status", "--porcelain"], {
+    cwd: repoRoot,
+  });
+  if (gitStatusRaw === null) {
+    if (!opts.plan) {
+      runCommand("git", ["status", "--porcelain"], { cwd: repoRoot, capture: true });
+    } else {
+      console.log("ℹ️  Skipping git status/branch check in --plan mode (git metadata unavailable in current environment).");
+    }
+  } else {
+    const dirty = gitStatusRaw.trim();
+    if (!opts.allowDirty && dirty) {
       throw new Error(
         `Working tree has uncommitted changes. Commit/stash them first or pass --allow-dirty.\n${dirty}`,
       );
     }
+    if (opts.pushMain) {
+      const currentBranch = tryCapture(
+        "git",
+        ["rev-parse", "--abbrev-ref", "HEAD"],
+        { cwd: repoRoot },
+      )?.trim();
+      if (opts.plan) {
+        if (currentBranch && currentBranch !== opts.branch) {
+          console.log(
+            `⚠️  Current branch is "${currentBranch}" (real --push-main requires "${opts.branch}").`,
+          );
+        }
+      } else {
+        validateReleaseBranch({
+          currentBranch,
+          expectedBranch: opts.branch,
+        });
+        console.log(`🌿 Verified release branch: ${currentBranch}`);
+      }
+    }
   }
 
-  const signing = resolveSigningConfig(opts, tauriConf);
+  const signing = inspectSigningConfig(opts, metadata.tauriConf, {
+    strict: !opts.plan,
+  });
+
+  if (opts.plan) {
+    const plan = buildReleasePlan({
+      opts,
+      repoInfo,
+      productName,
+      version,
+      tag,
+      targetSpecs,
+      preferredGhUser,
+      updaterEnabled: signing.enabled,
+    });
+    console.log("");
+    for (const [idx, section] of plan.entries()) {
+      console.log(`${idx + 1}. ${section.title}`);
+      for (const line of section.commands) {
+        console.log(`   - ${line}`);
+      }
+    }
+    if (opts.runChecks && !opts.skipChecks) {
+      runVerificationGate({
+        cwd: repoRoot,
+        includeBuild: true,
+        includeClippy: !opts.skipClippy,
+      });
+    }
+    console.log(
+      "\n✅ Plan dry run complete. No builds, git pushes, or GitHub Release changes were made.",
+    );
+    return;
+  }
 
   if (!opts.skipBuild) {
     ensureRustTargetsInstalled(targetSpecs, opts.installTargets);
   }
 
+  // Fail-fast on GitHub auth before running long verification & build steps
   let ghEnv = null;
   let existingRelease = null;
   if (!opts.dryRun) {
     ghEnv = resolveGitHubEnv(repoInfo, opts.ghUser);
-
-    // Ensure git tag exists locally and on origin
-    const localTagExists = Boolean(
-      tryCapture("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`], {
-        cwd: repoRoot,
-      }),
-    );
-    if (!localTagExists) {
-      if (!opts.createTag) {
-        throw new Error(
-          `Git tag "${tag}" does not exist locally. Create it first or pass --create-tag.`,
-        );
-      }
-      console.log(`🏷️  Creating annotated git tag ${tag}...`);
-      runCommand("git", ["tag", "-a", tag, "-m", `Release ${tag}`], {
-        cwd: repoRoot,
-      });
-    }
-
-    const remoteTag = runGitWithToken(
-      ["ls-remote", "--tags", "origin", `refs/tags/${tag}`],
-      { cwd: repoRoot, ghEnv, capture: true },
-    ).trim();
-    if (!remoteTag) {
-      if (!opts.createTag) {
-        throw new Error(
-          `Git tag "${tag}" is not pushed to origin yet. Push it or pass --create-tag.`,
-        );
-      }
-      console.log(`⬆️  Pushing tag ${tag} to origin...`);
-      runGitWithToken(["push", "origin", tag], { cwd: repoRoot, ghEnv });
-    }
 
     const existingJson = tryCapture(
       "gh",
@@ -797,20 +943,83 @@ function main() {
     }
   }
 
+  // 1. Run full verification gate BEFORE any git push / tag / release mutation
   if (!opts.skipChecks) {
-    console.log("\n✅ Running pre-flight verification gate...");
-    runCommand("pnpm", ["exec", "tsc", "--noEmit"], { cwd: repoRoot });
-    runCommand("pnpm", ["test"], { cwd: repoRoot });
-    runCommand("node", ["src/i18n/verify.ts"], { cwd: repoRoot });
-    runCommand("cargo", ["test", "--workspace"], {
+    runVerificationGate({
       cwd: repoRoot,
-      env: { ...process.env, RUSTFLAGS: "-D warnings" },
+      includeBuild: true,
+      includeClippy: !opts.skipClippy,
     });
+  } else {
+    console.log("⏭️  --skip-checks enabled: skipping pre-flight verification gate.");
   }
 
+  // 2. Push release branch & ensure/push release tag (isolated credentials, never switches global gh)
+  if (!opts.dryRun) {
+    if (opts.pushMain) {
+      console.log(
+        `\n⬆️  Pushing branch "${opts.branch}" to origin (account: ${preferredGhUser})...`,
+      );
+      runGitWithToken(["push", "origin", `${opts.branch}:${opts.branch}`], {
+        cwd: repoRoot,
+        ghEnv,
+      });
+    }
+
+    const localTagExists = Boolean(
+      tryCapture("git", ["rev-parse", "-q", "--verify", `refs/tags/${tag}`], {
+        cwd: repoRoot,
+      }),
+    );
+    if (!localTagExists) {
+      if (!opts.createTag) {
+        throw new Error(
+          `Git tag "${tag}" does not exist locally. Create it first or pass --create-tag.`,
+        );
+      }
+      console.log(`🏷️  Creating annotated git tag ${tag}...`);
+      runCommand("git", ["tag", "-a", tag, "-m", `Release ${tag}`], {
+        cwd: repoRoot,
+      });
+    } else if (opts.pushMain && !opts.allowTagMismatch) {
+      const headSha = tryCapture("git", ["rev-parse", "HEAD"], {
+        cwd: repoRoot,
+      })?.trim();
+      const tagSha = tryCapture("git", ["rev-list", "-n", "1", tag], {
+        cwd: repoRoot,
+      })?.trim();
+      if (headSha && tagSha && headSha !== tagSha) {
+        throw new Error(
+          `Existing local tag "${tag}" points to ${tagSha.slice(0, 8)}, not HEAD (${headSha.slice(0, 8)}). Update the tag or pass --allow-tag-mismatch.`,
+        );
+      }
+    }
+
+    const remoteTag = runGitWithToken(
+      ["ls-remote", "--tags", "origin", `refs/tags/${tag}`],
+      { cwd: repoRoot, ghEnv, capture: true },
+    ).trim();
+    if (!remoteTag) {
+      if (!opts.createTag) {
+        throw new Error(
+          `Git tag "${tag}" is not pushed to origin yet. Push it or pass --create-tag.`,
+        );
+      }
+      console.log(`⬆️  Pushing tag ${tag} to origin...`);
+      runGitWithToken(["push", "origin", tag], { cwd: repoRoot, ghEnv });
+    }
+  } else if (opts.pushMain) {
+    console.log(
+      `\n⏭️  --dry-run enabled: skipping \`git push origin ${opts.branch}\` and tag sync.`,
+    );
+  }
+
+  // 3. Signed Tauri macOS build
   if (!opts.skipBuild) {
     for (const spec of targetSpecs) {
-      console.log(`\n🔨 Building ${productName} for ${spec.triple} (${spec.label})...`);
+      console.log(
+        `\n🔨 Building ${productName} for ${spec.triple} (${spec.label})...`,
+      );
       const buildArgs = ["tauri", "build", "--target", spec.triple];
       if (!signing.enabled) {
         buildArgs.push(
@@ -827,6 +1036,7 @@ function main() {
     console.log("\n⏭️  --skip-build enabled: reusing existing bundle outputs.");
   }
 
+  // 4. Stage release artifacts & generate latest.json
   const targetDirectory = getCargoTargetDirectory(repoRoot);
   const { stagingDir, uploadedFiles, updaterEntries } =
     collectAndStageArtifacts({
@@ -858,7 +1068,11 @@ function main() {
       artifacts: updaterEntries,
     });
     const manifestPath = path.join(stagingDir, "latest.json");
-    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+    fs.writeFileSync(
+      manifestPath,
+      `${JSON.stringify(manifest, null, 2)}\n`,
+      "utf8",
+    );
     uploadedFiles.push(manifestPath);
   }
 
@@ -870,10 +1084,13 @@ function main() {
 
   if (opts.dryRun) {
     console.log("\n📝 Release notes preview:\n" + releaseNotes);
-    console.log("\n✅ Dry run complete. No GitHub Release changes were made.");
+    console.log(
+      "\n✅ Dry run complete. No git push or GitHub Release changes were made.",
+    );
     return;
   }
 
+  // 5. Create/upload & publish GitHub Release
   const notesTempPath = path.join(stagingDir, ".release-notes.md");
   fs.writeFileSync(notesTempPath, `${releaseNotes}\n`, "utf8");
 
@@ -898,7 +1115,9 @@ function main() {
       );
     }
 
-    console.log(`\n⬆️  Uploading ${uploadedFiles.length} asset(s) to GitHub Release ${tag}...`);
+    console.log(
+      `\n⬆️  Uploading ${uploadedFiles.length} asset(s) to GitHub Release ${tag}...`,
+    );
     runCommand(
       "gh",
       [
@@ -946,7 +1165,9 @@ function main() {
       { cwd: repoRoot, env: ghEnv, capture: true },
     );
     const finalRelease = JSON.parse(finalJson);
-    console.log(`\n✅ Release ${tag} ready (${finalRelease.isDraft ? "Draft" : "Published"}): ${finalRelease.url}`);
+    console.log(
+      `\n✅ Release ${tag} ready (${finalRelease.isDraft ? "Draft" : "Published"}): ${finalRelease.url}`,
+    );
     console.log(
       `   Assets (${finalRelease.assets.length}): ${finalRelease.assets.map((a) => a.name).join(", ")}`,
     );
@@ -963,7 +1184,9 @@ if (isDirectRun) {
   try {
     main();
   } catch (err) {
-    console.error(`\n❌ Release failed: ${err instanceof Error ? err.message : String(err)}`);
+    console.error(
+      `\n❌ Release failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
     process.exit(1);
   }
 }
