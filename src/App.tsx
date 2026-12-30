@@ -362,6 +362,10 @@ function AppWorkspace({
     void commands.handleRefreshAttentionInbox();
   }, [commands.handleRefreshAttentionInbox]);
 
+  const handleCloseAttentionInbox = useCallback(() => {
+    setAttentionDrawerOpen(false);
+  }, []);
+
   const handleToggleAttentionInbox = useCallback(() => {
     const isCovered = Boolean(activeWorkDrawerRef.current);
     if (!attentionDrawerOpenRef.current || isCovered) {
@@ -523,6 +527,7 @@ function AppWorkspace({
         attentionCounts={attentionInbox.counts}
         attentionDrawerOpen={attentionDrawerOpen}
         onToggleAttentionInbox={handleToggleAttentionInbox}
+        onCloseAttentionInbox={handleCloseAttentionInbox}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
@@ -620,7 +625,7 @@ function AppWorkspace({
       <AppOverlays
         onOpenOnboarding={handleOpenOnboardingGuide}
         attentionDrawerOpen={attentionDrawerOpen}
-        onCloseAttentionDrawer={() => setAttentionDrawerOpen(false)}
+        onCloseAttentionDrawer={handleCloseAttentionInbox}
         attentionInbox={attentionInbox}
         pendingApprovals={pendingApprovals}
         tasks={tasks}

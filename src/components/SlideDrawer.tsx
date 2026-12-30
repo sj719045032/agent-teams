@@ -23,7 +23,7 @@ interface SlideDrawerProps {
   width: string;
   /** True when docked side-by-side with MasterChat on wide viewports (no backdrop, interactive left pane). */
   pinned?: boolean;
-  /** True when this drawer is stacked on top of another drawer (`z-50`). */
+  /** True when this drawer is stacked on top of another drawer (`z-50` modal / `z-[25]` pinned). */
   stacked?: boolean;
   /** Optional explicit Tailwind z-index utility (e.g. `z-[60]` for top-level overlays). */
   zIndexClass?: string;
@@ -41,6 +41,27 @@ interface SlideDrawerProps {
 }
 
 const EXIT_DURATION_MS = 190;
+
+/**
+ * Resolves the root z-index class for SlideDrawer:
+ * - Explicit `zIndexClass` always wins (e.g. `FilePreviewDrawer` at `z-[60]`).
+ * - Pinned split-pane drawers dock below TopBar (`top-11`) and stay below TopBar (`z-30`)
+ *   at `z-20` / `z-[25]` so TopBar dropdown popovers are never occluded.
+ * - Unpinned modal drawers cover the full viewport (`inset-0`) above TopBar at `z-40` / `z-50`.
+ */
+export function resolveSlideDrawerZIndexClass({
+  pinned = false,
+  stacked = false,
+  zIndexClass,
+}: {
+  pinned?: boolean;
+  stacked?: boolean;
+  zIndexClass?: string;
+}): string {
+  if (zIndexClass) return zIndexClass;
+  if (pinned) return stacked ? "z-[25]" : "z-20";
+  return stacked ? "z-50" : "z-40";
+}
 
 /**
  * Tracks mounted SlideDrawers in mount order so Escape always closes only the
@@ -329,15 +350,19 @@ export const SlideDrawer: React.FC<SlideDrawerProps> = ({
     ? "translate3d(-14px, 0, 0)"
     : "translate3d(0, 0, 0)";
 
+  const resolvedZIndexClass = resolveSlideDrawerZIndexClass({
+    pinned,
+    stacked,
+    zIndexClass,
+  });
+
   return (
     <div
       onClick={pinned ? undefined : requestClose}
       style={{
         transition: `background-color ${closing ? 180 : 240}ms ease-out`,
       }}
-      className={`fixed flex justify-end ${
-        zIndexClass ?? (stacked ? "z-50" : "z-40")
-      } ${
+      className={`fixed flex justify-end ${resolvedZIndexClass} ${
         pinned
           ? "top-11 bottom-0 right-0 pointer-events-none"
           : `inset-0 ${

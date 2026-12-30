@@ -20,8 +20,11 @@ import {
   doesTaskUpdateAffectAttention,
   type BackendBridgeApi,
 } from "../hooks/useBackendBridge";
-import { TopBar } from "../components/TopBar";
+import { TopBar, resolveTopBarMenuToggle } from "../components/TopBar";
 import { AttentionInboxDrawer } from "../components/AttentionInboxDrawer";
+import { resolveSlideDrawerZIndexClass } from "../components/SlideDrawer";
+import topBarSource from "../components/TopBar.tsx?raw";
+import appSource from "../App.tsx?raw";
 import type {
   AttentionInboxSnapshot,
   AttentionItem,
@@ -920,5 +923,90 @@ describe("TopBar attention badge & AttentionInboxDrawer rendering", () => {
     expect(html).not.toContain("运行验证");
     expect(html).not.toContain("尚未验证");
     expect(html).not.toContain("验证并合入");
+  });
+
+  it("enforces mutual exclusion and z-index layering between TopBar popovers and right-side drawers", () => {
+    // 1. Opening any TopBar dropdown while attention drawer is open closes the drawer
+    for (const menu of ["projects", "tasks", "teams"] as const) {
+      expect(resolveTopBarMenuToggle(null, menu, true)).toEqual({
+        nextMenu: menu,
+        shouldCloseAttentionDrawer: true,
+      });
+      expect(resolveTopBarMenuToggle(null, menu, false)).toEqual({
+        nextMenu: menu,
+        shouldCloseAttentionDrawer: false,
+      });
+      expect(resolveTopBarMenuToggle(menu, menu, true)).toEqual({
+        nextMenu: null,
+        shouldCloseAttentionDrawer: false,
+      });
+    }
+    expect(resolveTopBarMenuToggle("tasks", "projects", true)).toEqual({
+      nextMenu: "projects",
+      shouldCloseAttentionDrawer: true,
+    });
+
+    // 2. TopBar closes open menu when attention drawer opens (both on trigger click & via effect),
+    //    and App wires onCloseAttentionInbox into TopBar
+    expect(topBarSource).toContain("if (attentionDrawerOpen)");
+    expect(topBarSource).toContain("setOpenMenu(null);");
+    expect(topBarSource).toContain("onCloseAttentionInbox?.();");
+    expect(appSource).toContain(
+      "onCloseAttentionInbox={handleCloseAttentionInbox}"
+    );
+
+    // 3. Pinned SlideDrawer (z-20 / z-[25]) stays strictly below TopBar (z-30),
+    //    while unpinned modal SlideDrawer (z-40 / z-50) stays above TopBar
+    expect(resolveSlideDrawerZIndexClass({ pinned: true, stacked: false })).toBe(
+      "z-20"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: true, stacked: true })).toBe(
+      "z-[25]"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: false, stacked: false })).toBe(
+      "z-40"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: false, stacked: true })).toBe(
+      "z-50"
+    );
+    expect(
+      resolveSlideDrawerZIndexClass({
+        pinned: true,
+        stacked: true,
+        zIndexClass: "z-[60]",
+      })
+    ).toBe("z-[60]");
+
+    const pinnedDrawerHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AttentionInboxDrawer, {
+          inbox: {
+            counts: {
+              total: 0,
+              pendingApprovals: 0,
+              verificationExhausted: 0,
+              readyForDelivery: 0,
+            },
+            items: [],
+          },
+          pendingApprovals: [],
+          tasks: [],
+          pinned: true,
+          onClose: noop,
+          onRefresh: asyncNoop,
+          onResolveApproval: asyncNoop,
+          onInspectTask: noop,
+          onOpenTeamBoard: noop,
+          onRunVerification: asyncNoop,
+          onDeliverTask: asyncNoop,
+          onResumeTask: noop,
+          onArchiveTask: noop,
+          onQuoteTaskToMaster: noop,
+        }),
+      })
+    );
+    expect(pinnedDrawerHtml).toContain("z-20 top-11 bottom-0 right-0");
+    expect(topBarSource).toContain("relative z-30");
   });
 });
