@@ -31,6 +31,7 @@ import {
   selectFilteredTeams,
   selectLatestVerification,
   selectOpenBacklogItems,
+  selectProjectActiveWorkMap,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   selectTaskCiState,
@@ -39,6 +40,7 @@ import {
   selectWorkflowRuns,
   shallowEqual,
   teamMatchesFilter,
+  type ProjectActiveWorkSummary,
 } from "./appStoreSelectors";
 
 export {
@@ -62,6 +64,7 @@ export {
   selectFilteredTeams,
   selectLatestVerification,
   selectOpenBacklogItems,
+  selectProjectActiveWorkMap,
   selectStandaloneTaskCounts,
   selectStandaloneTasks,
   selectTaskCiState,
@@ -76,6 +79,7 @@ export {
   type AppToast,
   type EqualityFn,
   type PreviewFileTarget,
+  type ProjectActiveWorkSummary,
   type PushToastInput,
   type StoreListener,
   type ToastType,

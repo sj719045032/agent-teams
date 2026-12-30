@@ -11,17 +11,19 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import type { Project, Task } from "../../types";
+import type { Project, Task, TeamDetail } from "../../types";
 import { api } from "../../lib/api";
+import { selectProjectActiveWorkMap } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
-import { isTaskActiveExecution, isTaskUnarchived } from "../../utils/status";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { ProjectActiveBadge } from "../ProjectActiveBadge";
 
 interface TopBarProjectsPopoverProps {
   projects: Project[];
-  standaloneTasks: Task[];
+  tasks: Task[];
+  teams?: TeamDetail[];
   isOpen: boolean;
   onToggle: () => void;
   onClose: () => void;
@@ -33,7 +35,8 @@ interface TopBarProjectsPopoverProps {
 
 export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
   projects,
-  standaloneTasks,
+  tasks,
+  teams = [],
   isOpen,
   onToggle,
   onClose,
@@ -56,15 +59,10 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
     [projects, projectSearch]
   );
 
-  const activeCountByProject = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const task of standaloneTasks) {
-      if (isTaskUnarchived(task) && isTaskActiveExecution(task)) {
-        m.set(task.projectId, (m.get(task.projectId) ?? 0) + 1);
-      }
-    }
-    return m;
-  }, [standaloneTasks]);
+  const activeWorkByProject = useMemo(
+    () => selectProjectActiveWorkMap(tasks, teams),
+    [tasks, teams]
+  );
 
   const handlePickFolderToMaster = async () => {
     const dir = await api.pickDirectory();
@@ -154,7 +152,7 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
               </div>
             ) : (
               visibleProjects.map((p) => {
-                const activeCnt = activeCountByProject.get(p.id) ?? 0;
+                const activeWork = activeWorkByProject.get(p.id);
                 const hasCustomPolicy = Boolean(
                   p.verifyCommand?.trim() ||
                     p.autonomyOverride ||
@@ -175,13 +173,7 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                         <span className="text-[12.5px] font-medium text-slate-100 truncate">
                           {p.name}
                         </span>
-                        {activeCnt > 0 && (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-sky-500/18 text-sky-300 shrink-0">
-                            {t("topBar.projects.activeCount", {
-                              count: activeCnt,
-                            })}
-                          </span>
-                        )}
+                        <ProjectActiveBadge summary={activeWork} />
                       </div>
 
                       <div

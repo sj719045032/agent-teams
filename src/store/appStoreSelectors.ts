@@ -11,8 +11,11 @@ import {
   TaskStatus,
   getTeamSortRank,
   isBacklogStatusOpen,
+  isTaskLive,
   isTaskNeedsAttention,
   isTaskRunning,
+  isTaskUnarchived,
+  isTeamActive,
   isTeamCompleted,
   isTeamDisbanded,
   isTeamNotDisbanded,
@@ -125,6 +128,121 @@ export function selectStandaloneTaskCounts(tasks: Task[]): {
     else if (isTaskNeedsAttention(t)) attentionCount++;
   }
   return { runningCount, attentionCount };
+}
+
+export interface ProjectActiveWorkSummary {
+  /** Active standalone tasks (`queued | running | waiting_input`) on this project. */
+  activeTaskCount: number;
+  /** Active collaborative teams associated with this project (deduplicated per team). */
+  activeTeamCount: number;
+  /** Total active work units (`activeTaskCount + activeTeamCount`). */
+  totalActiveCount: number;
+}
+
+/**
+ * Canonical per-project active work count selector (`AGENTS.md` §1.6).
+ *
+ * Counts:
+ * 1. Standalone live tasks (`!task.teamId && isTaskLive(task)` — `queued | running | waiting_input`).
+ * 2. Active collaborative teams touching the project (deduplicated per `(teamId, projectId)`):
+ *    - Disbanded teams are always excluded (even if a stale member snapshot shows `running`).
+ *    - Active teams (`team.status === "active"`) contribute 1 for each distinct project among their
+ *      non-archived members (overlaid with latest task status from `tasks`).
+ *    - Non-disbanded paused/completed teams only contribute if a merged member is currently live
+ *      (handles real-time `onTaskUpdated` deltas arriving before `onTeamsUpdated`).
+ *    - Live team-member tasks whose `teamId` is not present in `teams` (e.g. hydration race or
+ *      beyond the `list_teams` window) are grouped by `(teamId, projectId)` as fallback.
+ */
+export function selectProjectActiveWorkMap(
+  tasks: Task[],
+  teams: TeamDetail[] = []
+): Map<string, ProjectActiveWorkSummary> {
+  const summaries = new Map<string, ProjectActiveWorkSummary>();
+  const ensure = (projectId: string): ProjectActiveWorkSummary => {
+    let entry = summaries.get(projectId);
+    if (!entry) {
+      entry = {
+        activeTaskCount: 0,
+        activeTeamCount: 0,
+        totalActiveCount: 0,
+      };
+      summaries.set(projectId, entry);
+    }
+    return entry;
+  };
+
+  const taskById = new Map<string, Task>();
+  const tasksByTeamId = new Map<string, Task[]>();
+
+  for (const task of tasks) {
+    taskById.set(task.id, task);
+    if (!task.teamId) {
+      if (task.projectId && isTaskLive(task)) {
+        const entry = ensure(task.projectId);
+        entry.activeTaskCount += 1;
+        entry.totalActiveCount += 1;
+      }
+      continue;
+    }
+    const list = tasksByTeamId.get(task.teamId);
+    if (list) {
+      list.push(task);
+    } else {
+      tasksByTeamId.set(task.teamId, [task]);
+    }
+  }
+
+  const knownTeamIds = new Set<string>();
+  for (const detail of teams) {
+    const teamId = detail.team.id;
+    knownTeamIds.add(teamId);
+    if (isTeamDisbanded(detail)) continue;
+
+    const mergedMembers = new Map<string, Task>();
+    for (const member of detail.members) {
+      mergedMembers.set(member.id, taskById.get(member.id) ?? member);
+    }
+    const extraMembers = tasksByTeamId.get(teamId);
+    if (extraMembers) {
+      for (const member of extraMembers) {
+        if (!mergedMembers.has(member.id)) {
+          mergedMembers.set(member.id, member);
+        }
+      }
+    }
+
+    const teamActive = isTeamActive(detail);
+    const activeProjectIds = new Set<string>();
+    for (const member of mergedMembers.values()) {
+      if (!member.projectId) continue;
+      if (teamActive ? isTaskUnarchived(member) : isTaskLive(member)) {
+        activeProjectIds.add(member.projectId);
+      }
+    }
+
+    for (const projectId of activeProjectIds) {
+      const entry = ensure(projectId);
+      entry.activeTeamCount += 1;
+      entry.totalActiveCount += 1;
+    }
+  }
+
+  for (const [teamId, members] of tasksByTeamId.entries()) {
+    if (knownTeamIds.has(teamId)) continue;
+    const activeProjectIds = new Set<string>();
+    for (const member of members) {
+      if (member.projectId && isTaskLive(member)) {
+        activeProjectIds.add(member.projectId);
+      }
+    }
+    for (const projectId of activeProjectIds) {
+      const entry = ensure(projectId);
+      entry.activeTeamCount += 1;
+      entry.totalActiveCount += 1;
+    }
+  }
+
+  return summaries;
 }
 
 export function selectWorkflowRuns(
