@@ -3,7 +3,6 @@ import type {
   DiffResult,
   Task,
   TaskGitContext,
-  TeamDetail,
   WorkspaceDeliverable,
   WorkspaceParticipant,
 } from "../../types";
@@ -11,11 +10,9 @@ import {
   isTaskDone,
   isTaskRunning,
   isTaskStandby,
-  isTeamActive,
 } from "../../utils/status";
-import { isTeamRunning } from "../../store/appStore";
 
-export type WorkDrawerTab = "summary" | "board" | "timeline" | "swarm" | "diff";
+export type WorkDrawerTab = "board" | "timeline" | "swarm" | "diff";
 
 export type ActiveWorkDrawer =
   | { kind: "task"; taskId: string; tab?: WorkDrawerTab; navSeq?: number }
@@ -42,43 +39,31 @@ export function resolveDefaultTeamMemberId(members: Task[]): string | null {
  * Computes the initial tab when explicitly opening a team in `WorkDrawer`.
  */
 export function resolveDefaultTeamTab(
-  teamDetail: TeamDetail | null,
   initialTab?: WorkDrawerTab,
   initialMemberId?: string | null
 ): WorkDrawerTab {
   if (initialTab) return initialTab;
   if (initialMemberId) return "timeline";
-  if (teamDetail) {
-    const hasConclusion =
-      Boolean(teamDetail.team.conclusionMarkdown?.trim()) &&
-      Boolean(teamDetail.team.conclusionSource) &&
-      teamDetail.team.conclusionSource !== "none";
-    if (hasConclusion || (!isTeamRunning(teamDetail) && !isTeamActive(teamDetail))) {
-      return "summary";
-    }
-  }
   return "board";
 }
 
 /**
  * Pure tab transition rule when switching between Overview (`null`) and a specific member
  * inside `TeamWorkDrawerView`:
- * - Switching to a member from `board` / `summary` navigates to `timeline`; staying on `diff`
+ * - Switching to a member from `board` navigates to `timeline`; staying on `diff`
  *   (or `timeline`/`swarm`) preserves the user's current tab.
- * - Switching to Overview (`null`) from `timeline` / `swarm` returns to `summary`; staying on
- *   `board` / `diff` / `summary` preserves the user's current tab.
+ * - Switching to Overview (`null`) from `timeline` / `swarm` returns to `board`; staying on
+ *   `board` / `diff` preserves the user's current tab.
  */
 export function computeTabOnMemberSwitch(
   currentTab: WorkDrawerTab,
   nextMemberId: string | null
 ): WorkDrawerTab {
   if (nextMemberId) {
-    return currentTab === "board" || currentTab === "summary"
-      ? "timeline"
-      : currentTab;
+    return currentTab === "board" ? "timeline" : currentTab;
   }
   return currentTab === "timeline" || currentTab === "swarm"
-    ? "summary"
+    ? "board"
     : currentTab;
 }
 

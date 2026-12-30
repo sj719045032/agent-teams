@@ -52,7 +52,7 @@ export const TeamRosterStrip: React.FC<TeamRosterStripProps> = ({
               data-testid="team-member-row"
               onClick={() => {
                 trackUiAction("team_roster.inspect_member", "team_drawer");
-                onInspectTask(m.id, isRunning ? "timeline" : "summary");
+                onInspectTask(m.id, "timeline");
               }}
               title={m.title}
               className="rounded-lg bg-tint-subtle hover:bg-tint border border-line hover:border-indigo-400/35 px-2.5 py-1.5 text-[11.5px] transition-colors cursor-pointer"

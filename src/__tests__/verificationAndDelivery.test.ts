@@ -162,7 +162,7 @@ describe("VerificationReceiptBadge & TaskChangesPanel", () => {
 
     const noRemoteActionBarProps = {
       task,
-      tab: "summary" as const,
+      tab: "timeline" as const,
       providers: [],
       switchingProvider: false,
       onStopTask: () => {},

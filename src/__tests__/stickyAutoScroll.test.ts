@@ -8,7 +8,8 @@ import {
 } from "../hooks/useStickyAutoScroll";
 import { TaskArtifactDrawer } from "../components/TaskArtifactDrawer";
 import {
-  resetScrollContainerToTop,
+  type ArtifactTab,
+  normalizeArtifactTab,
   resolveTaskDrawerScrollMode,
   shouldEnableTaskDrawerStickyAutoScroll,
 } from "../components/task-drawer/taskDrawerUtils";
@@ -51,7 +52,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
 function renderDrawer(
   task: Task,
   events: TaskEvent[] = [],
-  initialTab?: "summary" | "timeline" | "swarm" | "diff"
+  initialTab?: ArtifactTab
 ): string {
   return renderToStaticMarkup(
     React.createElement(I18nProvider, {
@@ -131,31 +132,42 @@ describe("useStickyAutoScroll state machine", () => {
 });
 
 describe("TaskArtifactDrawer tab scroll strategy", () => {
-  it("anchors summary tab to top and enables sticky auto-scroll only for timeline tab", () => {
-    expect(resolveTaskDrawerScrollMode("summary")).toBe("top");
+  it("enables sticky auto-scroll only for timeline tab and validates artifact tab values", () => {
     expect(resolveTaskDrawerScrollMode("timeline")).toBe("sticky-bottom");
     expect(resolveTaskDrawerScrollMode("diff")).toBe("none");
     expect(resolveTaskDrawerScrollMode("swarm")).toBe("none");
 
-    expect(shouldEnableTaskDrawerStickyAutoScroll("summary")).toBe(false);
     expect(shouldEnableTaskDrawerStickyAutoScroll("timeline")).toBe(true);
     expect(shouldEnableTaskDrawerStickyAutoScroll("diff")).toBe(false);
     expect(shouldEnableTaskDrawerStickyAutoScroll("swarm")).toBe(false);
+
+    expect(normalizeArtifactTab("timeline")).toBe("timeline");
+    expect(normalizeArtifactTab("diff")).toBe("diff");
+    expect(normalizeArtifactTab("swarm")).toBe("swarm");
+    expect(normalizeArtifactTab("summary")).toBeUndefined();
+    expect(normalizeArtifactTab(null)).toBeUndefined();
   });
 
-  it("resets scroll container scrollTop to 0 and safely ignores nullish elements", () => {
-    const container = { scrollTop: 640 };
-    resetScrollContainerToTop(container);
-    expect(container.scrollTop).toBe(0);
-
-    expect(() => resetScrollContainerToTop(null)).not.toThrow();
-    expect(() => resetScrollContainerToTop(undefined)).not.toThrow();
-  });
-
-  it("renders dedicated summary scroll container (not timeline sticky container) when opening a completed task", () => {
-    const html = renderDrawer(makeTask({ status: "done" }));
-    expect(html).toContain('data-testid="task-summary-scroll-container"');
-    expect(html).not.toContain('data-testid="task-timeline-scroll-container"');
+  it("renders timeline sticky scroll container by default when opening a completed task and omits removed summary tab", () => {
+    const html = renderDrawer(makeTask({ status: "done", diffFilesCount: 2, diffAdditions: 14, diffDeletions: 3 }), [
+      {
+        id: 1,
+        taskId: "task-scroll-1",
+        eventType: "done",
+        stepIndex: null,
+        stepType: "agent_response",
+        content: "All checks passed.",
+        createdAt: 1_700_000_001_000,
+      },
+    ]);
+    expect(html).toContain('data-testid="task-drawer-tab-timeline"');
+    expect(html).toContain('data-testid="task-drawer-tab-diff"');
+    expect(html).toContain('data-testid="task-timeline-scroll-container"');
+    expect(html).not.toContain('data-testid="task-summary-scroll-container"');
+    expect(html).not.toContain("产出结论");
+    expect(html).toContain("(1)");
+    expect(html).toContain("+14");
+    expect(html).toContain("-3");
   });
 
   it("renders timeline sticky scroll container by default when opening a running task", () => {
@@ -169,22 +181,9 @@ describe("TaskArtifactDrawer tab scroll strategy", () => {
     expect(html).not.toContain('data-testid="task-summary-scroll-container"');
   });
 
-  it("keeps summary tab on top-anchored container even when inspecting a running task on summary tab", () => {
-    const html = renderDrawer(
-      makeTask({
-        status: "running",
-        finalSummary: "Streaming partial output",
-      }),
-      [],
-      "summary"
-    );
-    expect(html).toContain('data-testid="task-summary-scroll-container"');
+  it("renders changes panel when explicitly opening diff tab on a completed task", () => {
+    const html = renderDrawer(makeTask({ status: "done" }), [], "diff");
     expect(html).not.toContain('data-testid="task-timeline-scroll-container"');
-  });
-
-  it("renders timeline sticky container when explicitly opening timeline tab on a completed task", () => {
-    const html = renderDrawer(makeTask({ status: "done" }), [], "timeline");
-    expect(html).toContain('data-testid="task-timeline-scroll-container"');
-    expect(html).not.toContain('data-testid="task-summary-scroll-container"');
+    expect(html).toContain('data-testid="task-drawer-tab-diff"');
   });
 });

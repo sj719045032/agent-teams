@@ -4,7 +4,6 @@ import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { TaskChangesPanel } from "../components/TaskChangesPanel";
 import { WorkDrawer } from "../components/WorkDrawer";
-import { TeamConclusionPanel } from "../components/work-drawer/TeamConclusionPanel";
 import { MultiWorkspaceChangesPanel } from "../components/work-drawer/MultiWorkspaceChangesPanel";
 import {
   computeDeliverableGitCapabilities,
@@ -15,12 +14,7 @@ import {
 } from "../components/work-drawer/types";
 import teamBoardComposerSource from "../components/work-drawer/TeamBoardComposer.tsx?raw";
 import teamWorkDrawerControllerSource from "../components/work-drawer/useTeamWorkDrawerController.ts?raw";
-import type {
-  DiffResult,
-  Task,
-  TeamDetail,
-  WorkspaceDeliverable,
-} from "../types";
+import type { DiffResult, Task, TeamDetail } from "../types";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   return {
@@ -190,7 +184,7 @@ describe("WorkspaceDeliverable derivation and Git capability resolution", () => 
 });
 
 describe("Unified WorkDrawer rendering", () => {
-  it("renders single-repo write-review team with RO badge, delivery bar, and explicit conclusion", () => {
+  it("renders single-repo write-review team with RO badge, delivery bar, and member timeline without summary tab", () => {
     const coder = makeTask({
       id: "t-coder",
       teamId: "team-single",
@@ -253,7 +247,6 @@ describe("Unified WorkDrawer rendering", () => {
             kind: "team",
             teamId: "team-single",
             memberId: "t-rev",
-            tab: "summary",
           },
           tasks: [coder, reviewer],
           teams: [teamDetail],
@@ -281,10 +274,45 @@ describe("Unified WorkDrawer rendering", () => {
     expect(html).toContain('data-testid="workspace-delivery-bar"');
     expect(html).toContain('data-testid="create-pr-btn-t-coder"');
     expect(html).toContain("feat/single-rw");
-    // Conclusion panel displays explicit conclusion & provenance badge
-    expect(html).toContain('data-testid="team-conclusion-panel"');
-    expect(html).toContain("结项结论 · @reviewer");
-    expect(html).toContain("前后端改造已通过全部测试门禁。");
+    // Summary/Conclusion tab is completely removed; member selection opens timeline by default
+    expect(html).not.toContain('data-testid="work-drawer-tab-summary"');
+    expect(html).not.toContain('data-testid="team-conclusion-panel"');
+    expect(html).not.toContain("产出结论");
+    expect(html).toContain('data-testid="work-drawer-tab-board"');
+    expect(html).toContain('data-testid="work-drawer-tab-timeline"');
+    expect(html).toContain('data-testid="work-drawer-tab-diff"');
+    expect(html).toContain('data-testid="team-member-timeline-scroll-container"');
+
+    // Opening team overview (without memberId) defaults to board and retains explicit conclusion badge on board message
+    const boardHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(WorkDrawer, {
+          active: {
+            kind: "team",
+            teamId: "team-single",
+          },
+          tasks: [coder, reviewer],
+          teams: [teamDetail],
+          inspectedEvents: [],
+          onClose: () => {},
+          onRefreshEvents: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onQuickMerge: async () => {},
+          onArchiveTask: () => {},
+          onUnarchiveTask: () => {},
+          onDeleteTask: () => {},
+          onQuoteTaskToMaster: () => {},
+          onPostTeamMessage: async () => {},
+          onDisbandTeam: async () => {},
+        }),
+      })
+    );
+    expect(boardHtml).not.toContain('data-testid="work-drawer-tab-summary"');
+    expect(boardHtml).toContain('data-testid="team-message-conclusion-badge"');
+    expect(boardHtml).toContain("前后端改造已通过全部测试门禁。");
   });
 
   it("renders cross-repo multi-workspace summary strip and independent repo delivery cards", () => {
@@ -379,28 +407,7 @@ describe("Unified WorkDrawer rendering", () => {
     expect(html).toContain('data-testid="card-atomic-merge-btn-t-fe"');
     expect(html).toContain('data-testid="card-atomic-merge-btn-t-be"');
 
-    // Also verify TeamConclusionPanel auto_synthesized badge & MultiWorkspaceChangesPanel empty state
-    const deliverables: WorkspaceDeliverable[] = deriveDeliverablesFromTasks([
-      fe,
-      be,
-      rev,
-    ]);
-    const conclHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "zh-CN",
-        children: React.createElement(TeamConclusionPanel, {
-          teamDetail,
-          deliverables,
-          onSwitchToBoard: () => {},
-          onSwitchToChanges: () => {},
-          onInspectMemberTimeline: () => {},
-        }),
-      })
-    );
-    expect(conclHtml).toContain("系统汇总结论");
-    expect(conclHtml).toContain("frontend-app");
-    expect(conclHtml).toContain("backend-api");
-
+    // Also verify MultiWorkspaceChangesPanel empty state
     const emptyMultiHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
@@ -413,6 +420,46 @@ describe("Unified WorkDrawer rendering", () => {
     );
     expect(emptyMultiHtml).toContain("当前小队暂无可交付工作区。");
   });
+
+  it("renders standalone task in WorkDrawer with timeline default and only timeline/diff tabs", () => {
+    const task = makeTask({
+      id: "t-standalone",
+      status: "done",
+      diffFilesCount: 2,
+      diffAdditions: 42,
+      diffDeletions: 7,
+    });
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(WorkDrawer, {
+          active: { kind: "task", taskId: "t-standalone" },
+          tasks: [task],
+          teams: [],
+          inspectedEvents: [],
+          onClose: () => {},
+          onRefreshEvents: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onQuickMerge: async () => {},
+          onArchiveTask: () => {},
+          onUnarchiveTask: () => {},
+          onDeleteTask: () => {},
+          onQuoteTaskToMaster: () => {},
+          onPostTeamMessage: async () => {},
+          onDisbandTeam: async () => {},
+        }),
+      })
+    );
+    expect(html).toContain('data-testid="task-drawer-tab-timeline"');
+    expect(html).toContain('data-testid="task-drawer-tab-diff"');
+    expect(html).toContain('data-testid="task-timeline-scroll-container"');
+    expect(html).not.toContain('data-testid="task-summary-scroll-container"');
+    expect(html).not.toContain("产出结论");
+    expect(html).toContain("+42");
+    expect(html).toContain("-7");
+  });
 });
 
 describe("WorkDrawer navigation, IME guard, and member fallback regressions", () => {
@@ -421,44 +468,18 @@ describe("WorkDrawer navigation, IME guard, and member fallback regressions", ()
     expect(computeTabOnMemberSwitch("diff", "m-2")).toBe("diff");
     expect(computeTabOnMemberSwitch("diff", null)).toBe("diff");
 
-    // Switching to a member from `board` or `summary` navigates to `timeline`
+    // Switching to a member from `board` navigates to `timeline`
     expect(computeTabOnMemberSwitch("board", "m-2")).toBe("timeline");
-    expect(computeTabOnMemberSwitch("summary", "m-2")).toBe("timeline");
 
-    // Clicking Overview from `timeline` or `swarm` returns to `summary`
-    expect(computeTabOnMemberSwitch("timeline", null)).toBe("summary");
-    expect(computeTabOnMemberSwitch("swarm", null)).toBe("summary");
+    // Clicking Overview from `timeline` or `swarm` returns to `board`
+    expect(computeTabOnMemberSwitch("timeline", null)).toBe("board");
+    expect(computeTabOnMemberSwitch("swarm", null)).toBe("board");
     expect(computeTabOnMemberSwitch("board", null)).toBe("board");
 
-    // Default tab logic: explicit initialTab wins; active team defaults to board; settled/concluded defaults to summary
-    const activeTeam: TeamDetail = {
-      team: {
-        id: "t-nav",
-        title: "Active",
-        goal: "work",
-        status: "active",
-        maxHandoffRounds: 6,
-        handoffRoundsUsed: 0,
-        createdAt: 1,
-        updatedAt: 1,
-      },
-      members: [makeTask({ id: "m-1", status: "running" })],
-      messages: [],
-    };
-    expect(resolveDefaultTeamTab(activeTeam, "diff", "m-1")).toBe("diff");
-    expect(resolveDefaultTeamTab(activeTeam, undefined, "m-1")).toBe("timeline");
-    expect(resolveDefaultTeamTab(activeTeam, undefined, null)).toBe("board");
-
-    const settledTeam: TeamDetail = {
-      ...activeTeam,
-      team: {
-        ...activeTeam.team,
-        status: "completed",
-        conclusionMarkdown: "All done",
-        conclusionSource: "auto_synthesized",
-      },
-    };
-    expect(resolveDefaultTeamTab(settledTeam, undefined, null)).toBe("summary");
+    // Default tab logic: explicit initialTab wins; memberId defaults to timeline; overview defaults to board
+    expect(resolveDefaultTeamTab("diff", "m-1")).toBe("diff");
+    expect(resolveDefaultTeamTab(undefined, "m-1")).toBe("timeline");
+    expect(resolveDefaultTeamTab(undefined, null)).toBe("board");
 
     // Controller must only re-sync `tab` from `initialTab` when explicit `navSeq` or `teamId` changes
     expect(teamWorkDrawerControllerSource).toContain("lastNavKeyRef");

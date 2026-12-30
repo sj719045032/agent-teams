@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   NativeMultiAgentSnapshot,
   QueuedTaskFollowup,
@@ -14,14 +14,11 @@ import { useImageAttachments } from "../../hooks/useImageAttachments";
 import { useStickyAutoScroll } from "../../hooks/useStickyAutoScroll";
 import {
   type ArtifactTab,
-  resetScrollContainerToTop,
   shouldEnableTaskDrawerStickyAutoScroll,
 } from "./taskDrawerUtils";
 import { useTaskGitActions } from "./useTaskGitActions";
 
 const EMPTY_QUEUED_FOLLOWUPS: QueuedTaskFollowup[] = [];
-const useIsomorphicLayoutEffect =
-  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 interface UseTaskDrawerControllerParams {
   task: Task;
@@ -52,12 +49,7 @@ export function useTaskDrawerController({
   const tracksCodeDiff = taskTracksCodeDiff(task);
   const hasDiff = tracksCodeDiff && taskHasCodeDiff(task);
 
-  const [tab, setTab] = useState<ArtifactTab>(() => {
-    if (initialTab) return initialTab;
-    if (isRunning) return "timeline";
-    return "summary";
-  });
-  const switchToTimeline = useCallback(() => setTab("timeline"), []);
+  const [tab, setTab] = useState<ArtifactTab>(() => initialTab ?? "timeline");
   const [expanded, setExpanded] = useState<boolean>(false);
   const [nativeSwarm, setNativeSwarm] =
     useState<NativeMultiAgentSnapshot | null>(null);
@@ -78,7 +70,6 @@ export function useTaskDrawerController({
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const drawerContainerRef = useRef<HTMLDivElement>(null);
-  const summaryScrollContainerRef = useRef<HTMLDivElement>(null);
   const timelineAutoScrollEnabled = shouldEnableTaskDrawerStickyAutoScroll(tab);
   const {
     scrollContainerRef,
@@ -91,12 +82,6 @@ export function useTaskDrawerController({
     resetKey: `${task.id}:${tab}`,
     enabled: timelineAutoScrollEnabled,
   });
-
-  // Always start the Summary ("产出结论") tab at the top on open, tab switch, or task switch.
-  useIsomorphicLayoutEffect(() => {
-    if (tab !== "summary") return;
-    resetScrollContainerToTop(summaryScrollContainerRef.current);
-  }, [tab, task.id]);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleCommitGuardRef = useRef(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -133,12 +118,12 @@ export function useTaskDrawerController({
         const valid = snap && snap.agents.length > 0 ? snap : null;
         setNativeSwarm(valid);
         if (!valid) {
-          setTab((prev) => (prev === "swarm" ? "summary" : prev));
+          setTab((prev) => (prev === "swarm" ? "timeline" : prev));
         }
       } catch {
         if (reqSeq !== swarmReqSeqRef.current) return;
         setNativeSwarm(null);
-        setTab((prev) => (prev === "swarm" ? "summary" : prev));
+        setTab((prev) => (prev === "swarm" ? "timeline" : prev));
       } finally {
         if (showSpinner && reqSeq === swarmReqSeqRef.current) {
           setSwarmLoading(false);
@@ -357,7 +342,6 @@ export function useTaskDrawerController({
     hasDiff,
     tab,
     setTab,
-    switchToTimeline,
     expanded,
     toggleExpanded: () => setExpanded((v) => !v),
     nativeSwarm,
@@ -374,7 +358,6 @@ export function useTaskDrawerController({
     nowTs,
     elapsed,
     drawerContainerRef,
-    summaryScrollContainerRef,
     scrollContainerRef,
     contentContainerRef,
     handleContentScroll,

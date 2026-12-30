@@ -2,7 +2,6 @@ import React from "react";
 import {
   ArrowDown,
   FileDiff,
-  FileText,
   Network,
   Paperclip,
   RefreshCw,
@@ -21,10 +20,7 @@ import {
   type ArtifactTab,
   resolveLatestTaskOutput,
 } from "./task-drawer/taskDrawerUtils";
-import {
-  TaskOutputCopyButton,
-  TaskSummaryPanel,
-} from "./task-drawer/TaskSummaryPanel";
+import { TaskOutputCopyButton } from "./task-drawer/TaskOutputCopyButton";
 import { TaskDrawerHeader } from "./task-drawer/TaskDrawerHeader";
 import { TaskDrawerActionBar } from "./task-drawer/TaskDrawerActionBar";
 import { TaskDrawerFeedbackBanner } from "./task-drawer/TaskDrawerFeedbackBanner";
@@ -216,18 +212,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
           <div className="px-4 h-9 border-b border-line-subtle bg-chrome flex items-center justify-between gap-2 shrink-0">
             <div className="flex items-center gap-1">
               <button
-                onClick={() => ctrl.setTab("summary")}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
-                  ctrl.tab === "summary"
-                    ? "bg-indigo-500/20 text-indigo-200"
-                    : "text-slate-400 hover:text-slate-200 hover:bg-tint"
-                }`}
-              >
-                <FileText className="w-3.5 h-3.5" />
-                {t("artifactDrawer.tabSummary")}
-              </button>
-
-              <button
+                type="button"
+                data-testid="task-drawer-tab-timeline"
                 onClick={() => ctrl.setTab("timeline")}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                   ctrl.tab === "timeline"
@@ -246,6 +232,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
               {ctrl.nativeSwarm && ctrl.nativeSwarm.agents.length > 0 && (
                 <button
+                  type="button"
                   onClick={() => ctrl.setTab("swarm")}
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                     ctrl.tab === "swarm"
@@ -262,6 +249,8 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )}
 
               <button
+                type="button"
+                data-testid="task-drawer-tab-diff"
                 onClick={() => ctrl.setTab("diff")}
                 className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer ${
                   ctrl.tab === "diff"
@@ -354,7 +343,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               loading={ctrl.swarmLoading}
               onRefresh={() => void ctrl.loadNativeSwarm(true)}
             />
-          ) : ctrl.tab === "timeline" ? (
+          ) : (
             <div
               key="timeline-panel"
               className="relative flex-1 min-h-0 flex flex-col"
@@ -383,24 +372,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
                   {t("masterChat.latestMessages")}
                 </button>
               )}
-            </div>
-          ) : (
-            <div
-              key="summary-panel"
-              className="relative flex-1 min-h-0 flex flex-col"
-            >
-              <div
-                ref={ctrl.summaryScrollContainerRef}
-                data-testid="task-summary-scroll-container"
-                className="flex-1 overflow-y-auto px-6 py-5 min-h-0 scroll-stable no-scroll-anchor"
-              >
-                <TaskSummaryPanel
-                  task={task}
-                  events={events}
-                  isRunning={ctrl.isRunning}
-                  onSwitchToTimeline={ctrl.switchToTimeline}
-                />
-              </div>
             </div>
           )}
 

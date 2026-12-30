@@ -134,9 +134,7 @@ export const WorkDrawer: React.FC<WorkDrawerProps> = ({
   if (!task) return null;
 
   const taskTab: ArtifactTab | undefined =
-    active.tab && active.tab !== "board"
-      ? (active.tab as ArtifactTab)
-      : undefined;
+    active.tab && active.tab !== "board" ? active.tab : undefined;
 
   return (
     <TaskArtifactDrawer
