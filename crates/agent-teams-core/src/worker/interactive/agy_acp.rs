@@ -2,8 +2,9 @@
 
 use super::{
     await_live_question, decide_tool_permission, flush_intermediate_agent_response,
-    prepare_agy_acp_prompt, write_json_line, InteractiveWorkerRequest, StreamThrottle,
-    PROSE_IDLE_FLUSH_DELAY, RPC_HANDSHAKE_TIMEOUT, STREAM_THROTTLE,
+    prepare_agy_acp_prompt, worktree_writable_cargo_target_dir, write_json_line,
+    InteractiveWorkerRequest, StreamThrottle, PROSE_IDLE_FLUSH_DELAY, RPC_HANDSHAKE_TIMEOUT,
+    STREAM_THROTTLE,
 };
 use crate::attachments;
 use crate::logging;
@@ -12,10 +13,10 @@ use crate::worker::approval::{
 };
 use crate::worker::permission::{PermissionPolicy, ToolDescriptor};
 use crate::worker::provider::{
-    append_image_attachment_instructions, localize_tool_label, split_model_and_effort,
-    truncate_hint,
+    append_image_attachment_instructions, default_provider_env, localize_tool_label,
+    split_model_and_effort, truncate_hint,
 };
-use crate::worker::{enriched_path_env, kill_process_group_async, WorkerEvent, WorkerPool};
+use crate::worker::{kill_process_group_async, WorkerEvent, WorkerPool};
 use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -567,7 +568,8 @@ pub(super) async fn run_agy_acp_worker(
 ) {
     let mut cmd = Command::new(&req.binary_path);
     cmd.current_dir(&req.workdir)
-        .env("PATH", enriched_path_env())
+        .envs(default_provider_env())
+        .envs(&req.extra_env)
         .arg("acp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -592,6 +594,11 @@ pub(super) async fn run_agy_acp_worker(
         let trimmed = dir.trim();
         if !trimmed.is_empty() && added_dirs.insert(trimmed.to_string()) {
             cmd.arg("--add-dir").arg(trimmed);
+        }
+    }
+    if let Some(cargo_target) = worktree_writable_cargo_target_dir(&req) {
+        if added_dirs.insert(cargo_target.to_string()) {
+            cmd.arg("--add-dir").arg(cargo_target);
         }
     }
 
@@ -1696,6 +1703,7 @@ mod handshake_cancel_tests {
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         let start = Instant::now();
@@ -1788,6 +1796,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1894,6 +1903,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1986,6 +1996,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2072,6 +2083,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2185,6 +2197,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, Arc::clone(&workers), approvals, cancel_rx).await;
@@ -2288,6 +2301,7 @@ done
                 &dir,
                 vec![],
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         let workers_bg = Arc::clone(&workers);
@@ -2395,6 +2409,7 @@ done
                 vec![dir.clone()],
                 "direct read-only lock",
             ),
+            extra_env: std::collections::BTreeMap::new(),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2418,6 +2433,101 @@ done
                 && rpc_lines.contains(r#""modeId":"plan""#),
             "ReadOnlyLocked agy acp MUST send session/set_mode with modeId=plan, got:\n{}",
             rpc_lines
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_agy_acp_passes_add_dir_for_worktree_cargo_target_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "baton-agy-acp-cargo-adddir-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let cargo_target = dir.join("shared-cargo-target");
+        std::fs::create_dir_all(&cargo_target).unwrap();
+        let args_log = dir.join("args.log");
+        let stub = dir.join("fake-agy-adddir.sh");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args_log}"
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"sess-adddir"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            args_log = args_log.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-adddir".into(), oneshot::channel().0);
+
+        let cargo_target_str = cargo_target.to_string_lossy().to_string();
+        let mut extra_env = std::collections::BTreeMap::new();
+        extra_env.insert("CARGO_TARGET_DIR".to_string(), cargo_target_str.clone());
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-adddir".into(),
+            run_id,
+            project_name: "demo".into(),
+            task_title: "Worktree cargo add-dir".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "test".into(),
+            mode: PermissionMode::Auto,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
+            extra_env,
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let launched_args: Vec<String> = std::fs::read_to_string(&args_log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let has_add_dir = launched_args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == cargo_target_str);
+        assert!(
+            has_add_dir,
+            "agy acp must pass --add-dir for CARGO_TARGET_DIR, got args: {:?}",
+            launched_args
         );
 
         let _ = std::fs::remove_dir_all(&dir);

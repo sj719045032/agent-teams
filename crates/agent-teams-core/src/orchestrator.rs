@@ -976,6 +976,14 @@ impl Orchestrator {
         self.git_service.run_worktree_gc(dry_run, min_age_secs)
     }
 
+    pub fn run_build_cache_gc(
+        &self,
+        dry_run: bool,
+        min_age_secs: u64,
+    ) -> Result<crate::git::BuildCacheGcReport> {
+        self.git_service.run_build_cache_gc(dry_run, min_age_secs)
+    }
+
     // ---------- Project, File Preview & Attachment Facade ----------
 
     pub fn validate_authorized_path(&self, raw_path: &str) -> Result<PathBuf> {

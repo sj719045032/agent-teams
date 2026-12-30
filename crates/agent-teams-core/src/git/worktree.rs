@@ -1,5 +1,9 @@
 //! Git worktree planning, creation, startup repair, init scripts, merge, and cleanup.
 
+use super::cache::{
+    caches_root_for_worktrees_root, cleanup_worktree_shared_links, default_caches_root,
+    prepare_worktree_shared_caches,
+};
 use super::diff::get_diff;
 use super::naming::{build_feature_branch_name, is_auto_feature_branch, slugify};
 use super::remote::inspect_github_pr_info;
@@ -12,6 +16,7 @@ use crate::models::{
     WorktreeCleanupSafety,
 };
 use anyhow::{anyhow, Result};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -321,11 +326,31 @@ pub fn run_worktree_init_script(
     timeout: Duration,
     cancel_flag: Option<&AtomicBool>,
 ) -> Option<String> {
+    run_worktree_init_script_with_env(script, workdir, project_path, timeout, cancel_flag, None)
+}
+
+/// Variant of [`run_worktree_init_script`] that also injects extra worktree build-cache
+/// environment variables (e.g. `CARGO_TARGET_DIR`, `BATON_WORKTREE_CACHE_DIR`).
+pub fn run_worktree_init_script_with_env(
+    script: &str,
+    workdir: &str,
+    project_path: &str,
+    timeout: Duration,
+    cancel_flag: Option<&AtomicBool>,
+    extra_env: Option<&BTreeMap<String, String>>,
+) -> Option<String> {
     let trimmed = script.trim();
     if trimmed.is_empty() {
         return None;
     }
-    run_init_script_with_timeout(trimmed, Path::new(workdir), project_path, timeout, cancel_flag)
+    run_init_script_with_timeout(
+        trimmed,
+        Path::new(workdir),
+        project_path,
+        timeout,
+        cancel_flag,
+        extra_env,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,13 +377,17 @@ pub fn prepare_workdir_in_root(
 
     let mut prepared = create_worktree_dir(project_path, &plan)?;
     if plan.needs_materialization {
+        let caches_root = caches_root_for_worktrees_root(worktrees_root);
+        let cache_report =
+            prepare_worktree_shared_caches(project_path, &prepared.workdir, &caches_root, None);
         if let Some(script) = init_script {
-            prepared.init_warning = run_worktree_init_script(
+            prepared.init_warning = run_worktree_init_script_with_env(
                 script,
                 &prepared.workdir,
                 project_path,
                 Duration::from_secs(60),
                 None,
+                Some(&cache_report.injected_env),
             );
         }
     }
@@ -410,13 +439,17 @@ pub fn prepare_workdir_with_prompt(
 
     let mut prepared = create_worktree_dir(project_path, &plan)?;
     if plan.needs_materialization {
+        let caches_root = default_caches_root();
+        let cache_report =
+            prepare_worktree_shared_caches(project_path, &prepared.workdir, &caches_root, None);
         if let Some(script) = init_script {
-            prepared.init_warning = run_worktree_init_script(
+            prepared.init_warning = run_worktree_init_script_with_env(
                 script,
                 &prepared.workdir,
                 project_path,
                 Duration::from_secs(60),
                 None,
+                Some(&cache_report.injected_env),
             );
         }
     }
@@ -430,12 +463,16 @@ fn run_init_script_with_timeout(
     project_path: &str,
     timeout: Duration,
     cancel_flag: Option<&AtomicBool>,
+    extra_env: Option<&BTreeMap<String, String>>,
 ) -> Option<String> {
     if cancel_flag.map(|f| f.load(Ordering::SeqCst)).unwrap_or(false) {
         return Some("init_script 已因任务取消而跳过".to_string());
     }
 
     let mut cmd = crate::shell_env::build_std_shell_command(script, wt_path);
+    if let Some(env_map) = extra_env {
+        cmd.envs(env_map);
+    }
     cmd.env("REPO_ROOT", project_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -982,6 +1019,30 @@ pub fn normalize_workdir_key(path: &str) -> String {
     }
 }
 
+fn is_git_worktree_locked(workdir: &Path) -> bool {
+    let git_file = workdir.join(".git");
+    if !git_file.is_file() {
+        return false;
+    }
+    let Ok(content) = std::fs::read_to_string(&git_file) else {
+        return false;
+    };
+    let Some(raw_dir) = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let git_dir = if Path::new(raw_dir).is_absolute() {
+        PathBuf::from(raw_dir)
+    } else {
+        workdir.join(raw_dir)
+    };
+    git_dir.join("locked").exists()
+}
+
 pub fn cleanup_worktree(
     project_path: &str,
     workdir: &str,
@@ -994,7 +1055,13 @@ pub fn cleanup_worktree(
         return Err(anyhow!("安全保护：禁止清理主仓库目录"));
     }
 
-    if Path::new(workdir).exists() {
+    let wt_path = Path::new(workdir);
+    if wt_path.exists() {
+        // Pre-unlink Baton-managed dependency symlinks (without touching locked worktrees or
+        // ever deleting symlink targets in `project_path`) before `git worktree remove`.
+        if !is_git_worktree_locked(wt_path) {
+            let _ = cleanup_worktree_shared_links(Path::new(project_path), wt_path);
+        }
         let rm = git_cmd(project_path, &["worktree", "remove", "--force", workdir])?;
         if !rm.status.success() {
             let stderr = String::from_utf8_lossy(&rm.stderr).trim().to_string();
