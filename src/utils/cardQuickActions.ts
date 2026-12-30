@@ -1,4 +1,10 @@
-import type { Project, Task, TeamDetail, VerificationReceipt } from "../types";
+import type {
+  Project,
+  Task,
+  TaskArchivePreflight,
+  TeamDetail,
+  VerificationReceipt,
+} from "../types";
 import {
   getTaskStatusFlags,
   isTaskResumableMember,
@@ -7,6 +13,7 @@ import {
   isTeamNotDisbanded,
   isTeamPaused,
 } from "./status";
+import { isTaskSafeToArchive, taskTracksCodeDiff } from "./closureSafety";
 import { isTeamRunning } from "../store/appStoreSelectors";
 
 export interface TaskCardCapabilities {
@@ -66,6 +73,93 @@ export function resolveTaskCardCapabilities(
     canOpenPr: Boolean(task.prUrl),
     canUnarchive: isArchived,
   };
+}
+
+export type TaskPrimaryQuickAction =
+  | "approve"
+  | "stop"
+  | "retry"
+  | "resume"
+  | "open_pr"
+  | "view_diff"
+  | "archive"
+  | "unarchive"
+  | null;
+
+export interface TaskPrimaryQuickActionContext {
+  caps?: TaskCardCapabilities;
+  preflight?: Pick<
+    TaskArchivePreflight,
+    "closureStage" | "riskLevel" | "safeForBatchArchive" | "reasons"
+  > | null;
+  /** Whether the host surface provides an unarchive handler (defaults to true). */
+  hasUnarchiveHandler?: boolean;
+}
+
+/**
+ * Single Source of Truth selecting AT MOST ONE primary inline quick action
+ * for a task row/card (`TopBarTasksPopover`, `InlineTaskCard`).
+ *
+ * Guarantees visual restraint (1 primary action + `···` overflow menu) while
+ * surfacing the single most useful action for the task's current lifecycle and
+ * business-closure state (`AGENTS.md §1.2`, `§1.9`):
+ * - `waiting_input` -> `"approve"`
+ * - `running` / `queued` -> `"stop"`
+ * - `standby` -> `null`
+ * - `error` -> `"retry"`
+ * - `stopped` -> `"resume"`
+ * - `archived` -> `"unarchive"` (when host provides an unarchive handler)
+ * - `done`:
+ *   1. active open PR (`prUrl` && not `worktree_cleaned`) -> `"open_pr"`
+ *   2. pending acceptance / unmerged or unreviewed changes -> `"view_diff"`
+ *   3. safe to archive (`isTaskSafeToArchive(preflight)`) -> `"archive"`
+ *   4. protected by active workflow / pending continuation with no diff/PR -> `null`
+ */
+export function resolveTaskPrimaryQuickAction(
+  task: Task,
+  context?: TaskPrimaryQuickActionContext
+): TaskPrimaryQuickAction {
+  const {
+    isWaiting,
+    isRunning,
+    isStandby,
+    isError,
+    isStopped,
+    isArchived,
+    isDone,
+  } = getTaskStatusFlags(task);
+
+  if (isWaiting) return "approve";
+  if (isRunning) return "stop";
+  if (isStandby) return null;
+  if (isError) return "retry";
+  if (isStopped) return "resume";
+  if (isArchived) {
+    return context?.hasUnarchiveHandler === false ? null : "unarchive";
+  }
+  if (!isDone) return null;
+
+  const caps = context?.caps ?? resolveTaskCardCapabilities(task);
+  const preflight = context?.preflight ?? null;
+  const hasOpenPr =
+    caps.canOpenPr && task.isolationType !== "worktree_cleaned";
+  if (hasOpenPr) {
+    return "open_pr";
+  }
+
+  const hasPendingChanges =
+    Boolean(preflight?.reasons.includes("unmerged_worktree")) ||
+    Boolean(preflight?.reasons.includes("unreviewed_changes")) ||
+    (caps.hasDiff && taskTracksCodeDiff(task));
+  if (hasPendingChanges) {
+    return "view_diff";
+  }
+
+  if (preflight && isTaskSafeToArchive(preflight)) {
+    return "archive";
+  }
+
+  return null;
 }
 
 export interface TeamCardCapabilities {

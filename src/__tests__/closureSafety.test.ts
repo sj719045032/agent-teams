@@ -781,6 +781,16 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
     expect(livePopoverHtml).toContain("归档已完结 (1) · 保护跳过 1");
     expect(livePopoverHtml).toContain("可安全归档");
     expect(livePopoverHtml).toContain("有未合入改动");
+    // Live disk preflight promotes clean worktree to inline Archive, while dirty worktree surfaces Diff instead of Archive
+    expect(livePopoverHtml).toContain(
+      'data-testid="topbar-primary-archive-task-disk-clean"'
+    );
+    expect(livePopoverHtml).toContain(
+      'data-testid="topbar-primary-view-diff-task-disk-dirty"'
+    );
+    expect(livePopoverHtml).not.toContain(
+      'data-testid="topbar-primary-archive-task-disk-dirty"'
+    );
 
     const liveInlineDirtyHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
@@ -801,6 +811,12 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       'data-testid="closure-badge-unmergedWorktree"'
     );
     expect(liveInlineDirtyHtml).toContain(
+      'data-testid="inline-primary-view-diff-task-disk-dirty"'
+    );
+    expect(liveInlineDirtyHtml).not.toContain(
+      'data-testid="inline-primary-archive-task-disk-dirty"'
+    );
+    expect(liveInlineDirtyHtml).toContain(
       'data-testid="inline-task-overflow-task-disk-dirty"'
     );
 
@@ -819,6 +835,9 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       })
     );
     expect(liveInlineCleanHtml).toContain("Safe to archive");
+    expect(liveInlineCleanHtml).toContain(
+      'data-testid="inline-primary-archive-task-disk-clean"'
+    );
     expect(liveInlineCleanHtml).toContain(
       'data-testid="inline-task-overflow-task-disk-clean"'
     );

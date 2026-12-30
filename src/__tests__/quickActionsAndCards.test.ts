@@ -11,8 +11,13 @@ import {
 } from "../store/appStore";
 import {
   resolveTaskCardCapabilities,
+  resolveTaskPrimaryQuickAction,
   resolveTeamCardCapabilities,
 } from "../utils/cardQuickActions";
+import {
+  assessTaskArchiveSafety,
+  type ClosureSafetyContext,
+} from "../utils/closureSafety";
 import {
   setUiActionTrackerSink,
   trackUiAction,
@@ -24,9 +29,11 @@ import {
   shouldRowOverflowCloseOnScroll,
 } from "../components/RowOverflowMenu";
 import { InlineTaskCard } from "../components/InlineTaskCard";
+import { MasterRelatedEntities } from "../components/master-chat/MasterRelatedEntities";
 import { TeamSummaryRow } from "../components/TeamSummaryRow";
 import { ProjectsWidget } from "../components/widgets/ProjectsWidget";
 import { TopBar } from "../components/TopBar";
+import { TopBarTasksPopover } from "../components/topbar/TopBarTasksPopover";
 import { ComposerToolbar } from "../components/composer/ComposerToolbar";
 import { AttentionItemCard } from "../components/attention/AttentionItemCard";
 import {
@@ -206,6 +213,159 @@ describe("cardQuickActions capability resolvers", () => {
     expect(caps.totalDeletions).toBe(12);
     expect(caps.primaryDiffTaskId).toBe("m-coder");
     expect(caps.primaryWorkdir).toBe("/tmp/wt-team-1");
+  });
+
+  it("selects strictly at most one context-aware primary quick action across all task lifecycle and closure states", () => {
+    const emptySafetyCtx: ClosureSafetyContext = {
+      workflowRuns: [],
+      pendingContinuations: [],
+      pendingApprovals: [],
+    };
+    const resolve = (
+      task: Task,
+      safetyCtx = emptySafetyCtx,
+      hasUnarchiveHandler = true
+    ) => {
+      const caps = resolveTaskCardCapabilities(task, {
+        project: SAMPLE_PROJECT,
+      });
+      const preflight = assessTaskArchiveSafety(task, safetyCtx);
+      return resolveTaskPrimaryQuickAction(task, {
+        caps,
+        preflight,
+        hasUnarchiveHandler,
+      });
+    };
+
+    // Urgent / live lifecycle states always take precedence (even if PR or diff exists)
+    expect(
+      resolve(
+        makeTask({
+          status: "waiting_input",
+          prUrl: "https://github.com/org/repo/pull/1",
+        })
+      )
+    ).toBe("approve");
+    expect(
+      resolve(
+        makeTask({
+          status: "running",
+          prUrl: "https://github.com/org/repo/pull/1",
+        })
+      )
+    ).toBe("stop");
+    expect(resolve(makeTask({ status: "queued" }))).toBe("stop");
+    expect(resolve(makeTask({ status: "standby" }))).toBeNull();
+    expect(
+      resolve(
+        makeTask({
+          status: "error",
+          prUrl: "https://github.com/org/repo/pull/1",
+        })
+      )
+    ).toBe("retry");
+    expect(
+      resolve(
+        makeTask({
+          status: "stopped",
+          prUrl: "https://github.com/org/repo/pull/1",
+        })
+      )
+    ).toBe("resume");
+
+    // Archived tasks promote unarchive when handler is available
+    expect(resolve(makeTask({ status: "archived" }), emptySafetyCtx, true)).toBe(
+      "unarchive"
+    );
+    expect(
+      resolve(makeTask({ status: "archived" }), emptySafetyCtx, false)
+    ).toBeNull();
+
+    // Done + open PR + diff -> strictly "open_pr" (single primary action, diff moves to overflow)
+    expect(
+      resolve(
+        makeTask({
+          status: "done",
+          isolationType: "worktree",
+          prUrl: "https://github.com/org/repo/pull/42",
+          diffFilesCount: 3,
+        })
+      )
+    ).toBe("open_pr");
+
+    // Done + pending acceptance (direct or worktree with diff, no PR) -> "view_diff"
+    expect(
+      resolve(
+        makeTask({
+          status: "done",
+          isolationType: "direct",
+          diffFilesCount: 2,
+          diffAdditions: 22,
+          diffDeletions: 40,
+        })
+      )
+    ).toBe("view_diff");
+    expect(
+      resolve(
+        makeTask({
+          status: "done",
+          isolationType: "worktree",
+          diffFilesCount: 1,
+        })
+      )
+    ).toBe("view_diff");
+
+    // Done + safe to archive (clean direct / read-only or cleaned worktree with historical PR) -> "archive"
+    expect(
+      resolve(
+        makeTask({
+          status: "done",
+          isolationType: "direct",
+          diffFilesCount: 0,
+          diffAdditions: 0,
+          diffDeletions: 0,
+        })
+      )
+    ).toBe("archive");
+    expect(
+      resolve(
+        makeTask({
+          status: "done",
+          isolationType: "worktree_cleaned",
+          prUrl: "https://github.com/org/repo/pull/99",
+          diffFilesCount: 3,
+        })
+      )
+    ).toBe("archive");
+
+    // Done + protected by pending continuation (no diff/PR) -> null (must NOT expose archive)
+    expect(
+      resolve(
+        makeTask({
+          id: "t-protected",
+          status: "done",
+          isolationType: "direct",
+          diffFilesCount: 0,
+          diffAdditions: 0,
+          diffDeletions: 0,
+        }),
+        {
+          workflowRuns: [],
+          pendingContinuations: [
+            {
+              id: "c-1",
+              sessionId: "s-1",
+              triggerIds: ["t-protected"],
+              goal: "Next milestone",
+              backlogItemId: null,
+              createdAt: 1,
+              updatedAt: 1,
+            },
+          ],
+          pendingApprovals: [],
+        }
+      )
+    ).toBeNull();
   });
 });
 
@@ -601,6 +761,169 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     expect(attentionHtml).toContain(
       'data-testid="attention-overflow-delivery:task-1"'
     );
+  });
+
+  it("exposes at most one intelligent primary quick action on both TopBarTasksPopover rows and conversation stream InlineTaskCard", () => {
+    appStoreActions.setProjects([SAMPLE_PROJECT]);
+    appStoreActions.setPendingContinuations([
+      {
+        id: "cont-guard",
+        sessionId: "s-1",
+        triggerIds: ["t-protected"],
+        goal: "Await next stage",
+        backlogItemId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+
+    const safeArchiveTask = makeTask({
+      id: "t-safe",
+      title: "Read-only investigation",
+      status: "done",
+      isolationType: "direct",
+      diffFilesCount: 0,
+      diffAdditions: 0,
+      diffDeletions: 0,
+    });
+    const pendingReviewTask = makeTask({
+      id: "t-review",
+      title: "Pending review changes",
+      status: "done",
+      isolationType: "direct",
+      diffFilesCount: 2,
+      diffAdditions: 22,
+      diffDeletions: 40,
+    });
+    const openPrWithDiffTask = makeTask({
+      id: "t-pr",
+      title: "PR awaiting merge",
+      status: "done",
+      isolationType: "worktree",
+      prUrl: "https://github.com/org/repo/pull/77",
+      diffFilesCount: 4,
+      diffAdditions: 60,
+      diffDeletions: 10,
+    });
+    const protectedTask = makeTask({
+      id: "t-protected",
+      title: "Protected by continuation",
+      status: "done",
+      isolationType: "direct",
+      diffFilesCount: 0,
+      diffAdditions: 0,
+      diffDeletions: 0,
+    });
+    const archivedTask = makeTask({
+      id: "t-archived",
+      title: "Archived history",
+      status: "archived",
+      isolationType: "worktree_cleaned",
+      diffFilesCount: 0,
+      diffAdditions: 0,
+      diffDeletions: 0,
+    });
+
+    // 1. TopBarTasksPopover renders exactly 1 primary quick button for safe/review/PR rows and 0 for protected row
+    const topBarTasksHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TopBarTasksPopover, {
+          standaloneTasks: [
+            safeArchiveTask,
+            pendingReviewTask,
+            openPrWithDiffTask,
+            protectedTask,
+          ],
+          runningCount: 0,
+          attentionCount: 0,
+          compact: false,
+          isOpen: true,
+          onToggle: () => {},
+          onClose: () => {},
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onQuickMerge: () => {},
+          onArchiveTask: () => {},
+          onArchiveAllDone: () => {},
+          onUnarchiveTask: () => {},
+          onDeleteTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+
+    expect(topBarTasksHtml).toContain('data-testid="topbar-primary-archive-t-safe"');
+    expect(topBarTasksHtml).toContain('data-testid="topbar-primary-view-diff-t-review"');
+    expect(topBarTasksHtml).toContain('data-testid="topbar-primary-open-pr-t-pr"');
+    // Open-PR row must NOT render a second view-diff button alongside PR
+    expect(topBarTasksHtml).not.toContain('data-testid="topbar-primary-view-diff-t-pr"');
+    // Protected row must NOT expose inline archive
+    expect(topBarTasksHtml).not.toContain('data-testid="topbar-primary-archive-t-protected"');
+    // Total primary actions across the 4 rows: 1 (safe) + 1 (review) + 1 (pr) + 0 (protected) = 3
+    expect(topBarTasksHtml.match(/data-primary-action="/g)?.length).toBe(3);
+
+    // 2. Conversation stream task cards (MasterRelatedEntities -> InlineTaskCard) apply identical single-primary-action rules
+    const streamHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(MasterRelatedEntities, {
+          isSystem: false,
+          relatedTeams: [],
+          relatedTasks: [],
+          liveTeams: [],
+          supersededTeams: [],
+          liveTasks: [
+            safeArchiveTask,
+            pendingReviewTask,
+            openPrWithDiffTask,
+            protectedTask,
+            archivedTask,
+          ],
+          supersededTasks: [],
+          onOpenTeam: () => {},
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onQuickMerge: () => {},
+          onArchiveTask: () => {},
+          onUnarchiveTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+
+    expect(streamHtml).toContain('data-testid="inline-primary-archive-t-safe"');
+    expect(streamHtml).toContain('data-testid="inline-primary-view-diff-t-review"');
+    expect(streamHtml).toContain('data-testid="inline-primary-open-pr-t-pr"');
+    expect(streamHtml).toContain('data-testid="inline-primary-unarchive-t-archived"');
+    // Strict restraint: PR row has ONLY open_pr, protected row has NO archive
+    expect(streamHtml).not.toContain('data-testid="inline-primary-view-diff-t-pr"');
+    expect(streamHtml).not.toContain('data-testid="inline-primary-archive-t-protected"');
+    expect(streamHtml).not.toContain('data-testid="inline-primary-archive-t-review"');
+    // Total primary actions across the 5 cards: 1 (safe) + 1 (review) + 1 (pr) + 0 (protected) + 1 (archived) = 4
+    expect(streamHtml.match(/data-primary-action="/g)?.length).toBe(4);
+
+    // 3. InlineTaskCard without onUnarchiveTask renders subtle archived text instead of an unarchive button
+    const readOnlyArchivedHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(InlineTaskCard, {
+          task: archivedTask,
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onArchiveTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+    expect(readOnlyArchivedHtml).toContain("已归档");
+    expect(readOnlyArchivedHtml).not.toContain("data-primary-action=");
   });
 
   it("records local UI action telemetry safely and renders sorted UiActionStatsSection", () => {
