@@ -170,12 +170,12 @@ impl AttentionService {
                 if !git::has_valid_merge_base(&task.workdir, Some(effective_base)) {
                     if git::is_dirty(&task.workdir) {
                         let live_stats = if !task_has_local_diff(task) {
-                            git::get_diff(&task.workdir, None, &task.isolation_type)
+                            git::get_diff_stats_only(&task.workdir, None, &task.isolation_type)
                                 .ok()
-                                .map(|d| LiveDiffStats {
-                                    files_count: d.files.len() as i64,
-                                    additions: d.total_additions,
-                                    deletions: d.total_deletions,
+                                .map(|(files_count, additions, deletions)| LiveDiffStats {
+                                    files_count,
+                                    additions,
+                                    deletions,
                                 })
                         } else {
                             None
@@ -215,13 +215,17 @@ impl AttentionService {
                     continue;
                 }
                 let live_stats = if !task_has_local_diff(task) {
-                    git::get_diff(&task.workdir, Some(effective_base), &task.isolation_type)
-                        .ok()
-                        .map(|d| LiveDiffStats {
-                            files_count: d.files.len() as i64,
-                            additions: d.total_additions,
-                            deletions: d.total_deletions,
-                        })
+                    git::get_diff_stats_only(
+                        &task.workdir,
+                        Some(effective_base),
+                        &task.isolation_type,
+                    )
+                    .ok()
+                    .map(|(files_count, additions, deletions)| LiveDiffStats {
+                        files_count,
+                        additions,
+                        deletions,
+                    })
                 } else {
                     None
                 };
@@ -787,6 +791,7 @@ mod tests {
             branch_name: Some(format!("feat/{}", id)),
             base_branch: Some("main".to_string()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".to_string(),
             latest_step_kind: default_step_kind(),

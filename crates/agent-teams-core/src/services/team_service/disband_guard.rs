@@ -263,6 +263,14 @@ fn team_matches_project_filter(members: &[Task], filter: &str) -> bool {
 impl TeamService {
     /// Runs a read-only disband safety preflight check for a collaboration team.
     pub fn preflight_disband_team(&self, team_id: &str) -> Result<TeamDisbandPreflight> {
+        self.preflight_disband_team_internal(team_id, true)
+    }
+
+    fn preflight_disband_team_internal(
+        &self,
+        team_id: &str,
+        check_git_worktree: bool,
+    ) -> Result<TeamDisbandPreflight> {
         let team = self
             .db
             .get_team(team_id)?
@@ -274,7 +282,7 @@ impl TeamService {
             active_workflows: &active_workflows,
             pending_continuations: &pending_continuations,
             pending_approval_task_ids: &pending_approval_task_ids,
-            check_git_worktree: true,
+            check_git_worktree,
         };
         Ok(evaluate_team_disband_preflight(&team, &members, &ctx))
     }
@@ -283,9 +291,10 @@ impl TeamService {
     /// - When `force == false` and the team has unmerged worktrees, open PRs, unreviewed changes,
     ///   active workflows, pending continuations, or live/waiting/standby members, blocks silent
     ///   disbandment and returns `DisbandTeamOutcome { disbanded: false, preflight, .. }`.
-    /// - When `force == true` or preflight is `Safe`, executes safe two-phase disbandment.
+    /// - When `force == true`, skips redundant disk Git scanning during preflight (DB snapshot
+    ///   only) and executes fast-path disbandment directly.
     pub fn disband_team_safe(&self, team_id: &str, force: bool) -> Result<DisbandTeamOutcome> {
-        let preflight = self.preflight_disband_team(team_id)?;
+        let preflight = self.preflight_disband_team_internal(team_id, !force)?;
         if preflight.closure_stage == TeamClosureStage::Disbanded {
             let team = self.db.get_team(team_id)?;
             return Ok(DisbandTeamOutcome {
@@ -306,7 +315,7 @@ impl TeamService {
         let team = self.disband_team(team_id)?;
         Ok(DisbandTeamOutcome {
             disbanded: true,
-            forced: force && preflight.requires_high_risk_confirmation,
+            forced: force,
             team: Some(team),
             preflight,
         })
@@ -316,6 +325,7 @@ impl TeamService {
     /// - ONLY disbands `TeamStatus::Completed` teams with `ArchiveRiskLevel::Safe` (no unmerged
     ///   worktrees, no open PRs, no unreviewed diffs, no active workflow/continuation, no live/waiting/standby members).
     /// - Automatically skips and reports every team that still has unmerged deliverables or active planning links.
+    /// - Emits a single coalesced `tasks-updated` + `teams-updated` broadcast after all teams finish.
     pub fn disband_completed_teams(
         &self,
         team_ids: Option<&[String]>,
@@ -382,9 +392,14 @@ impl TeamService {
                 continue;
             }
 
-            if self.disband_team(&team.id).is_ok() {
+            if self.disband_team_internal(&team.id, false).is_ok() {
                 disbanded_ids.push(team.id);
             }
+        }
+
+        if !disbanded_ids.is_empty() {
+            self.task_service.emit_tasks_changed();
+            self.emit_teams_changed();
         }
 
         Ok(BatchDisbandTeamsReport {
@@ -463,6 +478,7 @@ mod tests {
             },
             base_branch: Some("main".to_string()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: "step".to_string(),
@@ -700,6 +716,88 @@ mod tests {
             assert!(!label.contains("continuation_goal"));
             assert!(!label.contains("standby"));
         }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn test_batch_disband_completed_teams_coalesces_events_to_single_broadcast() {
+        struct CountingHost {
+            events: std::sync::Mutex<Vec<String>>,
+        }
+        impl crate::host::HostBridge for CountingHost {
+            fn emit_event(&self, event: &str, _payload: serde_json::Value) {
+                self.events
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(event.to_string());
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let root = std::env::temp_dir().join(format!("baton-batch-emit-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = Arc::new(Database::open(root.join("data.db")).unwrap());
+        let host = Arc::new(CountingHost {
+            events: std::sync::Mutex::new(Vec::new()),
+        });
+        let proj_id = "proj-batch".to_string();
+        db.upsert_project(&Project {
+            id: proj_id.clone(),
+            name: "demo".to_string(),
+            path: root.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: Utc::now().timestamp_millis(),
+        })
+        .unwrap();
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::clone(&host) as Arc<dyn crate::host::HostBridge>,
+            tokio::runtime::Handle::current(),
+        );
+
+        for i in 0..5 {
+            let tid = format!("batch-team-{}", i);
+            db.insert_team(&make_team(&tid, TeamStatus::Completed))
+                .unwrap();
+            db.insert_task(&make_member(
+                &format!("batch-m-{}", i),
+                &tid,
+                "coder",
+                &proj_id,
+                TaskStatus::Done,
+                ISOLATION_WORKTREE_CLEANED,
+                root.to_str().unwrap(),
+            ))
+            .unwrap();
+        }
+
+        // Clear any startup events before measuring batch disband broadcasts
+        host.events.lock().unwrap().clear();
+
+        let report = orch.disband_completed_teams(None, None).unwrap();
+        assert_eq!(report.disbanded_count, 5);
+
+        let emitted = host.events.lock().unwrap().clone();
+        let teams_updated_count = emitted.iter().filter(|e| e.as_str() == "teams-updated").count();
+        let tasks_updated_count = emitted.iter().filter(|e| e.as_str() == "tasks-updated").count();
+        assert_eq!(
+            teams_updated_count, 1,
+            "batch disbanding 5 teams must emit teams-updated exactly ONCE, got: {:?}",
+            emitted
+        );
+        assert_eq!(
+            tasks_updated_count, 1,
+            "batch disbanding 5 teams must emit tasks-updated exactly ONCE, got: {:?}",
+            emitted
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

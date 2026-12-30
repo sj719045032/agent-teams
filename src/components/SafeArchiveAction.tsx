@@ -167,11 +167,28 @@ interface TeamDisbandActionProps {
   children: React.ReactElement<{ onClick?: (e: React.MouseEvent) => void }>;
 }
 
+/** Tracks team IDs with an in-flight disband call to prevent re-entrant double submits. */
+const inFlightDisbandingTeamIds = new Set<string>();
+
+/**
+ * Pure helper to determine whether a freshly resolved backend team preflight represents
+ * equal or higher risk than the local snapshot and should upgrade the open popover.
+ */
+export function mergeTeamDisbandPreflight(
+  local: TeamDisbandPreflight,
+  remote: TeamDisbandPreflight
+): TeamDisbandPreflight {
+  if (remote.teamId !== local.teamId) return local;
+  return remote;
+}
+
 /**
  * Single shared preflight-aware team disband confirmation trigger (`AGENTS.md §1.9`).
- * Queries live backend preflight (`preflight_disband_team`) before opening so disk-level
- * unmerged worktrees and cross-session continuations always upgrade the confirmation to
- * high-risk mode and allow explicit force confirmation without deadlocking.
+ *
+ * Opens `ConfirmPopover` immediately (0ms) with the local `preflight` snapshot while
+ * asynchronously refreshing `preflight_disband_team` in the background; if the backend
+ * detects disk-level unmerged worktrees or cross-session continuations, the open popover
+ * dynamically upgrades its warning text and danger styling without blocking the click.
  */
 export const TeamDisbandAction: React.FC<TeamDisbandActionProps> = ({
   preflight,
@@ -186,36 +203,59 @@ export const TeamDisbandAction: React.FC<TeamDisbandActionProps> = ({
   );
   const [livePreflight, setLivePreflight] =
     useState<TeamDisbandPreflight | null>(null);
-  const checkingRef = useRef(false);
+  const [checkingPreflight, setCheckingPreflight] = useState(false);
+  const preflightSeqRef = useRef(0);
 
   const effectivePreflight =
     livePreflight && livePreflight.teamId === preflight.teamId
       ? livePreflight
       : preflight;
 
-  const handleTriggerClick = async (e: React.MouseEvent) => {
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen);
+    if (!nextOpen) {
+      preflightSeqRef.current += 1;
+      setCheckingPreflight(false);
+    }
+  };
+
+  const handleTriggerClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (open) {
-      setOpen(false);
+    if (inFlightDisbandingTeamIds.has(preflight.teamId)) {
       return;
     }
-    if (checkingRef.current) return;
+    if (open) {
+      handleOpenChange(false);
+      return;
+    }
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
     const capturedRect: ConfirmPopoverAnchorRect = {
       top: rect.top,
       bottom: rect.bottom,
       right: rect.right,
     };
-    checkingRef.current = true;
-    try {
-      const fetcher = resolvePreflight ?? api.preflightDisbandTeam;
-      const resolved = await fetcher(preflight.teamId).catch(() => preflight);
-      setLivePreflight(resolved);
-      setAnchorRect(capturedRect);
-      setOpen(true);
-    } finally {
-      checkingRef.current = false;
-    }
+
+    // Open immediately (0ms) with local preflight snapshot; refresh live backend preflight async.
+    setAnchorRect(capturedRect);
+    setLivePreflight(null);
+    setOpen(true);
+    setCheckingPreflight(true);
+
+    const seq = ++preflightSeqRef.current;
+    const fetcher = resolvePreflight ?? api.preflightDisbandTeam;
+    void fetcher(preflight.teamId)
+      .then((resolved) => {
+        if (seq !== preflightSeqRef.current) return;
+        setLivePreflight(mergeTeamDisbandPreflight(preflight, resolved));
+      })
+      .catch(() => {
+        // Keep local preflight snapshot on transient IPC failure.
+      })
+      .finally(() => {
+        if (seq === preflightSeqRef.current) {
+          setCheckingPreflight(false);
+        }
+      });
   };
 
   const isHighRisk = effectivePreflight.requiresHighRiskConfirmation;
@@ -236,14 +276,16 @@ export const TeamDisbandAction: React.FC<TeamDisbandActionProps> = ({
       reasons: combined,
     });
   } else {
-    description = t("team.disbandConfirmDesc");
+    description = checkingPreflight
+      ? `${t("team.disbandConfirmDesc")} (${t("archiveSafety.singleTeamCheckingHint")})`
+      : t("team.disbandConfirmDesc");
   }
 
   return (
     <ConfirmPopover
       open={open}
       anchorRect={anchorRect}
-      onOpenChange={setOpen}
+      onOpenChange={handleOpenChange}
       title={
         isHighRisk
           ? t("archiveSafety.singleTeamConfirmTitleHighRisk")
@@ -258,12 +300,20 @@ export const TeamDisbandAction: React.FC<TeamDisbandActionProps> = ({
       cancelText={t("common.actions.cancel")}
       danger={isHighRisk}
       onConfirm={async () => {
-        await onConfirmDisband(isHighRisk);
+        if (inFlightDisbandingTeamIds.has(preflight.teamId)) {
+          return;
+        }
+        inFlightDisbandingTeamIds.add(preflight.teamId);
+        try {
+          await onConfirmDisband(isHighRisk);
+        } finally {
+          inFlightDisbandingTeamIds.delete(preflight.teamId);
+        }
       }}
     >
       {React.cloneElement(children, {
         onClick: (e: React.MouseEvent) => {
-          void handleTriggerClick(e);
+          handleTriggerClick(e);
         },
       })}
     </ConfirmPopover>

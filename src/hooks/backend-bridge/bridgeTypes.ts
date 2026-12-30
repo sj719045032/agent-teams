@@ -62,12 +62,15 @@ export type BackendBridgeApi = Pick<
       | "listPendingContinuations"
       | "onBacklogUpdated"
       | "onContinuationsUpdated"
+      | "notifyWindowFocused"
     >
   >;
 
 export interface BackendBridgeDeps {
   api?: BackendBridgeApi;
   store?: AppStore;
+  attentionRefreshDebounceMs?: number;
+  windowFocusThrottleMs?: number;
 }
 
 export interface BackendBridgeController {

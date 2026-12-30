@@ -1565,6 +1565,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "正在等待后台命令结束".into(),
             latest_step_kind: crate::models::default_step_kind(),

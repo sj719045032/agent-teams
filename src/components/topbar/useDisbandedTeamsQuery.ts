@@ -310,13 +310,13 @@ export function useDisbandedTeamsQuery(params: {
     const versionChanged = lastFetchedVersionRef.current !== disbandedVersionKey;
 
     if (teamFilter === "active") {
-      // Only prime or refresh unfiltered count/page 1 when opening fresh or disbanded list changed;
-      // switching back from disbanded tab preserves loaded pages without redundant IPC.
-      if (!versionChanged && currentState.unfilteredTotal !== null) {
-        return;
+      // Lazy-load disbanded teams only when the user actually visits the "disbanded" tab,
+      // eliminating repeated full-page IPC fetches during rapid disbanding on the active tab.
+      // When the fallback disbanded snapshot changes while on the active tab, mark any previously
+      // fetched page stale so switching to "disbanded" fetches fresh results immediately.
+      if (versionChanged && currentState.loadedFromBackend) {
+        lastFetchedVersionRef.current = null;
       }
-      lastFetchedVersionRef.current = disbandedVersionKey;
-      void controller.fetchFirstPage("");
       return;
     }
 
@@ -365,7 +365,12 @@ export function useDisbandedTeamsQuery(params: {
   }, [queryState.loadedFromBackend, queryState.items, fallbackDisbandedTeams, search]);
 
   const disbandedTabCount =
-    queryState.unfilteredTotal ?? fallbackDisbandedTeams.length;
+    fallbackDisbandedTeams.length < DISBANDED_TEAMS_PAGE_SIZE
+      ? lastFetchedVersionRef.current === disbandedVersionKey &&
+        queryState.unfilteredTotal !== null
+        ? queryState.unfilteredTotal
+        : fallbackDisbandedTeams.length
+      : Math.max(queryState.unfilteredTotal ?? 0, fallbackDisbandedTeams.length);
 
   return {
     disbandedTeams,

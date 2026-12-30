@@ -177,6 +177,20 @@ impl TaskService {
         had_active
     }
 
+    /// Non-blocking worker detach + immediate `SIGTERM` (returns OS PID for async `SIGKILL` fallback).
+    pub(crate) fn detach_and_stop_task_worker_nonblocking(&self, task_id: &str) -> Option<u32> {
+        let pid = self.workers.detach_and_send_sigterm(task_id);
+        self.emit_event(
+            "task-stream",
+            TaskStreamEvent {
+                task_id: task_id.to_string(),
+                active: false,
+                text: String::new(),
+            },
+        );
+        pid
+    }
+
     pub(crate) fn remove_queued_launch(&self, task_id: &str) {
         self.queued_launches
             .lock()

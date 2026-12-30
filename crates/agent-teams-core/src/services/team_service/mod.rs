@@ -30,6 +30,7 @@ use crate::services::continuation_service::{ContinuationService, MasterContinuat
 use crate::services::git_service::GitService;
 use crate::services::report_batch::CallbackSignal;
 use crate::services::task_service::TaskService;
+use crate::services::worktree_cleanup_service::WorktreeCleanupService;
 use crate::services::KeyedLockMap;
 use anyhow::{anyhow, Result};
 use crate::services::watchdog::StallAlertTracker;
@@ -40,6 +41,7 @@ use tokio::sync::mpsc;
 pub struct TeamServiceDeps {
     pub db: Arc<Database>,
     pub host: Arc<dyn HostBridge>,
+    pub runtime: tokio::runtime::Handle,
     pub scheduler: Arc<TaskScheduler>,
     pub continuation: Arc<MasterContinuationEngine>,
     pub stall_alerts: Arc<StallAlertTracker>,
@@ -52,6 +54,7 @@ pub struct TeamServiceDeps {
     pub task_service: Arc<TaskService>,
     pub git_service: Arc<GitService>,
     pub continuation_service: Arc<ContinuationService>,
+    pub worktree_cleanup_service: Arc<WorktreeCleanupService>,
 }
 
 /// Multi-agent team collaboration bus, `@mention` wakeup, lifecycle convergence, and safe
@@ -59,6 +62,7 @@ pub struct TeamServiceDeps {
 pub struct TeamService {
     db: Arc<Database>,
     host: Arc<dyn HostBridge>,
+    runtime: tokio::runtime::Handle,
     scheduler: Arc<TaskScheduler>,
     continuation: Arc<MasterContinuationEngine>,
     stall_alerts: Arc<StallAlertTracker>,
@@ -71,6 +75,7 @@ pub struct TeamService {
     task_service: Arc<TaskService>,
     git_service: Arc<GitService>,
     continuation_service: Arc<ContinuationService>,
+    worktree_cleanup_service: Arc<WorktreeCleanupService>,
 }
 
 impl TeamService {
@@ -78,6 +83,7 @@ impl TeamService {
         Self {
             db: deps.db,
             host: deps.host,
+            runtime: deps.runtime,
             scheduler: deps.scheduler,
             continuation: deps.continuation,
             stall_alerts: deps.stall_alerts,
@@ -90,6 +96,7 @@ impl TeamService {
             task_service: deps.task_service,
             git_service: deps.git_service,
             continuation_service: deps.continuation_service,
+            worktree_cleanup_service: deps.worktree_cleanup_service,
         }
     }
 

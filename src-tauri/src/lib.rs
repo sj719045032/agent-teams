@@ -110,11 +110,14 @@ fn delete_project(state: State<'_, AppState>, id: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn list_tasks(state: State<'_, AppState>, include_archived: bool) -> Result<Vec<Task>, String> {
-    state
-        .orch
-        .db
-        .list_tasks(include_archived)
+async fn list_tasks(
+    state: State<'_, AppState>,
+    include_archived: bool,
+) -> Result<Vec<Task>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.db.list_tasks(include_archived))
+        .await
+        .map_err(|e| format!("查询任务列表线程失败: {}", e))?
         .map_err(|e| e.to_string())
 }
 
@@ -237,23 +240,30 @@ fn resolve_task_approval(
 }
 
 #[tauri::command]
-fn list_teams(state: State<'_, AppState>) -> Result<Vec<models::TeamDetail>, String> {
-    state.orch.list_team_details().map_err(|e| e.to_string())
+async fn list_teams(state: State<'_, AppState>) -> Result<Vec<models::TeamDetail>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.list_team_details())
+        .await
+        .map_err(|e| format!("查询协作小队线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn list_disbanded_teams(
+async fn list_disbanded_teams(
     state: State<'_, AppState>,
     limit: Option<i64>,
     offset: Option<i64>,
     search: Option<String>,
 ) -> Result<models::TeamPage, String> {
+    let orch = Arc::clone(&state.orch);
     let lim = limit.unwrap_or(agent_teams_core::services::team_service::DEFAULT_DISBANDED_TEAMS_LIMIT);
     let off = offset.unwrap_or(0);
-    state
-        .orch
-        .list_disbanded_team_details(lim, off, search.as_deref())
-        .map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(move || {
+        orch.list_disbanded_team_details(lim, off, search.as_deref())
+    })
+    .await
+    .map_err(|e| format!("查询已解散小队线程失败: {}", e))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -314,8 +324,17 @@ fn post_team_message(
 }
 
 #[tauri::command]
-fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::Team, String> {
-    state.orch.disband_team(&team_id).map_err(|e| e.to_string())
+async fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::Team, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.disband_team(&team_id))
+        .await
+        .map_err(|e| format!("解散小队线程失败: {}", e))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn notify_window_focused(state: State<'_, AppState>) {
+    state.orch.notify_window_focused();
 }
 
 #[tauri::command]
@@ -1673,6 +1692,7 @@ pub fn run() {
             get_team_detail,
             post_team_message,
             disband_team,
+            notify_window_focused,
             preflight_disband_team,
             disband_team_safe,
             disband_completed_teams,

@@ -7,7 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 
 impl Database {
-    fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    pub(super) fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         let access_mode_raw: String = row.get(33).unwrap_or_default();
         let mounted_raw: String = row.get(34).unwrap_or_else(|_| "[]".to_string());
         let mounted_task_ids: Vec<String> = serde_json::from_str(&mounted_raw).unwrap_or_default();
@@ -40,6 +40,7 @@ impl Database {
             team_id: row.get(25).unwrap_or(None),
             member_name: row.get(26).unwrap_or_default(),
             pr_url: row.get(27).unwrap_or(None),
+            merged_pr_head_sha: row.get(35).unwrap_or(None),
             latest_step_kind: row
                 .get::<_, String>(28)
                 .unwrap_or_else(|_| crate::models::default_step_kind()),
@@ -69,7 +70,7 @@ impl Database {
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
                 last_activity_at, created_at, updated_at, team_id, member_name, pr_url, latest_step_kind,
                 verify_retries_used, inherit_workdir_from, workflow_run_id, workflow_step_id,
-                access_mode, mounted_task_ids_json
+                access_mode, mounted_task_ids_json, merged_pr_head_sha
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
@@ -77,7 +78,7 @@ impl Database {
                 ?18, ?19, ?20, ?21,
                 ?22, ?23, ?24, ?25, ?26, ?27, ?28,
                 ?29, ?30, ?31, ?32,
-                ?33, ?34
+                ?33, ?34, ?35
             )",
             params![
                 t.id,
@@ -114,6 +115,7 @@ impl Database {
                 t.workflow_step_id,
                 t.access_mode.as_str(),
                 mounted_json,
+                t.merged_pr_head_sha,
             ],
         )?;
         Ok(())
@@ -128,7 +130,7 @@ impl Database {
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
                     t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
-                    t.access_mode, t.mounted_task_ids_json
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
@@ -139,7 +141,7 @@ impl Database {
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
                     t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
-                    t.access_mode, t.mounted_task_ids_json
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.status != 'archived'
@@ -159,7 +161,7 @@ impl Database {
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
                     t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
-                    t.access_mode, t.mounted_task_ids_json
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
@@ -176,7 +178,7 @@ impl Database {
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
                     t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
-                    t.access_mode, t.mounted_task_ids_json
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.project_id = ?1",
@@ -194,7 +196,7 @@ impl Database {
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
                     t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
-                    t.access_mode, t.mounted_task_ids_json
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.team_id = ?1
@@ -636,6 +638,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_task_merged_pr_head_sha(
+        &self,
+        task_id: &str,
+        head_sha: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let normalized = head_sha.map(str::trim).filter(|s| !s.is_empty());
+        conn.execute(
+            "UPDATE tasks SET merged_pr_head_sha = ?1, updated_at = ?2 WHERE id = ?3",
+            params![normalized, now, task_id],
+        )?;
+        Ok(())
+    }
+
     pub fn clear_task_conversation_id(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
@@ -697,6 +714,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "working".to_string(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -802,6 +820,7 @@ mod tests {
             branch_name: Some("feat/pr-persistence-1234".to_string()),
             base_branch: Some("main".to_string()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".to_string(),
             latest_step_kind: crate::models::default_step_kind(),

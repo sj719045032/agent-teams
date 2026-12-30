@@ -37,11 +37,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// Initial delay after startup before the first background PR merge patrol tick.
 const PR_SYNC_INITIAL_DELAY: Duration = Duration::from_secs(30);
 /// Periodic interval between background PR merge patrol sweeps.
 const PR_SYNC_INTERVAL: Duration = Duration::from_secs(120);
+/// Minimum cooldown between focus-triggered background PR sync wakeups.
+const PR_SYNC_FOCUS_COOLDOWN: Duration = Duration::from_secs(20);
 /// Cooldown applied when GitHub API reports primary or secondary rate limiting.
 pub(crate) const PR_SYNC_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// Cooldown applied when `gh` CLI binary is not installed on the host.
@@ -128,6 +131,80 @@ fn extract_pr_host(pr_url: Option<&str>) -> String {
     }
 }
 
+/// Single batched GraphQL target group partitioned strictly by `(host, owner, repo, repo_dir)`
+/// so Fork / cross-repo PRs never collide with local `origin` repository numbers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GithubPrBatchGroup {
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub repo_dir: String,
+    pub targets: Vec<(String, u64)>,
+}
+
+pub(crate) fn group_github_prs_for_batch<F>(
+    all_tasks: &[Task],
+    projects_by_id: &HashMap<String, Project>,
+    is_host_in_backoff: F,
+) -> Vec<GithubPrBatchGroup>
+where
+    F: Fn(&str) -> bool,
+{
+    type GroupKey = (String, String, String, String);
+    let mut index_by_key: HashMap<GroupKey, usize> = HashMap::new();
+    let mut groups: Vec<GithubPrBatchGroup> = Vec::new();
+
+    for task in all_tasks {
+        let Some(project) = projects_by_id.get(&task.project_id) else {
+            continue;
+        };
+        if !is_task_eligible_for_pr_merge_sync(task, project) {
+            continue;
+        }
+        let Some(raw_url) = task
+            .pr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some((host, owner, repo, pr_number)) = git::parse_github_pr_url(raw_url) else {
+            continue;
+        };
+        if is_host_in_backoff(&host) {
+            continue;
+        }
+        let repo_dir = if Path::new(&project.path).exists() && git::is_git_repo(&project.path) {
+            project.path.clone()
+        } else {
+            task.workdir.clone()
+        };
+        let key = (
+            host.to_ascii_lowercase(),
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase(),
+            repo_dir.clone(),
+        );
+        let idx = *index_by_key.entry(key).or_insert_with(|| {
+            let next = groups.len();
+            groups.push(GithubPrBatchGroup {
+                host: host.clone(),
+                owner: owner.clone(),
+                repo: repo.clone(),
+                repo_dir: repo_dir.clone(),
+                targets: Vec::new(),
+            });
+            next
+        });
+        if !groups[idx].targets.iter().any(|(u, _)| u == raw_url) {
+            groups[idx].targets.push((raw_url.to_string(), pr_number));
+        }
+    }
+
+    groups
+}
+
 pub struct PrSyncService {
     db: Arc<Database>,
     host: Arc<dyn HostBridge>,
@@ -139,6 +216,8 @@ pub struct PrSyncService {
     backoff_until: Mutex<Option<Instant>>,
     auth_backoff_by_host: Mutex<HashMap<String, Instant>>,
     sync_lock: Mutex<()>,
+    wakeup_notify: Arc<Notify>,
+    last_focus_wakeup: Mutex<Option<Instant>>,
 }
 
 impl PrSyncService {
@@ -154,16 +233,53 @@ impl PrSyncService {
             backoff_until: Mutex::new(None),
             auth_backoff_by_host: Mutex::new(HashMap::new()),
             sync_lock: Mutex::new(()),
+            wakeup_notify: Arc::new(Notify::new()),
+            last_focus_wakeup: Mutex::new(None),
         }
     }
 
-    /// Runs one synchronous PR merge & CI sensing pass using live `gh` commands.
+    /// Non-blocking focus wakeup triggered when the user returns to the app window.
+    /// Enforces `PR_SYNC_FOCUS_COOLDOWN` (20s) and skips work if currently in global backoff.
+    pub fn notify_focus_wakeup(&self) {
+        let now = Instant::now();
+        if self.is_in_backoff(now) {
+            return;
+        }
+        let mut last = self
+            .last_focus_wakeup
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|prev| now.duration_since(prev) < PR_SYNC_FOCUS_COOLDOWN) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        self.wakeup_notify.notify_one();
+    }
+
+    /// Unconditionally wakes the background loop during shutdown so it exits immediately
+    /// without waiting for the periodic 120s interval.
+    pub fn notify_shutdown(&self) {
+        self.wakeup_notify.notify_one();
+    }
+
+    /// Runs one synchronous PR merge & CI sensing pass using batched per-repo GraphQL queries
+    /// (with automatic fallback to `gh pr view` for non-standard PR URLs).
     /// Must be invoked on a blocking thread (never directly on a Tokio async worker thread).
     pub fn sync_merged_prs_once(&self) -> Result<PrMergeSyncReport> {
+        let now = Instant::now();
+        let batch_cache = self.prefetch_github_prs_batched(now);
         self.sync_prs_with_probers(
-            Instant::now(),
+            now,
             false,
-            git::probe_github_pr_info,
+            |repo_dir, branch_name, pr_url| {
+                if let Some(url) = pr_url.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(cached) = batch_cache.get(url) {
+                        return cached.clone();
+                    }
+                }
+                git::probe_github_pr_info(repo_dir, branch_name, pr_url)
+            },
             git::probe_github_pr_checks,
             git::fetch_github_run_failed_log,
             |promoted_id| self.task_service.launch_promoted_task(promoted_id),
@@ -173,6 +289,76 @@ impl PrSyncService {
                 )
             },
         )
+    }
+
+    /// Prefetches GitHub PR metadata in 1 GraphQL call per `(host, owner, repo, repo_dir)` group,
+    /// returning a lookup map keyed by normalized `pr_url` for `sync_merged_prs_once`.
+    ///
+    /// Preserves the exact `(owner, repo)` parsed from each task's `pr_url` so Fork / cross-repo
+    /// PRs always query their real upstream repository rather than local `origin`.
+    fn prefetch_github_prs_batched(
+        &self,
+        now: Instant,
+    ) -> HashMap<String, std::result::Result<RemotePrInfo, RemotePrLookupError>> {
+        let mut results: HashMap<String, std::result::Result<RemotePrInfo, RemotePrLookupError>> =
+            HashMap::new();
+        if self.is_in_backoff(now) || self.shutting_down.load(Ordering::SeqCst) {
+            return results;
+        }
+        let Ok(all_tasks) = self.db.list_tasks(true) else {
+            return results;
+        };
+        let Ok(projects) = self.db.list_projects() else {
+            return results;
+        };
+        let projects_by_id: HashMap<String, Project> =
+            projects.into_iter().map(|p| (p.id.clone(), p)).collect();
+
+        let groups = group_github_prs_for_batch(&all_tasks, &projects_by_id, |host| {
+            self.is_host_in_auth_backoff(host, now)
+        });
+
+        for group in groups {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                break;
+            }
+            match git::probe_github_prs_batch(
+                &group.repo_dir,
+                &group.host,
+                &group.owner,
+                &group.repo,
+                &group.targets,
+            ) {
+                Ok(batch_map) => {
+                    for (url, info) in batch_map {
+                        results.insert(url, Ok(info));
+                    }
+                }
+                Err(
+                    err @ (RemotePrLookupError::RateLimited
+                    | RemotePrLookupError::CliUnavailable
+                    | RemotePrLookupError::NetworkOrTimeout
+                    | RemotePrLookupError::NotAuthenticated),
+                ) => {
+                    for (url, _) in group.targets {
+                        results.insert(url, Err(err.clone()));
+                    }
+                    if matches!(
+                        err,
+                        RemotePrLookupError::RateLimited
+                            | RemotePrLookupError::CliUnavailable
+                            | RemotePrLookupError::NetworkOrTimeout
+                    ) {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    // Gracefully let individual candidates fall back to `probe_github_pr_info`.
+                }
+            }
+        }
+
+        results
     }
 
     fn set_backoff(&self, until: Instant) {
@@ -610,8 +796,20 @@ impl PrSyncService {
             return Ok((false, false));
         }
 
-        // 4. PR is confirmed MERGED -> clear any prior open-PR CI state first, then reuse
-        //    unified 5-step safety evaluator before touching disk.
+        // 4. PR is confirmed MERGED -> persist `merged_pr_head_sha` immediately so synchronous
+        //    local checks (`disband_team`, `delete_task`, `WorktreeCleanupService`) can verify
+        //    Squash/Rebase merges in 2ms without any network `gh` calls.
+        if let Some(oid) = remote_pr
+            .head_ref_oid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.db.update_task_merged_pr_head_sha(&task.id, Some(oid));
+        }
+
+        // Clear any prior open-PR CI state first, then reuse unified 5-step safety evaluator
+        // before touching disk.
         self.continuation_service.clear_task_ci_state(&task.id);
         let safety = git::evaluate_worktree_cleanup_safety_with_pr(
             &task.workdir,
@@ -860,13 +1058,24 @@ impl PrSyncService {
     }
 
     /// Background patrol loop spawned by `Orchestrator::new` for primary data directories.
+    /// Wakes on either periodic `PR_SYNC_INTERVAL` or `window.focus` (`wakeup_notify`).
     pub(crate) async fn run_pr_sync_loop(self: Arc<Self>) {
-        tokio::time::sleep(PR_SYNC_INITIAL_DELAY).await;
+        tokio::select! {
+            _ = tokio::time::sleep(PR_SYNC_INITIAL_DELAY) => {}
+            _ = self.wakeup_notify.notified() => {}
+        }
         let mut interval = tokio::time::interval(PR_SYNC_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+        let mut first_pass = true;
         loop {
-            interval.tick().await;
+            if !first_pass {
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = self.wakeup_notify.notified() => {}
+                }
+            }
+            first_pass = false;
             if self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
@@ -1021,6 +1230,7 @@ mod tests {
             branch_name,
             base_branch,
             pr_url: pr_url.map(str::to_string),
+            merged_pr_head_sha: None,
             agy_conversation_id: Some(format!("conv-{}", id)),
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -2209,6 +2419,15 @@ mod tests {
             .unwrap();
         assert_eq!(merge_report.cleaned.len(), 1);
         assert_eq!(merge_report.cleaned[0].task_id, "s2-timeout");
+        assert_eq!(
+            db.get_task("s2-timeout")
+                .unwrap()
+                .unwrap()
+                .merged_pr_head_sha
+                .as_deref(),
+            Some(head_1.as_str()),
+            "merged PR must persist tasks.merged_pr_head_sha for 2ms local verification"
+        );
         assert!(
             db.get_task_ci_state("s2-timeout").unwrap().is_none(),
             "merged PR must clear stale task_ci_states row"
@@ -2219,6 +2438,77 @@ mod tests {
         );
 
         let _ = git::cleanup_worktree(&repo_str, &t_next.workdir, t_next.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_group_github_prs_for_batch_separates_fork_and_upstream_repos() {
+        let base_dir =
+            std::env::temp_dir().join(format!("baton-pr-fork-group-{}", Uuid::new_v4()));
+        let repo_str = init_repo(&base_dir.join("fork-repo"));
+        run_git(
+            &repo_str,
+            &["remote", "add", "origin", "https://github.com/alice/demo.git"],
+        );
+
+        let proj = sample_project("p-fork", &repo_str, DeliveryPolicy::KeepWorktreeForReview);
+        let mut projects = HashMap::new();
+        projects.insert(proj.id.clone(), proj);
+
+        let t_upstream_42 = sample_task(
+            "t-up-42",
+            "p-fork",
+            TaskStatus::Done,
+            ISOLATION_WORKTREE,
+            &repo_str,
+            Some("feat/a".into()),
+            Some("main".into()),
+            Some("https://github.com/upstream-org/demo/pull/42"),
+        );
+        let t_fork_42 = sample_task(
+            "t-fork-42",
+            "p-fork",
+            TaskStatus::Done,
+            ISOLATION_WORKTREE,
+            &repo_str,
+            Some("feat/b".into()),
+            Some("main".into()),
+            Some("https://github.com/alice/demo/pull/42"),
+        );
+        let t_upstream_99 = sample_task(
+            "t-up-99",
+            "p-fork",
+            TaskStatus::Done,
+            ISOLATION_WORKTREE,
+            &repo_str,
+            Some("feat/c".into()),
+            Some("main".into()),
+            Some("https://github.com/upstream-org/demo/pull/99"),
+        );
+
+        let groups = group_github_prs_for_batch(
+            &[t_upstream_42, t_fork_42, t_upstream_99],
+            &projects,
+            |_| false,
+        );
+        assert_eq!(groups.len(), 2, "fork and upstream repos must never share a GraphQL batch");
+
+        let upstream = groups
+            .iter()
+            .find(|g| g.owner == "upstream-org" && g.repo == "demo")
+            .expect("expected upstream-org/demo group");
+        assert_eq!(upstream.host, "github.com");
+        assert_eq!(upstream.targets.len(), 2);
+        assert_eq!(upstream.targets[0].1, 42);
+        assert_eq!(upstream.targets[1].1, 99);
+
+        let fork = groups
+            .iter()
+            .find(|g| g.owner == "alice" && g.repo == "demo")
+            .expect("expected alice/demo group");
+        assert_eq!(fork.targets.len(), 1);
+        assert_eq!(fork.targets[0].1, 42);
+
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

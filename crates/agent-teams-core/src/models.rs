@@ -962,6 +962,8 @@ pub struct Task {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub pr_url: Option<String>,
+    #[serde(default)]
+    pub merged_pr_head_sha: Option<String>,
     pub agy_conversation_id: Option<String>,
     pub latest_step_text: String,
     #[serde(default = "default_step_kind")]
@@ -1545,6 +1547,81 @@ pub struct TaskCiState {
     #[serde(default)]
     pub last_healed_sha: Option<String>,
     pub checked_at: i64,
+    pub updated_at: i64,
+}
+
+/// First-class lifecycle status for a persisted background worktree cleanup job (schema v23).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorktreeCleanupJobStatus {
+    Pending,
+    Running,
+    Done,
+    Preserved,
+    Cancelled,
+    Failed,
+}
+
+impl WorktreeCleanupJobStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Preserved => "preserved",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "done" => Some(Self::Done),
+            "preserved" => Some(Self::Preserved),
+            "cancelled" | "canceled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        Self::from_str_opt(raw).unwrap_or(Self::Pending)
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Done | Self::Preserved | Self::Cancelled | Self::Failed
+        )
+    }
+}
+
+/// Persistent background worktree cleanup job (`pending_worktree_cleanups`, schema v23).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWorktreeCleanupJob {
+    pub id: String,
+    pub project_id: String,
+    #[serde(default)]
+    pub team_id: Option<String>,
+    pub workdir: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub owner_task_ids: Vec<String>,
+    #[serde(default)]
+    pub member_task_ids: Vec<String>,
+    #[serde(default)]
+    pub member_labels: Vec<String>,
+    pub status: WorktreeCleanupJobStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub attempts: i64,
+    pub created_at: i64,
     pub updated_at: i64,
 }
 

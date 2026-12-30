@@ -46,6 +46,9 @@ use crate::services::delivery_service::{DeliveryRuntime, DeliveryService};
 use crate::services::diagnostics_service::DiagnosticsService;
 use crate::services::file_preview::LocalFilePreview;
 use crate::services::git_service::GitService;
+use crate::services::local_merge_sync_service::{
+    LocalMergeSyncService, LocalMergeSyncServiceDeps,
+};
 use crate::services::master_session_service::MasterSessionService;
 use crate::services::native_swarm::{NativeMultiAgentSnapshot, NativeSwarmService};
 use crate::services::pr_sync_service::{PrMergeSyncReport, PrSyncService, PrSyncServiceDeps};
@@ -60,6 +63,9 @@ use crate::services::watchdog::{
 use crate::services::worker_event_service::WorkerEventService;
 use crate::services::workflow_service::{WorkflowService, WorkflowStepOutcome, WorkflowStepSpec};
 use crate::services::workspace_deliverable_service::WorkspaceDeliverableService;
+use crate::services::worktree_cleanup_service::{
+    WorktreeCleanupService, WorktreeCleanupServiceDeps,
+};
 use crate::services::KeyedLockMap;
 use crate::system_profile::SystemProfile;
 use crate::worker::approval::{ApprovalBroker, PendingApproval};
@@ -110,6 +116,8 @@ pub struct Orchestrator {
     pub task_service: Arc<TaskService>,
     pub project_service: Arc<ProjectService>,
     pub continuation_service: Arc<ContinuationService>,
+    pub worktree_cleanup_service: Arc<WorktreeCleanupService>,
+    pub local_merge_sync_service: Arc<LocalMergeSyncService>,
     pub team_service: Arc<TeamService>,
     pub pr_sync_service: Arc<PrSyncService>,
     pub watchdog_service: Arc<WatchdogService>,
@@ -283,9 +291,28 @@ impl Orchestrator {
             task_service: Arc::clone(&task_service),
             delivery_service: Arc::clone(&delivery_service),
         }));
+        let worktree_cleanup_service = Arc::new(WorktreeCleanupService::new(
+            WorktreeCleanupServiceDeps {
+                db: Arc::clone(&db),
+                host: Arc::clone(&host),
+                project_git_locks: Arc::clone(&project_git_locks),
+                team_locks: Arc::clone(&team_locks),
+                runtime: runtime.clone(),
+                shutting_down: Arc::clone(&shutting_down),
+            },
+        ));
+        let local_merge_sync_service = Arc::new(LocalMergeSyncService::new(
+            LocalMergeSyncServiceDeps {
+                db: Arc::clone(&db),
+                worktree_cleanup_service: Arc::clone(&worktree_cleanup_service),
+                attention_service: Arc::clone(&attention_service),
+                shutting_down: Arc::clone(&shutting_down),
+            },
+        ));
         let team_service = Arc::new(TeamService::new(TeamServiceDeps {
             db: Arc::clone(&db),
             host: Arc::clone(&host),
+            runtime: runtime.clone(),
             scheduler: Arc::clone(&scheduler),
             continuation: Arc::clone(&continuation),
             stall_alerts: Arc::clone(&stall_alerts),
@@ -298,6 +325,7 @@ impl Orchestrator {
             task_service: Arc::clone(&task_service),
             git_service: Arc::clone(&git_service),
             continuation_service: Arc::clone(&continuation_service),
+            worktree_cleanup_service: Arc::clone(&worktree_cleanup_service),
         }));
         let pr_sync_service = Arc::new(PrSyncService::new(PrSyncServiceDeps {
             db: Arc::clone(&db),
@@ -356,6 +384,8 @@ impl Orchestrator {
             task_service,
             project_service,
             continuation_service,
+            worktree_cleanup_service,
+            local_merge_sync_service,
             team_service,
             pr_sync_service,
             watchdog_service,
@@ -403,8 +433,19 @@ impl Orchestrator {
             });
         }
 
-        // 4. Background safe orphan worktree GC scan & remote PR merge patrol (primary data dir only)
+        // 4. Background worktree cleanup queue, local merge sensing, orphan GC & remote PR patrol
+        //    (primary data dir only so isolated unit tests remain deterministic).
         if enable_startup_gc {
+            let cleanup_svc = Arc::clone(&orch.worktree_cleanup_service);
+            runtime.spawn(async move {
+                cleanup_svc.run_background_loop().await;
+            });
+
+            let local_merge_svc = Arc::clone(&orch.local_merge_sync_service);
+            runtime.spawn(async move {
+                local_merge_svc.run_loop().await;
+            });
+
             let pr_sync_svc = Arc::clone(&orch.pr_sync_service);
             runtime.spawn(async move {
                 pr_sync_svc.run_pr_sync_loop().await;
@@ -442,6 +483,13 @@ impl Orchestrator {
 
     pub fn worktrees_root(&self) -> &Path {
         &self.worktrees_root
+    }
+
+    /// Non-blocking wakeup triggered when the desktop window regains focus:
+    /// wakes both zero-subprocess local branch merge sensing and cooldown-guarded PR batch sync.
+    pub fn notify_window_focused(&self) {
+        self.local_merge_sync_service.notify_focus_wakeup();
+        self.pr_sync_service.notify_focus_wakeup();
     }
 
     // ---------- Approval & Attention Service Facade ----------
@@ -1756,6 +1804,9 @@ impl Orchestrator {
 
     pub fn shutdown_all(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
+        self.worktree_cleanup_service.notify();
+        self.local_merge_sync_service.notify_focus_wakeup();
+        self.pr_sync_service.notify_shutdown();
         logging::info("orchestrator", "正在关闭所有 Worker 与常驻总控进程...");
         self.workers.stop_all();
         let pid = self.master_acp_pid.swap(0, Ordering::SeqCst);

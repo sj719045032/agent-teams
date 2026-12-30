@@ -1357,6 +1357,7 @@ export const zhCN = {
     singleTeamConfirmTitleHighRisk: "高风险解散：该小队仍有未完结交付或活跃规划",
     singleTeamConfirmDesc: "检测到：{reasons}。建议先合并或验收相关分支；强行解散将隐藏小队并保留脏 Worktree。确定继续吗？",
     singleTeamConfirmOk: "仍要解散",
+    singleTeamCheckingHint: "正在后台核验工作区改动…",
     singleTeamBlockedToast: "已拦截高风险解散：{reasons}",
     batchTeamCleanedToast: "已安全清理 {disbanded} 个已完结小队",
     batchTeamSkippedToast: "已清理 {disbanded} 个已完结小队；自动跳过 {skipped} 个（{reasons}）",

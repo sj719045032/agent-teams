@@ -485,6 +485,78 @@ pub fn get_diff(
     )
 }
 
+/// Lightweight live diff counter `(files_count, additions, deletions)` using ONLY
+/// `git diff --numstat` + `git ls-files --others --exclude-standard` — never generates a 300KB
+/// raw patch or reads untracked file contents. Intended for high-frequency inbox refresh paths
+/// like `AttentionService::probe_live_delivery_states`.
+pub fn get_diff_stats_only(
+    workdir: &str,
+    base_branch: Option<&str>,
+    isolation_type: &str,
+) -> Result<(i64, i64, i64)> {
+    if !Path::new(workdir).exists() || !is_git_repo(workdir) {
+        return Ok((0, 0, 0));
+    }
+
+    let mut base_ref = "HEAD".to_string();
+    if matches!(isolation_type, "worktree" | "shared") {
+        if let Some(base) = base_branch
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && !b.starts_with('-'))
+        {
+            if let Ok(out) = git_cmd(workdir, &["merge-base", base, "HEAD"]) {
+                if out.status.success() {
+                    let mb = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !mb.is_empty() {
+                        base_ref = mb;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut files_count: i64 = 0;
+    let mut additions: i64 = 0;
+    let mut deletions: i64 = 0;
+
+    let numstat = git_cmd(workdir, &["diff", "--numstat", &base_ref])?;
+    if numstat.status.success() {
+        for line in String::from_utf8_lossy(&numstat.stdout).lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                files_count += 1;
+                additions += parts[0].parse::<i64>().unwrap_or(0);
+                deletions += parts[1].parse::<i64>().unwrap_or(0);
+            }
+        }
+    }
+
+    if let Ok(untracked) = git_cmd(workdir, &["ls-files", "--others", "--exclude-standard"]) {
+        if untracked.status.success() {
+            for rel_path in String::from_utf8_lossy(&untracked.stdout).lines() {
+                let rel = rel_path.trim();
+                if rel.is_empty() {
+                    continue;
+                }
+                files_count += 1;
+                let full_path = Path::new(workdir).join(rel);
+                if let Ok(meta) = std::fs::metadata(&full_path) {
+                    if meta.is_file() && meta.len() <= 64_000 {
+                        if let Ok(bytes) = std::fs::read(&full_path) {
+                            if !bytes.contains(&0) {
+                                let lines = String::from_utf8_lossy(&bytes).lines().count() as i64;
+                                additions += lines;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((files_count, additions, deletions))
+}
+
 pub fn truncate_utf8_safely(s: &mut String, max_bytes: usize) {
     if s.len() > max_bytes {
         let boundary = s.floor_char_boundary(max_bytes);

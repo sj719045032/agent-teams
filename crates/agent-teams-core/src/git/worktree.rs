@@ -4,7 +4,6 @@ use super::cache::{
     caches_root_for_worktrees_root, cleanup_worktree_shared_links, default_caches_root,
     prepare_worktree_shared_caches,
 };
-use super::diff::get_diff;
 use super::naming::{build_feature_branch_name, is_auto_feature_branch, slugify};
 use super::remote::inspect_github_pr_info;
 use super::{
@@ -590,102 +589,82 @@ pub fn is_commit_ancestor(repo_dir: &str, ancestor_sha: &str, descendant_sha: &s
         .unwrap_or(false)
 }
 
-/// Pure, deterministic worktree cleanup safety evaluator given optional remote PR metadata.
+/// Evaluates whether `HEAD` is an ancestor of `base_branch` using a single 1ms local git call
+/// (`git merge-base --is-ancestor HEAD <base_branch>`).
+/// Returns `false` (Fail-Closed) when `base_branch` is missing, empty, starts with `-`, or git fails.
+fn is_head_ancestor_of_base(workdir: &str, base_branch: Option<&str>) -> bool {
+    let Some(base) = base_branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !b.starts_with('-'))
+    else {
+        return false;
+    };
+    git_cmd(workdir, &["merge-base", "--is-ancestor", "HEAD", base])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Checks working-tree cleanliness via a single `git status --porcelain` call (1ms):
+/// - `Ok(true)`: valid git worktree with zero staged/unstaged/untracked changes.
+/// - `Ok(false)`: valid git worktree with dirty/untracked changes.
+/// - `Err(())`: not a valid git worktree or git execution failed (Fail-Closed).
+fn check_worktree_clean_fast(workdir: &str) -> std::result::Result<bool, ()> {
+    let out = git_cmd(workdir, &["status", "--porcelain"]).map_err(|_| ())?;
+    if !out.status.success() {
+        return Err(());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().is_empty())
+}
+
+/// Unified 2ms pure-local worktree cleanup safety formula (zero `get_diff`, zero `git add -A`,
+/// zero synchronous `gh` network calls):
 ///
-/// Enforces a strict Fail-Closed 5-step gate:
-/// 1. Active sibling sharing the same worktree -> blocked (`SharedWithActiveTask`).
-/// 2. Missing worktree dir -> safe (`AlreadyMissing`).
-/// 3. Non-git dir or dirty working tree (including untracked files) -> blocked.
-/// 4. Local zero unmerged changes vs `base_branch` -> safe (`NoUnmergedChanges`).
-/// 5. Remote PR state `merged` AND local `HEAD` is ancestor of `pr.head_ref_oid` -> safe (`PrMerged`);
-///    otherwise blocked (`LocalCommitsAfterPrMerge` / `PrStillOpen` / `PrClosedUnmerged` / `UnmergedChanges`).
-pub fn evaluate_worktree_cleanup_safety_with_pr(
+/// Safe to clean ⟺
+/// 1. Worktree directory is already missing, OR:
+///    a. `git status --porcelain` succeeds and stdout is empty (1ms), AND
+///    b. Commits are safely landed (1ms), satisfying either:
+///       - Remote squash/rebase merge confirmed by background `PrSyncService`:
+///         `merged_pr_head_sha` is present AND `git rev-parse HEAD == merged_pr_head_sha`, OR
+///       - Local ancestor check:
+///         `git merge-base --is-ancestor HEAD <base_branch> == 0`
+///         (naturally covers 0-commit worktrees, FF merges, and `--no-ff` merges).
+///
+/// Strictly Fail-Closed on missing/invalid `base_branch`, non-git directories, or git errors.
+pub fn is_worktree_safe_to_clean_local(
     workdir: &str,
     base_branch: Option<&str>,
-    has_live_peer_sharing: bool,
+    merged_pr_head_sha: Option<&str>,
+) -> bool {
+    let wt_path = Path::new(workdir);
+    if !wt_path.exists() {
+        return true;
+    }
+    match check_worktree_clean_fast(workdir) {
+        Ok(true) => {}
+        Ok(false) | Err(()) => return false,
+    }
+    if let Some(expected_sha) = merged_pr_head_sha
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if head_commit_sha(wt_path)
+            .ok()
+            .is_some_and(|local_head| local_head.eq_ignore_ascii_case(expected_sha))
+        {
+            return true;
+        }
+    }
+    is_head_ancestor_of_base(workdir, base_branch)
+}
+
+/// Pure Step-5 remote PR safety evaluation using an already-verified clean local `HEAD`.
+fn evaluate_remote_pr_safety(
+    workdir: &str,
+    local_head: Option<String>,
     remote_pr: Option<&RemotePrInfo>,
 ) -> WorktreeCleanupSafety {
     let pr_url = remote_pr.and_then(|p| p.url.clone());
     let pr_state = remote_pr.map(|p| p.state.clone());
-
-    if has_live_peer_sharing {
-        return WorktreeCleanupSafety {
-            safe: false,
-            safe_reason: None,
-            block_reason: Some(WorktreeCleanupBlockReason::SharedWithActiveTask),
-            detail: "仍有其他活跃任务共享该 Worktree，已保留现场。".to_string(),
-            pr_url,
-            pr_state,
-            verified_head_sha: None,
-        };
-    }
-
-    let wt_path = Path::new(workdir);
-    if !wt_path.exists() {
-        return WorktreeCleanupSafety {
-            safe: true,
-            safe_reason: Some(WorktreeCleanupSafeReason::AlreadyMissing),
-            block_reason: None,
-            detail: "Worktree 目录已不存在，可安全归档并清理残留记录。".to_string(),
-            pr_url,
-            pr_state,
-            verified_head_sha: None,
-        };
-    }
-
-    if !is_git_repo(workdir) {
-        return WorktreeCleanupSafety {
-            safe: false,
-            safe_reason: None,
-            block_reason: Some(WorktreeCleanupBlockReason::NotAGitRepo),
-            detail: "目录不是有效的 Git Worktree，已保留现场避免误删。".to_string(),
-            pr_url,
-            pr_state,
-            verified_head_sha: None,
-        };
-    }
-
-    if is_dirty(workdir) {
-        return WorktreeCleanupSafety {
-            safe: false,
-            safe_reason: None,
-            block_reason: Some(WorktreeCleanupBlockReason::WorktreeDirty),
-            detail: "Worktree 存在未提交或未跟踪的本地文件，已保留现场。".to_string(),
-            pr_url,
-            pr_state,
-            verified_head_sha: None,
-        };
-    }
-
-    let local_head = head_commit_sha(wt_path).ok();
-
-    // Fast local path: zero unmerged commits/diff against a verified existing `base_branch`
-    // (covers no-op and local merges). When `base_branch` is missing or deleted, `get_diff`
-    // falls back to `HEAD` which would falsely report empty diff — skip fast path and fall
-    // through to strict Step 5 (`headRefOid` ancestry) or Fail-Closed.
-    let has_valid_base_ref = base_branch
-        .map(str::trim)
-        .filter(|b| !b.is_empty() && !b.starts_with('-'))
-        .is_some_and(|base| {
-            git_cmd(workdir, &["merge-base", base, "HEAD"])
-                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-                .unwrap_or(false)
-        });
-    if has_valid_base_ref {
-        if let Ok(diff) = get_diff(workdir, base_branch, "worktree") {
-            if diff.files.is_empty() && diff.raw_diff.trim().is_empty() {
-                return WorktreeCleanupSafety {
-                    safe: true,
-                    safe_reason: Some(WorktreeCleanupSafeReason::NoUnmergedChanges),
-                    block_reason: None,
-                    detail: "本地工作区干净且相对基线分支无未合并改动，可安全清理。".to_string(),
-                    pr_url,
-                    pr_state,
-                    verified_head_sha: local_head,
-                };
-            }
-        }
-    }
 
     match remote_pr {
         Some(pr) if pr.state == "merged" => {
@@ -754,11 +733,102 @@ pub fn evaluate_worktree_cleanup_safety_with_pr(
     }
 }
 
-/// Evaluates whether a task's isolated worktree is verified safe to remove.
+/// Pure, deterministic worktree cleanup safety evaluator given optional remote PR metadata.
 ///
-/// Runs fast local checks first (zero network when shared/dirty/missing/already merged locally),
-/// and queries GitHub PR metadata via `gh pr view` ONLY when the worktree is clean and still has
-/// local commits ahead of `base_branch`. Must be called WITHOUT holding `project_git_lock`.
+/// Enforces a strict Fail-Closed 5-step gate (zero `get_diff` calls):
+/// 1. Active sibling sharing the same worktree -> blocked (`SharedWithActiveTask`).
+/// 2. Missing worktree dir -> safe (`AlreadyMissing`).
+/// 3. Non-git dir or dirty working tree (including untracked files) via 1ms `git status --porcelain` -> blocked.
+/// 4. Local zero unmerged commits (`git merge-base --is-ancestor HEAD <base_branch> == 0`) -> safe (`NoUnmergedChanges`).
+/// 5. Remote PR state `merged` AND local `HEAD` is ancestor of `pr.head_ref_oid` -> safe (`PrMerged`);
+///    otherwise blocked (`LocalCommitsAfterPrMerge` / `PrStillOpen` / `PrClosedUnmerged` / `UnmergedChanges`).
+pub fn evaluate_worktree_cleanup_safety_with_pr(
+    workdir: &str,
+    base_branch: Option<&str>,
+    has_live_peer_sharing: bool,
+    remote_pr: Option<&RemotePrInfo>,
+) -> WorktreeCleanupSafety {
+    let pr_url = remote_pr.and_then(|p| p.url.clone());
+    let pr_state = remote_pr.map(|p| p.state.clone());
+
+    if has_live_peer_sharing {
+        return WorktreeCleanupSafety {
+            safe: false,
+            safe_reason: None,
+            block_reason: Some(WorktreeCleanupBlockReason::SharedWithActiveTask),
+            detail: "仍有其他活跃任务共享该 Worktree，已保留现场。".to_string(),
+            pr_url,
+            pr_state,
+            verified_head_sha: None,
+        };
+    }
+
+    let wt_path = Path::new(workdir);
+    if !wt_path.exists() {
+        return WorktreeCleanupSafety {
+            safe: true,
+            safe_reason: Some(WorktreeCleanupSafeReason::AlreadyMissing),
+            block_reason: None,
+            detail: "Worktree 目录已不存在，可安全归档并清理残留记录。".to_string(),
+            pr_url,
+            pr_state,
+            verified_head_sha: None,
+        };
+    }
+
+    match check_worktree_clean_fast(workdir) {
+        Err(()) => {
+            return WorktreeCleanupSafety {
+                safe: false,
+                safe_reason: None,
+                block_reason: Some(WorktreeCleanupBlockReason::NotAGitRepo),
+                detail: "目录不是有效的 Git Worktree，已保留现场避免误删。".to_string(),
+                pr_url,
+                pr_state,
+                verified_head_sha: None,
+            };
+        }
+        Ok(false) => {
+            return WorktreeCleanupSafety {
+                safe: false,
+                safe_reason: None,
+                block_reason: Some(WorktreeCleanupBlockReason::WorktreeDirty),
+                detail: "Worktree 存在未提交或未跟踪的本地文件，已保留现场。".to_string(),
+                pr_url,
+                pr_state,
+                verified_head_sha: None,
+            };
+        }
+        Ok(true) => {}
+    }
+
+    let local_head = head_commit_sha(wt_path).ok();
+
+    // Fast 1ms local path: clean worktree whose `HEAD` is already an ancestor of `base_branch`
+    // (naturally covers 0-commit worktrees, FF merges, and `--no-ff` merges without `get_diff`).
+    if is_head_ancestor_of_base(workdir, base_branch) {
+        return WorktreeCleanupSafety {
+            safe: true,
+            safe_reason: Some(WorktreeCleanupSafeReason::NoUnmergedChanges),
+            block_reason: None,
+            detail: "本地工作区干净且相对基线分支无未合并改动，可安全清理。".to_string(),
+            pr_url,
+            pr_state,
+            verified_head_sha: local_head,
+        };
+    }
+
+    evaluate_remote_pr_safety(workdir, local_head, remote_pr)
+}
+
+/// Evaluates whether a task's isolated worktree is verified safe to remove, including an
+/// on-demand GitHub PR lookup when local commits exist ahead of `base_branch`.
+///
+/// NOTE: Only intended for explicit remote verification (`cleanup_merged_worktrees`) or
+/// background sync jobs — MUST NOT be invoked on synchronous interactive disband/delete paths
+/// (use [`is_worktree_safe_to_clean_local`] with persisted `merged_pr_head_sha` instead).
+/// Reuses the first-pass clean verdict and `local_head` without re-running local Git checks.
+/// Must be called WITHOUT holding `project_git_lock`.
 pub fn evaluate_worktree_cleanup_safety(
     project_path: &str,
     workdir: &str,
@@ -788,12 +858,7 @@ pub fn evaluate_worktree_cleanup_safety(
         workdir
     };
     let remote_pr = inspect_github_pr_info(repo_dir, branch_name, pr_url);
-    evaluate_worktree_cleanup_safety_with_pr(
-        workdir,
-        base_branch,
-        has_live_peer_sharing,
-        remote_pr.as_ref(),
-    )
+    evaluate_remote_pr_safety(workdir, local_verdict.verified_head_sha, remote_pr.as_ref())
 }
 
 /// Recreates a fresh isolated worktree from the project's latest `base_branch` (or `HEAD`)
@@ -900,22 +965,12 @@ pub fn recreate_worktree_from_base_in_root(
 
 /// Returns `true` if the worktree has uncommitted working-tree changes (staged, unstaged,
 /// or untracked) OR committed changes not yet merged into `base_branch`.
-/// Conservative on git errors (returns `true` so data is never silently lost).
+///
+/// Uses only 2 local ~1ms commands (`git status --porcelain` + `git merge-base --is-ancestor`),
+/// with zero `get_diff` / raw-patch generation. Fail-Closed (`true`) on missing/invalid
+/// `base_branch`, non-git directories, or git errors.
 pub fn worktree_has_unmerged_changes(workdir: &str, base_branch: Option<&str>) -> bool {
-    let wt_path = Path::new(workdir);
-    if !wt_path.exists() {
-        return false;
-    }
-    if !is_git_repo(workdir) {
-        return true;
-    }
-    if is_dirty(workdir) {
-        return true;
-    }
-    match get_diff(workdir, base_branch, "worktree") {
-        Ok(diff) => !diff.files.is_empty() || !diff.raw_diff.trim().is_empty(),
-        Err(_) => true,
-    }
+    !is_worktree_safe_to_clean_local(workdir, base_branch, None)
 }
 
 pub fn merge_worktree(
@@ -1108,6 +1163,7 @@ pub fn cleanup_worktree(
 
 #[cfg(test)]
 mod tests {
+    use super::super::diff::get_diff;
     use super::super::init_temp_repo;
     use super::*;
     use std::fs;
@@ -1593,6 +1649,150 @@ mod tests {
             second.branch_name.as_deref(),
             true,
         );
+        let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_is_worktree_safe_to_clean_local_six_scenarios() {
+        let repo = init_temp_repo("agent-teams-local-formula");
+        let wt_root = repo.with_extension("worktrees");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Scenario 1: 0-commit blank branch -> SAFE
+        let wt_zero = prepare_workdir_in_root(
+            &repo_str,
+            "demo",
+            "1111aaaa-zero",
+            "zero commit task",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let br_zero = wt_zero.branch_name.clone().unwrap();
+        assert!(is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            None
+        ));
+        assert!(!worktree_has_unmerged_changes(&wt_zero.workdir, Some("main")));
+
+        // Scenario 7 (Fail-Closed): missing / deleted base_branch -> PRESERVED
+        assert!(!is_worktree_safe_to_clean_local(&wt_zero.workdir, None, None));
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("nonexistent-base"),
+            None
+        ));
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("-bad-flag"),
+            None
+        ));
+
+        // Scenario 2: Uncommitted dirty / untracked file -> PRESERVED
+        fs::write(Path::new(&wt_zero.workdir).join("dirty.txt"), "wip\n").unwrap();
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            None
+        ));
+        assert!(worktree_has_unmerged_changes(&wt_zero.workdir, Some("main")));
+
+        // Scenario 3: Unmerged commit -> PRESERVED
+        assert!(git_cmd(&wt_zero.workdir, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&wt_zero.workdir, &["commit", "-m", "feat: unmerged"])
+            .unwrap()
+            .status
+            .success());
+        let commit_sha = head_commit_sha(Path::new(&wt_zero.workdir)).unwrap();
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            None
+        ));
+        assert!(worktree_has_unmerged_changes(&wt_zero.workdir, Some("main")));
+
+        // Scenario 5: `merged_pr_head_sha` matching HEAD (Squash/Rebase Merge) -> SAFE
+        assert!(is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            Some(&commit_sha)
+        ));
+
+        // Scenario 6: New dirty file or commit after PR merge -> PRESERVED even with merged_pr_head_sha
+        fs::write(Path::new(&wt_zero.workdir).join("after.txt"), "extra\n").unwrap();
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            Some(&commit_sha)
+        ));
+        assert!(git_cmd(&wt_zero.workdir, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&wt_zero.workdir, &["commit", "-m", "feat: post merge"])
+            .unwrap()
+            .status
+            .success());
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            Some(&commit_sha)
+        ));
+
+        // Scenario 4a: Local FF merge -> SAFE
+        assert!(git_cmd(&repo_str, &["merge", "--ff-only", &br_zero])
+            .unwrap()
+            .status
+            .success());
+        assert!(is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            None
+        ));
+
+        // Scenario 4b: Local --no-ff merge -> SAFE
+        let wt_noff = prepare_workdir_in_root(
+            &repo_str,
+            "demo",
+            "2222bbbb-noff",
+            "noff merge task",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let br_noff = wt_noff.branch_name.clone().unwrap();
+        fs::write(Path::new(&wt_noff.workdir).join("noff.txt"), "hello\n").unwrap();
+        assert!(git_cmd(&wt_noff.workdir, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&wt_noff.workdir, &["commit", "-m", "feat: noff"])
+            .unwrap()
+            .status
+            .success());
+        assert!(!is_worktree_safe_to_clean_local(
+            &wt_noff.workdir,
+            Some("main"),
+            None
+        ));
+        let merge_res =
+            merge_worktree(&repo_str, &wt_noff.workdir, &br_noff, "main", "noff merge").unwrap();
+        assert!(merge_res.success);
+        assert!(is_worktree_safe_to_clean_local(
+            &wt_noff.workdir,
+            Some("main"),
+            None
+        ));
+
+        // Missing worktree directory -> SAFE
+        cleanup_worktree(&repo_str, &wt_zero.workdir, Some(&br_zero), true).unwrap();
+        cleanup_worktree(&repo_str, &wt_noff.workdir, Some(&br_noff), true).unwrap();
+        assert!(is_worktree_safe_to_clean_local(
+            &wt_zero.workdir,
+            Some("main"),
+            None
+        ));
+
         let _ = fs::remove_dir_all(&wt_root);
         let _ = fs::remove_dir_all(&repo);
     }

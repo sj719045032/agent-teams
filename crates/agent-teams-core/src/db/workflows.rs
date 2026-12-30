@@ -521,6 +521,7 @@ mod tests {
             branch_name: Some("fix/bug-1234".to_string()),
             base_branch: Some("main".to_string()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".to_string(),
             latest_step_kind: crate::models::default_step_kind(),

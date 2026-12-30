@@ -1369,6 +1369,7 @@ export const enUS = {
     singleTeamConfirmTitleHighRisk: "High-Risk Disband: Unmerged Deliverables or Active Plan",
     singleTeamConfirmDesc: "Detected: {reasons}. Review or merge member branches first; forcing disband hides the team while preserving dirty worktrees. Continue anyway?",
     singleTeamConfirmOk: "Disband Anyway",
+    singleTeamCheckingHint: "Checking workspace changes...",
     singleTeamBlockedToast: "Blocked high-risk disband: {reasons}",
     batchTeamCleanedToast: "Safely cleaned up {disbanded} settled team(s)",
     batchTeamSkippedToast: "Cleaned up {disbanded} settled team(s); auto-skipped {skipped} ({reasons})",
