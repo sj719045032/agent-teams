@@ -8,23 +8,11 @@ use super::policy::{
 };
 use super::prompt::build_verify_retry_prompt;
 use super::ContinuationService;
-use crate::git;
 use crate::logging;
 use crate::models::{AppSettings, Task, TaskStatus, Team, TeamStatus};
 use crate::services::delivery_service::DeliveryRuntime;
 use crate::services::report_batch::{PostTaskOutcomeSummary, SystemCallbackEvent};
 use std::sync::Arc;
-
-fn task_has_code_changes(task: &Task) -> bool {
-    if !task.tracks_code_diff() {
-        return false;
-    }
-    if task.diff_files_count > 0 || task.diff_additions > 0 || task.diff_deletions > 0 {
-        return true;
-    }
-    task.isolation_type == "worktree"
-        && git::worktree_has_unmerged_changes(&task.workdir, task.base_branch.as_deref())
-}
 
 #[derive(Default)]
 struct TeamGovernanceAccumulator {
@@ -73,7 +61,7 @@ impl ContinuationService {
         has_auto_promoted_downstream: bool,
     ) {
         let settings = self.db.load_settings().unwrap_or_default();
-        let (verify_cmd, mut ctx) = self.build_task_post_context(&task, &settings, None);
+        let (verify_cmd, mut ctx) = self.build_task_post_context(&task, &settings, None).await;
         let mut directive = decide_post_task_action(&ctx);
 
         // Execute deterministic verification gate when required.
@@ -256,7 +244,7 @@ impl ContinuationService {
         }
     }
 
-    fn build_task_post_context(
+    async fn build_task_post_context(
         &self,
         task: &Task,
         settings: &AppSettings,
@@ -274,26 +262,36 @@ impl ContinuationService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let has_code_changes = forced_code_changes.unwrap_or_else(|| task_has_code_changes(task));
 
-        let initial_fresh = if verify_cmd.is_some() && has_code_changes {
-            self.verification_service
-                .check_verification_freshness(&task.id)
-                .ok()
-                .and_then(|(is_fresh, latest, _)| {
-                    if is_fresh {
-                        latest.map(|r| PostTaskReceiptSnapshot {
-                            receipt_id: r.id,
-                            passed: r.passed,
-                            output_tail: r.output_tail,
-                        })
-                    } else {
-                        None
-                    }
-                })
-        } else {
-            None
-        };
+        // Offload blocking Git workspace baseline & freshness subprocess checks off Tokio worker threads.
+        let verification_service = Arc::clone(&self.verification_service);
+        let task_clone = task.clone();
+        let has_verify_cmd = verify_cmd.is_some();
+        let (has_code_changes, initial_fresh) = tokio::task::spawn_blocking(move || {
+            let changed = forced_code_changes
+                .unwrap_or_else(|| verification_service.task_has_code_changes(&task_clone));
+            let fresh = if has_verify_cmd && changed {
+                verification_service
+                    .check_verification_freshness(&task_clone.id)
+                    .ok()
+                    .and_then(|(is_fresh, latest, _)| {
+                        if is_fresh {
+                            latest.map(|r| PostTaskReceiptSnapshot {
+                                receipt_id: r.id,
+                                passed: r.passed,
+                                output_tail: r.output_tail,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            (changed, fresh)
+        })
+        .await
+        .unwrap_or_else(|_| (forced_code_changes.unwrap_or(true), None));
 
         let ctx = PostTaskContext {
             autonomy,
@@ -504,10 +502,19 @@ impl ContinuationService {
             .find(|m| m.workflow_run_id.is_some())
             .map(|m| (m.workflow_run_id.clone(), m.workflow_step_id.clone()));
 
-        let writable_members: Vec<&Task> = members
-            .iter()
-            .filter(|m| m.has_status(TaskStatus::Done) && task_has_code_changes(m))
+        let verification_service = Arc::clone(&self.verification_service);
+        let done_members: Vec<Task> = members
+            .into_iter()
+            .filter(|m| m.has_status(TaskStatus::Done))
             .collect();
+        let writable_members: Vec<Task> = tokio::task::spawn_blocking(move || {
+            done_members
+                .into_iter()
+                .filter(|m| verification_service.task_has_code_changes(m))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
 
         let mut acc = TeamGovernanceAccumulator::default();
         for member in &writable_members {
@@ -604,7 +611,9 @@ impl ContinuationService {
         settings: &AppSettings,
         acc: &mut TeamGovernanceAccumulator,
     ) -> bool {
-        let (verify_cmd, mut ctx) = self.build_task_post_context(member, settings, Some(true));
+        let (verify_cmd, mut ctx) = self
+            .build_task_post_context(member, settings, Some(true))
+            .await;
         ctx.task_failed_or_stopped = false;
 
         let mut directive = decide_post_task_action(&ctx);
@@ -756,6 +765,7 @@ impl ContinuationService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git;
     use crate::models::{AutonomyLevel, DeliveryPolicy, Project};
     use crate::orchestrator::Orchestrator;
     use chrono::Utc;
@@ -941,5 +951,201 @@ mod tests {
         let _ = std::fs::remove_dir_all(db.worktrees_root());
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&db_dir);
+    }
+
+    #[tokio::test]
+    async fn test_team_readonly_direct_member_on_dirty_repo_skips_verification_gate() {
+        let suffix = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("baton-team-ro-dirty-{}", suffix));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        // External dirty changes in main repo BEFORE team starts
+        std::fs::write(repo_dir.join("base.txt"), "init\nexternal dirty\n").unwrap();
+        std::fs::write(repo_dir.join("external.tmp"), "wip\n").unwrap();
+
+        let db = Arc::new(crate::db::Database::open(root.join("data.db")).unwrap());
+        let mut settings = db.load_settings().unwrap();
+        settings.max_auto_verify_retries = 0;
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let now = Utc::now().timestamp_millis();
+        let proj_name = format!("team-ro-{}", &suffix.to_string()[..8]);
+        db.upsert_project(&Project {
+            id: "proj-team-ro".into(),
+            name: proj_name.clone(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            // Passes only in worktrees that contain coder.txt; fails on main repo!
+            verify_command: Some("test -f coder.txt".into()),
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: now,
+        })
+        .unwrap();
+
+        let team = Team {
+            id: "team-ro-dirty".into(),
+            title: "Dirty repo team".into(),
+            goal: "Research and implement".into(),
+            status: TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 4,
+            handoff_rounds_used: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_team(&team).unwrap();
+
+        // Member 1: Read-only researcher in `direct` mode on dirty main repo (matches baseline)
+        let ro_member = Task {
+            id: "m-researcher".into(),
+            project_id: "proj-team-ro".into(),
+            project_name: proj_name.clone(),
+            title: "Researcher".into(),
+            prompt: "Read-only analysis".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("analysis done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 2, // Even if stale diff stats exist, baseline proves 0 new changes
+            diff_additions: 2,
+            diff_deletions: 0,
+            team_id: Some(team.id.clone()),
+            member_name: "researcher".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&ro_member).unwrap();
+        let ro_baseline = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        db.set_task_workspace_baseline_if_absent(&ro_member.id, &ro_baseline)
+            .unwrap();
+
+        // Member 2: Writable coder in isolated worktree that created `coder.txt`
+        let coder_id = "m-coder".to_string();
+        let wt = git::prepare_workdir_in_root(
+            &repo_str,
+            &proj_name,
+            &coder_id,
+            "Coder feature",
+            "worktree",
+            0,
+            None,
+            db.worktrees_root(),
+        )
+        .unwrap();
+        let wt_path = std::path::PathBuf::from(&wt.workdir);
+        let coder_baseline = git::snapshot_workspace_baseline(&wt_path).unwrap();
+        std::fs::write(wt_path.join("coder.txt"), "implemented\n").unwrap();
+
+        let coder_member = Task {
+            id: coder_id.clone(),
+            project_id: "proj-team-ro".into(),
+            project_name: proj_name.clone(),
+            title: "Coder".into(),
+            prompt: "Implement feature".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("implemented".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: Some(team.id.clone()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&coder_member).unwrap();
+        db.set_task_workspace_baseline_if_absent(&coder_member.id, &coder_baseline)
+            .unwrap();
+
+        orch.continuation_service
+            .run_team_post_completion_governance_and_notify(
+                Arc::clone(&orch) as Arc<dyn DeliveryRuntime>,
+                team,
+                vec![ro_member.clone(), coder_member.clone()],
+                "team settled".into(),
+            )
+            .await;
+
+        assert!(
+            orch.list_task_verifications(&ro_member.id)
+                .unwrap()
+                .is_empty(),
+            "read-only direct team member matching dirty baseline must skip verification gate"
+        );
+        let coder_receipts = orch.list_task_verifications(&coder_member.id).unwrap();
+        assert_eq!(coder_receipts.len(), 1);
+        assert!(coder_receipts[0].passed);
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(db.worktrees_root());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

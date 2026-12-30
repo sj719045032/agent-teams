@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 19;
+pub const LATEST_SCHEMA_VERSION: u32 = 20;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -321,6 +321,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 19,
         name: "backfill_self_closing_ui_cards",
         up: migrate_v19_backfill_self_closing_ui_cards,
+    },
+    Migration {
+        version: 20,
+        name: "task_workspace_baseline",
+        up: migrate_v20_task_workspace_baseline,
     },
 ];
 
@@ -1217,6 +1222,18 @@ fn migrate_v19_backfill_self_closing_ui_cards(conn: &Connection) -> Result<()> {
         )?;
     }
 
+    Ok(())
+}
+
+fn migrate_v20_task_workspace_baseline(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "tasks", "baseline_head_sha", "TEXT")?;
+    ensure_column(conn, "tasks", "baseline_tree_hash", "TEXT")?;
+    ensure_column(
+        conn,
+        "tasks",
+        "workspace_mutated",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     Ok(())
 }
 
@@ -2333,6 +2350,40 @@ mod tests {
             )
             .unwrap();
         assert!(backticked_content.contains("`<ui_cards type=\"tasks\" ids=\"t-1\" />`"));
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v20_task_workspace_baseline_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v19: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 19)
+            .collect();
+        run_migration_list(&conn, &up_to_v19).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 19);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 19);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (20..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        for col in [
+            "baseline_head_sha",
+            "baseline_tree_hash",
+            "workspace_mutated",
+        ] {
+            assert!(
+                column_exists(&conn, "tasks", col).unwrap(),
+                "expected tasks.{col}"
+            );
+        }
 
         let second = run_migrations(&conn).unwrap();
         assert!(second.applied_versions.is_empty());

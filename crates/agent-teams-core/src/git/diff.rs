@@ -1,9 +1,69 @@
 //! Git diff computation and UTF-8 safe truncation for task artifacts.
 
-use super::{current_branch, git_cmd, is_git_repo};
+use super::{
+    current_branch, git_cmd, is_git_repo, workspace_changed_since_baseline, WorkspaceBaseline,
+};
 use crate::models::{DiffFile, DiffResult};
 use anyhow::Result;
 use std::path::Path;
+
+/// Result of computing a task's Git diff while taking its launch [`WorkspaceBaseline`] into account.
+#[derive(Debug, Clone)]
+pub struct TaskDiffOutcome {
+    pub diff: DiffResult,
+    /// - `Some(false)`: baseline matched the workspace exactly (zero new changes by this task).
+    /// - `Some(true)`: workspace mutated relative to baseline.
+    /// - `None`: no baseline recorded or workspace snapshot failed (fallback to standard `get_diff`).
+    pub changed_since_baseline: Option<bool>,
+}
+
+/// Computes a task's diff relative to its launch [`WorkspaceBaseline`].
+///
+/// When `baseline` is present and the workspace's exact state (`HEAD` + working-tree hash)
+/// still equals `baseline`, returns an empty `DiffResult` (`0 files, +0 -0`) with
+/// `changed_since_baseline: Some(false)` so pre-existing external dirty files in `direct` or
+/// `shared` directories are never attributed to a read-only task.
+pub fn get_diff_since_baseline(
+    workdir: &str,
+    base_branch: Option<&str>,
+    isolation_type: &str,
+    baseline: Option<&WorkspaceBaseline>,
+) -> Result<TaskDiffOutcome> {
+    if let Some(base) = baseline {
+        if let Some(changed) = workspace_changed_since_baseline(Path::new(workdir), base) {
+            if !changed {
+                let is_repo = Path::new(workdir).exists() && is_git_repo(workdir);
+                let branch = if is_repo {
+                    current_branch(workdir).unwrap_or_else(|| "HEAD".to_string())
+                } else {
+                    String::new()
+                };
+                return Ok(TaskDiffOutcome {
+                    diff: DiffResult {
+                        files: vec![],
+                        raw_diff: String::new(),
+                        total_additions: 0,
+                        total_deletions: 0,
+                        branch,
+                        is_git_repo: is_repo,
+                    },
+                    changed_since_baseline: Some(false),
+                });
+            }
+            let diff = get_diff(workdir, base_branch, isolation_type)?;
+            return Ok(TaskDiffOutcome {
+                diff,
+                changed_since_baseline: Some(true),
+            });
+        }
+    }
+
+    let diff = get_diff(workdir, base_branch, isolation_type)?;
+    Ok(TaskDiffOutcome {
+        diff,
+        changed_since_baseline: None,
+    })
+}
 
 pub fn get_diff(
     workdir: &str,

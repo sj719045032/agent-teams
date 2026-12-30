@@ -451,6 +451,43 @@ impl VerificationService {
             .map_err(|e| format!("查询任务验证凭证失败: {}", e))
     }
 
+    /// Single source of truth for deciding whether a settled task produced new code changes
+    /// that require deterministic post-task verification & delivery governance.
+    ///
+    /// - Tasks that do not own workspace diffs (`!task.tracks_code_diff()`, e.g. shared team
+    ///   reviewers or cleaned worktrees) always return `false`.
+    /// - When a launch [`git::WorkspaceBaseline`] was recorded for `task`, compares the live
+    ///   workspace (`HEAD` commit SHA + full working-tree hash) against that baseline:
+    ///   - Exact match (`Some(false)`) => `false` (only pre-existing external dirty changes exist;
+    ///     skip verification so read-only tasks on a dirty main repo never false-fail the gate).
+    ///   - Mismatch (`Some(true)`) => `true` (this task genuinely mutated files or `HEAD`).
+    /// - When no baseline was recorded or live snapshotting fails (`None`), falls back
+    ///   Fail-Closed to persisted diff counters / unmerged worktree commits.
+    pub fn task_has_code_changes(&self, task: &Task) -> bool {
+        if !task.tracks_code_diff() {
+            return false;
+        }
+        let project = self.db.get_project(&task.project_id).ok().flatten();
+        let effective_workdir = project
+            .as_ref()
+            .map(|p| resolve_effective_workdir(task, p))
+            .unwrap_or_else(|| task.workdir.clone());
+
+        if let Ok(Some(baseline)) = self.db.get_task_workspace_baseline(&task.id) {
+            if let Some(changed) =
+                git::workspace_changed_since_baseline(Path::new(&effective_workdir), &baseline)
+            {
+                return changed;
+            }
+        }
+
+        if task.diff_files_count > 0 || task.diff_additions > 0 || task.diff_deletions > 0 {
+            return true;
+        }
+        task.isolation_type == "worktree"
+            && git::worktree_has_unmerged_changes(&effective_workdir, task.base_branch.as_deref())
+    }
+
     /// Checks whether `task_id` has a fresh, passing `VerificationReceipt` matching the current
     /// working-tree hash and the project's currently configured `verify_command`.
     ///
@@ -1255,5 +1292,44 @@ mod tests {
                 prompt
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_task_has_code_changes_respects_workspace_baseline_on_dirty_repo() {
+        let repo = TempRepo::new("baton-ver-baseline");
+        // Seed pre-existing external dirty files in main repo BEFORE task starts
+        std::fs::write(repo.dir.join("README.md"), "external wip edit\n").unwrap();
+        std::fs::write(repo.dir.join("external_notes.txt"), "untracked wip\n").unwrap();
+
+        let (orch, db, _events, task_id) =
+            setup_orch_with_task(&repo, Some("echo 'should fail if run' >&2 && exit 1"));
+
+        // Even if stale diff counters exist, matching baseline proves this task made 0 new changes.
+        db.update_task_diff_stats(&task_id, 2, 10, 1).unwrap();
+        let baseline = git::snapshot_workspace_baseline(&repo.dir).unwrap();
+        assert!(db
+            .set_task_workspace_baseline_if_absent(&task_id, &baseline)
+            .unwrap());
+
+        let task = db.get_task(&task_id).unwrap().unwrap();
+        assert!(
+            !orch.verification_service.task_has_code_changes(&task),
+            "read-only task matching dirty repo baseline must report no new code changes"
+        );
+
+        // Once the task mutates a file in the workspace, task_has_code_changes flips to true.
+        std::fs::write(repo.dir.join("agent_change.rs"), "pub fn fix() {}\n").unwrap();
+        assert!(
+            orch.verification_service.task_has_code_changes(&task),
+            "mutated workspace relative to baseline must report code changes"
+        );
+
+        // Resetting baseline to None falls back Fail-Closed to diff stats.
+        std::fs::remove_file(repo.dir.join("agent_change.rs")).unwrap();
+        db.reset_task_workspace_baseline(&task_id).unwrap();
+        assert!(
+            orch.verification_service.task_has_code_changes(&task),
+            "missing baseline must fall back Fail-Closed when diff stats are non-zero"
+        );
     }
 }

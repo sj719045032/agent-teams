@@ -300,6 +300,7 @@ impl TaskService {
         let _ = self.db.update_task_pr_url(&task.id, None);
         let _ = self.db.clear_task_conversation_id(&task.id);
         let _ = self.db.update_task_diff_stats(&task.id, 0, 0, 0);
+        let _ = self.db.reset_task_workspace_baseline(&task.id);
 
         let restored_note = format!(
             "已基于最新 {} 重建独立 Worktree 分支 {}，继续沿用任务上下文执行。",

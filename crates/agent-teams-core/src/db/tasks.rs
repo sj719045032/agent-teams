@@ -264,6 +264,93 @@ impl Database {
         Ok(())
     }
 
+    /// Reads the persisted launch [`crate::git::WorkspaceBaseline`] for `task_id`, if recorded.
+    pub fn get_task_workspace_baseline(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<crate::git::WorkspaceBaseline>> {
+        let conn = self.lock_conn();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT baseline_head_sha, baseline_tree_hash FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((head_opt, tree_opt)) = row else {
+            return Ok(None);
+        };
+        let tree = tree_opt.unwrap_or_default();
+        if tree.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::git::WorkspaceBaseline {
+            head_commit_sha: head_opt.unwrap_or_default(),
+            worktree_tree_hash: tree,
+        }))
+    }
+
+    /// Atomically persists the launch [`crate::git::WorkspaceBaseline`] for `task_id` ONLY when
+    /// no baseline has been recorded yet AND the task has not been marked `workspace_mutated`
+    /// (preserving Fail-Closed invariants across retries, legacy tasks, and resumed runs).
+    /// Returns `Ok(true)` if the baseline was written.
+    pub fn set_task_workspace_baseline_if_absent(
+        &self,
+        task_id: &str,
+        baseline: &crate::git::WorkspaceBaseline,
+    ) -> Result<bool> {
+        if baseline.worktree_tree_hash.trim().is_empty() {
+            return Ok(false);
+        }
+        let conn = self.lock_conn();
+        let affected = conn.execute(
+            "UPDATE tasks
+             SET baseline_head_sha = ?1, baseline_tree_hash = ?2
+             WHERE id = ?3
+               AND workspace_mutated = 0
+               AND (baseline_tree_hash IS NULL OR TRIM(baseline_tree_hash) = '')",
+            params![baseline.head_commit_sha, baseline.worktree_tree_hash, task_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Returns whether this task has been observed to mutate its workspace relative to baseline.
+    pub fn is_task_workspace_mutated(&self, task_id: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let mutated: i64 = conn
+            .query_row(
+                "SELECT workspace_mutated FROM tasks WHERE id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(mutated != 0)
+    }
+
+    /// Records whether `task_id` has mutated its workspace relative to its launch baseline.
+    pub fn mark_task_workspace_mutated(&self, task_id: &str, mutated: bool) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tasks SET workspace_mutated = ?1 WHERE id = ?2",
+            params![if mutated { 1_i64 } else { 0_i64 }, task_id],
+        )?;
+        Ok(())
+    }
+
+    /// Clears the persisted workspace baseline and mutation flag (used when starting a clean
+    /// follow-up on a previously read-only `Done` task or after recreating a cleaned worktree).
+    pub fn reset_task_workspace_baseline(&self, task_id: &str) -> Result<()> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "UPDATE tasks
+             SET baseline_head_sha = NULL, baseline_tree_hash = NULL, workspace_mutated = 0
+             WHERE id = ?1",
+            params![task_id],
+        )?;
+        Ok(())
+    }
+
     pub fn count_running_tasks_for_project(&self, project_id: &str) -> Result<i64> {
         let conn = self.lock_conn();
         let count: i64 = conn.query_row(

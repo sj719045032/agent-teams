@@ -179,6 +179,7 @@ impl WorkerEventService {
                     total_tokens,
                     denied_actions,
                     diff_opt,
+                    workspace_mutated,
                 } => self.settle_worker_done(
                     &orch,
                     task_id,
@@ -187,6 +188,7 @@ impl WorkerEventService {
                     total_tokens,
                     denied_actions,
                     diff_opt,
+                    workspace_mutated,
                 ),
                 WorkerEvent::Error {
                     task_id,
@@ -378,21 +380,33 @@ impl WorkerEventService {
 
         let task_opt = self.db.get_task(&task_id).ok().flatten();
 
-        // Offload potentially slow `git::get_diff` off the single worker event loop
+        // Offload potentially slow `git::get_diff_since_baseline` off the single worker event loop
         // so other concurrent workers' Stream/Step/Approval/Done events never stall.
         if let Some(ref t) = task_opt {
             if t.tracks_code_diff() {
                 let workdir = t.workdir.clone();
                 let base_branch = t.base_branch.clone();
                 let isolation_type = t.isolation_type.clone();
+                let baseline = self
+                    .db
+                    .get_task_workspace_baseline(&task_id)
+                    .ok()
+                    .flatten();
                 let tx = self.worker_event_tx.clone();
                 orch.runtime.spawn(async move {
-                    let diff_opt = tokio::task::spawn_blocking(move || {
-                        git::get_diff(&workdir, base_branch.as_deref(), &isolation_type)
+                    let (diff_opt, workspace_mutated) = tokio::task::spawn_blocking(move || {
+                        match git::get_diff_since_baseline(
+                            &workdir,
+                            base_branch.as_deref(),
+                            &isolation_type,
+                            baseline.as_ref(),
+                        ) {
+                            Ok(outcome) => (Some(outcome.diff), outcome.changed_since_baseline),
+                            Err(_) => (None, None),
+                        }
                     })
                     .await
-                    .ok()
-                    .and_then(|r| r.ok());
+                    .unwrap_or((None, None));
                     let _ = tx.send(WorkerEvent::DoneSettled {
                         task_id,
                         run_id,
@@ -400,6 +414,7 @@ impl WorkerEventService {
                         total_tokens,
                         denied_actions,
                         diff_opt,
+                        workspace_mutated,
                     });
                 });
                 return;
@@ -414,6 +429,7 @@ impl WorkerEventService {
             total_tokens,
             denied_actions,
             None,
+            None,
         );
     }
 
@@ -427,6 +443,7 @@ impl WorkerEventService {
         total_tokens: Option<i64>,
         denied_actions: Vec<String>,
         diff_opt: Option<DiffResult>,
+        workspace_mutated: Option<bool>,
     ) {
         // Re-verify run ownership after async git diff in case a newer run,
         // archive, or delete superseded us while diffing off the event loop.
@@ -443,6 +460,14 @@ impl WorkerEventService {
                 crate::models::STEP_KIND_STEP,
                 Some(tok),
             );
+        }
+        if task_opt.as_ref().is_some_and(|t| t.tracks_code_diff())
+            && workspace_mutated != Some(false)
+        {
+            // Fail-Closed: only an explicit baseline match (`Some(false)`) leaves the task clean;
+            // mutations (`Some(true)`) or missing/failed snapshots (`None`) lock the task so
+            // subsequent retries/follow-ups never absorb prior edits into a new baseline.
+            let _ = self.db.mark_task_workspace_mutated(&task_id, true);
         }
         if let Some(diff) = diff_opt {
             let _ = self.db.update_task_diff_stats(
@@ -894,5 +919,244 @@ mod tests {
             .any(|(e, p)| e == "task-event" && p["taskId"] == "task-stopped" && p["eventType"] == "stopped"));
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_readonly_direct_task_on_dirty_repo_skips_verification_gate_while_mutating_task_triggers_it() {
+        use crate::models::AutonomyLevel;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "baton-wev-dirty-readonly-{}",
+            Uuid::new_v4()
+        ));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Seed pre-existing external dirty edits in main repo (tracked + untracked).
+        std::fs::write(repo_dir.join("README.md"), "base\nexternal wip edit\n").unwrap();
+        std::fs::write(repo_dir.join("external_wip.txt"), "uncommitted external file\n").unwrap();
+
+        let db = Arc::new(Database::open(root.join("data.db")).expect("open temp db"));
+        let mut settings = db.load_settings().unwrap();
+        settings.max_auto_verify_retries = 0;
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let project = Project {
+            id: "proj-dirty-ro".to_string(),
+            name: "dirty-ro".to_string(),
+            path: repo_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".to_string(),
+            // Failing gate: if falsely triggered on a read-only task, this creates a failed receipt!
+            verify_command: Some("echo 'wip broken' >&2 && exit 1".to_string()),
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: Some(AutonomyLevel::Milestone),
+            created_at: 1,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let make_direct_task = |id: &str, title: &str| Task {
+            id: id.to_string(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: title.to_string(),
+            prompt: "Inspect codebase".to_string(),
+            status: TaskStatus::Running.as_str().to_string(),
+            mode: "auto".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: project.path.clone(),
+            branch_name: Some("main".to_string()),
+            base_branch: Some("main".to_string()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        // Case A: Read-only direct task on dirty main repo -> touches NOTHING -> skips verification gate!
+        let ro_id = "task-ro-dirty";
+        db.insert_task(&make_direct_task(ro_id, "Read-only research"))
+            .unwrap();
+        let baseline_ro = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        db.set_task_workspace_baseline_if_absent(ro_id, &baseline_ro)
+            .unwrap();
+
+        let (tx_ro, _rx_ro) = tokio::sync::oneshot::channel();
+        let run_ro = orch.workers.start_new_run(ro_id.to_string(), tx_ro);
+        orch.worker_event_tx
+            .send(WorkerEvent::Done {
+                task_id: ro_id.to_string(),
+                run_id: run_ro,
+                response: "Read-only findings complete.".to_string(),
+                total_tokens: Some(42),
+                denied_actions: vec![],
+            })
+            .unwrap();
+
+        for _ in 0..600 {
+            if !orch.workers.is_current_run(ro_id, run_ro)
+                && !orch.continuation.is_settlement_in_flight(ro_id)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let ro_settled = db.get_task(ro_id).unwrap().unwrap();
+        assert_eq!(ro_settled.status_enum(), Some(TaskStatus::Done));
+        assert_eq!(ro_settled.diff_files_count, 0);
+        assert_eq!(ro_settled.diff_additions, 0);
+        assert_eq!(ro_settled.diff_deletions, 0);
+        assert!(!db.is_task_workspace_mutated(ro_id).unwrap());
+        assert!(
+            orch.list_task_verifications(ro_id).unwrap().is_empty(),
+            "read-only task matching dirty repo baseline must NEVER trigger verification gate"
+        );
+        let ro_diff = orch.get_task_diff(ro_id).unwrap();
+        assert!(
+            ro_diff.files.is_empty(),
+            "get_task_diff for unchanged read-only task must not report pre-existing external dirty files"
+        );
+
+        // Case B: Writable direct task on the SAME dirty main repo -> edits a file -> MUST trigger gate!
+        let rw_id = "task-rw-dirty";
+        db.insert_task(&make_direct_task(rw_id, "Direct code edit"))
+            .unwrap();
+        let baseline_rw = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        db.set_task_workspace_baseline_if_absent(rw_id, &baseline_rw)
+            .unwrap();
+
+        // Simulate the worker writing a new file during execution.
+        std::fs::write(repo_dir.join("new_feature.rs"), "pub fn feat() {}\n").unwrap();
+
+        let (tx_rw, _rx_rw) = tokio::sync::oneshot::channel();
+        let run_rw = orch.workers.start_new_run(rw_id.to_string(), tx_rw);
+        orch.worker_event_tx
+            .send(WorkerEvent::Done {
+                task_id: rw_id.to_string(),
+                run_id: run_rw,
+                response: "Implemented new_feature.rs".to_string(),
+                total_tokens: Some(88),
+                denied_actions: vec![],
+            })
+            .unwrap();
+
+        for _ in 0..600 {
+            if !orch.workers.is_current_run(rw_id, run_rw)
+                && !orch.continuation.is_settlement_in_flight(rw_id)
+                && !orch.list_task_verifications(rw_id).unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let rw_settled = db.get_task(rw_id).unwrap().unwrap();
+        assert!(rw_settled.diff_files_count > 0);
+        assert!(db.is_task_workspace_mutated(rw_id).unwrap());
+        let rw_receipts = orch.list_task_verifications(rw_id).unwrap();
+        assert_eq!(
+            rw_receipts.len(),
+            1,
+            "mutating task must trigger deterministic verification gate"
+        );
+        assert!(!rw_receipts[0].passed);
+        assert_eq!(rw_receipts[0].exit_code, 1);
+
+        // Case C (Fail-Closed regression): Task with NO recorded baseline (e.g. legacy pre-v19
+        // or failed first snapshot) settles on dirty repo -> MUST lock `workspace_mutated = true`
+        // AND still trigger deterministic verification gate (cannot bypass via subsequent no-op run).
+        let legacy_id = "task-legacy-no-baseline";
+        db.insert_task(&make_direct_task(legacy_id, "Legacy unbaselined edit"))
+            .unwrap();
+        assert!(db.get_task_workspace_baseline(legacy_id).unwrap().is_none());
+
+        let (tx_leg, _rx_leg) = tokio::sync::oneshot::channel();
+        let run_leg = orch.workers.start_new_run(legacy_id.to_string(), tx_leg);
+        orch.worker_event_tx
+            .send(WorkerEvent::Done {
+                task_id: legacy_id.to_string(),
+                run_id: run_leg,
+                response: "Finished without modifying further files".to_string(),
+                total_tokens: Some(15),
+                denied_actions: vec![],
+            })
+            .unwrap();
+
+        for _ in 0..600 {
+            if !orch.workers.is_current_run(legacy_id, run_leg)
+                && !orch.continuation.is_settlement_in_flight(legacy_id)
+                && !orch.list_task_verifications(legacy_id).unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        assert!(
+            db.is_task_workspace_mutated(legacy_id).unwrap(),
+            "missing baseline settlement must fail-closed by setting workspace_mutated = true"
+        );
+        assert!(
+            db.get_task_workspace_baseline(legacy_id).unwrap().is_none(),
+            "missing baseline must stay None so no dirty baseline is retroactively recorded"
+        );
+        let legacy_receipts = orch.list_task_verifications(legacy_id).unwrap();
+        assert_eq!(
+            legacy_receipts.len(),
+            1,
+            "task without baseline on dirty workspace must Fail-Closed and still trigger verification gate"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
