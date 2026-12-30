@@ -188,6 +188,14 @@ export const enUS = {
       activeBreakdownBoth: "{tasks} standalone · {teams} teams",
       activeBreakdownTasks: "{count} active standalone tasks",
       activeBreakdownTeams: "{count} active teams",
+      activeWorkflowTooltip:
+        "Active workflow ({status}) · Step {progress}: {step} · {goal}",
+      activeWorkflowTooltipMulti:
+        "Active workflow ({status}) · Step {progress}: {step} · {goal} (+{extra} more active)",
+      activeWorkflowCapsuleTooltip:
+        "{project} · Active workflow ({status}) · Step {progress}: {step}",
+      activeWorkflowCapsuleTooltipMulti:
+        "{project} · Active workflow ({status}) · Step {progress}: {step} ({total} active workflows)",
       scanRepos: "Scan Local Repos",
       pickFolder: "Pick Folder",
       openIde: "Open in IDE",

@@ -106,7 +106,7 @@ fn workflow_and_delivery_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "start_workflow_run",
-            "description": "为多阶段端到端目标落盘持久化工作流（WorkflowRun），跨上下文压缩与重启不丢进度；不可逆发布步骤会自动停在闸门卡片等待用户确认。",
+            "description": "为跨阶段、多 PR 或明显多步骤的长程目标默认优先落盘持久化工作流（WorkflowRun），跨上下文压缩与重启不丢进度；创建后再派发第一步，并在每步完成时推进工作流；不可逆发布步骤会自动停在闸门卡片等待用户确认。",
             "inputSchema": {
                 "type": "object",
                 "properties": {

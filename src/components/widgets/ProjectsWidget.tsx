@@ -15,11 +15,13 @@ import { useI18n } from "../../i18n";
 import {
   appStoreActions,
   selectProjectActiveWorkMap,
+  selectProjectActiveWorkflowMap,
   useAppStore,
 } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectActiveBadge } from "../ProjectActiveBadge";
+import { ProjectWorkflowBadge } from "../ProjectWorkflowBadge";
 import {
   RowOverflowMenu,
   type RowOverflowMenuItem,
@@ -33,6 +35,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
   const projects = useAppStore((s) => s.projects);
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
   const defaultAutonomyLevel = useAppStore(
     (s) => s.settings.defaultAutonomyLevel ?? "milestone"
   );
@@ -54,6 +57,10 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const activeWorkByProject = useMemo(
     () => selectProjectActiveWorkMap(tasks, teams),
     [tasks, teams]
+  );
+  const activeWorkflowByProject = useMemo(
+    () => selectProjectActiveWorkflowMap(workflowRuns),
+    [workflowRuns]
   );
 
   return (
@@ -112,6 +119,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
         ) : (
           visibleProjects.map((p) => {
             const activeWork = activeWorkByProject.get(p.id);
+            const activeWorkflow = activeWorkflowByProject.get(p.id);
             const isAutonomyOpen = expandedProjectId === p.id;
             const overflowItems: RowOverflowMenuItem[] = [
               {
@@ -206,6 +214,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                     >
                       {p.path}
                     </p>
+                    <ProjectWorkflowBadge summary={activeWorkflow} />
                   </div>
 
                   <div
