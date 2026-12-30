@@ -153,9 +153,32 @@ pub const PROJECT_KIND_USER: &str = "user";
 pub const PROJECT_KIND_WORKSPACE: &str = "workspace";
 
 pub const ISOLATION_DIRECT: &str = "direct";
+pub const ISOLATION_MAIN_BRANCH: &str = "main_branch";
 pub const ISOLATION_WORKTREE: &str = "worktree";
 pub const ISOLATION_SHARED: &str = "shared";
 pub const ISOLATION_WORKTREE_CLEANED: &str = "worktree_cleaned";
+
+/// Returns `true` when `isolation_type` represents an owned Git feature-branch workspace
+/// (either allocated directly in the project's main directory on a feature branch, or backed
+/// off to an isolated Git worktree directory).
+pub fn is_feature_branch_isolation(isolation_type: &str) -> bool {
+    matches!(isolation_type, ISOLATION_WORKTREE | ISOLATION_MAIN_BRANCH)
+}
+
+/// Returns `true` when `isolation_type` represents a feature branch occupying the main repo directory.
+pub fn is_main_branch_isolation(isolation_type: &str) -> bool {
+    isolation_type == ISOLATION_MAIN_BRANCH
+}
+
+/// Returns `true` when `isolation_type` represents an isolated on-disk Git worktree directory.
+pub fn is_worktree_isolation(isolation_type: &str) -> bool {
+    isolation_type == ISOLATION_WORKTREE
+}
+
+/// Returns `true` when `isolation_type` represents a cleaned/released workspace.
+pub fn is_cleaned_isolation(isolation_type: &str) -> bool {
+    isolation_type == ISOLATION_WORKTREE_CLEANED
+}
 
 pub const STEP_KIND_STEP: &str = "step";
 pub const STEP_KIND_THINKING: &str = "thinking";
@@ -956,7 +979,7 @@ pub struct Task {
     pub model: String,  // empty = follow global/agy default, or resolved model id
     #[serde(default = "default_provider_val")]
     pub provider: String, // agy | codex | claude
-    pub isolation_type: String, // direct | worktree
+    pub isolation_type: String, // main_branch | worktree | shared | worktree_cleaned | direct
     pub workdir: String,
     pub branch_name: Option<String>,
     pub base_branch: Option<String>,
@@ -1040,10 +1063,31 @@ impl Task {
             .is_some_and(TaskStatus::is_completed_or_archived)
     }
 
+    /// Returns whether this task owns a dedicated Git feature-branch workspace
+    /// (`main_branch` in main repo dir OR isolated `worktree`).
+    pub fn owns_feature_branch_workspace(&self) -> bool {
+        is_feature_branch_isolation(&self.isolation_type)
+    }
+
+    /// Returns whether this task currently occupies the project's main directory on a feature branch.
+    pub fn is_main_branch_workspace(&self) -> bool {
+        is_main_branch_isolation(&self.isolation_type)
+    }
+
+    /// Returns whether this task owns an isolated Git worktree directory on disk.
+    pub fn is_isolated_worktree(&self) -> bool {
+        is_worktree_isolation(&self.isolation_type)
+    }
+
+    /// Returns whether this task's workspace has been cleaned/released.
+    pub fn is_workspace_cleaned(&self) -> bool {
+        is_cleaned_isolation(&self.isolation_type)
+    }
+
     /// Returns whether this task owns/tracks workspace code diffs.
-    /// Team members sharing another member's worktree (`team_id.is_some() && isolation_type == "shared"`,
+    /// Team members sharing another member's workspace (`team_id.is_some() && isolation_type == "shared"`,
     /// such as a Prompt-constrained code reviewer) do not duplicate the owner's diff stats, and
-    /// tasks whose worktree was already cleaned (`worktree_cleaned`) do not inherit main-repo diffs,
+    /// tasks whose workspace was already cleaned (`worktree_cleaned`) do not inherit main-repo diffs,
     /// while standalone DAG tasks inheriting an upstream workdir still track their own diffs.
     pub fn tracks_code_diff(&self) -> bool {
         self.isolation_type != ISOLATION_WORKTREE_CLEANED

@@ -266,60 +266,108 @@ impl TaskService {
         let prepared = {
             let git_lock = self.project_git_lock(&project.id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-            git::recreate_worktree_from_base_in_root(
+            let (main_dir_occupied, occupied_base) =
+                self.inspect_main_dir_occupancy_locked(&project, &task.id);
+            let plan = git::plan_unified_workdir_in_root(
                 &project.path,
                 &project.name,
                 &task.id,
                 &task.title,
                 Some(&task.prompt),
-                task.base_branch.as_deref(),
+                main_dir_occupied,
+                occupied_base.as_deref(),
+                false,
                 &self.worktrees_root,
-            )?
+            )?;
+            if plan.isolation_type == crate::models::ISOLATION_MAIN_BRANCH {
+                if let Some(ref br) = plan.branch_name {
+                    match git::checkout_main_branch_workspace(&project.path, br) {
+                        Ok(()) => git::PreparedWorkdir {
+                            isolation_type: crate::models::ISOLATION_MAIN_BRANCH.to_string(),
+                            workdir: plan.workdir,
+                            branch_name: plan.branch_name,
+                            base_branch: plan.base_branch,
+                            init_warning: None,
+                        },
+                        Err(_) => git::recreate_worktree_from_base_in_root(
+                            &project.path,
+                            &project.name,
+                            &task.id,
+                            &task.title,
+                            Some(&task.prompt),
+                            task.base_branch.as_deref(),
+                            &self.worktrees_root,
+                        )?,
+                    }
+                } else {
+                    git::recreate_worktree_from_base_in_root(
+                        &project.path,
+                        &project.name,
+                        &task.id,
+                        &task.title,
+                        Some(&task.prompt),
+                        task.base_branch.as_deref(),
+                        &self.worktrees_root,
+                    )?
+                }
+            } else {
+                git::recreate_worktree_from_base_in_root(
+                    &project.path,
+                    &project.name,
+                    &task.id,
+                    &task.title,
+                    Some(&task.prompt),
+                    task.base_branch.as_deref(),
+                    &self.worktrees_root,
+                )?
+            }
         };
 
-        let cache_report = git::prepare_worktree_shared_caches(
-            &project.path,
-            &prepared.workdir,
-            self.db.caches_root(),
-            None,
-        );
-
-        if let Some(script) = project
-            .init_script
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let allowed = matches!(
-                self.diagnostics_service.evaluate_command_guardrail(
-                    Some(&task.id),
-                    Some(&project.id),
-                    "init_script",
-                    script,
-                    Path::new(&project.path),
-                ),
-                GuardrailDecision::Allow
+        if prepared.isolation_type == crate::models::ISOLATION_WORKTREE {
+            let cache_report = git::prepare_worktree_shared_caches(
+                &project.path,
+                &prepared.workdir,
+                self.db.caches_root(),
+                None,
             );
-            if allowed {
-                if let Some(warn_msg) = git::run_worktree_init_script_with_env(
-                    script,
-                    &prepared.workdir,
-                    &project.path,
-                    Duration::from_secs(60),
-                    None,
-                    Some(&cache_report.injected_env),
-                ) {
-                    logging::warn(
-                        "worktree-restore",
-                        &format!("重建 Worktree 后执行 init_script 告警: {}", warn_msg),
-                    );
+
+            if let Some(script) = project
+                .init_script
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let allowed = matches!(
+                    self.diagnostics_service.evaluate_command_guardrail(
+                        Some(&task.id),
+                        Some(&project.id),
+                        "init_script",
+                        script,
+                        Path::new(&project.path),
+                    ),
+                    GuardrailDecision::Allow
+                );
+                if allowed {
+                    if let Some(warn_msg) = git::run_worktree_init_script_with_env(
+                        script,
+                        &prepared.workdir,
+                        &project.path,
+                        Duration::from_secs(60),
+                        None,
+                        Some(&cache_report.injected_env),
+                    ) {
+                        logging::warn(
+                            "worktree-restore",
+                            &format!("重建 Worktree 后执行 init_script 告警: {}", warn_msg),
+                        );
+                    }
                 }
             }
         }
 
         self.db.update_task_workspace(
             &task.id,
-            crate::models::ISOLATION_WORKTREE,
+            &prepared.isolation_type,
             &prepared.workdir,
             prepared.branch_name.as_deref(),
             prepared.base_branch.as_deref(),
@@ -329,11 +377,19 @@ impl TaskService {
         let _ = self.db.update_task_diff_stats(&task.id, 0, 0, 0);
         let _ = self.db.reset_task_workspace_baseline(&task.id);
 
-        let restored_note = format!(
-            "已基于最新 {} 重建独立 Worktree 分支 {}，继续沿用任务上下文执行。",
-            prepared.base_branch.as_deref().unwrap_or("HEAD"),
-            prepared.branch_name.as_deref().unwrap_or("worktree")
-        );
+        let restored_note = if prepared.isolation_type == crate::models::ISOLATION_MAIN_BRANCH {
+            format!(
+                "已基于最新 {} 在主目录切出新特性分支 {}，继续沿用任务上下文执行。",
+                prepared.base_branch.as_deref().unwrap_or("HEAD"),
+                prepared.branch_name.as_deref().unwrap_or("feature")
+            )
+        } else {
+            format!(
+                "已基于最新 {} 重建独立 Worktree 分支 {}，继续沿用任务上下文执行。",
+                prepared.base_branch.as_deref().unwrap_or("HEAD"),
+                prepared.branch_name.as_deref().unwrap_or("worktree")
+            )
+        };
         if let Ok(ev) = self.db.append_task_event(
             &task.id,
             "worktree_restored",
@@ -365,7 +421,7 @@ impl TaskService {
             .and_then(|tasks| {
                 tasks.into_iter().find_map(|other| {
                     if other.id != task.id
-                        && other.isolation_type == "worktree"
+                        && other.owns_feature_branch_workspace()
                         && git::normalize_workdir_key(&other.workdir) == target_key
                     {
                         Some(other.id)
@@ -435,10 +491,15 @@ impl TaskService {
                 &task.id,
             ))
         });
-        let base_branch = task
-            .base_branch
-            .clone()
-            .or_else(|| Some(git::detect_default_base_branch(&project.path)));
+        let base_branch = task.base_branch.clone().or_else(|| {
+            git::detect_baseline_branch(&project.path)
+                .or_else(|| Some(git::detect_default_base_branch(&project.path)))
+        });
+        let start_point = base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && !b.starts_with('-') && git::branch_exists(&project.path, b))
+            .map(str::to_string);
         Some(PendingWorktreeSpec {
             project_path: project.path,
             plan: git::WorkdirPlan {
@@ -446,6 +507,7 @@ impl TaskService {
                 workdir: task.workdir.clone(),
                 branch_name,
                 base_branch,
+                start_point,
                 needs_materialization: true,
             },
             init_script: effective_init_script,
@@ -963,6 +1025,7 @@ mod tests {
                     workdir: "/tmp/wt-a".to_string(),
                     branch_name: Some("feat/a".to_string()),
                     base_branch: Some("main".to_string()),
+                    start_point: None,
                     needs_materialization: true,
                 },
                 init_script: None,
@@ -1100,6 +1163,8 @@ done
 
         let now = chrono::Utc::now().timestamp_millis();
         let repo_str = repo_dir.to_string_lossy().to_string();
+        // Dirty main directory so unified allocator backs off to async worktree materialization
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
         db.upsert_project(&Project {
             id: "proj-async-wt".into(),
             name: "async-wt-demo".into(),
@@ -1242,6 +1307,8 @@ done
         );
         let now = chrono::Utc::now().timestamp_millis();
         let repo_str = repo_dir.to_string_lossy().to_string();
+        // Dirty main directory so unified allocator backs off to async worktree materialization
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
         db.upsert_project(&Project {
             id: "proj-wt-fail".into(),
             name: "wt-fail-demo".into(),
@@ -1356,6 +1423,8 @@ done
         );
         let now = chrono::Utc::now().timestamp_millis();
         let repo_str = repo_dir.to_string_lossy().to_string();
+        // Dirty main directory so unified allocator backs off to async worktree materialization
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
         db.upsert_project(&Project {
             id: "proj-wt-cancel".into(),
             name: "wt-cancel-demo".into(),
@@ -1466,6 +1535,8 @@ done
         );
         let now = chrono::Utc::now().timestamp_millis();
         let repo_str = repo_dir.to_string_lossy().to_string();
+        // Dirty main directory so unified allocator backs off to async worktree materialization
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
         db.upsert_project(&Project {
             id: "proj-owner-wait".into(),
             name: "owner-wait-demo".into(),
@@ -1637,13 +1708,14 @@ done
         run_git(&["add", "-A"]);
         run_git(&["commit", "-m", "add rust and node manifests"]);
 
-        // Populate untracked main-repo node_modules
+        // Populate untracked main-repo node_modules + a dirty marker so unified allocator backs off to worktree
         std::fs::create_dir_all(repo_dir.join("node_modules/tiny")).unwrap();
         std::fs::write(
             repo_dir.join("node_modules/tiny/index.js"),
             "export const ok = true;\n",
         )
         .unwrap();
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
 
         // Stub agy ACP binary that records CARGO_TARGET_DIR, BATON_WORKTREE_CACHE_DIR, and node_modules presence
         let env_log = aux_dir.join("worker_env.log");
@@ -1789,5 +1861,110 @@ done
 
         let _ = std::fs::remove_dir_all(&repo_dir);
         let _ = std::fs::remove_dir_all(&aux_dir);
+    }
+
+    #[tokio::test]
+    async fn test_reconstruct_worktree_spec_preserves_baseline_start_point_against_main_branch_occupant() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "agent-teams-reconstruct-sp-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo_dir.join("README.md"), "# base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        db.upsert_project(&Project {
+            id: "proj-sp".into(),
+            name: "sp-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1000,
+        })
+        .unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let mk_input = |title: &str| DispatchTaskInput {
+            project_id: "proj-sp".into(),
+            title: title.into(),
+            prompt: title.into(),
+            isolation: None,
+            mode: Some("auto".into()),
+            model: None,
+            provider: Some("agy".into()),
+            attachment_ids: vec![],
+            depends_on: vec![],
+            allow_mode_escalation: false,
+            native_team: false,
+            team_id: None,
+            member_name: None,
+            share_workdir_from_task_id: None,
+            extra_dirs: vec![],
+            start_immediately: false,
+        };
+
+        // 1. Task 1 occupies main directory on its feature branch and commits a file there
+        let t1 = orch.dispatch_task(mk_input("Task one on main")).unwrap();
+        assert_eq!(t1.isolation_type, crate::models::ISOLATION_MAIN_BRANCH);
+        std::fs::write(repo_dir.join("task1_only.txt"), "do not leak\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "feat: task1 only"]);
+
+        // 2. Task 2 (standby / deferred) backs off to isolated `worktree` anchored to `main`
+        let t2 = orch.dispatch_task(mk_input("Task two deferred")).unwrap();
+        assert_eq!(t2.isolation_type, crate::models::ISOLATION_WORKTREE);
+        assert_eq!(t2.base_branch.as_deref(), Some("main"));
+
+        // Simulate app restart by reconstructing worktree spec solely from DB task record
+        let spec = orch
+            .task_service
+            .reconstruct_worktree_spec(&t2)
+            .expect("reconstruct_worktree_spec must return a spec");
+        assert_eq!(
+            spec.plan.start_point.as_deref(),
+            Some("main"),
+            "reconstructed worktree spec must preserve baseline start_point"
+        );
+
+        let wt = git::create_worktree_dir(&repo_str, &spec.plan).unwrap();
+        assert!(
+            !Path::new(&wt.workdir).join("task1_only.txt").exists(),
+            "delayed/restarted worktree MUST NOT branch off Task 1's occupied main-dir feature branch"
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

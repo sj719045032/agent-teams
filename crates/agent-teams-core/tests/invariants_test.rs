@@ -1911,7 +1911,7 @@ async fn invariant_team_and_task_dispatch_never_silently_fallback_to_general_for
     let members = parsed["members"].as_array().unwrap();
     assert_eq!(members.len(), 2);
     assert_eq!(members[0]["project"], fx.project_name);
-    assert_eq!(members[0]["isolation_type"], "worktree");
+    assert_eq!(members[0]["isolation_type"], "main_branch");
     assert_eq!(members[1]["project"], fx.project_name);
     assert_eq!(members[1]["isolation_type"], "shared");
 

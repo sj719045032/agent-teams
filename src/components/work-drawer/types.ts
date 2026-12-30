@@ -11,6 +11,7 @@ import {
   isTaskRunning,
   isTaskStandby,
 } from "../../utils/status";
+import { isFeatureBranchIsolation } from "../../utils/closureSafety";
 
 export type WorkDrawerTab = "board" | "timeline" | "swarm" | "diff";
 
@@ -129,8 +130,9 @@ export function computeDeliverableGitCapabilities(
   const hasAnyChanges = hasPersistedDiff || (diff?.files?.length ?? 0) > 0;
   const hasUnmergedChanges = hasAnyChanges && !isBranchMerged && !isPrMerged;
 
+  const ownsFeatureBranch = isFeatureBranchIsolation(deliverable.isolationType);
   const canCreatePr =
-    deliverable.isolationType === "worktree" &&
+    ownsFeatureBranch &&
     !isRunning &&
     !isBranchMerged &&
     !isPrMerged &&
@@ -138,7 +140,7 @@ export function computeDeliverableGitCapabilities(
     (hasUnmergedChanges || isDone);
 
   const canMerge =
-    deliverable.isolationType === "worktree" &&
+    ownsFeatureBranch &&
     !isRunning &&
     hasUnmergedChanges;
 
@@ -174,7 +176,9 @@ function normalizeWorkdirKey(raw: string): string {
 
 function ownerPriorityRank(task: Task): number {
   const isRo = task.accessMode === "read_only";
-  if (!isRo && task.isolationType === "worktree") return 0;
+  if (!isRo && isFeatureBranchIsolation(task.isolationType)) {
+    return 0;
+  }
   if (!isRo && task.isolationType === "direct") return 1;
   if (!isRo) return 2;
   return 3;
@@ -224,7 +228,7 @@ export function deriveDeliverablesFromTasks(
       const roDirKey = normalizeWorkdirKey(ro.workdir);
       return (
         (ownerDirKey !== "" && roDirKey === ownerDirKey) ||
-        ro.isolationType !== "worktree"
+        !isFeatureBranchIsolation(ro.isolationType)
       );
     });
 

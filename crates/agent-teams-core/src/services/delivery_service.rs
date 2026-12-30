@@ -216,28 +216,40 @@ impl DeliveryService {
         }
 
         // Clean merge succeeded -> remove worktree + delete feature branch + archive task.
-        let cleanup_msg = runtime.cleanup_task_worktree(task_id, true).map_err(|e| {
-            let msg = format!("合并已成功，但清理 Worktree 失败: {}", e);
-            let dur_str = started.elapsed().as_millis().to_string();
-            logging::error_fields(
-                "delivery",
-                "cleanup_failed",
-                &[
-                    ("task_id", task_id),
-                    ("action", action.as_str()),
-                    ("duration_ms", &dur_str),
-                    ("reason", &msg),
-                ],
-            );
-            let _ = self.db.record_audit_log(
-                Some(task_id),
-                "task_delivery",
-                action.as_str(),
-                "cleanup_failed",
-                &msg,
-            );
-            msg
-        })?;
+        // For `main_branch` tasks, `merge_task_worktree` already switched back to baseline,
+        // deleted the merged feature branch, and released occupancy (`ISOLATION_WORKTREE_CLEANED`).
+        let already_released = self
+            .db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .is_some_and(|t| t.is_workspace_cleaned());
+        let cleanup_msg = if already_released {
+            "主目录已切回基线分支并释放占用。".to_string()
+        } else {
+            runtime.cleanup_task_worktree(task_id, true).map_err(|e| {
+                let msg = format!("合并已成功，但清理工作空间失败: {}", e);
+                let dur_str = started.elapsed().as_millis().to_string();
+                logging::error_fields(
+                    "delivery",
+                    "cleanup_failed",
+                    &[
+                        ("task_id", task_id),
+                        ("action", action.as_str()),
+                        ("duration_ms", &dur_str),
+                        ("reason", &msg),
+                    ],
+                );
+                let _ = self.db.record_audit_log(
+                    Some(task_id),
+                    "task_delivery",
+                    action.as_str(),
+                    "cleanup_failed",
+                    &msg,
+                );
+                msg
+            })?
+        };
 
         // Ensure task is archived even if cleanup left an earlier status.
         let archived = match self
@@ -538,10 +550,10 @@ impl DeliveryService {
                         return Ok(downgrade(DeliveryAction::MergeAndCleanup, reason));
                     }
                 };
-                if task.isolation_type != crate::models::ISOLATION_WORKTREE {
+                if !task.owns_feature_branch_workspace() {
                     let mut outcome = downgrade(
                         DeliveryAction::MergeAndCleanup,
-                        "该任务直接在主目录运行，无需合并 Worktree（已通过验证门禁，请人工确认）。"
+                        "该任务未绑定独立特性分支，无需执行分支合并（已通过验证门禁，请人工确认）。"
                             .to_string(),
                     );
                     outcome.receipt_id = Some(receipt.id);
@@ -574,8 +586,14 @@ fn other_team_member_blocks_auto_disband(
     if member.has_status(TaskStatus::Archived) {
         return false;
     }
-    if member.isolation_type == crate::models::ISOLATION_WORKTREE
-        && git::worktree_has_unmerged_changes(&member.workdir, member.base_branch.as_deref())
+    if member.owns_feature_branch_workspace()
+        && !git::is_workspace_safe_to_clean_local(
+            &member.isolation_type,
+            &member.workdir,
+            member.branch_name.as_deref(),
+            member.base_branch.as_deref(),
+            member.merged_pr_head_sha.as_deref(),
+        )
     {
         return true;
     }

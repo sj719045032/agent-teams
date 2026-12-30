@@ -499,4 +499,31 @@ describe("WorkDrawer navigation, IME guard, and member fallback regressions", ()
     expect(teamBoardComposerSource).toContain('if (decision === "swallow_enter")');
     expect(teamBoardComposerSource).not.toContain('decision !== "allow_editor"');
   });
+
+  it("enables PR and merge capabilities uniformly for main_branch deliverables", () => {
+    const mainBranchTask = makeTask({
+      id: "t-main-br",
+      isolationType: "main_branch",
+      workdir: "/tmp/repo-main",
+      branchName: "feat/unified-main",
+      baseBranch: "main",
+      diffFilesCount: 2,
+      diffAdditions: 15,
+      diffDeletions: 4,
+    });
+    const [deliverable] = deriveDeliverablesFromTasks([mainBranchTask]);
+    expect(deliverable.isolationType).toBe("main_branch");
+    const caps = computeDeliverableGitCapabilities(deliverable, {
+      gitCtx: {
+        hasRemote: true,
+        defaultBaseBranch: "main",
+        targetBranches: ["main"],
+        prState: null,
+        branchMerged: false,
+      },
+    });
+    expect(caps.canCreatePr).toBe(true);
+    expect(caps.canMerge).toBe(true);
+    expect(caps.canDirectPush).toBe(false);
+  });
 });

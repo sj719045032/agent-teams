@@ -13,7 +13,11 @@ import {
   isTeamNotDisbanded,
   isTeamPaused,
 } from "./status";
-import { isTaskSafeToArchive, taskTracksCodeDiff } from "./closureSafety";
+import {
+  isFeatureBranchIsolation,
+  isTaskSafeToArchive,
+  taskTracksCodeDiff,
+} from "./closureSafety";
 import { isTeamRunning } from "../store/appStoreSelectors";
 
 export interface TaskCardCapabilities {
@@ -67,7 +71,7 @@ export function resolveTaskCardCapabilities(
     canQuickMerge:
       isDone &&
       !isArchived &&
-      task.isolationType === "worktree" &&
+      isFeatureBranchIsolation(task.isolationType) &&
       hasDiff &&
       !task.prUrl,
     canOpenPr: Boolean(task.prUrl),

@@ -24,7 +24,7 @@ use super::ContinuationService;
 use crate::git;
 use crate::i18n;
 use crate::logging;
-use crate::models::{Project, Task, TaskCiState, TaskStatus, TeamStatus, ISOLATION_WORKTREE};
+use crate::models::{Project, Task, TaskCiState, TaskStatus, TeamStatus};
 use crate::services::report_batch::SystemCallbackEvent;
 use crate::services::send_native_notification_if_enabled;
 use chrono::Utc;
@@ -176,26 +176,24 @@ impl ContinuationService {
         };
 
         let workdir_exists = Path::new(&latest_task.workdir).exists();
+        let branch_matches_if_main = !latest_task.is_main_branch_workspace()
+            || latest_task
+                .branch_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|br| git::current_branch(&latest_task.workdir).as_deref() == Some(br));
         let is_isolated_worktree =
-            latest_task.isolation_type == ISOLATION_WORKTREE && workdir_exists;
+            latest_task.owns_feature_branch_workspace() && workdir_exists && branch_matches_if_main;
         // Re-verify cleanliness, live HEAD SHA, and shared peers right before dispatch (closes
         // TOCTOU window across slow Stage-2 `gh run view --log-failed` network requests).
         let effective_dirty =
             is_worktree_dirty || (workdir_exists && git::is_dirty(&latest_task.workdir));
-        let target_key = git::normalize_workdir_key(&latest_task.workdir);
-        let live_shared_peer = !target_key.is_empty()
-            && self
-                .db
-                .list_tasks(true)
-                .ok()
-                .is_some_and(|all| {
-                    all.iter().any(|other| {
-                        other.id != latest_task.id
-                            && other.project_id == latest_task.project_id
-                            && git::normalize_workdir_key(&other.workdir) == target_key
-                            && !other.has_status(TaskStatus::Archived)
-                    })
-                });
+        let live_shared_peer = self.db.list_tasks(true).ok().is_some_and(|all| {
+            all.iter().any(|other| {
+                !other.has_status(TaskStatus::Archived)
+                    && git::tasks_share_workspace(other, &latest_task)
+            })
+        });
         let effective_shared =
             is_shared_worktree || live_shared_peer || latest_task.inherit_workdir_from.is_some();
 
@@ -489,8 +487,8 @@ impl ContinuationService {
 mod tests {
     use super::*;
     use crate::models::{
-        AutonomyLevel, CiStatus, DeliveryAction, DeliveryPolicy, Project, Team,
-        ISOLATION_SHARED,
+        AutonomyLevel, CiStatus, DeliveryAction, DeliveryPolicy, Project, Team, ISOLATION_SHARED,
+        ISOLATION_WORKTREE,
     };
     use crate::orchestrator::Orchestrator;
     use std::cell::RefCell;

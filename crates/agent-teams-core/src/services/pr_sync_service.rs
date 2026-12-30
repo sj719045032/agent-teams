@@ -21,7 +21,7 @@ use crate::logging;
 use crate::models::{
     CiStatus, CleanedWorktreeItem, DeliveryPolicy, Project, RemotePrChecks, RemotePrInfo,
     SkippedWorktreeCleanupItem, Task, TaskCiState, TaskStatus, WorktreeCleanupBlockReason,
-    ISOLATION_SHARED, ISOLATION_WORKTREE,
+    ISOLATION_SHARED,
 };
 use crate::services::continuation_service::{
     CiSelfHealBlockReason, CiSelfHealOutcome, ContinuationService,
@@ -93,7 +93,7 @@ pub struct PrSyncServiceDeps {
 /// - Project does NOT use `DeliveryPolicy::LocalMergeAndCleanup`
 /// - Task has an explicit `http://` or `https://` `pr_url` without whitespace/control characters
 pub fn is_task_eligible_for_pr_merge_sync(task: &Task, project: &Project) -> bool {
-    if task.isolation_type != ISOLATION_WORKTREE {
+    if !task.owns_feature_branch_workspace() {
         return false;
     }
     if !task.is_terminal() {
@@ -811,8 +811,10 @@ impl PrSyncService {
         // Clear any prior open-PR CI state first, then reuse unified 5-step safety evaluator
         // before touching disk.
         self.continuation_service.clear_task_ci_state(&task.id);
-        let safety = git::evaluate_worktree_cleanup_safety_with_pr(
+        let safety = git::evaluate_workspace_cleanup_safety_with_pr(
+            &task.isolation_type,
             &task.workdir,
+            task.branch_name.as_deref(),
             task.base_branch.as_deref(),
             has_non_terminal_peer,
             Some(&remote_pr),
@@ -834,12 +836,17 @@ impl PrSyncService {
         }
 
         // 5. Execute TOCTOU-locked safe cleanup, archival, backlog completion & event logging.
+        let archived_step_text = if task.is_main_branch_workspace() {
+            "关联 PR 已合入，已自动切回基线分支并归档"
+        } else {
+            "关联 PR 已合入，已自动清理 Worktree 并归档"
+        };
         match self.git_service.cleanup_verified_safe_worktree_under_lock(
             task,
             project,
             &safety,
             effective_pr_url,
-            "关联 PR 已合入，已自动清理 Worktree 并归档",
+            archived_step_text,
             "pr_auto_sync",
             remote_pr.merged_at.as_deref(),
             true,
@@ -862,9 +869,17 @@ impl PrSyncService {
                     .load_settings()
                     .map(|s| i18n::normalize_locale(&s.language))
                     .unwrap_or_default();
-                let notif_detail = match loc {
-                    i18n::Locale::ZhCn => "关联 PR 已合入，已自动清理本地 Worktree 与分支并归档",
-                    i18n::Locale::EnUs => {
+                let notif_detail = match (loc, task.is_main_branch_workspace()) {
+                    (i18n::Locale::ZhCn, true) => {
+                        "关联 PR 已合入，已自动切回基线分支并归档"
+                    }
+                    (i18n::Locale::ZhCn, false) => {
+                        "关联 PR 已合入，已自动清理本地 Worktree 与分支并归档"
+                    }
+                    (i18n::Locale::EnUs, true) => {
+                        "Linked PR merged; switched main repo back to baseline branch & archived"
+                    }
+                    (i18n::Locale::EnUs, false) => {
                         "Linked PR merged; local worktree and branch cleaned & archived"
                     }
                 };
@@ -1002,20 +1017,12 @@ impl PrSyncService {
             if !target_key.is_empty() && cleaned_workdir_keys.contains(&target_key) {
                 continue;
             }
-            let has_non_terminal_peer = !target_key.is_empty()
-                && all_tasks.iter().any(|other| {
-                    other.id != task.id
-                        && other.project_id == task.project_id
-                        && git::normalize_workdir_key(&other.workdir) == target_key
-                        && !other.is_terminal()
-                });
-            let has_shared_worktree_peer = !target_key.is_empty()
-                && all_tasks.iter().any(|other| {
-                    other.id != task.id
-                        && other.project_id == task.project_id
-                        && git::normalize_workdir_key(&other.workdir) == target_key
-                        && !other.has_status(TaskStatus::Archived)
-                });
+            let has_non_terminal_peer = all_tasks
+                .iter()
+                .any(|other| !other.is_terminal() && git::tasks_share_workspace(other, task));
+            let has_shared_worktree_peer = all_tasks.iter().any(|other| {
+                !other.has_status(TaskStatus::Archived) && git::tasks_share_workspace(other, task)
+            });
 
             let (mutated, should_abort) = self.process_candidate(
                 task,
@@ -1127,7 +1134,7 @@ mod tests {
     use crate::host::HostBridge;
     use crate::models::{
         BacklogPriority, BacklogStatus, TaskStatus, BUILTIN_WORKSPACE_PROJECT_ID,
-        ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE_CLEANED,
+        ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
     };
     use crate::orchestrator::Orchestrator;
     use crate::services::backlog_service::{

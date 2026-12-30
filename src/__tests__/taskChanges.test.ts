@@ -282,7 +282,7 @@ describe("TaskChangesPanel diff scopes and historical fallback", () => {
         }),
       })
     );
-    expect(cleanedHtml).toContain("独立 Worktree 已清理并归档");
+    expect(cleanedHtml).toContain("工作空间已清理释放并归档");
 
     const zeroHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {

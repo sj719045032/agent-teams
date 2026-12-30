@@ -519,8 +519,14 @@ impl VerificationService {
         if task.diff_files_count > 0 || task.diff_additions > 0 || task.diff_deletions > 0 {
             return true;
         }
-        task.isolation_type == "worktree"
-            && git::worktree_has_unmerged_changes(&effective_workdir, task.base_branch.as_deref())
+        task.owns_feature_branch_workspace()
+            && !git::is_workspace_safe_to_clean_local(
+                &task.isolation_type,
+                &effective_workdir,
+                task.branch_name.as_deref(),
+                task.base_branch.as_deref(),
+                task.merged_pr_head_sha.as_deref(),
+            )
     }
 
     /// Checks whether `task_id` has a fresh, passing `VerificationReceipt` matching the current

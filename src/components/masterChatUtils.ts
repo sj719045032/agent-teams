@@ -8,6 +8,7 @@ import {
   isTaskUrgentOrDone,
   isTaskWaitingInput,
 } from "../utils/status";
+import { isFeatureBranchIsolation } from "../utils/closureSafety";
 import { parseCompactionDividerContent } from "./masterMessageTemplates";
 import type { NextActionChip } from "./widgets/widgetDirectives";
 
@@ -96,7 +97,7 @@ export function inferFallbackActions(
   const doneWorktree = related.find(
     (t) =>
       isTaskDone(t) &&
-      t.isolationType === "worktree" &&
+      isFeatureBranchIsolation(t.isolationType) &&
       (t.diffFilesCount > 0 || t.diffAdditions > 0 || t.diffDeletions > 0)
   );
   const doneReadOnly = related.find(

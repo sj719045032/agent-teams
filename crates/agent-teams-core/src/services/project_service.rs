@@ -503,11 +503,17 @@ impl ProjectService {
 
             let tasks = self.db.list_tasks_for_project(id)?;
 
-            // Protect unmerged/uncommitted worktree changes BEFORE stopping or deleting anything.
+            // Protect unmerged/uncommitted feature-branch workspace changes BEFORE stopping or deleting anything.
             let mut dirty_branches: Vec<String> = Vec::new();
             for t in &tasks {
-                if t.isolation_type == "worktree"
-                    && git::worktree_has_unmerged_changes(&t.workdir, t.base_branch.as_deref())
+                if t.owns_feature_branch_workspace()
+                    && !git::is_workspace_safe_to_clean_local(
+                        &t.isolation_type,
+                        &t.workdir,
+                        t.branch_name.as_deref(),
+                        t.base_branch.as_deref(),
+                        t.merged_pr_head_sha.as_deref(),
+                    )
                 {
                     let label = t
                         .branch_name
@@ -522,7 +528,7 @@ impl ProjectService {
             }
             if !dirty_branches.is_empty() {
                 return Err(anyhow!(
-                    "该项目仍有未合并或未提交的 Worktree 代码改动（{}），请先合并或显式清理对应任务 Worktree 后再删除项目。",
+                    "该项目仍有未合并或未提交的代码改动（{}），请先合并或显式清理对应工作空间后再删除项目。",
                     dirty_branches.join("、")
                 ));
             }
@@ -537,14 +543,23 @@ impl ProjectService {
                     }
                 }
 
-                if t.isolation_type == "worktree" {
+                if t.owns_feature_branch_workspace() {
                     if let Some(ref proj) = proj_opt {
-                        let _ = git::cleanup_worktree(
-                            &proj.path,
-                            &t.workdir,
-                            t.branch_name.as_deref(),
-                            true,
-                        );
+                        if t.is_main_branch_workspace() {
+                            let _ = git::cleanup_main_branch_workspace(
+                                &proj.path,
+                                t.branch_name.as_deref(),
+                                t.base_branch.as_deref(),
+                                true,
+                            );
+                        } else {
+                            let _ = git::cleanup_worktree(
+                                &proj.path,
+                                &t.workdir,
+                                t.branch_name.as_deref(),
+                                true,
+                            );
+                        }
                     }
                 }
             }

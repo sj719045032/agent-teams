@@ -123,19 +123,12 @@ impl TeamService {
                 .map(str::to_string)
                 .unwrap_or_else(|| title.clone());
 
-            let effective_isolation = if member.access_mode.is_read_only() && share_task_id.is_none()
-            {
-                Some("direct".to_string())
-            } else {
-                member.isolation
-            };
-
             match self.task_service.dispatch_task_with_options(
                 DispatchTaskInput {
                     project_id: resolved_project.id,
                     title: task_title,
                     prompt: member.prompt,
-                    isolation: effective_isolation,
+                    isolation: member.isolation,
                     mode: None,
                     model: member.model,
                     provider: member.provider,
@@ -379,16 +372,25 @@ impl TeamService {
                     promoted_other.push(promoted.task_id);
                 }
             }
-            if created.isolation_type == "worktree" {
+            if created.owns_feature_branch_workspace() {
                 let git_lock = self.project_git_locks.get(&created.project_id);
                 let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
                 if let Ok(Some(proj)) = self.db.get_project(&created.project_id) {
-                    let _ = git::cleanup_worktree(
-                        &proj.path,
-                        &created.workdir,
-                        created.branch_name.as_deref(),
-                        true,
-                    );
+                    if created.is_main_branch_workspace() {
+                        let _ = git::cleanup_main_branch_workspace(
+                            &proj.path,
+                            created.branch_name.as_deref(),
+                            created.base_branch.as_deref(),
+                            true,
+                        );
+                    } else {
+                        let _ = git::cleanup_worktree(
+                            &proj.path,
+                            &created.workdir,
+                            created.branch_name.as_deref(),
+                            true,
+                        );
+                    }
                 }
             }
             let _ = self.db.delete_task(&created.id);
@@ -498,6 +500,8 @@ done
             tokio::runtime::Handle::current(),
         );
         let now = Utc::now().timestamp_millis();
+        // Dirty main directory so unified allocator backs off to async worktree materialization
+        std::fs::write(repo_dir.join("main_dirty.tmp"), "trigger worktree backoff\n").unwrap();
         db.upsert_project(&Project {
             id: "proj-team-wt".into(),
             name: "team-wt-demo".into(),
@@ -1022,7 +1026,7 @@ done
             .unwrap();
         assert_eq!(detail.members.len(), 2);
         assert_eq!(detail.members[0].project_id, "proj-baton-core");
-        assert_eq!(detail.members[0].isolation_type, "worktree");
+        assert_eq!(detail.members[0].isolation_type, "main_branch");
         assert_eq!(detail.members[1].project_id, "proj-baton-core");
         assert_eq!(detail.members[1].isolation_type, "shared");
         assert_eq!(detail.members[1].workdir, detail.members[0].workdir);

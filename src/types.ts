@@ -301,7 +301,13 @@ export interface WorkspaceDeliverable {
   ownerTaskId: string;
   ownerMemberName: string;
   ownerStatus: TaskStatus;
-  isolationType: "direct" | "worktree" | "shared" | "worktree_cleaned" | string;
+  isolationType:
+    | "direct"
+    | "main_branch"
+    | "worktree"
+    | "shared"
+    | "worktree_cleaned"
+    | string;
   workdir: string;
   branchName: string | null;
   baseBranch: string | null;
@@ -325,7 +331,13 @@ export interface Task {
   mode: WorkerMode;
   model: string;
   provider?: AgentCliProviderId;
-  isolationType: "direct" | "worktree" | "shared" | "worktree_cleaned" | string;
+  isolationType:
+    | "direct"
+    | "main_branch"
+    | "worktree"
+    | "shared"
+    | "worktree_cleaned"
+    | string;
   workdir: string;
   branchName: string | null;
   baseBranch: string | null;

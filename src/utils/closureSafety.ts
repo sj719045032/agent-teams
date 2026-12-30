@@ -139,12 +139,17 @@ export function taskTracksCodeDiff(
   );
 }
 
-/** True when the task owns an isolated worktree (or standalone DAG inherited worktree). */
+/** True when the isolation type represents an owned feature-branch workspace (`worktree` or `main_branch`). */
+export function isFeatureBranchIsolation(isolationType?: string): boolean {
+  return isolationType === "worktree" || isolationType === "main_branch";
+}
+
+/** True when the task owns a feature-branch workspace (`worktree` / `main_branch`) or standalone DAG inherited workspace. */
 export function isTaskWorktreeLike(
   task: Pick<Task, "isolationType" | "teamId">
 ): boolean {
   return (
-    task.isolationType === "worktree" ||
+    isFeatureBranchIsolation(task.isolationType) ||
     (!task.teamId && task.isolationType === "shared")
   );
 }

@@ -4,7 +4,9 @@ use super::{
     current_branch, git_cmd, head_commit_sha, is_commit_ancestor, is_dirty, is_git_repo,
     workspace_changed_since_baseline, WorkspaceBaseline,
 };
-use crate::models::{DiffFile, DiffResult, DiffScope};
+use crate::models::{
+    DiffFile, DiffResult, DiffScope, ISOLATION_MAIN_BRANCH, ISOLATION_SHARED, ISOLATION_WORKTREE,
+};
 use anyhow::Result;
 use std::path::Path;
 
@@ -116,6 +118,70 @@ pub fn is_worktree_branch_locally_merged(
                 return false;
             }
             if is_commit_ancestor(workdir, bl_head, &head_sha) {
+                return true;
+            }
+        }
+        return false;
+    }
+    has_historical_diff
+}
+
+/// Unified local-merge detector covering both isolated `worktree` tasks and in-place `main_branch`
+/// tasks (including when the user already switched the main directory back to `base_branch` and
+/// merged the feature branch externally).
+pub fn is_feature_branch_locally_merged(
+    workdir: &str,
+    isolation_type: &str,
+    branch_name: Option<&str>,
+    base_branch: Option<&str>,
+    baseline: Option<&WorkspaceBaseline>,
+    has_historical_diff: bool,
+) -> bool {
+    if isolation_type != ISOLATION_MAIN_BRANCH {
+        return is_worktree_branch_locally_merged(
+            workdir,
+            base_branch,
+            baseline,
+            has_historical_diff,
+        );
+    }
+    if !Path::new(workdir).exists() || !is_git_repo(workdir) {
+        return false;
+    }
+    let Some(base) = resolve_valid_base_branch(workdir, base_branch) else {
+        return false;
+    };
+    let Some(br) = branch_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with('-') && *s != base)
+    else {
+        return false;
+    };
+    let cur = current_branch(workdir);
+    if cur.as_deref() == Some(br) && is_dirty(workdir) {
+        return false;
+    }
+    let ref_name = format!("refs/heads/{}", br);
+    let Ok(out) = git_cmd(workdir, &["rev-parse", "--verify", &ref_name]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let branch_sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if branch_sha.is_empty() || !is_commit_ancestor(workdir, &branch_sha, base) {
+        return false;
+    }
+    if find_merged_branch_commit_range(workdir, base, &branch_sha).is_some() {
+        return true;
+    }
+    if let Some(bl) = baseline {
+        let bl_head = bl.head_commit_sha.trim();
+        if !bl_head.is_empty() {
+            if bl_head.eq_ignore_ascii_case(&branch_sha) {
+                return false;
+            }
+            if is_commit_ancestor(workdir, bl_head, &branch_sha) {
                 return true;
             }
         }
@@ -459,7 +525,10 @@ pub fn get_diff(
     // Determine diff base reference
     let mut base_ref = "HEAD".to_string();
     let mut base_ref_label = "HEAD".to_string();
-    if matches!(isolation_type, "worktree" | "shared") {
+    if matches!(
+        isolation_type,
+        ISOLATION_WORKTREE | ISOLATION_MAIN_BRANCH | ISOLATION_SHARED
+    ) {
         if let Some(base) = base_branch.map(str::trim).filter(|b| !b.is_empty()) {
             if let Ok(out) = git_cmd(workdir, &["merge-base", base, "HEAD"]) {
                 if out.status.success() {

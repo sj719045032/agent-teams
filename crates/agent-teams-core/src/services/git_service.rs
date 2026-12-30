@@ -6,7 +6,7 @@ use crate::models::{
     CleanedWorktreeItem, CleanupMergedWorktreesReport, CreatePrResult, DiffResult, DiffScope,
     MergeResult, Project, PushBranchResult, SkippedWorktreeCleanupItem, Task, TaskGitContext,
     TaskStatus, WorktreeCleanupBlockReason, WorktreeCleanupSafeReason, WorktreeCleanupSafety,
-    ISOLATION_DIRECT, ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
+    ISOLATION_DIRECT, ISOLATION_WORKTREE_CLEANED,
 };
 use crate::recovery::{self, WorktreeGcReport};
 use crate::scheduler::TaskScheduler;
@@ -119,7 +119,7 @@ impl GitService {
             task.base_branch.as_deref(),
             task.pr_url.as_deref(),
         );
-        if task.isolation_type == ISOLATION_WORKTREE {
+        if task.owns_feature_branch_workspace() {
             let baseline = self
                 .db
                 .get_task_workspace_baseline(&task.id)
@@ -134,8 +134,10 @@ impl GitService {
             let has_historical_diff = task.diff_files_count > 0
                 || task.diff_additions > 0
                 || task.diff_deletions > 0;
-            ctx.branch_merged = git::is_worktree_branch_locally_merged(
+            ctx.branch_merged = git::is_feature_branch_locally_merged(
                 &task.workdir,
+                &task.isolation_type,
+                task.branch_name.as_deref(),
                 Some(effective_base),
                 baseline.as_ref(),
                 has_historical_diff,
@@ -230,9 +232,9 @@ impl GitService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.isolation_type != "worktree" {
+        if !task.owns_feature_branch_workspace() {
             return Err(anyhow!(
-                "该任务未运行在独立 Worktree 分支上，无法一键推送创建 PR。"
+                "该任务未绑定独立特性分支，无法一键推送创建 PR。"
             ));
         }
         let project = self
@@ -336,9 +338,9 @@ impl GitService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.isolation_type != "worktree" {
+        if !task.owns_feature_branch_workspace() {
             return Err(anyhow!(
-                "该任务未运行在独立 Worktree 分支上，无法执行 PR 更新推送。"
+                "该任务未绑定独立特性分支，无法执行 PR 更新推送。"
             ));
         }
         let project = self
@@ -378,8 +380,8 @@ impl GitService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.isolation_type != "worktree" {
-            return Err(anyhow!("该任务直接在主目录运行，无需合并 worktree"));
+        if !task.owns_feature_branch_workspace() {
+            return Err(anyhow!("该任务未绑定可合并的特性分支工作空间"));
         }
         let project = self
             .db
@@ -412,7 +414,86 @@ impl GitService {
             );
             return Err(anyhow!("{}", reason));
         }
-        let res = git::merge_worktree(&project.path, &task.workdir, branch, &base, &task.title)?;
+
+        let res = if task.is_main_branch_workspace() {
+            let mut merge_res =
+                git::merge_main_branch_workspace(&project.path, branch, &base, &task.title)?;
+            if merge_res.success {
+                // Main directory is already switched back to `base` and merged:
+                // stop active worker, cancel approvals, clear diff stats, delete merged temp branch,
+                // and release occupancy for this task and its genuine workspace peers only.
+                self.approval_service.cancel_for_task(task_id);
+                self.detach_and_stop_task_worker(task_id);
+                if let Err(err) = git::cleanup_main_branch_workspace(
+                    &project.path,
+                    Some(branch),
+                    Some(&base),
+                    true,
+                ) {
+                    crate::logging::warn(
+                        "git",
+                        &format!(
+                            "merge succeeded for main_branch task {} but branch cleanup failed: {}",
+                            task_id, err
+                        ),
+                    );
+                    merge_res.message = format!(
+                        "{}（注意：清理临时分支失败：{}）",
+                        merge_res.message, err
+                    );
+                }
+                let _ = self.db.update_task_workdir_and_isolation(
+                    task_id,
+                    ISOLATION_WORKTREE_CLEANED,
+                    &project.path,
+                    Some(&base),
+                );
+                let _ = self.db.clear_task_conversation_id(task_id);
+                let _ = self.db.update_task_diff_stats(task_id, 0, 0, 0);
+                for peer in self
+                    .db
+                    .list_tasks_for_project(&task.project_id)
+                    .unwrap_or_default()
+                {
+                    if git::tasks_share_workspace(&peer, &task) {
+                        let next_iso = if peer.owns_feature_branch_workspace() {
+                            ISOLATION_WORKTREE_CLEANED
+                        } else {
+                            ISOLATION_DIRECT
+                        };
+                        let _ = self.db.update_task_workdir_and_isolation(
+                            &peer.id,
+                            next_iso,
+                            &project.path,
+                            peer.base_branch.as_deref(),
+                        );
+                        let _ = self.db.clear_task_conversation_id(&peer.id);
+                    }
+                }
+            }
+            merge_res
+        } else {
+            // Prevent ripping `project.path` away from another task currently occupying main dir.
+            let occupying_main = self
+                .db
+                .list_tasks_for_project(&task.project_id)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|other| other.id != task_id && other.is_main_branch_workspace());
+            if let Some(occ) = occupying_main {
+                return Ok(MergeResult {
+                    success: false,
+                    message: format!(
+                        "主目录当前正被任务「{}」(分支 {}) 占用，请先合并或清理释放主目录后再执行本地合并。",
+                        occ.title,
+                        occ.branch_name.as_deref().unwrap_or("feature")
+                    ),
+                    has_conflicts: false,
+                    conflicted_files: vec![],
+                });
+            }
+            git::merge_worktree(&project.path, &task.workdir, branch, &base, &task.title)?
+        };
         if res.success {
             self.backlog_service
                 .complete_items_for_delivered_entity(Some(task_id), task.team_id.as_deref());
@@ -420,7 +501,8 @@ impl GitService {
         let _ = self
             .db
             .append_task_event(task_id, "merge", None, None, &res.message);
-        self.emit_task_updated(task_id);
+        drop(_guard);
+        self.emit_tasks_changed();
         Ok(res)
     }
 
@@ -434,7 +516,7 @@ impl GitService {
             .get_project(&task.project_id)?
             .ok_or_else(|| anyhow!("找不到所属项目"))?;
 
-        let target_dir = if task.isolation_type == "worktree"
+        let target_dir = if task.is_isolated_worktree()
             && std::path::Path::new(&task.workdir).exists()
         {
             task.workdir.clone()
@@ -446,6 +528,22 @@ impl GitService {
         let prepared = {
             let git_lock = self.project_git_locks.get(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if task.is_main_branch_workspace() {
+                let expected_branch = task
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("主目录任务缺少有效的特性分支名，无法执行推送。"))?;
+                let current = git::current_branch(&target_dir);
+                if current.as_deref() != Some(expected_branch) {
+                    return Err(anyhow!(
+                        "主目录当前分支（{}）与任务特性分支（{}）不一致，已按安全底线拒绝推送；请先切回任务分支后再重试。",
+                        current.as_deref().unwrap_or("HEAD"),
+                        expected_branch
+                    ));
+                }
+            }
             git::prepare_current_branch_push(&target_dir)?
         };
         let res = git::execute_current_branch_push(&target_dir, prepared)?;
@@ -475,12 +573,21 @@ impl GitService {
     {
         self.approval_service.cancel_for_task(&task.id);
         self.detach_and_stop_task_worker(&task.id);
-        let msg = git::cleanup_worktree(
-            &project.path,
-            &task.workdir,
-            task.branch_name.as_deref(),
-            delete_branch,
-        )?;
+        let msg = if task.is_main_branch_workspace() {
+            git::cleanup_main_branch_workspace(
+                &project.path,
+                task.branch_name.as_deref(),
+                task.base_branch.as_deref(),
+                delete_branch,
+            )?
+        } else {
+            git::cleanup_worktree(
+                &project.path,
+                &task.workdir,
+                task.branch_name.as_deref(),
+                delete_branch,
+            )?
+        };
         let _ = self.db.update_task_workdir_and_isolation(
             &task.id,
             ISOLATION_WORKTREE_CLEANED,
@@ -490,7 +597,7 @@ impl GitService {
         let _ = self.db.clear_task_conversation_id(&task.id);
         let _ = self.db.update_task_diff_stats(&task.id, 0, 0, 0);
         for peer in peer_same_workdir {
-            let next_iso = if peer.isolation_type == ISOLATION_WORKTREE {
+            let next_iso = if peer.owns_feature_branch_workspace() {
                 ISOLATION_WORKTREE_CLEANED
             } else {
                 ISOLATION_DIRECT
@@ -539,8 +646,8 @@ impl GitService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.isolation_type != ISOLATION_WORKTREE {
-            return Err(anyhow!("该任务不是 worktree 隔离任务"));
+        if !task.owns_feature_branch_workspace() {
+            return Err(anyhow!("该任务未占用可清理的特性分支工作空间"));
         }
         let project = self
             .db
@@ -554,36 +661,36 @@ impl GitService {
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if locked_task.isolation_type != ISOLATION_WORKTREE {
-            return Err(anyhow!("该任务不是 worktree 隔离任务"));
+        if !locked_task.owns_feature_branch_workspace() {
+            return Err(anyhow!("该任务未占用可清理的特性分支工作空间"));
         }
 
-        let target_key = git::normalize_workdir_key(&locked_task.workdir);
         let project_tasks = self
             .db
             .list_tasks_for_project(&locked_task.project_id)
             .unwrap_or_default();
         let peer_same_workdir: Vec<_> = project_tasks
             .into_iter()
-            .filter(|other| {
-                other.id != task_id
-                    && !target_key.is_empty()
-                    && git::normalize_workdir_key(&other.workdir) == target_key
-            })
+            .filter(|other| git::tasks_share_workspace(other, &locked_task))
             .collect();
         if peer_same_workdir.iter().any(Task::is_live) {
             return Err(anyhow!(
-                "仍有其他活跃任务正在共享该 Worktree，请先停止相关任务后再清理。"
+                "仍有其他活跃任务正在共享该工作空间，请先停止相关任务后再清理。"
             ));
         }
 
+        let archived_step = if locked_task.is_main_branch_workspace() {
+            "已切回基线分支并归档"
+        } else {
+            "已清理 Worktree 并归档"
+        };
         self.execute_cleanup_and_archive_with_lock(
             guard,
             &locked_task,
             &project,
             &peer_same_workdir,
             delete_branch,
-            "已清理 Worktree 并归档",
+            archived_step,
             on_promoted,
         )
     }
@@ -619,7 +726,7 @@ impl GitService {
         let Some(task) = self.db.get_task(task_id)? else {
             return Ok(false);
         };
-        if task.isolation_type != ISOLATION_WORKTREE {
+        if !task.owns_feature_branch_workspace() {
             return Ok(false);
         }
         let Some(project) = self.db.get_project(&task.project_id)? else {
@@ -632,7 +739,7 @@ impl GitService {
         let Some(locked_task) = self.db.get_task(task_id)? else {
             return Ok(false);
         };
-        if locked_task.isolation_type != ISOLATION_WORKTREE
+        if !locked_task.owns_feature_branch_workspace()
             || !locked_task.is_terminal()
             || locked_task.has_status(TaskStatus::Archived)
         {
@@ -655,7 +762,9 @@ impl GitService {
 
         let target_key = git::normalize_workdir_key(&locked_task.workdir);
         let proj_key = git::normalize_workdir_key(&project.path);
-        if target_key.is_empty() || target_key == proj_key {
+        if target_key.is_empty()
+            || (locked_task.is_isolated_worktree() && target_key == proj_key)
+        {
             return Ok(false);
         }
 
@@ -663,8 +772,7 @@ impl GitService {
             .db
             .list_tasks_for_project(&locked_task.project_id)
             .unwrap_or_default();
-        let worktree_family_ids =
-            collect_worktree_family_ids(&project_tasks, &locked_task.id, &target_key);
+        let worktree_family_ids = collect_worktree_family_ids(&project_tasks, &locked_task);
         let has_unarchived_peer_sharing = project_tasks.iter().any(|other| {
             other.id != locked_task.id
                 && !other.has_status(TaskStatus::Archived)
@@ -677,42 +785,62 @@ impl GitService {
         let archived_peers_same_workdir: Vec<Task> = project_tasks
             .into_iter()
             .filter(|other| {
-                other.id != locked_task.id
-                    && other.has_status(TaskStatus::Archived)
-                    && git::normalize_workdir_key(&other.workdir) == target_key
+                other.has_status(TaskStatus::Archived)
+                    && git::tasks_share_workspace(other, &locked_task)
             })
             .collect();
 
-        let wt_path = Path::new(&locked_task.workdir);
-        let delete_branch = if wt_path.exists() {
-            let Some(should_del_br) = verify_existing_worktree_empty_and_branch_safe(
-                &project.path,
-                &locked_task.workdir,
-                locked_task.branch_name.as_deref(),
-                locked_task.base_branch.as_deref(),
-            ) else {
-                return Ok(false);
-            };
-            should_del_br
-        } else {
-            match classify_missing_worktree_branch(
+        let delete_branch = if locked_task.is_main_branch_workspace() {
+            if !git::is_main_branch_workspace_safe_to_clean_local(
                 &project.path,
                 locked_task.branch_name.as_deref(),
                 locked_task.base_branch.as_deref(),
+                None,
             ) {
-                MissingWorktreeBranchDisposition::NoBranchToDelete => false,
-                MissingWorktreeBranchDisposition::DeleteMergedOrEmptyBranch => true,
-                MissingWorktreeBranchDisposition::PreserveUnmergedBranch => return Ok(false),
+                return Ok(false);
+            }
+            locked_task
+                .branch_name
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|br| !br.is_empty() && git::branch_exists(&project.path, br))
+        } else {
+            let wt_path = Path::new(&locked_task.workdir);
+            if wt_path.exists() {
+                let Some(should_del_br) = verify_existing_worktree_empty_and_branch_safe(
+                    &project.path,
+                    &locked_task.workdir,
+                    locked_task.branch_name.as_deref(),
+                    locked_task.base_branch.as_deref(),
+                ) else {
+                    return Ok(false);
+                };
+                should_del_br
+            } else {
+                match classify_missing_worktree_branch(
+                    &project.path,
+                    locked_task.branch_name.as_deref(),
+                    locked_task.base_branch.as_deref(),
+                ) {
+                    MissingWorktreeBranchDisposition::NoBranchToDelete => false,
+                    MissingWorktreeBranchDisposition::DeleteMergedOrEmptyBranch => true,
+                    MissingWorktreeBranchDisposition::PreserveUnmergedBranch => return Ok(false),
+                }
             }
         };
 
+        let archived_step = if locked_task.is_main_branch_workspace() {
+            "已切回基线分支并归档"
+        } else {
+            "已清理 Worktree 并归档"
+        };
         match self.execute_cleanup_and_archive_with_lock(
             guard,
             &locked_task,
             &project,
             &archived_peers_same_workdir,
             delete_branch,
-            "已清理 Worktree 并归档",
+            archived_step,
             on_promoted,
         ) {
             Ok(_) => Ok(true),
@@ -747,7 +875,8 @@ impl GitService {
             dry_run,
             on_promoted,
             |project_path, task, has_live_peer| {
-                git::evaluate_worktree_cleanup_safety(
+                git::evaluate_workspace_cleanup_safety(
+                    &task.isolation_type,
                     project_path,
                     &task.workdir,
                     task.branch_name.as_deref(),
@@ -779,7 +908,7 @@ impl GitService {
         let candidates: Vec<Task> = all_tasks
             .iter()
             .filter(|t| {
-                if t.isolation_type != ISOLATION_WORKTREE {
+                if !t.owns_feature_branch_workspace() {
                     return false;
                 }
                 if !t.is_terminal() {
@@ -822,14 +951,9 @@ impl GitService {
                 continue;
             };
 
-            let target_key = git::normalize_workdir_key(&task.workdir);
-            let has_non_terminal_peer = !target_key.is_empty()
-                && all_tasks.iter().any(|other| {
-                    other.id != task.id
-                        && other.project_id == task.project_id
-                        && git::normalize_workdir_key(&other.workdir) == target_key
-                        && !other.is_terminal()
-                });
+            let has_non_terminal_peer = all_tasks
+                .iter()
+                .any(|other| !other.is_terminal() && git::tasks_share_workspace(other, &task));
 
             // Evaluate WITHOUT holding `project_git_locks` so slow `gh pr view` never stalls other tasks.
             let safety = evaluator(&project.path, &task, has_non_terminal_peer);
@@ -876,12 +1000,17 @@ impl GitService {
             }
 
             // Re-verify under per-project git lock right before deletion to prevent TOCTOU races.
+            let archived_step = if task.is_main_branch_workspace() {
+                "已切回基线分支并归档"
+            } else {
+                "已清理 Worktree 并归档"
+            };
             match self.cleanup_verified_safe_worktree_under_lock(
                 &task,
                 &project,
                 &safety,
                 effective_pr_url,
-                "已清理 Worktree 并归档",
+                archived_step,
                 "cleanup_merged_worktrees",
                 None,
                 safe_reason == WorktreeCleanupSafeReason::PrMerged,
@@ -941,22 +1070,17 @@ impl GitService {
         let Some(locked_task) = self.db.get_task(&task.id)? else {
             return Ok(VerifiedWorktreeCleanupOutcome::NotApplicable);
         };
-        if locked_task.isolation_type != ISOLATION_WORKTREE || !locked_task.is_terminal() {
+        if !locked_task.owns_feature_branch_workspace() || !locked_task.is_terminal() {
             return Ok(VerifiedWorktreeCleanupOutcome::NotApplicable);
         }
 
-        let locked_key = git::normalize_workdir_key(&locked_task.workdir);
         let project_tasks = self
             .db
             .list_tasks_for_project(&locked_task.project_id)
             .unwrap_or_default();
         let peer_same_workdir: Vec<Task> = project_tasks
             .into_iter()
-            .filter(|other| {
-                other.id != locked_task.id
-                    && !locked_key.is_empty()
-                    && git::normalize_workdir_key(&other.workdir) == locked_key
-            })
+            .filter(|other| git::tasks_share_workspace(other, &locked_task))
             .collect();
         if peer_same_workdir.iter().any(|peer| !peer.is_terminal()) {
             return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
@@ -986,7 +1110,7 @@ impl GitService {
                         pr_url: effective_pr_url,
                         pr_state: safety.pr_state.clone(),
                         reason: WorktreeCleanupBlockReason::UnmergedChanges,
-                        detail: "清理前复核发现原已缺失的 Worktree 目录重新出现，已安全跳过。"
+                        detail: "清理前复核发现原已缺失的工作空间目录重新出现，已安全跳过。"
                             .to_string(),
                     },
                 ));
@@ -1001,12 +1125,18 @@ impl GitService {
                         pr_url: effective_pr_url,
                         pr_state: safety.pr_state.clone(),
                         reason: WorktreeCleanupBlockReason::NotAGitRepo,
-                        detail: "清理前复核发现目标目录不再是有效的 Git Worktree，已安全跳过。"
+                        detail: "清理前复核发现目标目录不再是有效的 Git 仓库，已安全跳过。"
                             .to_string(),
                     },
                 ));
             }
-            if git::is_dirty(&locked_task.workdir) {
+            let main_on_task_branch = !locked_task.is_main_branch_workspace()
+                || locked_task
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|br| git::current_branch(&locked_task.workdir).as_deref() == Some(br));
+            if main_on_task_branch && git::is_dirty(&locked_task.workdir) {
                 return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
                     SkippedWorktreeCleanupItem {
                         task_id: locked_task.id,
@@ -1016,51 +1146,75 @@ impl GitService {
                         pr_url: effective_pr_url,
                         pr_state: safety.pr_state.clone(),
                         reason: WorktreeCleanupBlockReason::WorktreeDirty,
-                        detail: "清理前复核发现 Worktree 出现了新的未提交改动，已安全跳过。"
+                        detail: "清理前复核发现工作空间出现了新的未提交改动，已安全跳过。"
                             .to_string(),
                     },
                 ));
             }
-            let Some(ref verified_head) = safety.verified_head_sha else {
-                return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
-                    SkippedWorktreeCleanupItem {
-                        task_id: locked_task.id,
-                        project: locked_task.project_name,
-                        title: locked_task.title,
-                        branch_name: locked_task.branch_name,
-                        pr_url: effective_pr_url,
-                        pr_state: safety.pr_state.clone(),
-                        reason: WorktreeCleanupBlockReason::UnmergedChanges,
-                        detail: "清理前复核缺少已核验的 HEAD 锚点，按安全底线跳过清理。"
-                            .to_string(),
-                    },
-                ));
-            };
-            let current_head = git::head_commit_sha(wt_path).ok();
-            if current_head.as_deref() != Some(verified_head.as_str()) {
-                return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
-                    SkippedWorktreeCleanupItem {
-                        task_id: locked_task.id,
-                        project: locked_task.project_name,
-                        title: locked_task.title,
-                        branch_name: locked_task.branch_name,
-                        pr_url: effective_pr_url,
-                        pr_state: safety.pr_state.clone(),
-                        reason: WorktreeCleanupBlockReason::LocalCommitsAfterPrMerge,
-                        detail: "清理前复核发现分支 HEAD 已发生变化，已安全跳过。".to_string(),
-                    },
-                ));
+            let branch_still_exists = !locked_task.is_main_branch_workspace()
+                || locked_task
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|br| !br.is_empty() && git::branch_exists(&locked_task.workdir, br));
+            if branch_still_exists {
+                let Some(ref verified_head) = safety.verified_head_sha else {
+                    return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
+                        SkippedWorktreeCleanupItem {
+                            task_id: locked_task.id,
+                            project: locked_task.project_name,
+                            title: locked_task.title,
+                            branch_name: locked_task.branch_name,
+                            pr_url: effective_pr_url,
+                            pr_state: safety.pr_state.clone(),
+                            reason: WorktreeCleanupBlockReason::UnmergedChanges,
+                            detail: "清理前复核缺少已核验的 HEAD 锚点，按安全底线跳过清理。"
+                                .to_string(),
+                        },
+                    ));
+                };
+                let current_head = if main_on_task_branch {
+                    git::head_commit_sha(wt_path).ok()
+                } else {
+                    locked_task
+                        .branch_name
+                        .as_deref()
+                        .and_then(|br| git::read_local_branch_head_fast(wt_path, br))
+                };
+                if current_head.as_deref() != Some(verified_head.as_str()) {
+                    return Ok(VerifiedWorktreeCleanupOutcome::Skipped(
+                        SkippedWorktreeCleanupItem {
+                            task_id: locked_task.id,
+                            project: locked_task.project_name,
+                            title: locked_task.title,
+                            branch_name: locked_task.branch_name,
+                            pr_url: effective_pr_url,
+                            pr_state: safety.pr_state.clone(),
+                            reason: WorktreeCleanupBlockReason::LocalCommitsAfterPrMerge,
+                            detail: "清理前复核发现分支 HEAD 已发生变化，已安全跳过。".to_string(),
+                        },
+                    ));
+                }
             }
         }
 
         self.approval_service.cancel_for_task(&locked_task.id);
         self.detach_and_stop_task_worker(&locked_task.id);
-        let cleanup_res = git::cleanup_worktree(
-            &project.path,
-            &locked_task.workdir,
-            locked_task.branch_name.as_deref(),
-            true,
-        );
+        let cleanup_res = if locked_task.is_main_branch_workspace() {
+            git::cleanup_main_branch_workspace(
+                &project.path,
+                locked_task.branch_name.as_deref(),
+                locked_task.base_branch.as_deref(),
+                true,
+            )
+        } else {
+            git::cleanup_worktree(
+                &project.path,
+                &locked_task.workdir,
+                locked_task.branch_name.as_deref(),
+                true,
+            )
+        };
         match cleanup_res {
             Ok(msg) => {
                 let _ = self.db.update_task_workdir_and_isolation(
@@ -1072,7 +1226,7 @@ impl GitService {
                 let _ = self.db.clear_task_conversation_id(&locked_task.id);
                 let _ = self.db.update_task_diff_stats(&locked_task.id, 0, 0, 0);
                 for peer in &peer_same_workdir {
-                    let next_iso = if peer.isolation_type == ISOLATION_WORKTREE {
+                    let next_iso = if peer.owns_feature_branch_workspace() {
                         ISOLATION_WORKTREE_CLEANED
                     } else {
                         ISOLATION_DIRECT
@@ -1211,18 +1365,18 @@ impl GitService {
     }
 }
 
-/// Collects all task IDs belonging to the same worktree family as `root_task_id` at `target_key`,
-/// including transitive `inherit_workdir_from` chains (e.g. `A(worktree) -> B(shared, archived) ->
-/// C(shared, queued, inherit_workdir_from=B)`).
+/// Collects all task IDs belonging to the same workspace family as `root_task`,
+/// including transitive `inherit_workdir_from` chains (e.g. `A(main_branch/worktree) ->
+/// B(shared, archived) -> C(shared, queued, inherit_workdir_from=B)`), while excluding
+/// unrelated `ISOLATION_DIRECT` and historical `ISOLATION_WORKTREE_CLEANED` tasks.
 fn collect_worktree_family_ids<'a>(
     project_tasks: &'a [Task],
-    root_task_id: &'a str,
-    target_key: &str,
+    root_task: &'a Task,
 ) -> std::collections::HashSet<&'a str> {
     let mut family = std::collections::HashSet::new();
-    family.insert(root_task_id);
+    family.insert(root_task.id.as_str());
     for other in project_tasks {
-        if git::normalize_workdir_key(&other.workdir) == target_key {
+        if git::tasks_share_workspace(other, root_task) {
             family.insert(other.id.as_str());
         }
     }
@@ -1230,6 +1384,7 @@ fn collect_worktree_family_ids<'a>(
         let mut grew = false;
         for other in project_tasks {
             if !family.contains(other.id.as_str())
+                && !other.is_workspace_cleaned()
                 && other
                     .inherit_workdir_from
                     .as_deref()
@@ -1929,16 +2084,26 @@ mod tests {
             .task_service
             .ensure_worktree_for_cleaned_task(&unarchived_a)
             .unwrap();
-        assert_eq!(restored_a.isolation_type, "worktree");
-        assert_ne!(restored_a.workdir, repo_str);
+        assert_eq!(restored_a.isolation_type, crate::models::ISOLATION_MAIN_BRANCH);
+        assert_eq!(restored_a.workdir, repo_str);
+        assert!(restored_a
+            .branch_name
+            .as_deref()
+            .is_some_and(|b| b != "main"));
         assert!(Path::new(&restored_a.workdir).join("after_merge.txt").exists());
         assert!(restored_a.pr_url.is_none());
         assert!(restored_a.agy_conversation_id.is_none());
         let events = db.list_task_events("aaaa1111-task", 20).unwrap();
         assert!(events.iter().any(|e| e.event_type == "worktree_restored"));
 
-        // Clean up temp worktrees & dirs
-        for t in [&restored_a, &task_open, &task_dirty, &task_extra, &task_running] {
+        // Release restored main-branch workspace and clean up temp worktrees & dirs
+        let _ = git::cleanup_main_branch_workspace(
+            &repo_str,
+            restored_a.branch_name.as_deref(),
+            restored_a.base_branch.as_deref(),
+            true,
+        );
+        for t in [&task_open, &task_dirty, &task_extra, &task_running] {
             let _ = git::cleanup_worktree(&repo_str, &t.workdir, t.branch_name.as_deref(), true);
         }
         let _ = std::fs::remove_dir_all(&base_dir);
@@ -2357,6 +2522,445 @@ mod tests {
         assert!(ctx.branch_merged);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_unified_workspace_occupancy_lifecycle_dispatch_backoff_merge_release_and_reuse() {
+        use crate::models::{
+            DeliveryAction, DeliveryPolicy, DispatchTaskInput, Project, TaskStatus,
+            ISOLATION_MAIN_BRANCH, ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
+        };
+        use crate::worker::permission::WorkspaceWritePolicy;
+        use chrono::Utc;
+        use std::path::Path;
+        use std::process::Command;
+        use std::sync::Arc;
+        use uuid::Uuid;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("baton-unified-e2e-{}", Uuid::new_v4()));
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_str, &["init", "-b", "main"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "v1\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "initial"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        let project = Project {
+            id: "proj-unified".into(),
+            name: "unified-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("true".into()),
+            delivery_policy: DeliveryPolicy::LocalMergeAndCleanup,
+            autonomy_override: None,
+            created_at: now,
+        };
+        db.upsert_project(&project).unwrap();
+        let all_projects = db.list_projects().unwrap();
+
+        let mk_input = |title: &str| DispatchTaskInput {
+            project_id: "proj-unified".into(),
+            title: title.into(),
+            prompt: title.into(),
+            isolation: None,
+            mode: None,
+            model: None,
+            provider: Some("agy".into()),
+            attachment_ids: vec![],
+            depends_on: vec![],
+            allow_mode_escalation: false,
+            native_team: false,
+            team_id: None,
+            member_name: None,
+            share_workdir_from_task_id: None,
+            extra_dirs: vec![],
+            start_immediately: false,
+        };
+
+        // 1. Task 1 on idle clean `main` -> allocates `main_branch` directly in main dir + switches branch
+        let t1 = orch.dispatch_task(mk_input("First feature")).unwrap();
+        assert_eq!(t1.isolation_type, ISOLATION_MAIN_BRANCH);
+        assert_eq!(t1.workdir, repo_str);
+        assert_eq!(t1.base_branch.as_deref(), Some("main"));
+        let br1 = t1.branch_name.clone().unwrap();
+        assert_ne!(br1, "main");
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some(br1.as_str()));
+
+        // WorkspaceWritePolicy allows writes inside main_branch feature workspace (not ReadOnlyLocked)
+        let pol1 = WorkspaceWritePolicy::for_task(&t1, Some(&project), &all_projects);
+        assert!(!pol1.is_read_only_locked());
+        assert!(pol1
+            .check_file_write(Some(&serde_json::json!({ "Path": repo_dir.join("f1.txt") })), None)
+            .is_ok());
+
+        // Write a change on Task 1's feature branch
+        std::fs::write(repo_dir.join("f1.txt"), "feature one\n").unwrap();
+        let diff1 = orch.get_task_diff(&t1.id).unwrap();
+        assert_eq!(diff1.files.len(), 1);
+        assert_eq!(diff1.files[0].path, "f1.txt");
+
+        // 2. Task 2 dispatched while Task 1 occupies main dir -> backs off to isolated `worktree` anchored to `main`!
+        let t2 = orch.dispatch_task(mk_input("Second feature")).unwrap();
+        assert_eq!(t2.isolation_type, ISOLATION_WORKTREE);
+        assert_ne!(t2.workdir, repo_str);
+        assert_eq!(t2.base_branch.as_deref(), Some("main"));
+
+        // Materialize Task 2's worktree and verify it does NOT contain Task 1's changes
+        let t2_plan = git::WorkdirPlan {
+            isolation_type: ISOLATION_WORKTREE.into(),
+            workdir: t2.workdir.clone(),
+            branch_name: t2.branch_name.clone(),
+            base_branch: t2.base_branch.clone(),
+            start_point: Some("main".into()),
+            needs_materialization: true,
+        };
+        git::create_worktree_dir(&repo_str, &t2_plan).unwrap();
+        assert!(!Path::new(&t2.workdir).join("f1.txt").exists());
+        std::fs::write(Path::new(&t2.workdir).join("f2.txt"), "feature two\n").unwrap();
+
+        // Attempting to merge Task 2 locally while Task 1 occupies main dir MUST block safely
+        orch.run_task_verification(&t2.id).await.unwrap();
+        let blocked_t2 = orch.merge_task_worktree(&t2.id).unwrap();
+        assert!(!blocked_t2.success);
+        assert!(blocked_t2.message.contains("占用"));
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some(br1.as_str()));
+
+        // 3. Verify + atomically merge & release Task 1 -> merges into `main`, switches back to `main`, deletes `br1`, archives!
+        orch.run_task_verification(&t1.id).await.unwrap();
+        let outcome1 = orch
+            .deliver_task(&t1.id, DeliveryAction::MergeAndCleanup, true)
+            .await
+            .unwrap();
+        assert!(outcome1.merged);
+        assert!(outcome1.cleaned_up);
+        assert!(outcome1.archived);
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br1));
+        assert!(repo_dir.join("f1.txt").exists());
+        let t1_after = db.get_task(&t1.id).unwrap().unwrap();
+        assert_eq!(t1_after.isolation_type, ISOLATION_WORKTREE_CLEANED);
+        assert_eq!(t1_after.status_enum(), Some(TaskStatus::Archived));
+
+        // 4. Main directory is now free again -> Task 3 allocates `main_branch` cleanly!
+        let t3 = orch.dispatch_task(mk_input("Third feature")).unwrap();
+        assert_eq!(t3.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br3 = t3.branch_name.clone().unwrap();
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some(br3.as_str()));
+
+        // Archiving untouched empty Task 3 automatically switches main dir back to `main` and releases occupancy!
+        db.update_task_status_if(
+            &t3.id,
+            &[TaskStatus::Standby.as_str()],
+            TaskStatus::Done.as_str(),
+            Some("done"),
+            Some("no edits"),
+            None,
+            None,
+        )
+        .unwrap();
+        let arch3 = orch.archive_task_safe(&t3.id, false).unwrap();
+        assert!(arch3.archived);
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br3));
+        assert_eq!(
+            db.get_task(&t3.id).unwrap().unwrap().isolation_type,
+            ISOLATION_WORKTREE_CLEANED
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &t2.workdir, t2.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_main_branch_peer_isolation_protects_historical_cleaned_and_direct_tasks() {
+        use crate::models::{
+            CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput, TaskStatus,
+            WorkspaceAccessMode, ISOLATION_DIRECT, ISOLATION_MAIN_BRANCH,
+            ISOLATION_WORKTREE_CLEANED,
+        };
+        use crate::orchestrator::Orchestrator;
+        use crate::services::workspace_deliverable_service::resolve_workspace_owner_task_in_db;
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "agent-teams-peer-iso-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.email", "test@local"]);
+        run_git(&repo_dir, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let project = Project {
+            id: "proj-peer".into(),
+            name: "peer-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("true".into()),
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1000,
+        };
+        db.upsert_project(&project).unwrap();
+
+        // Seed 2 unrelated tasks sharing `workdir == project.path`:
+        // 1) Historical archived `worktree_cleaned` task with a persisted conversation ID
+        // 2) Active standalone read-only `direct` task with a persisted conversation ID
+        let hist_cleaned = Task {
+            id: "hist-cleaned-1".into(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: "Historical cleaned task".into(),
+            prompt: "done long ago".into(),
+            status: TaskStatus::Archived.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: ISOLATION_WORKTREE_CLEANED.into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: Some("conv-hist-cleaned".into()),
+            latest_step_text: "archived".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("ok".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+        db.insert_task(&hist_cleaned).unwrap();
+
+        let mut active_direct = hist_cleaned.clone();
+        active_direct.id = "active-direct-1".into();
+        active_direct.title = "Active read-only direct task".into();
+        active_direct.status = TaskStatus::Running.as_str().into();
+        active_direct.isolation_type = ISOLATION_DIRECT.into();
+        active_direct.agy_conversation_id = Some("conv-active-direct".into());
+        active_direct.access_mode = WorkspaceAccessMode::ReadOnly;
+        db.insert_task(&active_direct).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+
+        let assert_historical_intact = |stage: &str| {
+            let hc = db.get_task("hist-cleaned-1").unwrap().unwrap();
+            assert_eq!(
+                hc.isolation_type, ISOLATION_WORKTREE_CLEANED,
+                "[{}] historical worktree_cleaned isolation_type was corrupted",
+                stage
+            );
+            assert_eq!(
+                hc.agy_conversation_id.as_deref(),
+                Some("conv-hist-cleaned"),
+                "[{}] historical worktree_cleaned conversation_id was wiped",
+                stage
+            );
+            let ad = db.get_task("active-direct-1").unwrap().unwrap();
+            assert_eq!(
+                ad.isolation_type, ISOLATION_DIRECT,
+                "[{}] unrelated direct task isolation_type was corrupted",
+                stage
+            );
+            assert_eq!(
+                ad.agy_conversation_id.as_deref(),
+                Some("conv-active-direct"),
+                "[{}] unrelated direct task conversation_id was wiped",
+                stage
+            );
+        };
+
+        let mk_input = |title: &str| DispatchTaskInput {
+            project_id: project.id.clone(),
+            title: title.to_string(),
+            prompt: title.to_string(),
+            isolation: None,
+            mode: Some("auto".into()),
+            model: None,
+            provider: Some("agy".into()),
+            attachment_ids: vec![],
+            depends_on: vec![],
+            allow_mode_escalation: false,
+            native_team: false,
+            team_id: None,
+            member_name: None,
+            share_workdir_from_task_id: None,
+            extra_dirs: vec![],
+            start_immediately: false,
+        };
+
+        // 1. Merge main_branch task -> switches back to main, preserves historical tasks
+        let t_merge = orch.dispatch_task(mk_input("Merge feature")).unwrap();
+        assert_eq!(t_merge.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br_merge = t_merge.branch_name.clone().unwrap();
+
+        // Standalone read-only direct task MUST NOT resolve its workspace owner to t_merge
+        let resolved = resolve_workspace_owner_task_in_db(&db, &active_direct);
+        assert_eq!(
+            resolved.id, active_direct.id,
+            "standalone direct task must not hijack unrelated main_branch task"
+        );
+
+        // Push fails closed if main dir is manually switched away from task branch
+        run_git(&repo_dir, &["checkout", "main"]);
+        let push_err = orch
+            .push_task_branch(&t_merge.id)
+            .expect_err("push must fail closed when main repo is not on task branch");
+        assert!(push_err.to_string().contains("不一致"));
+        run_git(&repo_dir, &["checkout", &br_merge]);
+
+        std::fs::write(repo_dir.join("merge_f.txt"), "merged\n").unwrap();
+        orch.run_task_verification(&t_merge.id).await.unwrap();
+        let merge_res = orch.merge_task_worktree(&t_merge.id).unwrap();
+        assert!(merge_res.success, "merge failed: {}", merge_res.message);
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br_merge));
+        assert_historical_intact("after merge_task_worktree");
+
+        // 2. Explicit cleanup_task_worktree succeeds even with unrelated running direct task
+        let t_clean = orch.dispatch_task(mk_input("Cleanup feature")).unwrap();
+        assert_eq!(t_clean.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br_clean = t_clean.branch_name.clone().unwrap();
+        orch.cleanup_task_worktree(&t_clean.id, true).unwrap();
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br_clean));
+        assert_historical_intact("after cleanup_task_worktree");
+
+        // 3. Empty archive_task_safe auto-releases main_branch despite historical tasks
+        let t_arch = orch.dispatch_task(mk_input("Empty archive feature")).unwrap();
+        assert_eq!(t_arch.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br_arch = t_arch.branch_name.clone().unwrap();
+        db.update_task_status_if(
+            &t_arch.id,
+            &[TaskStatus::Standby.as_str()],
+            TaskStatus::Done.as_str(),
+            Some("done"),
+            Some("no edits"),
+            None,
+            None,
+        )
+        .unwrap();
+        let arch_res = orch.archive_task_safe(&t_arch.id, false).unwrap();
+        assert!(arch_res.archived);
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br_arch));
+        assert_historical_intact("after archive_task_safe");
+
+        // 4. delete_task releases main_branch despite historical tasks
+        let t_del = orch.dispatch_task(mk_input("Delete feature")).unwrap();
+        assert_eq!(t_del.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br_del = t_del.branch_name.clone().unwrap();
+        orch.delete_task(&t_del.id).unwrap();
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br_del));
+        assert_historical_intact("after delete_task");
+
+        // 5. disband_team + WorktreeCleanupService releases main_branch despite historical tasks
+        let team_detail = orch
+            .create_team(CreateTeamInput {
+                title: "Main branch team".into(),
+                goal: "Test clean disband".into(),
+                project: Some(project.id.clone()),
+                max_handoff_rounds: None,
+                members: vec![CreateTeamMemberInput {
+                    member_name: "coder".into(),
+                    project: project.id.clone(),
+                    title: None,
+                    prompt: "work".into(),
+                    provider: Some("agy".into()),
+                    model: None,
+                    isolation: None,
+                    share_workdir_with: None,
+                    access_mode: WorkspaceAccessMode::ReadWrite,
+                    mount_members: vec![],
+                    depends_on_members: vec![],
+                    start_immediately: false,
+                    native_team: false,
+                }],
+            })
+            .unwrap();
+        let member = &team_detail.members[0];
+        assert_eq!(member.isolation_type, ISOLATION_MAIN_BRANCH);
+        let br_team = member.branch_name.clone().unwrap();
+        orch.disband_team(&team_detail.team.id).unwrap();
+        orch.worktree_cleanup_service
+            .drain_pending_cleanups_blocking();
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(!git::branch_exists(&repo_str, &br_team));
+        assert_historical_intact("after disband_team");
+
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

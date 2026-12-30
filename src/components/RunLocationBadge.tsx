@@ -95,6 +95,16 @@ export function resolveTaskRunLocation(
     };
   }
 
+  if (rawIso === "main_branch") {
+    return {
+      kind: "direct",
+      isShared: false,
+      branch: rawBranch || baseBranch,
+      baseBranch,
+      workdir,
+    };
+  }
+
   if (rawIso === "shared") {
     const normWorkdir = normalizeWorkdirPath(workdir);
     const normProjectPath = normalizeWorkdirPath(options?.projectPath ?? "");
@@ -107,9 +117,15 @@ export function resolveTaskRunLocation(
     if (!kind && normWorkdir && options?.peerTasks) {
       for (const peer of options.peerTasks) {
         const peerIso = (peer.isolationType || "").trim().toLowerCase();
-        if (peerIso !== "worktree" && peerIso !== "direct") continue;
+        if (
+          peerIso !== "worktree" &&
+          peerIso !== "main_branch" &&
+          peerIso !== "direct"
+        ) {
+          continue;
+        }
         if (normalizeWorkdirPath(peer.workdir) === normWorkdir) {
-          kind = peerIso;
+          kind = peerIso === "worktree" ? "worktree" : "direct";
           break;
         }
       }

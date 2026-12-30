@@ -9,8 +9,7 @@ use crate::git;
 use crate::models::{
     ArchiveRiskLevel, ArchiveTaskOutcome, BatchArchiveReport, PendingContinuation,
     SkippedArchiveTaskItem, Task, TaskArchivePreflight, TaskArchiveRiskReason, TaskClosureStage,
-    TaskStatus, WorkflowRun, ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE,
-    ISOLATION_WORKTREE_CLEANED,
+    TaskStatus, WorkflowRun, ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE_CLEANED,
 };
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -115,14 +114,20 @@ pub fn evaluate_task_archive_preflight(
         .is_some_and(|u| !u.trim().is_empty())
         && task.isolation_type != ISOLATION_WORKTREE_CLEANED;
 
-    let is_worktree_like = task.isolation_type == ISOLATION_WORKTREE
+    let is_worktree_like = task.owns_feature_branch_workspace()
         || (task.team_id.is_none() && task.isolation_type == ISOLATION_SHARED);
     if is_worktree_like {
         let git_unmerged = !has_tracked_diff
             && ctx.check_git_worktree
             && !task.workdir.trim().is_empty()
             && Path::new(&task.workdir).exists()
-            && git::worktree_has_unmerged_changes(&task.workdir, task.base_branch.as_deref());
+            && !git::is_workspace_safe_to_clean_local(
+                &task.isolation_type,
+                &task.workdir,
+                task.branch_name.as_deref(),
+                task.base_branch.as_deref(),
+                task.merged_pr_head_sha.as_deref(),
+            );
         if has_tracked_diff || git_unmerged {
             reasons.push(TaskArchiveRiskReason::UnmergedWorktree);
         }
@@ -475,9 +480,9 @@ impl TaskService {
             eligible_to_archive.push((task, preflight));
         }
 
-        // Archive `shared` / non-worktree tasks before `worktree` owners so co-archived
-        // DAG child tasks sharing an empty worktree do not block its automatic cleanup.
-        eligible_to_archive.sort_by_key(|(t, _)| t.isolation_type == ISOLATION_WORKTREE);
+        // Archive `shared` / non-owner tasks before feature-branch workspace owners so co-archived
+        // DAG child tasks sharing an empty workspace do not block its automatic cleanup.
+        eligible_to_archive.sort_by_key(|(t, _)| t.owns_feature_branch_workspace());
 
         for (task, preflight) in eligible_to_archive {
             if self
@@ -508,7 +513,7 @@ mod tests {
     use crate::mcp::result::ToolIntent;
     use crate::models::{
         AutonomyLevel, DeliveryPolicy, Project, WorkflowFailurePolicy, WorkflowRunStatus,
-        WorkflowStep, WorkflowStepKind, WorkflowStepStatus,
+        WorkflowStep, WorkflowStepKind, WorkflowStepStatus, ISOLATION_WORKTREE,
     };
     use crate::orchestrator::Orchestrator;
     use chrono::Utc;
@@ -1086,7 +1091,7 @@ mod tests {
         let events = db.list_task_events("t-empty", 20).unwrap();
         assert!(events.iter().any(|e| e.event_type == "cleanup"));
 
-        // Unarchive + ensure_worktree_for_cleaned_task recreates a clean worktree seamlessly
+        // Unarchive + ensure_worktree_for_cleaned_task allocates a clean feature branch workspace
         orch.unarchive_task("t-empty").unwrap();
         let unarchived = db.get_task("t-empty").unwrap().unwrap();
         assert!(unarchived.has_status(TaskStatus::Done));
@@ -1094,12 +1099,12 @@ mod tests {
             .task_service
             .ensure_worktree_for_cleaned_task(&unarchived)
             .unwrap();
-        assert_eq!(recreated.isolation_type, ISOLATION_WORKTREE);
+        assert_eq!(recreated.isolation_type, crate::models::ISOLATION_MAIN_BRANCH);
         assert!(Path::new(&recreated.workdir).exists());
-        let _ = git::cleanup_worktree(
+        let _ = git::cleanup_main_branch_workspace(
             &repo_str,
-            &recreated.workdir,
             recreated.branch_name.as_deref(),
+            recreated.base_branch.as_deref(),
             true,
         );
 

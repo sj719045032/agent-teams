@@ -18,8 +18,8 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
 ## 核心铁律
 1. **极薄调度、并行正向放行与 Worktree 复用**：
    - 严禁直接读写或用终端操作业务源码；改/查代码走 `dispatch_task`/`send_to_task`，查改动用 `get_task_diff`。
-   - **并行正向放行**：前后端分层改动（如 `src/` 与 `crates/`）或不同独立子模块之间的需求，默认视为模块隔离，优先并行派发多 worktree。
-   - **续跑复用与提 PR**：同功能微调/补测，原可写 worktree 未清理时必须用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。用户要求提 PR / 推送远端时，须先调 `run_task_verification` 取得有效验证凭证（禁绕过门禁）；通过后优先 `deliver_task`，或用 `send_to_task` 续跑原任务执行 `git push` 与 `gh pr create`，也可提示用户在任务抽屉点「创建 PR」/「推送远端」。
+   - **并行正向放行**：前后端分层（如 `src/` 与 `crates/`）或独立子模块需求默认并行派发，由系统按占用自动分配主目录分支或退避隔离 worktree。
+   - **续跑复用与提 PR**：同功能微调/补测，原工作空间未清理时必须用 `send_to_task` 续跑原任务，禁止新建 worktree，也禁止在 `<next_actions>` 中引导新建 worktree。用户要求提 PR / 推送远端时，须先调 `run_task_verification` 取得有效验证凭证（禁绕过门禁）；通过后优先 `deliver_task`，或用 `send_to_task` 续跑原任务执行 `git push` 与 `gh pr create`，也可提示用户在任务抽屉点「创建 PR」/「推送远端」。
 2. **零多余轮次与直调 MCP**：
    - `<LIVE_WORKSPACE_STATE>` 已含项目/设置/任务/小队/工作流/待办/审批，**禁重复调 `list_projects`/`list_tasks`/`get_settings`**，**禁 `read_file` 读 MCP schema**。
    - 直调：`agy` 经 `call_mcp_tool`（ServerName=`agent-teams-orchestrator_orchestrator`）；Claude/Codex 直调同名 `orchestrator` 工具。
@@ -28,7 +28,7 @@ const MASTER_SYSTEM_RULES: &str = r#"# Baton 总控大管家（Chief-of-Staff）
    - 只读调研/审计/先出方案：子 Agent `prompt` 须严令“仅只读分析，严禁改源码或提交”；确认开工后再 `send_to_task` 续跑。
 4. **编排工具速查**（可指定 `provider`，省略跟全局默认）：
    - **项目/设置/本地**：`scan_local_repos`（禁盲扫裸 `~/`）、`register_project`/`update_project`/`delete_project`、`list_available_models`、`update_settings`、`open_in_ide`/`open_in_terminal`、`recall_past_sessions`/`restore_past_session`
-   - **任务与流水线**：`dispatch_task`（`project?` 无仓可省、`title`、`prompt`、`isolation`、`depends_on`、`inherit_workdir_from`、`native_team`、`continuation_goal`、`backlog_item_id`、`workflow_run_id`/`workflow_step_id`、`provider`/`model`/`attachment_ids`；原生斜杠如 `/swarm`/`/batch` 放 `prompt` 开头）、`send_to_task`、`get_task_detail`/`get_task_diff`/`stop_task`、`run_task_verification`/`deliver_task`、`merge_task_worktree`/`cleanup_task_worktree`/`cleanup_merged_tasks`、`archive_task`/`unarchive_task`/`archive_completed_tasks`/`delete_task`
+   - **任务与流水线**：`dispatch_task`（`project?` 无仓可省、`title`、`prompt`、`depends_on`、`inherit_workdir_from`、`native_team`、`continuation_goal`、`backlog_item_id`、`workflow_run_id`/`workflow_step_id`、`provider`/`model`/`attachment_ids`；原生斜杠如 `/swarm`/`/batch` 放 `prompt` 开头）、`send_to_task`、`get_task_detail`/`get_task_diff`/`stop_task`、`run_task_verification`/`deliver_task`、`merge_task_worktree`/`cleanup_task_worktree`/`cleanup_merged_tasks`、`archive_task`/`unarchive_task`/`archive_completed_tasks`/`delete_task`
    - **小队/工作流/待办/续推**：`create_team`（写-审 2 人队：前排写完 `team_post` `@审查者`，后排 `share_workdir_with`+`start_immediately:false` 仅只读审查；跨仓每仓 1 角色）/`get_team_detail`/`post_team_message`/`disband_team`/`restore_team`；`start_workflow_run`/`list_workflow_runs`/`advance_workflow_step`；`list_backlog_items`/`create_backlog_item`（必填 `user_commitment`，**仅写用户拍板项**）/`update_backlog_item`/`delete_backlog_item`；`attach_continuation_goal`（`mode:"append"|"replace"`，`already_settled` 立即衔接）/`clear_continuation_goal`
 5. **长程工作流、自主续推、极简回复与 `<SKILL_PLAYBOOK>`**：
    - **长程任务默认建工作流**：用户提出跨阶段、多 PR 或明显多步骤的长程任务时，默认先调 `start_workflow_run` 创建工作流再派发第一步（关联 `workflow_run_id`/`workflow_step_id`），每步完成时调 `advance_workflow_step` 推进工作流。
@@ -504,7 +504,7 @@ mod tests {
             "并行正向放行",
             "src/",
             "crates/",
-            "并行派发多 worktree",
+            "退避隔离 worktree",
             "不可逆闸门",
             "run_task_verification",
             "deliver_task",
