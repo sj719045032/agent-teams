@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Archive, ListChecks } from "lucide-react";
+import { Archive, ListChecks, ShieldAlert } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
   selectFilteredTeams,
@@ -13,6 +13,7 @@ import {
   isTaskRunning,
   isTaskUnarchived,
 } from "../../utils/status";
+import { partitionBatchArchiveCandidates } from "../../utils/closureSafety";
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
@@ -23,12 +24,14 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t, locale } = useI18n();
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
 
   const taskIds = useMemo(() => {
     const ids = getScopedTasksCardIds(card);
     return ids.length > 0 ? ids : null;
   }, [card]);
-
   const initialFilter =
     typeof card.filter === "string" && card.filter.trim()
       ? card.filter.trim().toLowerCase()
@@ -89,6 +92,18 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
     () => filteredTasks.filter(isTaskDone),
     [filteredTasks]
   );
+  const doneBatchPartition = useMemo(
+    () =>
+      partitionBatchArchiveCandidates(doneInView, {
+        workflowRuns,
+        pendingContinuations,
+        pendingApprovals,
+      }),
+    [doneInView, workflowRuns, pendingContinuations, pendingApprovals]
+  );
+  const skippedDoneCount =
+    doneBatchPartition.protectedSkipped.length +
+    doneBatchPartition.unmergedSkipped.length;
 
   const filterPills = [
     { key: "active", label: t("common.status.active") },
@@ -139,11 +154,32 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
           {doneInView.length > 0 && (
             <button
               type="button"
+              data-testid="tasks-widget-archive-all-done-btn"
               onClick={() => ctx.onArchiveAllDone(doneInView)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong border border-line cursor-pointer"
+              title={
+                doneBatchPartition.safeToArchive.length === 0
+                  ? t("archiveSafety.batchTaskProtectedHint")
+                  : undefined
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] border cursor-pointer transition-colors ${
+                doneBatchPartition.safeToArchive.length === 0
+                  ? "text-amber-200 bg-amber-500/12 hover:bg-amber-500/20 border-amber-400/30"
+                  : "text-slate-300 hover:text-slate-100 bg-tint hover:bg-tint-strong border-line"
+              }`}
             >
-              <Archive className="w-3 h-3" />
-              {t("widgets.tasks.archiveAllDone")} ({doneInView.length})
+              {doneBatchPartition.safeToArchive.length === 0 ? (
+                <ShieldAlert className="w-3 h-3 shrink-0" />
+              ) : (
+                <Archive className="w-3 h-3 shrink-0" />
+              )}
+              <span>
+                {skippedDoneCount > 0
+                  ? t("archiveSafety.batchTaskBtnWithSkipped", {
+                      safe: doneBatchPartition.safeToArchive.length,
+                      skipped: skippedDoneCount,
+                    })
+                  : `${t("widgets.tasks.archiveAllDone")} (${doneInView.length})`}
+              </span>
             </button>
           )}
         </>

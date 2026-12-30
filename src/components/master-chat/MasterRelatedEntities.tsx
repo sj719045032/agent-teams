@@ -32,13 +32,13 @@ interface MasterRelatedEntitiesProps {
   supersededTasks: Task[];
   onOpenTeam: (teamId: string) => void;
   onResumeTeam?: (teamId: string) => void;
-  onDisbandTeam?: (teamId: string) => void;
+  onDisbandTeam?: (teamId: string, force?: boolean) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge?: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onQuoteTaskToMaster: (task: Task) => void;
 }
 

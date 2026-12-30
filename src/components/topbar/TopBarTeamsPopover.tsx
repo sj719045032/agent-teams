@@ -1,13 +1,26 @@
 import React, { useMemo, useState } from "react";
-import { AlertTriangle, ChevronDown, Search, Users } from "lucide-react";
+import {
+  AlertTriangle,
+  Archive,
+  ChevronDown,
+  Search,
+  ShieldAlert,
+  Users,
+} from "lucide-react";
 import type { TeamDetail } from "../../types";
-import { getTeamSortRank, isTeamPaused } from "../../utils/status";
+import {
+  getTeamSortRank,
+  isTeamCompleted,
+  isTeamPaused,
+} from "../../utils/status";
+import { partitionBatchDisbandTeams } from "../../utils/closureSafety";
 import { useI18n } from "../../i18n";
 import { TeamSummaryRow } from "../TeamSummaryRow";
 import {
   isTeamRunning,
   selectActiveTeams,
   selectDisbandedTeams,
+  useAppStore,
 } from "../../store/appStore";
 
 interface TopBarTeamsPopoverProps {
@@ -17,7 +30,8 @@ interface TopBarTeamsPopoverProps {
   onClose: () => void;
   onOpenTeamBoard: (teamId?: string) => void;
   onResumeTeam?: (teamId: string) => void;
-  onDisbandTeam?: (teamId: string) => void;
+  onDisbandTeam?: (teamId: string, force?: boolean) => void;
+  onDisbandCompletedTeams?: (completedTeams: TeamDetail[]) => void;
 }
 
 export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
@@ -28,13 +42,33 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
   onOpenTeamBoard,
   onResumeTeam,
   onDisbandTeam,
+  onDisbandCompletedTeams,
 }) => {
   const { t } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const [teamFilter, setTeamFilter] = useState<"active" | "disbanded">("active");
   const [teamSearch, setTeamSearch] = useState("");
 
+  const safetyCtx = useMemo(
+    () => ({ workflowRuns, pendingContinuations, pendingApprovals }),
+    [workflowRuns, pendingContinuations, pendingApprovals]
+  );
+
   const activeTeams = useMemo(() => selectActiveTeams(teams), [teams]);
   const disbandedTeams = useMemo(() => selectDisbandedTeams(teams), [teams]);
+  const completedTeams = useMemo(
+    () => activeTeams.filter(isTeamCompleted),
+    [activeTeams]
+  );
+  const completedBatchPartition = useMemo(
+    () => partitionBatchDisbandTeams(completedTeams, safetyCtx),
+    [completedTeams, safetyCtx]
+  );
+  const skippedCompletedCount =
+    completedBatchPartition.protectedSkipped.length +
+    completedBatchPartition.unmergedSkipped.length;
 
   const visibleTeams = useMemo(() => {
     const base = teamFilter === "active" ? activeTeams : disbandedTeams;
@@ -118,6 +152,40 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
                 {t("team.tabDisbanded", { count: disbandedTeams.length })}
               </button>
             </div>
+
+            {teamFilter === "active" &&
+              completedTeams.length > 0 &&
+              onDisbandCompletedTeams && (
+                <button
+                  type="button"
+                  data-testid="topbar-cleanup-completed-teams-btn"
+                  onClick={() => onDisbandCompletedTeams(completedTeams)}
+                  title={
+                    completedBatchPartition.safeToDisband.length === 0
+                      ? t("archiveSafety.batchTeamProtectedHint")
+                      : t("team.cleanupCompletedTitle")
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] cursor-pointer transition-colors ${
+                    completedBatchPartition.safeToDisband.length === 0
+                      ? "text-amber-300/90 hover:text-amber-200 hover:bg-amber-500/15"
+                      : "text-slate-400 hover:text-slate-100 hover:bg-tint"
+                  }`}
+                >
+                  {completedBatchPartition.safeToDisband.length === 0 ? (
+                    <ShieldAlert className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <Archive className="w-3 h-3 shrink-0" />
+                  )}
+                  <span>
+                    {skippedCompletedCount > 0
+                      ? t("archiveSafety.batchTeamBtnWithSkipped", {
+                          safe: completedBatchPartition.safeToDisband.length,
+                          skipped: skippedCompletedCount,
+                        })
+                      : t("team.cleanupCompleted")}
+                  </span>
+                </button>
+              )}
           </div>
 
           {/* Optional Search */}

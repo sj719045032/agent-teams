@@ -2,6 +2,12 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertTriangle } from "lucide-react";
 
+export interface ConfirmPopoverAnchorRect {
+  top: number;
+  bottom: number;
+  right: number;
+}
+
 interface ConfirmPopoverProps {
   title: string;
   description?: string;
@@ -9,8 +15,28 @@ interface ConfirmPopoverProps {
   cancelText?: string;
   danger?: boolean;
   disabled?: boolean;
+  /** Optional controlled open state (when managed externally, e.g. after async preflight). */
+  open?: boolean;
+  /** Anchor rect used to position the popover in controlled mode. */
+  anchorRect?: ConfirmPopoverAnchorRect | null;
+  onOpenChange?: (open: boolean) => void;
   onConfirm: () => void | Promise<void>;
   children: React.ReactElement<{ onClick?: (e: React.MouseEvent) => void }>;
+}
+
+function computePopoverPosition(rect: ConfirmPopoverAnchorRect): {
+  top: number;
+  left: number;
+} {
+  const width = 264;
+  const left = Math.max(
+    10,
+    Math.min(rect.right - width, window.innerWidth - width - 10)
+  );
+  const spaceBelow = window.innerHeight - rect.bottom;
+  const top =
+    spaceBelow < 150 && rect.top > 150 ? rect.top - 122 : rect.bottom + 8;
+  return { top: Math.max(10, top), left };
 }
 
 export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
@@ -20,23 +46,52 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
   cancelText = "取消",
   danger = false,
   disabled = false,
+  open: controlledOpen,
+  anchorRect,
+  onOpenChange,
   onConfirm,
   children,
 }) => {
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const [uncontrolledPos, setUncontrolledPos] = useState<{
+    top: number;
+    left: number;
+  } | null>(null);
   const popRef = useRef<HTMLDivElement>(null);
+
+  const isControlled = controlledOpen !== undefined;
+  const open = isControlled ? controlledOpen : uncontrolledOpen;
+  const setOpen = (next: boolean) => {
+    if (isControlled) {
+      onOpenChange?.(next);
+    } else {
+      setUncontrolledOpen(next);
+    }
+  };
+  const pos = isControlled
+    ? anchorRect
+      ? computePopoverPosition(anchorRect)
+      : null
+    : uncontrolledPos;
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (popRef.current?.contains(e.target as Node)) return;
-      setOpen(false);
+      if (isControlled) {
+        onOpenChange?.(false);
+      } else {
+        setUncontrolledOpen(false);
+      }
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        setOpen(false);
+        if (isControlled) {
+          onOpenChange?.(false);
+        } else {
+          setUncontrolledOpen(false);
+        }
       }
     };
     window.addEventListener("mousedown", onDown, true);
@@ -45,29 +100,23 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
       window.removeEventListener("mousedown", onDown, true);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, isControlled, onOpenChange]);
 
   const handleTriggerClick = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (disabled) return;
     const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    const width = 264;
-    const left = Math.max(
-      10,
-      Math.min(rect.right - width, window.innerWidth - width - 10)
-    );
-    const spaceBelow = window.innerHeight - rect.bottom;
-    const top =
-      spaceBelow < 150 && rect.top > 150 ? rect.top - 122 : rect.bottom + 8;
-    setPos({ top: Math.max(10, top), left });
-    setOpen((v) => !v);
+    setUncontrolledPos(computePopoverPosition(rect));
+    setUncontrolledOpen((v) => !v);
   };
 
   return (
     <>
-      {React.cloneElement(children, {
-        onClick: handleTriggerClick,
-      })}
+      {isControlled
+        ? children
+        : React.cloneElement(children, {
+            onClick: handleTriggerClick,
+          })}
 
       {open &&
         pos &&

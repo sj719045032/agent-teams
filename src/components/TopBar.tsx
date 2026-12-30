@@ -39,13 +39,14 @@ interface TopBarProps {
   onOpenOnboarding?: () => void;
   onOpenTeamBoard?: (teamId?: string) => void;
   onResumeTeam?: (teamId: string) => void;
-  onDisbandTeam?: (teamId: string) => void;
+  onDisbandTeam?: (teamId: string, force?: boolean) => void;
+  onDisbandCompletedTeams?: (completedTeams: TeamDetail[]) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onArchiveAllDone: (doneTasks: Task[]) => void;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
@@ -73,6 +74,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenTeamBoard,
     onResumeTeam,
     onDisbandTeam,
+    onDisbandCompletedTeams,
     onInspectTask,
     onStopTask,
     onResumeTask,
@@ -196,6 +198,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onOpenTeamBoard={onOpenTeamBoard}
               onResumeTeam={onResumeTeam}
               onDisbandTeam={onDisbandTeam}
+              onDisbandCompletedTeams={onDisbandCompletedTeams}
             />
           )}
 

@@ -53,7 +53,7 @@ interface MessageRowProps extends MessageRowComparableProps {
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge?: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onQuoteTaskToMaster: (task: Task) => void;
   onQuoteMessage?: (quote: ComposerQuote) => void;
 }

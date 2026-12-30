@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -19,13 +19,20 @@ import {
 import type { Task } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
-import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
+import {
+  formatTaskProjectLabel,
+  isWorkspaceTask,
+  useAppStore,
+} from "../store/appStore";
 import { getTaskStatusFlags } from "../utils/status";
+import { assessTaskArchiveSafety } from "../utils/closureSafety";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { CiStatusBadge } from "./CiStatusBadge";
 import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
+import { TaskClosureBadge } from "./ClosureSafetyBadge";
+import { TaskArchiveAction } from "./SafeArchiveAction";
 
 interface InlineTaskCardProps {
   task: Task;
@@ -36,7 +43,7 @@ interface InlineTaskCardProps {
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge?: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onQuoteTaskToMaster: (task: Task) => void;
 }
 
@@ -53,6 +60,18 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     onQuoteTaskToMaster,
   }) => {
     const { t } = useI18n();
+    const workflowRuns = useAppStore((s) => s.workflowRuns);
+    const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+    const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+    const preflight = useMemo(
+      () =>
+        assessTaskArchiveSafety(task, {
+          workflowRuns,
+          pendingContinuations,
+          pendingApprovals,
+        }),
+      [task, workflowRuns, pendingContinuations, pendingApprovals]
+    );
     const {
       isRunning,
       isStandby,
@@ -153,6 +172,8 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             <span className="text-[12.5px] font-medium text-slate-100 truncate">
               {displayTitle}
             </span>
+
+            <TaskClosureBadge preflight={preflight} compact />
 
             <RunLocationBadge
               task={task}
@@ -273,13 +294,23 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             </button>
 
             {isDone && (
-              <button
-                onClick={() => onArchiveTask(task.id)}
-                title="归档任务"
-                className="p-1 rounded-md text-slate-500 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+              <TaskArchiveAction
+                preflight={preflight}
+                onConfirmArchive={(force) => onArchiveTask(task.id, force)}
               >
-                <Archive className="w-3 h-3" />
-              </button>
+                <button
+                  type="button"
+                  data-testid={`inline-archive-task-${task.id}`}
+                  title={t("topBar.tasks.archiveTitle")}
+                  className={`p-1 rounded-md transition-colors cursor-pointer ${
+                    preflight.requiresConfirmation
+                      ? "text-amber-400/80 hover:text-amber-200 hover:bg-amber-500/15"
+                      : "text-slate-500 hover:text-slate-100 hover:bg-tint-strong"
+                  }`}
+                >
+                  <Archive className="w-3 h-3" />
+                </button>
+              </TaskArchiveAction>
             )}
 
             {isArchived && (

@@ -4,8 +4,11 @@
 mod board;
 mod creation;
 mod disband;
+mod disband_guard;
 mod helpers;
 mod lifecycle;
+
+pub use disband_guard::{evaluate_team_disband_preflight, format_team_risk_reason_label};
 
 pub use helpers::{
     derive_team_mcp_url, extract_mentions, sanitize_member_name, DEFAULT_MAX_HANDOFF_ROUNDS,

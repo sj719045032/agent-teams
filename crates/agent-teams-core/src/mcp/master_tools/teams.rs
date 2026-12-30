@@ -239,8 +239,26 @@ pub(super) fn execute(
                 .get("team_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
-            let team = orch.disband_team(team_id)?;
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&team)?))
+            let force = args
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let outcome = orch.disband_team_safe(team_id, force)?;
+            if !outcome.disbanded {
+                return Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
+                    "disbanded": false,
+                    "blocked": true,
+                    "team_id": team_id,
+                    "preflight": outcome.preflight,
+                    "message": format!("已拦截高风险解散：{}。请先完成验收/合并或与用户确认后再显式传 force: true。", outcome.preflight.detail)
+                }))?));
+            }
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+                "disbanded": true,
+                "forced": outcome.forced,
+                "team": outcome.team,
+                "preflight": outcome.preflight
+            }))?))
         }
         other => Err(anyhow::anyhow!("未知小队工具: {}", other)),
     }

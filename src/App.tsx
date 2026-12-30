@@ -468,6 +468,7 @@ function AppWorkspace({
         onOpenTeamBoard={handleOpenTeamBoard}
         onResumeTeam={commands.handleResumeTeam}
         onDisbandTeam={commands.handleDisbandTeam}
+        onDisbandCompletedTeams={commands.handleDisbandCompletedTeams}
         onInspectTask={handleInspectTask}
         onStopTask={commands.handleStopTask}
         onResumeTask={commands.handleResumeTask}

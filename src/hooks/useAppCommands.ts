@@ -1,5 +1,9 @@
 import { useCallback, useMemo, useRef } from "react";
 import { api } from "../lib/api";
+import {
+  formatTaskArchiveReasons,
+  formatTeamDisbandReasons,
+} from "../components/ClosureSafetyBadge";
 import type {
   AppSettings,
   ApprovalDecisionAction,
@@ -8,6 +12,7 @@ import type {
   PendingApproval,
   Project,
   Task,
+  TeamDetail,
 } from "../types";
 import { appStoreActions } from "../store/appStore";
 import { useI18n } from "../i18n";
@@ -227,12 +232,84 @@ export function useAppCommands({
   );
 
   const handleDisbandTeam = useCallback(
-    async (teamId: string) => {
+    async (teamId: string, force = false): Promise<boolean> => {
       try {
-        await api.disbandTeam(teamId);
-        const refreshed = await api.listTeams();
-        appStoreActions.setTeams(refreshed);
+        const outcome = await api.disbandTeamSafe(teamId, force);
+        if (!outcome.disbanded) {
+          const reasonsText = formatTeamDisbandReasons(
+            outcome.preflight.reasons,
+            tRef.current
+          );
+          showToast(
+            "error",
+            reasonsText
+              ? tRef.current("archiveSafety.singleTeamBlockedToast", {
+                  reasons: reasonsText,
+                })
+              : outcome.preflight.detail
+          );
+          return false;
+        }
+        const [refreshedTeams, refreshedTasks] = await Promise.all([
+          api.listTeams(),
+          api.listTasks(true),
+        ]);
+        appStoreActions.setTeams(refreshedTeams);
+        appStoreActions.setTasks(refreshedTasks);
         showToast("info", tRef.current("team.statusDisbanded"));
+        return true;
+      } catch (e) {
+        showToast("error", String(e));
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const handleDisbandCompletedTeams = useCallback(
+    async (completedTeams: TeamDetail[]) => {
+      if (completedTeams.length === 0) return;
+      try {
+        const report = await api.disbandCompletedTeams({
+          teamIds: completedTeams.map((item) => item.team.id),
+        });
+        if (report.disbandedCount > 0) {
+          const [refreshedTeams, refreshedTasks] = await Promise.all([
+            api.listTeams(),
+            api.listTasks(true),
+          ]);
+          appStoreActions.setTeams(refreshedTeams);
+          appStoreActions.setTasks(refreshedTasks);
+        }
+        const skippedReasons = formatTeamDisbandReasons(
+          report.skipped.flatMap((item) => item.reasons),
+          tRef.current
+        );
+        if (report.disbandedCount > 0 && report.skippedCount === 0) {
+          showToast(
+            "info",
+            tRef.current("archiveSafety.batchTeamCleanedToast", {
+              disbanded: report.disbandedCount,
+            })
+          );
+        } else if (report.disbandedCount > 0) {
+          showToast(
+            "info",
+            tRef.current("archiveSafety.batchTeamSkippedToast", {
+              disbanded: report.disbandedCount,
+              skipped: report.skippedCount,
+              reasons: skippedReasons,
+            })
+          );
+        } else if (report.skippedCount > 0) {
+          showToast(
+            "info",
+            tRef.current("archiveSafety.batchTeamAllSkippedToast", {
+              skipped: report.skippedCount,
+              reasons: skippedReasons,
+            })
+          );
+        }
       } catch (e) {
         showToast("error", String(e));
       }
@@ -278,37 +355,78 @@ export function useAppCommands({
 
   const handleArchiveAllDone = useCallback(
     async (done: Task[]) => {
-      let ok = 0;
-      for (const item of done) {
-        try {
-          await api.archiveTask(item.id);
-          ok++;
-        } catch {
-          // continue
+      if (done.length === 0) return;
+      try {
+        const report = await api.archiveCompletedTasks({
+          taskIds: done.map((item) => item.id),
+          includeUnmerged: false,
+        });
+        for (const archivedId of report.archivedIds) {
+          appStoreActions.removeAttentionItem(`deliver:${archivedId}`);
+          appStoreActions.removeAttentionItem(`verify:${archivedId}`);
         }
-      }
-      showToast(
-        ok === done.length ? "info" : "error",
-        ok === done.length
-          ? tRef.current("common.toast.tasksArchivedAll", { count: ok })
-          : tRef.current("common.toast.tasksArchivedPartial", {
-              done: ok,
-              total: done.length,
+        const skippedReasons = formatTaskArchiveReasons(
+          report.skipped.flatMap((item) => item.reasons),
+          tRef.current
+        );
+        if (report.archivedCount > 0 && report.skippedCount === 0) {
+          showToast(
+            "info",
+            tRef.current("common.toast.tasksArchivedAll", {
+              count: report.archivedCount,
             })
-      );
+          );
+        } else if (report.archivedCount > 0) {
+          showToast(
+            "info",
+            tRef.current("archiveSafety.batchTaskSkippedToast", {
+              archived: report.archivedCount,
+              skipped: report.skippedCount,
+              reasons: skippedReasons,
+            })
+          );
+        } else if (report.skippedCount > 0) {
+          showToast(
+            "info",
+            tRef.current("archiveSafety.batchTaskAllSkippedToast", {
+              skipped: report.skippedCount,
+              reasons: skippedReasons,
+            })
+          );
+        }
+      } catch (e) {
+        showToast("error", String(e));
+      }
     },
     [showToast]
   );
 
   const handleArchiveTask = useCallback(
-    async (taskId: string) => {
+    async (taskId: string, force = false): Promise<boolean> => {
       try {
-        await api.archiveTask(taskId);
+        const outcome = await api.archiveTaskSafe(taskId, force);
+        if (!outcome.archived) {
+          const reasonsText = formatTaskArchiveReasons(
+            outcome.preflight.reasons,
+            tRef.current
+          );
+          showToast(
+            "error",
+            reasonsText
+              ? tRef.current("archiveSafety.singleTaskBlockedToast", {
+                  reasons: reasonsText,
+                })
+              : outcome.preflight.detail
+          );
+          return false;
+        }
         appStoreActions.removeAttentionItem(`deliver:${taskId}`);
         appStoreActions.removeAttentionItem(`verify:${taskId}`);
         showToast("info", tRef.current("common.toast.taskArchived"));
+        return true;
       } catch (e) {
         showToast("error", String(e));
+        return false;
       }
     },
     [showToast]
@@ -593,6 +711,7 @@ export function useAppCommands({
       handleStopTask,
       handlePostTeamMessage,
       handleDisbandTeam,
+      handleDisbandCompletedTeams,
       handleResumeTeam,
       handleResumeTask,
       handleArchiveAllDone,
@@ -626,6 +745,7 @@ export function useAppCommands({
       handleStopTask,
       handlePostTeamMessage,
       handleDisbandTeam,
+      handleDisbandCompletedTeams,
       handleResumeTeam,
       handleResumeTask,
       handleArchiveAllDone,

@@ -274,6 +274,46 @@ fn disband_team(state: State<'_, AppState>, team_id: String) -> Result<models::T
 }
 
 #[tauri::command]
+async fn preflight_disband_team(
+    state: State<'_, AppState>,
+    team_id: String,
+) -> Result<models::TeamDisbandPreflight, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.preflight_disband_team(&team_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn disband_team_safe(
+    state: State<'_, AppState>,
+    team_id: String,
+    force: Option<bool>,
+) -> Result<models::DisbandTeamOutcome, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.disband_team_safe(&team_id, force.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn disband_completed_teams(
+    state: State<'_, AppState>,
+    team_ids: Option<Vec<String>>,
+    project: Option<String>,
+) -> Result<models::BatchDisbandTeamsReport, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || {
+        orch.disband_completed_teams(team_ids.as_deref(), project.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn resume_team(state: State<'_, AppState>, team_id: String) -> Result<models::TeamDetail, String> {
     state.orch.resume_team(&team_id).map_err(|e| e.to_string())
 }
@@ -586,6 +626,51 @@ fn stop_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> 
 #[tauri::command]
 fn archive_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
     state.orch.archive_task(&task_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preflight_archive_task(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<models::TaskArchivePreflight, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.preflight_archive_task(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn archive_task_safe(
+    state: State<'_, AppState>,
+    task_id: String,
+    force: Option<bool>,
+) -> Result<models::ArchiveTaskOutcome, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.archive_task_safe(&task_id, force.unwrap_or(false)))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn archive_completed_tasks(
+    state: State<'_, AppState>,
+    task_ids: Option<Vec<String>>,
+    project: Option<String>,
+    include_unmerged: Option<bool>,
+) -> Result<models::BatchArchiveReport, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || {
+        orch.archive_completed_tasks(
+            task_ids.as_deref(),
+            project.as_deref(),
+            include_unmerged.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1492,6 +1577,9 @@ pub fn run() {
             get_team_detail,
             post_team_message,
             disband_team,
+            preflight_disband_team,
+            disband_team_safe,
+            disband_completed_teams,
             resume_team,
             get_startup_recovery,
             resume_interrupted_work,
@@ -1523,6 +1611,9 @@ pub fn run() {
             start_project_runbook,
             stop_task,
             archive_task,
+            preflight_archive_task,
+            archive_task_safe,
+            archive_completed_tasks,
             unarchive_task,
             delete_task,
             get_task_diff,

@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -9,8 +9,11 @@ import {
 } from "lucide-react";
 import type { Task } from "../../types";
 import { useI18n } from "../../i18n";
+import { useAppStore } from "../../store/appStore";
+import { assessTaskArchiveSafety } from "../../utils/closureSafety";
 import { CopyButton } from "../CopyButton";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { TaskArchiveAction } from "../SafeArchiveAction";
 import type { ArtifactTab } from "./taskDrawerUtils";
 
 interface TaskDrawerFooterProps {
@@ -23,7 +26,10 @@ interface TaskDrawerFooterProps {
   cleaning: boolean;
   onAtomicMergeAndCleanup: () => Promise<void>;
   onCleanupWorktree: () => Promise<void>;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (
+    taskId: string,
+    force?: boolean
+  ) => void | boolean | Promise<boolean | void>;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteToMaster: (task: Task, hint?: string) => void;
@@ -47,6 +53,18 @@ export const TaskDrawerFooter: React.FC<TaskDrawerFooterProps> = ({
   onClose,
 }) => {
   const { t } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const preflight = useMemo(
+    () =>
+      assessTaskArchiveSafety(task, {
+        workflowRuns,
+        pendingContinuations,
+        pendingApprovals,
+      }),
+    [task, workflowRuns, pendingContinuations, pendingApprovals]
+  );
 
   return (
     <div className="px-4 h-11 border-t border-line-subtle bg-field flex items-center justify-between gap-3 shrink-0">
@@ -120,16 +138,29 @@ export const TaskDrawerFooter: React.FC<TaskDrawerFooterProps> = ({
             {t("common.actions.unarchive")}
           </button>
         ) : !isRunning ? (
-          <button
-            onClick={() => {
-              onArchiveTask(task.id);
-              onClose();
+          <TaskArchiveAction
+            preflight={preflight}
+            onConfirmArchive={async (force) => {
+              const archived = await onArchiveTask(task.id, force);
+              if (archived !== false) {
+                onClose();
+              }
+              return archived;
             }}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-400 hover:text-slate-100 hover:bg-tint cursor-pointer"
           >
-            <Archive className="w-3.5 h-3.5" />
-            {t("common.actions.archive")}
-          </button>
+            <button
+              type="button"
+              data-testid="drawer-archive-task-btn"
+              className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] cursor-pointer ${
+                preflight.requiresConfirmation
+                  ? "text-amber-300/90 hover:text-amber-200 hover:bg-amber-500/15"
+                  : "text-slate-400 hover:text-slate-100 hover:bg-tint"
+              }`}
+            >
+              <Archive className="w-3.5 h-3.5" />
+              {t("common.actions.archive")}
+            </button>
+          </TaskArchiveAction>
         ) : null}
 
         <ConfirmPopover

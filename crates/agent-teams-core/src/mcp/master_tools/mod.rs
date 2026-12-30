@@ -215,7 +215,7 @@ pub(super) async fn execute_async_tool_structured(
     workflows::execute_async_workflow_tool(orch, name, args).await
 }
 
-pub(super) fn execute_tool_structured(
+pub(crate) fn execute_tool_structured(
     orch: &Arc<Orchestrator>,
     name: &str,
     args: &Value,

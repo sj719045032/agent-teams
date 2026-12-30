@@ -12,13 +12,15 @@ import {
   isTeamNotDisbanded,
   isTeamPaused,
 } from "../utils/status";
+import { assessTeamDisbandSafety } from "../utils/closureSafety";
 import { ProviderBadge } from "./ProviderBadge";
 import {
   TeamRunLocationBadges,
   buildRunLocationTooltip,
   resolveTaskRunLocation,
 } from "./RunLocationBadge";
-import { ConfirmPopover } from "./ConfirmPopover";
+import { TeamClosureBadge } from "./ClosureSafetyBadge";
+import { TeamDisbandAction } from "./SafeArchiveAction";
 import { StepActivityText } from "./StepActivityText";
 
 interface TeamSummaryRowProps {
@@ -26,7 +28,7 @@ interface TeamSummaryRowProps {
   density?: "popover" | "inline";
   onOpenTeamBoard: (teamId: string) => void;
   onResumeTeam?: (teamId: string) => void;
-  onDisbandTeam?: (teamId: string) => void;
+  onDisbandTeam?: (teamId: string, force?: boolean) => void;
 }
 
 /**
@@ -37,7 +39,19 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
   ({ detail, density = "inline", onOpenTeamBoard, onResumeTeam, onDisbandTeam }) => {
     const { t, formatRelativeTime } = useI18n();
     const projects = useAppStore((s) => s.projects);
+    const workflowRuns = useAppStore((s) => s.workflowRuns);
+    const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+    const pendingApprovals = useAppStore((s) => s.pendingApprovals);
     const { team, members } = detail;
+    const disbandPreflight = useMemo(
+      () =>
+        assessTeamDisbandSafety(detail, {
+          workflowRuns,
+          pendingContinuations,
+          pendingApprovals,
+        }),
+      [detail, workflowRuns, pendingContinuations, pendingApprovals]
+    );
     const projectPathById = useMemo(() => {
       const m = new Map<string, string>();
       for (const p of projects) {
@@ -120,6 +134,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 {statusMeta.label}
               </span>
+              <TeamClosureBadge preflight={disbandPreflight} compact />
               <TeamRunLocationBadges
                 members={members}
                 compact
@@ -163,21 +178,23 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 {t("team.openBoard")}
               </button>
               {isTeamNotDisbanded(team) && onDisbandTeam && (
-                <ConfirmPopover
-                  title={t("team.disbandConfirmTitle")}
-                  description={t("team.disbandConfirmDesc")}
-                  okText={t("team.disband")}
-                  cancelText={t("common.actions.cancel")}
-                  onConfirm={() => onDisbandTeam(team.id)}
+                <TeamDisbandAction
+                  preflight={disbandPreflight}
+                  onConfirmDisband={(force) => onDisbandTeam(team.id, force)}
                 >
                   <button
                     type="button"
+                    data-testid={`team-disband-btn-${team.id}`}
                     title={t("team.disband")}
-                    className="px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors cursor-pointer"
+                    className={`px-1.5 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer ${
+                      disbandPreflight.requiresHighRiskConfirmation
+                        ? "text-amber-300/90 hover:text-rose-200 hover:bg-rose-500/15"
+                        : "text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
+                    }`}
                   >
                     {t("team.disband")}
                   </button>
-                </ConfirmPopover>
+                </TeamDisbandAction>
               )}
             </div>
           </div>
@@ -220,6 +237,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             >
               {statusMeta.label}
             </span>
+            <TeamClosureBadge preflight={disbandPreflight} compact />
           </div>
           <span className="text-[10.5px] text-slate-500 shrink-0 tabular-nums">
             {formatRelativeTime(team.updatedAt)}
@@ -262,21 +280,23 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               </button>
             )}
             {isTeamNotDisbanded(team) && onDisbandTeam && (
-              <ConfirmPopover
-                title={t("team.disbandConfirmTitle")}
-                description={t("team.disbandConfirmDesc")}
-                okText={t("team.disband")}
-                cancelText={t("common.actions.cancel")}
-                onConfirm={() => onDisbandTeam(team.id)}
+              <TeamDisbandAction
+                preflight={disbandPreflight}
+                onConfirmDisband={(force) => onDisbandTeam(team.id, force)}
               >
                 <button
                   type="button"
+                  data-testid={`team-disband-btn-${team.id}`}
                   title={t("team.disband")}
-                  className="px-1.5 py-0.5 rounded text-[10.5px] text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
+                  className={`px-1.5 py-0.5 rounded text-[10.5px] cursor-pointer ${
+                    disbandPreflight.requiresHighRiskConfirmation
+                      ? "text-amber-300/90 hover:text-rose-200 hover:bg-rose-500/15"
+                      : "text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
+                  }`}
                 >
                   {t("team.disband")}
                 </button>
-              </ConfirmPopover>
+              </TeamDisbandAction>
             )}
           </div>
         </div>

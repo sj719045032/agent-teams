@@ -985,3 +985,135 @@ export interface ResumeInterruptedResult {
   resumedWorkflows?: number;
   failed: number;
 }
+
+// ============================================================================
+// Orthogonal Task / Team Business-Closure & Archive/Disband Safety Models
+// ============================================================================
+
+export type TaskClosureStage =
+  | "in_progress"
+  | "orchestration_active"
+  | "pending_acceptance"
+  | "needs_attention"
+  | "closed"
+  | "archived";
+
+export type TeamClosureStage =
+  | "in_progress"
+  | "orchestration_active"
+  | "pending_acceptance"
+  | "needs_attention"
+  | "closed"
+  | "disbanded";
+
+export type ArchiveRiskLevel = "safe" | "high_risk" | "protected";
+
+export type TaskArchiveRiskReason =
+  | "active_workflow"
+  | "pending_continuation"
+  | "waiting_input"
+  | "standby"
+  | "running_or_queued"
+  | "unmerged_worktree"
+  | "open_pr"
+  | "unreviewed_changes";
+
+export interface TaskArchivePreflight {
+  taskId: string;
+  taskTitle: string;
+  status: TaskStatus;
+  closureStage: TaskClosureStage;
+  riskLevel: ArchiveRiskLevel;
+  safeForBatchArchive: boolean;
+  requiresConfirmation: boolean;
+  reasons: TaskArchiveRiskReason[];
+  activeWorkflowIds: string[];
+  pendingContinuationIds: string[];
+  detail: string;
+}
+
+export interface ArchiveTaskOutcome {
+  archived: boolean;
+  forced: boolean;
+  preflight: TaskArchivePreflight;
+}
+
+export interface SkippedArchiveTaskItem {
+  taskId: string;
+  project: string;
+  title: string;
+  status: TaskStatus;
+  closureStage: TaskClosureStage;
+  riskLevel: ArchiveRiskLevel;
+  reasons: TaskArchiveRiskReason[];
+  detail: string;
+}
+
+export interface BatchArchiveReport {
+  archivedCount: number;
+  skippedCount: number;
+  protectedSkippedCount: number;
+  unmergedSkippedCount: number;
+  archivedIds: string[];
+  skipped: SkippedArchiveTaskItem[];
+}
+
+export type TeamDisbandRiskReason =
+  | "active_workflow"
+  | "pending_continuation"
+  | "active_members"
+  | "waiting_input_members"
+  | "standby_members"
+  | "unmerged_worktree"
+  | "open_pr"
+  | "unreviewed_changes";
+
+export interface TeamDisbandMemberRisk {
+  taskId: string;
+  memberName: string;
+  status: TaskStatus;
+  branchName?: string | null;
+  prUrl?: string | null;
+  reasons: TaskArchiveRiskReason[];
+}
+
+export interface TeamDisbandPreflight {
+  teamId: string;
+  teamTitle: string;
+  status: TeamStatus;
+  closureStage: TeamClosureStage;
+  riskLevel: ArchiveRiskLevel;
+  safeForBatchCleanup: boolean;
+  requiresHighRiskConfirmation: boolean;
+  reasons: TeamDisbandRiskReason[];
+  activeWorkflowIds: string[];
+  pendingContinuationIds: string[];
+  affectedMembers: TeamDisbandMemberRisk[];
+  detail: string;
+}
+
+export interface DisbandTeamOutcome {
+  disbanded: boolean;
+  forced: boolean;
+  team?: Team | null;
+  preflight: TeamDisbandPreflight;
+}
+
+export interface SkippedDisbandTeamItem {
+  teamId: string;
+  title: string;
+  status: TeamStatus;
+  closureStage: TeamClosureStage;
+  riskLevel: ArchiveRiskLevel;
+  reasons: TeamDisbandRiskReason[];
+  detail: string;
+}
+
+export interface BatchDisbandTeamsReport {
+  disbandedCount: number;
+  skippedCount: number;
+  protectedSkippedCount: number;
+  unmergedSkippedCount: number;
+  disbandedIds: string[];
+  skipped: SkippedDisbandTeamItem[];
+}

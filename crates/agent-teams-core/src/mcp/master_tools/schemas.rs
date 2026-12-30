@@ -72,11 +72,12 @@ fn team_master_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "disband_team",
-            "description": "解散协作小队并停止其所有运行中的成员。",
+            "description": "解散协作小队并停止其所有运行中的成员。内置安全预检：若存在未合入/未清理 Worktree、待验收 PR、活跃工作流或待衔接目标，默认拦截并返回风险清单，需确认后传 force: true。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "team_id": { "type": "string" }
+                    "team_id": { "type": "string" },
+                    "force": { "type": "boolean", "description": "可选：用户已确认风险时设为 true 强制解散（仍会保留脏 Worktree）" }
                 },
                 "required": ["team_id"]
             }
@@ -523,11 +524,12 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "archive_task",
-            "description": "将指定任务归档收进底部已归档列表。",
+            "description": "将指定任务归档收进底部已归档列表。内置安全预检：若任务仍承载活跃工作流、待衔接目标（continuation_goal）、等待审批、待命或存在未合入代码改动，默认拦截并返回风险详情。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string" }
+                    "task_id": { "type": "string" },
+                    "force": { "type": "boolean", "description": "可选：用户已确认高风险后设为 true 强制归档" }
                 },
                 "required": ["task_id"]
             }
@@ -545,11 +547,12 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "archive_completed_tasks",
-            "description": "一键批量归档所有已完成的任务（可选按项目过滤）。",
+            "description": "安全批量归档已完结的独立任务：自动跳过仍承载活跃长程工作流、待衔接目标（continuation_goal）、等待审批、待命及未合入改动/待验收 PR 的任务，并返回跳过清单。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "可选：只归档指定项目（ID 或名称）的已完成任务" }
+                    "project": { "type": "string", "description": "可选：只归档指定项目（ID 或名称）的已完成任务" },
+                    "include_unmerged": { "type": "boolean", "description": "可选：是否包含存在未合入/待验收改动的已完成任务（默认 false；受规划保护的任务始终跳过）" }
                 }
             }
         },
