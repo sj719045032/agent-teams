@@ -696,8 +696,49 @@ export function applyPrefillToSegments(
 
   if (typeof prefill !== "string") {
     const trimmedText = prefill.text?.trim() ?? "";
+    const matchedSkill = prefill.skillId
+      ? skills.find(
+          (s) => s.id.toLowerCase() === prefill.skillId!.toLowerCase()
+        ) ?? null
+      : null;
 
-    const appended: ComposerSegment[] = [...current];
+    if (prefill.replaceInput) {
+      const baseMentions = prefill.replaceProjectMentions
+        ? getDocumentMentions(current).filter((m) => m.kind !== "project")
+        : getDocumentMentions(current);
+      const mergedMentions: ComposerMention[] = [...baseMentions];
+      for (const mention of prefill.mentions ?? []) {
+        const key = mentionKey(mention);
+        const normLabel = mention.label.trim().toLowerCase();
+        const normSub = (mention.subtitle ?? "").trim().toLowerCase();
+        const exists = mergedMentions.some(
+          (m) =>
+            mentionKey(m) === key ||
+            (m.kind === mention.kind &&
+              m.label.trim().toLowerCase() === normLabel &&
+              (m.subtitle ?? "").trim().toLowerCase() === normSub)
+        );
+        if (!exists) mergedMentions.push({ ...mention });
+      }
+      const next = segmentsFromLegacyDraft(mergedMentions, prefill.text ?? "");
+      return {
+        segments: next,
+        cursor: getDocumentLength(next),
+        matchedSkillId: matchedSkill?.id ?? null,
+      };
+    }
+
+    let baseSegments = current;
+    if (prefill.replaceProjectMentions) {
+      for (let i = baseSegments.length - 1; i >= 0; i--) {
+        const seg = baseSegments[i];
+        if (seg.kind === "mention" && seg.mention.kind === "project") {
+          baseSegments = removeMentionAtSegmentIndex(baseSegments, i).segments;
+        }
+      }
+    }
+
+    const appended: ComposerSegment[] = [...baseSegments];
     for (const mention of prefill.mentions ?? []) {
       if (mentionAlreadyInSegments(appended, mention)) continue;
       const last = appended[appended.length - 1];
@@ -724,7 +765,7 @@ export function applyPrefillToSegments(
     return {
       segments: next,
       cursor: getDocumentLength(next),
-      matchedSkillId: null,
+      matchedSkillId: matchedSkill?.id ?? null,
     };
   }
 

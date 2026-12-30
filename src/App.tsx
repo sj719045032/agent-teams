@@ -65,6 +65,8 @@ function AppWorkspace({
   const providers = useAppStore((s) => s.providers);
   const previewFile = useAppStore((s) => s.previewFile);
 
+  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
+
   const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
     open: boolean;
     teamId: string | null;
@@ -135,6 +137,8 @@ function AppWorkspace({
     messages,
     settings,
   });
+  const tourOpenRef = useRef(onboarding.tourOpen);
+  tourOpenRef.current = onboarding.tourOpen;
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
@@ -258,13 +262,18 @@ function AppWorkspace({
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
-      if (e.key.toLowerCase() === "m") {
+      const key = e.key.toLowerCase();
+      if (key === "m") {
         e.preventDefault();
         setCompact((cur) => {
           const next = !cur;
           void api.setCompactMode(next);
           return next;
         });
+      } else if (key === "k") {
+        if (tourOpenRef.current) return;
+        e.preventDefault();
+        setQuickActionsOpen((cur) => !cur);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -280,6 +289,9 @@ function AppWorkspace({
   }, []);
 
   const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
+  const handleOpenQuickActions = useCallback(() => {
+    setQuickActionsOpen(true);
+  }, []);
 
   const handleInspectTask = useCallback(
     (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
@@ -302,22 +314,26 @@ function AppWorkspace({
     api.listTeams().then(appStoreActions.setTeams).catch(() => {});
   }, []);
 
+  const handleOpenAttentionInbox = useCallback(() => {
+    if (compactRef.current) {
+      setCompact(false);
+      void api.setCompactMode(false);
+    }
+    setInspectedTask(null);
+    setTeamBoardDrawer({ open: false, teamId: null });
+    setAttentionDrawerOpen(true);
+    void commands.handleRefreshAttentionInbox();
+  }, [commands.handleRefreshAttentionInbox]);
+
   const handleToggleAttentionInbox = useCallback(() => {
     const isCovered =
       Boolean(inspectedTaskRef.current) || teamBoardOpenRef.current;
     if (!attentionDrawerOpenRef.current || isCovered) {
-      if (compactRef.current) {
-        setCompact(false);
-        void api.setCompactMode(false);
-      }
-      setInspectedTask(null);
-      setTeamBoardDrawer({ open: false, teamId: null });
-      setAttentionDrawerOpen(true);
-      void commands.handleRefreshAttentionInbox();
+      handleOpenAttentionInbox();
     } else {
       setAttentionDrawerOpen(false);
     }
-  }, [commands.handleRefreshAttentionInbox]);
+  }, [handleOpenAttentionInbox]);
 
   const handleClearPrefill = useCallback(() => setChatPrefill(undefined), []);
 
@@ -331,10 +347,14 @@ function AppWorkspace({
       onResumeTask: commands.handleResumeTask,
       onQuickApprove: commands.handleQuickApprove,
       onQuickMerge: commands.handleQuickMerge,
+      onRunTaskVerification: commands.handleRunTaskVerification,
       onArchiveTask: commands.handleArchiveTask,
+      onUnarchiveTask: commands.handleUnarchiveTask,
       onArchiveAllDone: commands.handleArchiveAllDone,
       onQuoteTaskToMaster: commands.handleQuoteTaskToMaster,
+      onQuoteTeamToMaster: commands.handleQuoteTeamToMaster,
       onQuoteProjectToMaster: commands.handleQuoteProjectToMaster,
+      onApplyComposerPrefill: commands.handleApplyComposerPrefill,
       onDeleteProject: commands.handleDeleteProject,
       onPromptMaster: commands.handlePromptMaster,
       onRegisterRepo: commands.handleRegisterRepo,
@@ -370,13 +390,18 @@ function AppWorkspace({
   }, []);
 
   const nativeDropEnabled =
-    (!activeArtifactTask &&
+    (!quickActionsOpen &&
+      !activeArtifactTask &&
       !teamBoardDrawer.open &&
       !attentionDrawerOpen &&
       !previewFile &&
       !settingsOpen &&
       !editingProject) ||
-    (effectiveDrawerPinned && !previewFile && !settingsOpen && !editingProject);
+    (effectiveDrawerPinned &&
+      !quickActionsOpen &&
+      !previewFile &&
+      !settingsOpen &&
+      !editingProject);
 
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
@@ -386,6 +411,7 @@ function AppWorkspace({
     !onboarding.tourOpen;
 
   const canEscCancelMaster =
+    !quickActionsOpen &&
     !settingsOpen &&
     !editingProject &&
     !previewFile &&
@@ -461,6 +487,7 @@ function AppWorkspace({
         attentionCounts={attentionInbox.counts}
         attentionDrawerOpen={attentionDrawerOpen}
         onToggleAttentionInbox={handleToggleAttentionInbox}
+        onOpenQuickActions={handleOpenQuickActions}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
@@ -474,12 +501,15 @@ function AppWorkspace({
         onResumeTask={commands.handleResumeTask}
         onQuickApprove={commands.handleQuickApprove}
         onQuickMerge={commands.handleQuickMerge}
+        onRunTaskVerification={commands.handleRunTaskVerification}
         onArchiveTask={commands.handleArchiveTask}
         onArchiveAllDone={commands.handleArchiveAllDone}
         onUnarchiveTask={commands.handleUnarchiveTask}
         onDeleteTask={commands.handleDeleteTask}
         onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
+        onQuoteTeamToMaster={commands.handleQuoteTeamToMaster}
         onQuoteProjectToMaster={commands.handleQuoteProjectToMaster}
+        onApplyComposerPrefill={commands.handleApplyComposerPrefill}
         onConfigureProject={setEditingProjectId}
         onDeleteProject={commands.handleDeleteProject}
         onPromptMaster={commands.handlePromptMaster}
@@ -552,6 +582,24 @@ function AppWorkspace({
       </main>
 
       <AppOverlays
+        quickActionsOpen={quickActionsOpen}
+        onCloseQuickActions={() => setQuickActionsOpen(false)}
+        projects={projects}
+        hasMessages={messages.length > 0}
+        compact={compact}
+        onOpenAttentionInbox={handleOpenAttentionInbox}
+        onArchiveAllDone={commands.handleArchiveAllDone}
+        onDisbandCompletedTeams={commands.handleDisbandCompletedTeams}
+        onQuoteTeamToMaster={commands.handleQuoteTeamToMaster}
+        onQuoteProjectToMaster={commands.handleQuoteProjectToMaster}
+        onConfigureProject={setEditingProjectId}
+        onApplyComposerPrefill={commands.handleApplyComposerPrefill}
+        onSendMaster={commands.handleSendMaster}
+        onPromptMaster={commands.handlePromptMaster}
+        onPickFolder={commands.handlePickFolderForOnboarding}
+        onToggleCompact={handleToggleCompact}
+        onOpenSettings={handleOpenSettings}
+        onOpenOnboarding={handleOpenOnboardingGuide}
         attentionDrawerOpen={attentionDrawerOpen}
         onCloseAttentionDrawer={() => setAttentionDrawerOpen(false)}
         attentionInbox={attentionInbox}

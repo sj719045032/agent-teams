@@ -52,6 +52,7 @@ import {
   serializeQuotedUserMessage,
   type ComposerQuote,
 } from "./messageQuote";
+import type { AppliedTemplatePlan } from "../../utils/promptTemplates";
 
 interface UseMasterComposerControllerParams {
   projects: Project[];
@@ -128,6 +129,10 @@ export function useMasterComposerController({
   );
   const liveMentions = useMemo(
     () => getDocumentMentions(liveSegments),
+    [liveSegments]
+  );
+  const draftText = useMemo(
+    () => getDocumentPlainText(liveSegments),
     [liveSegments]
   );
   const isComposerEmpty = useMemo(
@@ -296,17 +301,6 @@ export function useMasterComposerController({
   }, [onReset]);
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        focusComposer();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [focusComposer]);
-
-  useEffect(() => {
     if (!prefillInput) return;
     const applied = applyPrefillToSegments(
       segmentsRef.current,
@@ -314,7 +308,11 @@ export function useMasterComposerController({
       { projects, teams: activeTeams, tasks: activeTasks },
       skills
     );
-    if (applied.matchedSkillId) setSelectedSkillId(applied.matchedSkillId);
+    if (typeof prefillInput !== "string" && prefillInput.replaceInput) {
+      setSelectedSkillId(applied.matchedSkillId);
+    } else if (applied.matchedSkillId) {
+      setSelectedSkillId(applied.matchedSkillId);
+    }
     commitDocument(
       applied.segments,
       { start: applied.cursor, end: applied.cursor },
@@ -390,15 +388,22 @@ export function useMasterComposerController({
   );
 
   const handleSubmit = useCallback(
-    async (val?: string, explicitSkillId?: string | null) => {
-      const activeSegments: ComposerSegment[] =
-        val !== undefined
-          ? val.trim()
-            ? [{ kind: "text", text: val.trim() }]
-            : []
-          : segmentsRef.current;
+    async (
+      val?: string,
+      explicitSkillId?: string | null,
+      explicitMentions?: ComposerMention[]
+    ) => {
+      const hasExplicitPayload =
+        val !== undefined || explicitMentions !== undefined;
+      const activeSegments: ComposerSegment[] = hasExplicitPayload
+        ? segmentsFromLegacyDraft(explicitMentions ?? [], (val ?? "").trim())
+        : segmentsRef.current;
       const activeMentions =
-        val !== undefined ? [] : getDocumentMentions(activeSegments);
+        explicitMentions !== undefined
+          ? explicitMentions
+          : val !== undefined
+          ? []
+          : getDocumentMentions(activeSegments);
       const rawPlainText = getDocumentPlainText(activeSegments).trim();
       const activeSkill =
         explicitSkillId !== undefined
@@ -438,9 +443,12 @@ export function useMasterComposerController({
         return;
       }
 
-      const activeQuote = val === undefined ? quoteRef.current : null;
+      const activeQuote =
+        val === undefined && explicitMentions === undefined
+          ? quoteRef.current
+          : null;
       const bodyWithMentions =
-        val !== undefined
+        val !== undefined && explicitMentions === undefined
           ? val.trim()
           : serializeComposerSegments(activeSegments, locale);
       const relatedTaskIds = extractRelatedEntityIds(
@@ -773,6 +781,26 @@ export function useMasterComposerController({
     [commitDocument, focusComposer, setPaletteDismissedKey]
   );
 
+  const handleApplyTemplate = useCallback(
+    (plan: AppliedTemplatePlan) => {
+      setPaletteDismissedKey(null);
+      if (plan.mode === "send") {
+        void handleSubmit(plan.text, plan.skillId, plan.mentions);
+        return;
+      }
+      const nextSegments = segmentsFromLegacyDraft(plan.mentions, plan.text);
+      const endOffset = getDocumentLength(nextSegments);
+      commitDocument(
+        nextSegments,
+        { start: endOffset, end: endOffset },
+        { syncDom: true }
+      );
+      setSelectedSkillId(plan.skillId);
+      focusComposer(endOffset);
+    },
+    [commitDocument, focusComposer, handleSubmit, setPaletteDismissedKey]
+  );
+
   const canSend = Boolean(
     hasVisibleDocumentText(liveSegments) ||
       attachments.length > 0 ||
@@ -786,6 +814,8 @@ export function useMasterComposerController({
     selection,
     domSyncVersion,
     isComposerEmpty,
+    draftText,
+    skills,
     selectedSkill,
     clearSelectedSkill: () => {
       setSelectedSkillId(null);
@@ -818,5 +848,6 @@ export function useMasterComposerController({
     handleSelectionChange,
     handleKeyDownIntercept,
     insertTrigger,
+    handleApplyTemplate,
   };
 }

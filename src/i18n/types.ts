@@ -201,6 +201,9 @@ export interface TranslationDict {
       scanRepos: string;
       pickFolder: string;
       openIde: string;
+      openTerminal: string;
+      quickDispatch: string;
+      quickDispatchTitle: string;
       configureProject: string;
       removeProject: string;
     };
@@ -222,6 +225,10 @@ export interface TranslationDict {
       system: string;
     };
     settings: {
+      title: string;
+    };
+    quickActions: {
+      label: string;
       title: string;
     };
   };
@@ -266,6 +273,13 @@ export interface TranslationDict {
       viewSummary: string;
       viewDiff: string;
       merge: string;
+      mergeConfirmDesc: string;
+      verifyNow: string;
+      verifyNowTitle: string;
+      standbyLabel: string;
+      standbyTitle: string;
+      openTeamBoardTitle: string;
+      quoteTeamTitle: string;
       archived: string;
       archiveTaskTitle: string;
     };
@@ -308,6 +322,8 @@ export interface TranslationDict {
     mentionProjectTitle: string;
     slashMenu: string;
     slashMenuTitle: string;
+    templatesMenu: string;
+    templatesMenuTitle: string;
     attachImageTitle: string;
     newSession: string;
     newSessionTitle: string;
@@ -338,6 +354,47 @@ export interface TranslationDict {
       lightboxHint: string;
     };
     scanReposTemplate: string;
+    templates: {
+      header: string;
+      searchPlaceholder: string;
+      newBtn: string;
+      saveDraftBtn: string;
+      saveDraftTitle: string;
+      filterAll: string;
+      filterPinned: string;
+      filterBuild: string;
+      filterInspect: string;
+      filterOps: string;
+      filterCustom: string;
+      targetProjectLabel: string;
+      targetProjectNone: string;
+      autoSendBadge: string;
+      fillBadge: string;
+      customBadge: string;
+      pinTitle: string;
+      unpinTitle: string;
+      editTitle: string;
+      deleteTitle: string;
+      emptySearch: string;
+      emptyPinned: string;
+      emptyCustom: string;
+      hintSendOrEdit: string;
+      hintFill: string;
+      footerKeyHint: string;
+      formCreateTitle: string;
+      formEditTitle: string;
+      formNameLabel: string;
+      formNamePlaceholder: string;
+      formDescLabel: string;
+      formDescPlaceholder: string;
+      formCategoryLabel: string;
+      formPromptLabel: string;
+      formPromptPlaceholder: string;
+      formNeedsProject: string;
+      formAutoSend: string;
+      savedToast: string;
+      deletedToast: string;
+    };
   };
 
   artifactDrawer: {
@@ -1271,6 +1328,41 @@ export interface TranslationDict {
     batchTeamAllSkippedToast: string;
     batchTeamBtnWithSkipped: string;
     batchTeamProtectedHint: string;
+  };
+
+  quickActions: {
+    dialogLabel: string;
+    searchPlaceholder: string;
+    tabAll: string;
+    tabAttention: string;
+    tabTemplates: string;
+    tabWorkspace: string;
+    tabTasks: string;
+    tabTeams: string;
+    tabProjects: string;
+    sectionAttention: string;
+    sectionTemplates: string;
+    sectionWorkspace: string;
+    sectionTasks: string;
+    sectionTeams: string;
+    sectionProjects: string;
+    moreCount: string;
+    emptyTitle: string;
+    emptyDesc: string;
+    footerHint: string;
+    actionSendNow: string;
+    actionFillEdit: string;
+    actionApprove: string;
+    actionInspect: string;
+    actionDiff: string;
+    actionVerify: string;
+    actionStop: string;
+    actionResume: string;
+    actionRetry: string;
+    actionOpenIde: string;
+    actionOpenTerminal: string;
+    actionProjectSettings: string;
+    actionOpenTeam: string;
   };
 }
 

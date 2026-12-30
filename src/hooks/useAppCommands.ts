@@ -19,6 +19,7 @@ import { useI18n } from "../i18n";
 import {
   projectToMention,
   taskToMention,
+  teamToMention,
   type ComposerPrefill,
 } from "../components/composer/mentionHelpers";
 import { getAutonomyLevelLabelKey } from "../components/settings/AutonomySettingsSection";
@@ -612,11 +613,27 @@ export function useAppCommands({
     [setChatPrefill]
   );
 
+  const handleQuoteTeamToMaster = useCallback(
+    (detail: TeamDetail) => {
+      setChatPrefill({
+        mentions: [teamToMention(detail)],
+      });
+    },
+    [setChatPrefill]
+  );
+
   const handleQuoteProjectToMaster = useCallback(
     (project: Project) => {
       setChatPrefill({
         mentions: [projectToMention(project)],
       });
+    },
+    [setChatPrefill]
+  );
+
+  const handleApplyComposerPrefill = useCallback(
+    (prefill: ComposerPrefill) => {
+      setChatPrefill(prefill);
     },
     [setChatPrefill]
   );
@@ -725,7 +742,9 @@ export function useAppCommands({
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,
+      handleQuoteTeamToMaster,
       handleQuoteProjectToMaster,
+      handleApplyComposerPrefill,
       handleDeleteProject,
       handleUpdatePartialSettings,
       handleRefreshProviders,
@@ -759,7 +778,9 @@ export function useAppCommands({
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,
+      handleQuoteTeamToMaster,
       handleQuoteProjectToMaster,
+      handleApplyComposerPrefill,
       handleDeleteProject,
       handleUpdatePartialSettings,
       handleRefreshProviders,

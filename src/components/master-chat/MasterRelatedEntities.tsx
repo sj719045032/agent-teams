@@ -37,9 +37,12 @@ interface MasterRelatedEntitiesProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge?: (taskId: string) => void;
+  onQuickMerge?: (taskId: string) => Promise<void> | void;
+  onRunTaskVerification?: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string, force?: boolean) => void;
+  onUnarchiveTask?: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
+  onQuoteTeamToMaster?: (detail: TeamDetail) => void;
 }
 
 export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
@@ -58,8 +61,11 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
   onResumeTask,
   onQuickApprove,
   onQuickMerge,
+  onRunTaskVerification,
   onArchiveTask,
+  onUnarchiveTask,
   onQuoteTaskToMaster,
+  onQuoteTeamToMaster,
 }) => {
   const { t } = useI18n();
 
@@ -227,6 +233,8 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
           detail={detail}
           density="inline"
           onOpenTeamBoard={onOpenTeam}
+          onInspectTask={onInspectTask}
+          onQuoteTeamToMaster={onQuoteTeamToMaster}
           onResumeTeam={onResumeTeam}
           onDisbandTeam={onDisbandTeam}
         />
@@ -244,7 +252,9 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
               onResumeTask={onResumeTask}
               onQuickApprove={onQuickApprove}
               onQuickMerge={onQuickMerge}
+              onRunTaskVerification={onRunTaskVerification}
               onArchiveTask={onArchiveTask}
+              onUnarchiveTask={onUnarchiveTask}
               onQuoteTaskToMaster={onQuoteTaskToMaster}
             />
           ))}

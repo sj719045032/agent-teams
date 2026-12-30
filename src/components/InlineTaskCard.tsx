@@ -1,16 +1,21 @@
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
   Archive,
+  ArchiveRestore,
   CheckCircle2,
   Clock,
+  Code2,
   CornerDownLeft,
   ExternalLink,
   Eye,
   FileDiff,
+  GitMerge,
   GitPullRequest,
+  Loader2,
   PauseCircle,
   Play,
+  RefreshCw,
   ShieldCheck,
   Square,
   Users,
@@ -20,12 +25,15 @@ import type { Task } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
 import {
+  appStoreActions,
   formatTaskProjectLabel,
   isWorkspaceTask,
+  selectLatestVerification,
   useAppStore,
 } from "../store/appStore";
 import { getTaskStatusFlags } from "../utils/status";
 import { assessTaskArchiveSafety } from "../utils/closureSafety";
+import { resolveTaskCardCapabilities } from "../utils/cardQuickActions";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
 import { CiStatusBadge } from "./CiStatusBadge";
@@ -33,6 +41,7 @@ import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
 import { TaskClosureBadge } from "./ClosureSafetyBadge";
 import { TaskArchiveAction } from "./SafeArchiveAction";
+import { ConfirmPopover } from "./ConfirmPopover";
 
 interface InlineTaskCardProps {
   task: Task;
@@ -42,8 +51,10 @@ interface InlineTaskCardProps {
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
-  onQuickMerge?: (taskId: string) => void;
+  onQuickMerge?: (taskId: string) => Promise<void> | void;
+  onRunTaskVerification?: (taskId: string) => Promise<void> | void;
   onArchiveTask: (taskId: string, force?: boolean) => void;
+  onUnarchiveTask?: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task) => void;
 }
 
@@ -56,13 +67,27 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     onStopTask,
     onResumeTask,
     onQuickApprove,
+    onQuickMerge,
+    onRunTaskVerification,
     onArchiveTask,
+    onUnarchiveTask,
     onQuoteTaskToMaster,
   }) => {
     const { t } = useI18n();
+    const projects = useAppStore((s) => s.projects);
+    const latestVerification = useAppStore((s) =>
+      selectLatestVerification(s.verificationsByTask, task.id)
+    );
     const workflowRuns = useAppStore((s) => s.workflowRuns);
     const pendingContinuations = useAppStore((s) => s.pendingContinuations);
     const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+    const [verifying, setVerifying] = useState(false);
+    const [merging, setMerging] = useState(false);
+
+    const project = useMemo(
+      () => projects.find((p) => p.id === task.projectId) ?? null,
+      [projects, task.projectId]
+    );
     const preflight = useMemo(
       () =>
         assessTaskArchiveSafety(task, {
@@ -81,15 +106,24 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
       isStopped,
       isArchived,
     } = getTaskStatusFlags(task);
+    const caps = useMemo(
+      () =>
+        resolveTaskCardCapabilities(task, {
+          project,
+          latestVerification,
+        }),
+      [task, project, latestVerification]
+    );
     const displayTitle =
       task.teamId && task.memberName
         ? task.title.replace(
-            new RegExp(`^@${task.memberName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[·\\-:]\\s*`, "i"),
+            new RegExp(
+              `^@${task.memberName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[·\\-:]\\s*`,
+              "i"
+            ),
             ""
           )
         : task.title;
-    const hasDiff =
-      task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
 
     const borderTone = isWaiting
       ? "border-amber-400/35 bg-amber-500/[0.06]"
@@ -111,6 +145,32 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               : ""
           }`
         : `rounded-xl border px-3 py-2 transition-colors hover:border-indigo-400/40 cursor-pointer ${borderTone}`;
+
+    const handleVerifyClick = async () => {
+      if (!onRunTaskVerification || verifying) return;
+      setVerifying(true);
+      try {
+        await onRunTaskVerification(task.id);
+      } finally {
+        setVerifying(false);
+      }
+    };
+
+    const handleMergeConfirm = async () => {
+      if (!onQuickMerge || merging) return;
+      setMerging(true);
+      try {
+        await onQuickMerge(task.id);
+      } finally {
+        setMerging(false);
+      }
+    };
+
+    const handleOpenIde = () => {
+      void api.openInIde(task.workdir).catch((err) => {
+        appStoreActions.pushToast({ type: "error", text: String(err) });
+      });
+    };
 
     return (
       <div
@@ -162,7 +222,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
                   e.stopPropagation();
                   onOpenTeamBoard?.(task.teamId!);
                 }}
-                title="打开协作小队留言板"
+                title={t("masterChat.inlineCard.openTeamBoardTitle")}
                 className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-violet-500/18 hover:bg-violet-500/28 border border-violet-400/25 text-[10.5px] font-mono text-violet-200 shrink-0 cursor-pointer"
               >
                 <Users className="w-2.5 h-2.5" />@{task.memberName}
@@ -181,7 +241,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               branchMaxWidthClass="max-w-[120px]"
             />
 
-            {hasDiff && (
+            {caps.hasDiff && (
               <span className="inline-flex items-center gap-1 text-[11px] font-mono tabular-nums shrink-0">
                 <span className="text-emerald-400">+{task.diffAdditions}</span>
                 <span className="text-rose-400">-{task.diffDeletions}</span>
@@ -197,54 +257,60 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             {isRunning && (
               <>
                 <button
+                  type="button"
                   onClick={() => onInspectTask(task.id, "timeline")}
-                  title="查看实时执行轨迹"
+                  title={t("masterChat.inlineCard.viewProgressTitle")}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/25 transition-colors cursor-pointer"
                 >
                   <Eye className="w-3 h-3" />
-                  看进展
+                  {t("masterChat.inlineCard.viewProgress")}
                 </button>
                 <button
+                  type="button"
                   onClick={() => onStopTask(task.id)}
-                  title="停止任务"
+                  title={t("topBar.tasks.stopTitle")}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-rose-300 bg-rose-500/12 hover:bg-rose-500/25 border border-rose-500/20 transition-colors cursor-pointer"
                 >
                   <Square className="w-2.5 h-2.5 fill-current" />
-                  停止
+                  {t("common.actions.stop")}
                 </button>
               </>
             )}
 
             {isWaiting && (
               <button
+                type="button"
                 onClick={() => onQuickApprove(task.id)}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-100 bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/35 transition-colors cursor-pointer"
               >
                 <ShieldCheck className="w-3 h-3" />
-                一键放行
+                {t("common.actions.quickApprove")}
               </button>
             )}
 
             {isStandby ? (
               <span
-                title="休眠待命中，队友 @提及时将自动唤醒"
+                title={t("masterChat.inlineCard.standbyTitle")}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-violet-200/90 bg-violet-500/12 border border-violet-400/25 shrink-0 select-none"
               >
-                待命中
+                {t("masterChat.inlineCard.standbyLabel")}
               </span>
             ) : (
               (isStopped || isError) && (
                 <button
+                  type="button"
                   onClick={() => onResumeTask(task)}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
                 >
                   <Play className="w-2.5 h-2.5 fill-current" />
-                  {isError ? "重试" : "续跑"}
+                  {isError
+                    ? t("common.actions.retry")
+                    : t("common.actions.resume")}
                 </button>
               )
             )}
 
-            {task.prUrl && (
+            {caps.canOpenPr && task.prUrl && (
               <>
                 {!isArchived && task.isolationType !== "worktree_cleaned" && (
                   <CiStatusBadge taskId={task.id} compact />
@@ -267,16 +333,18 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
 
             {isDone && (
               <button
+                type="button"
                 onClick={() => onInspectTask(task.id, "summary")}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
               >
                 <Eye className="w-3 h-3" />
-                看结论
+                {t("masterChat.inlineCard.viewSummary")}
               </button>
             )}
 
-            {isDone && hasDiff && (
+            {isDone && caps.hasDiff && (
               <button
+                type="button"
                 onClick={() => onInspectTask(task.id, "diff")}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 transition-colors cursor-pointer"
               >
@@ -285,9 +353,66 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               </button>
             )}
 
+            {caps.canRunVerify && onRunTaskVerification && (
+              <button
+                type="button"
+                data-testid={`inline-verify-task-${task.id}`}
+                disabled={verifying}
+                onClick={() => void handleVerifyClick()}
+                title={t("masterChat.inlineCard.verifyNowTitle")}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-200 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 transition-colors cursor-pointer disabled:opacity-45"
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${verifying ? "animate-spin" : ""}`}
+                />
+                {t("masterChat.inlineCard.verifyNow")}
+              </button>
+            )}
+
+            {caps.canQuickMerge && onQuickMerge && (
+              <ConfirmPopover
+                title={t("topBar.tasks.mergeTitle")}
+                description={t("masterChat.inlineCard.mergeConfirmDesc")}
+                okText={t("common.actions.confirm")}
+                cancelText={t("common.actions.cancel")}
+                disabled={merging}
+                onConfirm={handleMergeConfirm}
+              >
+                <button
+                  type="button"
+                  data-testid={`inline-merge-task-${task.id}`}
+                  disabled={merging}
+                  title={t("topBar.tasks.mergeTitle")}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  {merging ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <GitMerge className="w-3 h-3" />
+                  )}
+                  {t("masterChat.inlineCard.merge")}
+                </button>
+              </ConfirmPopover>
+            )}
+
+            {caps.canOpenIde && (
+              <button
+                type="button"
+                data-testid={`inline-ide-task-${task.id}`}
+                onClick={handleOpenIde}
+                title={t("common.actions.openInIde")}
+                aria-label={t("common.actions.openInIde")}
+                className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+              >
+                <Code2 className="w-3.5 h-3.5" />
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={() => onQuoteTaskToMaster(task)}
-              title="引用给总控继续指挥"
+              title={t("common.actions.quoteToMaster")}
+              aria-label={t("common.actions.quoteToMaster")}
               className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-tint-strong transition-colors cursor-pointer"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
@@ -313,9 +438,23 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
               </TaskArchiveAction>
             )}
 
-            {isArchived && (
-              <span className="text-[10.5px] text-slate-500 px-1">已归档</span>
-            )}
+            {isArchived &&
+              (onUnarchiveTask ? (
+                <button
+                  type="button"
+                  data-testid={`inline-unarchive-task-${task.id}`}
+                  onClick={() => onUnarchiveTask(task.id)}
+                  title={t("topBar.tasks.unarchiveTitle")}
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+                >
+                  <ArchiveRestore className="w-3 h-3" />
+                  <span>{t("common.actions.unarchive")}</span>
+                </button>
+              ) : (
+                <span className="text-[10.5px] text-slate-500 px-1">
+                  {t("masterChat.inlineCard.archived")}
+                </span>
+              ))}
           </div>
         </div>
 

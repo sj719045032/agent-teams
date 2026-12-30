@@ -3,14 +3,24 @@ import { ArrowUp, Paperclip, RotateCcw, Square } from "lucide-react";
 import type {
   AutonomyLevel,
   ModelInfo,
+  Project,
   ProviderBinaryStatus,
+  SkillDef,
 } from "../../types";
 import { useI18n } from "../../i18n";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { EngineConfigPopover } from "../EngineConfigPopover";
 import { AutonomyLevelPopover } from "../AutonomyLevelPopover";
+import type { ComposerMention } from "./mentionHelpers";
+import type { AppliedTemplatePlan } from "../../utils/promptTemplates";
+import { ComposerTemplateMenu } from "./ComposerTemplateMenu";
 
 interface ComposerToolbarProps {
+  projects: Project[];
+  skills: SkillDef[];
+  currentMentions: ComposerMention[];
+  currentDraftText: string;
+  currentSkillId: string | null;
   defaultWorkerProvider: string;
   workerModel: string;
   defaultWorkerMode: string;
@@ -27,6 +37,7 @@ interface ComposerToolbarProps {
   onChangeWorkerMode?: (mode: string) => void;
   onChangeAutonomyLevel?: (level: AutonomyLevel) => void;
   onInsertTrigger: (char: "@" | "/") => void;
+  onApplyTemplate: (plan: AppliedTemplatePlan) => void;
   onPickImages: () => void;
   onResetSession: () => Promise<void>;
   onCancelMaster: () => void;
@@ -34,6 +45,11 @@ interface ComposerToolbarProps {
 }
 
 export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
+  projects,
+  skills,
+  currentMentions,
+  currentDraftText,
+  currentSkillId,
   defaultWorkerProvider,
   workerModel,
   defaultWorkerMode,
@@ -50,6 +66,7 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
   onChangeWorkerMode,
   onChangeAutonomyLevel,
   onInsertTrigger,
+  onApplyTemplate,
   onPickImages,
   onResetSession,
   onCancelMaster,
@@ -110,6 +127,16 @@ export const ComposerToolbar: React.FC<ComposerToolbarProps> = ({
           </kbd>
           <span className="hidden sm:inline">{t("composer.slashMenu")}</span>
         </button>
+
+        <ComposerTemplateMenu
+          projects={projects}
+          skills={skills}
+          currentMentions={currentMentions}
+          currentDraftText={currentDraftText}
+          currentSkillId={currentSkillId}
+          disabled={isWorking}
+          onApplyTemplate={onApplyTemplate}
+        />
 
         <button
           type="button"

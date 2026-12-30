@@ -206,6 +206,8 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
                     detail={detail}
                     density="inline"
                     onOpenTeamBoard={ctx.onOpenTeamBoard}
+                    onInspectTask={ctx.onInspectTask}
+                    onQuoteTeamToMaster={ctx.onQuoteTeamToMaster}
                     onResumeTeam={ctx.onResumeTeam}
                     onDisbandTeam={ctx.onDisbandTeam}
                   />
@@ -230,7 +232,9 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
                     onResumeTask={ctx.onResumeTask}
                     onQuickApprove={ctx.onQuickApprove}
                     onQuickMerge={ctx.onQuickMerge}
+                    onRunTaskVerification={ctx.onRunTaskVerification}
                     onArchiveTask={ctx.onArchiveTask}
+                    onUnarchiveTask={ctx.onUnarchiveTask}
                     onQuoteTaskToMaster={ctx.onQuoteTaskToMaster}
                   />
                 ))}

@@ -8,17 +8,23 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import type { Project, Task, TeamDetail } from "../../types";
 import { api } from "../../lib/api";
-import { selectProjectActiveWorkMap } from "../../store/appStore";
+import {
+  appStoreActions,
+  selectProjectActiveWorkMap,
+} from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectActiveBadge } from "../ProjectActiveBadge";
+import { ProjectQuickDispatchMenu } from "../ProjectQuickDispatchMenu";
+import type { ComposerPrefill } from "../composer/mentionHelpers";
 
 interface TopBarProjectsPopoverProps {
   projects: Project[];
@@ -28,6 +34,7 @@ interface TopBarProjectsPopoverProps {
   onToggle: () => void;
   onClose: () => void;
   onQuoteProjectToMaster: (project: Project) => void;
+  onApplyComposerPrefill?: (prefill: ComposerPrefill) => void;
   onConfigureProject?: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
@@ -41,6 +48,7 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
   onToggle,
   onClose,
   onQuoteProjectToMaster,
+  onApplyComposerPrefill,
   onConfigureProject,
   onDeleteProject,
   onPromptMaster,
@@ -180,6 +188,14 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                         className="flex items-center gap-0.5 opacity-85 group-hover:opacity-100 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {onApplyComposerPrefill && (
+                          <ProjectQuickDispatchMenu
+                            project={p}
+                            compact
+                            onDispatch={onApplyComposerPrefill}
+                            onAfterSelect={onClose}
+                          />
+                        )}
                         <button
                           onClick={() => {
                             onClose();
@@ -192,12 +208,36 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                           <span>{t("widgets.projects.dispatch")}</span>
                         </button>
                         <button
-                          onClick={() => api.openInIde(p.path)}
+                          onClick={() =>
+                            void api.openInIde(p.path).catch((err) => {
+                              appStoreActions.pushToast({
+                                type: "error",
+                                text: String(err),
+                              });
+                            })
+                          }
                           title={t("topBar.projects.openIde")}
                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] text-slate-300 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                         >
                           <Code2 className="w-3.5 h-3.5" />
                           <span>{t("widgets.projects.openIde")}</span>
+                        </button>
+                        <button
+                          type="button"
+                          data-testid={`topbar-project-terminal-${p.id}`}
+                          onClick={() =>
+                            void api.openInTerminal(p.path).catch((err) => {
+                              appStoreActions.pushToast({
+                                type: "error",
+                                text: String(err),
+                              });
+                            })
+                          }
+                          title={t("topBar.projects.openTerminal")}
+                          aria-label={t("topBar.projects.openTerminal")}
+                          className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+                        >
+                          <Terminal className="w-3.5 h-3.5" />
                         </button>
                         {onConfigureProject && (
                           <button
