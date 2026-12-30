@@ -11,7 +11,9 @@ use crate::dag;
 use crate::git;
 use crate::guardrails::GuardrailDecision;
 use crate::logging;
-use crate::models::{normalize_provider_id, DispatchTaskInput, Project, Task, TaskStatus};
+use crate::models::{
+    normalize_provider_id, DispatchTaskInput, Project, Task, TaskStatus, WorkspaceAccessMode,
+};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
 use crate::services::team_service::build_team_member_preamble_for_db;
@@ -40,6 +42,10 @@ pub struct TaskDispatchOptions {
     pub inherited_project_source: Option<String>,
     /// Transient handoff prompt prefix injected only at CLI invocation time (Events != Prompts).
     pub transient_handoff_prefix: Option<String>,
+    /// Explicit workspace access mode (`ReadWrite` default | `ReadOnly` hard write lock).
+    pub access_mode: WorkspaceAccessMode,
+    /// Optional peer task IDs whose materialized worktrees should be mounted read-only.
+    pub mounted_task_ids: Vec<String>,
 }
 
 struct PlannedTaskWorkspace {
@@ -241,6 +247,14 @@ impl TaskService {
         let (depends_on, pending_deps_count, immediate_handoff) =
             self.validate_and_resolve_dag_deps(&task_id, &input.depends_on)?;
 
+        let access_mode = options.access_mode;
+        let mounted_task_ids: Vec<String> = options
+            .mounted_task_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+
         // 3. Persist task in initial `queued`/`standby` state + dependencies BEFORE
         //    entering TaskScheduler to eliminate any enqueue/promotion race condition.
         let (mut task, needs_async_worktree) = self.persist_dispatched_task_locked(
@@ -254,6 +268,8 @@ impl TaskService {
             inherit_workdir_from,
             workflow_run_id,
             workflow_step_id,
+            access_mode,
+            mounted_task_ids,
             effective_init_script.as_deref(),
             &depends_on,
             pending_deps_count,
@@ -341,6 +357,8 @@ impl TaskService {
         inherit_workdir_from: Option<String>,
         workflow_run_id: Option<String>,
         workflow_step_id: Option<String>,
+        access_mode: WorkspaceAccessMode,
+        mounted_task_ids: Vec<String>,
         effective_init_script: Option<&str>,
         depends_on: &[String],
         pending_deps_count: usize,
@@ -373,12 +391,27 @@ impl TaskService {
         let git_lock = self.project_git_lock(&project.id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
+        let effective_req_iso = if access_mode.is_read_only()
+            && input
+                .share_workdir_from_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+        {
+            // Pure read-only members (e.g. cross-repo reviewers mounting peer worktrees) never
+            // need a disposable writable worktree of their own.
+            "direct"
+        } else {
+            req_iso
+        };
+
         let planned = self.plan_task_workspace_locked(
             project,
             task_id,
             &input.title,
             &input.prompt,
-            req_iso,
+            effective_req_iso,
             input.share_workdir_from_task_id.as_deref(),
             inherit_workdir_from.as_deref(),
             effective_init_script,
@@ -421,6 +454,8 @@ impl TaskService {
             inherit_workdir_from,
             workflow_run_id: workflow_run_id.clone(),
             workflow_step_id: workflow_step_id.clone(),
+            access_mode,
+            mounted_task_ids,
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -961,6 +996,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1032,6 +1069,8 @@ mod tests {
                     inherit_workdir_from: Some("task-stage1".into()),
                     workflow_run_id: Some(wf.id.clone()),
                     workflow_step_id: Some(step_id.clone()),
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mounted_task_ids: vec![],
                     inherited_project_id: None,
                     inherited_project_source: None,
                     transient_handoff_prefix: None,
@@ -1097,6 +1136,8 @@ mod tests {
                     inherit_workdir_from: Some("task-stage1".into()),
                     workflow_run_id: None,
                     workflow_step_id: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mounted_task_ids: vec![],
                     inherited_project_id: None,
                     inherited_project_source: None,
                     transient_handoff_prefix: None,

@@ -224,6 +224,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,

@@ -130,10 +130,11 @@ export function isTeamRiskReasonDeliveryPending(
 
 /** Mirrors Rust `Task::tracks_code_diff()`. */
 export function taskTracksCodeDiff(
-  task: Pick<Task, "isolationType" | "teamId">
+  task: Pick<Task, "isolationType" | "teamId" | "accessMode">
 ): boolean {
   return (
     task.isolationType !== "worktree_cleaned" &&
+    task.accessMode !== "read_only" &&
     !(Boolean(task.teamId) && task.isolationType === "shared")
   );
 }

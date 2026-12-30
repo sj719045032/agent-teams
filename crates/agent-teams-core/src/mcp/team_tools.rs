@@ -28,7 +28,7 @@ pub(crate) fn team_worker_tool_definitions() -> Value {
         },
         {
             "name": "team_post",
-            "description": "在协作小队共享留言板发言。使用 @成员名 点名队友时，系统会自动唤醒休眠中的队友继续处理。",
+            "description": "在协作小队共享留言板发言。使用 @成员名 点名队友时，系统会自动唤醒休眠中的队友继续处理。本轮目标完成收尾时可设 is_conclusion: true 提交结项结论。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -38,7 +38,8 @@ pub(crate) fn team_worker_tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "可选：显式指定要唤醒的成员名列表"
                     },
-                    "include_diff": { "type": "boolean", "description": "可选：设为 true 自动附带当前工作区的改动文件清单与精简 Diff 供审阅" }
+                    "include_diff": { "type": "boolean", "description": "可选：设为 true 自动附带当前工作区的改动文件清单与精简 Diff 供审阅" },
+                    "is_conclusion": { "type": "boolean", "description": "可选：设为 true 表示该消息为本轮小队的最终结项结论，将直接沉淀至小队「产出结论」面板" }
                 },
                 "required": ["content"]
             }
@@ -143,7 +144,11 @@ pub(crate) fn execute_team_worker_tool(
                 .get("include_diff")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let posted = orch.post_team_message(
+            let is_conclusion = args
+                .get("is_conclusion")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let posted = orch.post_team_message_with_conclusion(
                 team_id,
                 Some(worker_task_id),
                 &sender_name,
@@ -151,12 +156,18 @@ pub(crate) fn execute_team_worker_tool(
                 content,
                 include_diff,
                 &[],
+                is_conclusion,
             )?;
             Ok(serde_json::to_string_pretty(&json!({
                 "seq": posted.seq,
                 "sender": posted.sender_name,
                 "mentions": posted.mentions,
-                "message": "已发布到团队留言板，被 @提及的休眠队友将自动唤醒"
+                "is_conclusion": posted.is_conclusion,
+                "message": if posted.is_conclusion {
+                    "已发布结项结论到团队留言板，并同步写入小队产出结论面板"
+                } else {
+                    "已发布到团队留言板，被 @提及的休眠队友将自动唤醒"
+                }
             }))?)
         }
         other => Err(anyhow::anyhow!("未知团队协作工具: {}", other)),

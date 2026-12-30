@@ -537,6 +537,8 @@ mod tests {
             inherit_workdir_from: Some("task-parent".to_string()),
             workflow_run_id: Some("wf-1".to_string()),
             workflow_step_id: Some("step-1".to_string()),
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,

@@ -273,6 +273,48 @@ export type TaskStatus =
 
 export type TaskStepKind = "step" | "thinking";
 
+export type TeamConclusionSource =
+  | "none"
+  | "explicit_board"
+  | "auto_synthesized";
+
+export type WorkspaceAccessMode = "read_write" | "read_only";
+
+export type WorkspaceParticipantAccess =
+  | "owner_rw"
+  | "shared_rw"
+  | "mounted_ro";
+
+export interface WorkspaceParticipant {
+  taskId: string;
+  memberName: string;
+  provider: AgentCliProviderId;
+  status: TaskStatus;
+  access: WorkspaceParticipantAccess;
+}
+
+export interface WorkspaceDeliverable {
+  workspaceKey: string;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  ownerTaskId: string;
+  ownerMemberName: string;
+  ownerStatus: TaskStatus;
+  isolationType: "direct" | "worktree" | "shared" | "worktree_cleaned" | string;
+  workdir: string;
+  branchName: string | null;
+  baseBranch: string | null;
+  prUrl: string | null;
+  diffFilesCount: number;
+  diffAdditions: number;
+  diffDeletions: number;
+  gitContext: TaskGitContext | null;
+  latestVerification: VerificationReceipt | null;
+  ciState: TaskCiState | null;
+  participants: WorkspaceParticipant[];
+}
+
 export interface Task {
   id: string;
   projectId: string;
@@ -304,6 +346,8 @@ export interface Task {
   inheritWorkdirFrom?: string | null;
   workflowRunId?: string | null;
   workflowStepId?: string | null;
+  accessMode?: WorkspaceAccessMode;
+  mountedTaskIds?: string[];
   lastActivityAt: number;
   createdAt: number;
   updatedAt: number;
@@ -654,6 +698,10 @@ export interface Team {
   status: TeamStatus;
   maxHandoffRounds: number;
   handoffRoundsUsed: number;
+  conclusionMarkdown?: string;
+  conclusionSource?: TeamConclusionSource;
+  conclusionAuthor?: string;
+  conclusionUpdatedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -667,6 +715,7 @@ export interface TeamMessage {
   content: string;
   artifactSummary: string;
   attachments?: Attachment[];
+  isConclusion?: boolean;
   createdAt: number;
 }
 

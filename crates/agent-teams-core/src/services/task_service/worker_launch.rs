@@ -10,7 +10,9 @@ use crate::db::Database;
 use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::models::{normalize_provider_id, AppSettings, Task};
-use crate::services::team_service::build_team_peer_extra_dirs_for_db;
+use crate::services::team_service::{
+    build_team_peer_extra_dirs_for_db, refresh_transient_team_context_in_prompt,
+};
 use crate::worker::interactive::{run_interactive_worker, InteractiveWorkerRequest};
 use crate::worker::permission::{PermissionMode, WorkspaceWritePolicy};
 use crate::worker::provider::{select_program_binary, AgentCliKind};
@@ -167,13 +169,16 @@ impl TaskService {
         let host = Arc::clone(&self.host);
         let git_lock = self.project_git_lock(&task.project_id);
         let worktree_prep = Arc::clone(&self.worktree_prep);
+        let team_id_owned = task.team_id.clone();
+        let member_name_owned = task.member_name.clone();
+        let mounted_task_ids = task.mounted_task_ids.clone();
 
         self.runtime.spawn(async move {
             let ready = prepare_worker_workspace_before_launch(
                 workspace_prep,
                 &mut interactive_req,
                 run_id,
-                worktree_prep,
+                Arc::clone(&worktree_prep),
                 Arc::clone(&db),
                 host,
                 git_lock,
@@ -184,6 +189,36 @@ impl TaskService {
             .await;
             if !ready {
                 return;
+            }
+            if !mounted_task_ids.is_empty() {
+                if !await_mounted_worktrees_before_launch(
+                    &mounted_task_ids,
+                    &worktree_prep,
+                    &interactive_req.task_id,
+                    run_id,
+                    &tx,
+                    &mut cancel_rx,
+                )
+                .await
+                {
+                    return;
+                }
+                if let Some(ref tid) = team_id_owned {
+                    interactive_req.extra_dirs = build_team_peer_extra_dirs_for_db(
+                        &db,
+                        tid,
+                        &interactive_req.task_id,
+                        &interactive_req.workdir,
+                    );
+                    interactive_req.prompt = refresh_transient_team_context_in_prompt(
+                        &interactive_req.prompt,
+                        &db,
+                        tid,
+                        &interactive_req.task_id,
+                        &member_name_owned,
+                        &interactive_req.extra_dirs,
+                    );
+                }
             }
             if !interactive_req.write_policy.is_read_only_locked() {
                 if let Some(proj_path) = cache_project_path.clone() {
@@ -290,6 +325,63 @@ async fn capture_task_workspace_baseline_if_absent(
         // Snapshot failed (e.g., transient git lock/timeout or non-git dir): mark Fail-Closed
         // so later retries or follow-ups never snapshot an already-modified workspace as clean.
         let _ = db.mark_task_workspace_mutated(task_id, true);
+    }
+    true
+}
+
+/// Waits for all explicitly mounted peer worktrees (e.g. for a cross-repo read-only reviewer)
+/// to finish materializing before assembling final `extra_dirs`, respecting task cancellation.
+async fn await_mounted_worktrees_before_launch(
+    mounted_task_ids: &[String],
+    worktree_prep: &Arc<WorktreePrepTracker>,
+    self_task_id: &str,
+    run_id: u64,
+    tx: &mpsc::UnboundedSender<WorkerEvent>,
+    cancel_rx: &mut oneshot::Receiver<()>,
+) -> bool {
+    let mut receivers: Vec<watch::Receiver<WorktreeReadyState>> = mounted_task_ids
+        .iter()
+        .filter_map(|id| worktree_prep.subscribe_worktree_ready(id))
+        .collect();
+    if receivers.is_empty() {
+        return true;
+    }
+
+    let _ = tx.send(WorkerEvent::Preview {
+        task_id: self_task_id.to_string(),
+        run_id,
+        summary_text: "等待已挂载成员的隔离工作区就绪...".to_string(),
+        step_kind: crate::models::STEP_KIND_STEP.to_string(),
+        total_tokens: None,
+    });
+
+    for rx in &mut receivers {
+        loop {
+            let state = rx.borrow_and_update().clone();
+            match state {
+                WorktreeReadyState::Preparing => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut *cancel_rx => {
+                            let _ = tx.send(WorkerEvent::Stopped {
+                                task_id: self_task_id.to_string(),
+                                run_id,
+                            });
+                            return false;
+                        }
+                        changed = rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                WorktreeReadyState::Pending
+                | WorktreeReadyState::Ready { .. }
+                | WorktreeReadyState::Failed(_)
+                | WorktreeReadyState::Cancelled => break,
+            }
+        }
     }
     true
 }
@@ -585,14 +677,21 @@ async fn wait_for_worktree_ready(
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_task_workspace_baseline_if_absent, resolve_effective_worker_model};
+    use super::super::worktree_prep::{WorktreePrepTracker, WorktreeReadyState};
+    use super::{
+        await_mounted_worktrees_before_launch, capture_task_workspace_baseline_if_absent,
+        resolve_effective_worker_model,
+    };
     use crate::db::Database;
     use crate::git;
     use crate::models::{DeliveryPolicy, Project, Task, TaskStatus};
+    use crate::services::team_service::{
+        build_team_peer_extra_dirs_for_db, refresh_transient_team_context_in_prompt,
+    };
     use crate::worker::WorkerPool;
     use std::process::Command;
     use std::sync::Arc;
-    use tokio::sync::oneshot;
+    use tokio::sync::{mpsc, oneshot};
     use uuid::Uuid;
 
     #[test]
@@ -701,6 +800,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1,
             created_at: 1,
             updated_at: 1,
@@ -816,6 +917,206 @@ mod tests {
             !db.set_task_workspace_baseline_if_absent("t-snap-fail", &live_bl)
                 .unwrap()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_await_mounted_worktrees_skips_pending_without_deadlock_and_waits_for_preparing() {
+        use super::super::worktree_prep::PendingWorktreeSpec;
+        use std::time::Duration;
+
+        let tracker = Arc::new(WorktreePrepTracker::default());
+        let mk_spec = |dir: &str| PendingWorktreeSpec {
+            project_path: "/tmp/proj".to_string(),
+            plan: git::WorkdirPlan {
+                isolation_type: "worktree".to_string(),
+                workdir: dir.to_string(),
+                branch_name: Some("feat/test".to_string()),
+                base_branch: Some("main".to_string()),
+                needs_materialization: true,
+            },
+            init_script: None,
+        };
+
+        // 1. Peer in `Pending` state (e.g. Standby or Queued) MUST NOT be subscribed or block
+        tracker.register_planned_worktree("t-standby-peer", mk_spec("/tmp/wt-standby"));
+        assert!(
+            tracker.subscribe_worktree_ready("t-standby-peer").is_none(),
+            "Pending worktree must not block mounted reviewer"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (_cancel_tx, mut cancel_rx) = oneshot::channel();
+        let ok_pending = tokio::time::timeout(
+            Duration::from_millis(200),
+            await_mounted_worktrees_before_launch(
+                &["t-standby-peer".to_string()],
+                &tracker,
+                "t-reviewer",
+                1,
+                &tx,
+                &mut cancel_rx,
+            ),
+        )
+        .await
+        .expect("must not deadlock waiting on Pending worktree");
+        assert!(ok_pending);
+
+        // 2. Peer actively `Preparing` MUST be awaited until `Ready`
+        tracker.register_planned_worktree("t-active-peer", mk_spec("/tmp/wt-active"));
+        let reclaimed = tracker.try_reclaim_owner_spec_after_cancel("t-active-peer", 1);
+        assert!(reclaimed.is_some());
+        assert!(tracker.subscribe_worktree_ready("t-active-peer").is_some());
+
+        let tracker_done = Arc::clone(&tracker);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tracker_done.mark_state_if_run(
+                "t-active-peer",
+                "t-active-peer",
+                1,
+                WorktreeReadyState::Ready {
+                    workdir: "/tmp/wt-active".to_string(),
+                    branch_name: Some("feat/test".to_string()),
+                    base_branch: Some("main".to_string()),
+                },
+                true,
+            );
+        });
+
+        let ok_preparing = tokio::time::timeout(
+            Duration::from_secs(2),
+            await_mounted_worktrees_before_launch(
+                &["t-standby-peer".to_string(), "t-active-peer".to_string()],
+                &tracker,
+                "t-reviewer",
+                2,
+                &tx,
+                &mut cancel_rx,
+            ),
+        )
+        .await
+        .expect("Preparing worktree wait should complete promptly once Ready");
+        assert!(ok_preparing);
+    }
+
+    #[test]
+    fn test_refresh_transient_team_context_updates_mounted_worktree_dirs() {
+        use crate::models::{DeliveryPolicy, Project, Team, TeamConclusionSource, WorkspaceAccessMode};
+        use crate::services::team_service::build_team_member_preamble_for_db;
+
+        let root = std::env::temp_dir().join(format!(
+            "agent-teams-refresh-ctx-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let main_repo = root.join("main-repo");
+        let mat_wt = root.join("wt-dev-materialized");
+        std::fs::create_dir_all(&main_repo).unwrap();
+        let db = Database::open(root.join("data.db")).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        db.upsert_project(&Project {
+            id: "p1".into(),
+            name: "repo-a".into(),
+            path: main_repo.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        db.insert_team(&Team {
+            id: "team-r1".into(),
+            title: "跨仓审查".into(),
+            goal: "核对物化目录".into(),
+            status: "active".into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // Initially dev's planned worktree does not exist on disk yet
+        let dev = Task {
+            id: "t-dev".into(),
+            project_id: "p1".into(),
+            project_name: "repo-a".into(),
+            title: "Dev".into(),
+            prompt: "code".into(),
+            status: "running".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: mat_wt.to_string_lossy().to_string(),
+            branch_name: Some("feat/x".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-r1".into()),
+            member_name: "dev".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        let mut rev = dev.clone();
+        rev.id = "t-rev".into();
+        rev.member_name = "reviewer".into();
+        rev.isolation_type = "direct".into();
+        rev.workdir = main_repo.to_string_lossy().to_string();
+        rev.access_mode = WorkspaceAccessMode::ReadOnly;
+        rev.mounted_task_ids = vec!["t-dev".into()];
+        db.insert_task(&dev).unwrap();
+        db.insert_task(&rev).unwrap();
+
+        // Dispatch-time preamble misses mat_wt because it wasn't created yet
+        let initial_preamble = build_team_member_preamble_for_db(&db, "team-r1", "t-rev", "reviewer");
+        let initial_prompt = format!("{}\n\n请开始只读审查。", initial_preamble);
+        assert!(!initial_prompt.contains("已只读挂载的跨仓/队友工作目录"));
+
+        // Now materialize worktree on disk and refresh transient prompt
+        std::fs::create_dir_all(&mat_wt).unwrap();
+        let extra = build_team_peer_extra_dirs_for_db(&db, "team-r1", "t-rev", &rev.workdir);
+        assert_eq!(extra, vec![mat_wt.to_string_lossy().to_string()]);
+
+        let refreshed = refresh_transient_team_context_in_prompt(
+            &initial_prompt,
+            &db,
+            "team-r1",
+            "t-rev",
+            "reviewer",
+            &extra,
+        );
+        assert!(refreshed.contains("已只读挂载的跨仓/队友工作目录"));
+        assert!(refreshed.contains(&mat_wt.to_string_lossy().to_string()));
+        assert!(refreshed.ends_with("请开始只读审查。"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

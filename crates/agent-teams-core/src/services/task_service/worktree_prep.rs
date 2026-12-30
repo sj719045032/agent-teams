@@ -85,6 +85,23 @@ impl WorktreePrepTracker {
         reg.shared_owners.get(task_id).cloned()
     }
 
+    /// Subscribes ONLY to a peer task's actively `Preparing` worktree readiness channel so
+    /// cross-repo read-only reviewers wait for in-flight materializations without ever
+    /// deadlocking on `Pending` (`Standby`, DAG-blocked, or queued) members.
+    pub(super) fn subscribe_worktree_ready(
+        &self,
+        task_id: &str,
+    ) -> Option<watch::Receiver<WorktreeReadyState>> {
+        let reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = reg.worktrees.get(task_id)?;
+        let cur = entry.tx.borrow().clone();
+        if matches!(cur, WorktreeReadyState::Preparing) {
+            Some(entry.tx.subscribe())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn cleanup_task(&self, task_id: &str) {
         let mut reg = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = reg.worktrees.remove(task_id) {

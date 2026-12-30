@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   CreatePrResult,
   DiffResult,
@@ -6,8 +6,10 @@ import type {
   TaskGitContext,
 } from "../../types";
 import { api } from "../../lib/api";
-import { appStoreActions } from "../../store/appStore";
+import { appStoreActions, useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
+import { isTaskDone, isTaskRunning, isTaskStandby } from "../../utils/status";
+import { taskHasCodeDiff } from "../../utils/closureSafety";
 
 interface UseTaskGitActionsParams {
   task: Task;
@@ -31,6 +33,50 @@ export function useTaskGitActions({
   setFeedback,
 }: UseTaskGitActionsParams) {
   const { t } = useI18n();
+  const teamMembers = useAppStore((s) =>
+    task.teamId
+      ? s.teams.find((tm) => tm.team.id === task.teamId)?.members
+      : undefined
+  );
+  // Resolve authoritative writable owner when inspecting a `shared` / `read_only` team member
+  // so Git context, Diff, PR, Merge, and Cleanup actions remain available and target the owner.
+  const effectiveTask = useMemo(() => {
+    if (
+      task.isolationType !== "shared" &&
+      task.accessMode !== "read_only"
+    ) {
+      return task;
+    }
+    if (!teamMembers || teamMembers.length === 0) return task;
+    const norm = task.workdir.trim().replace(/\/+$/, "");
+    const sameDirOwner = teamMembers.find(
+      (m) =>
+        m.id !== task.id &&
+        m.accessMode !== "read_only" &&
+        m.isolationType === "worktree" &&
+        m.workdir.trim().replace(/\/+$/, "") === norm
+    );
+    if (sameDirOwner) return sameDirOwner;
+    const sameDirWritable = teamMembers.find(
+      (m) =>
+        m.id !== task.id &&
+        m.accessMode !== "read_only" &&
+        m.workdir.trim().replace(/\/+$/, "") === norm
+    );
+    if (sameDirWritable) return sameDirWritable;
+    return task;
+  }, [task, teamMembers]);
+
+  const targetTaskId = effectiveTask.id;
+  const targetIsRunning =
+    effectiveTask.id === task.id ? isRunning : isTaskRunning(effectiveTask);
+  const targetIsStandby =
+    effectiveTask.id === task.id ? isStandby : isTaskStandby(effectiveTask);
+  const targetIsDone =
+    effectiveTask.id === task.id ? isDone : isTaskDone(effectiveTask);
+  const targetHasDiff =
+    effectiveTask.id === task.id ? hasDiff : taskHasCodeDiff(effectiveTask);
+
   const [diff, setDiff] = useState<DiffResult | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [creatingPr, setCreatingPr] = useState(false);
@@ -43,25 +89,25 @@ export function useTaskGitActions({
   const [cleaning, setCleaning] = useState(false);
   const gitCtxReqSeqRef = useRef(0);
   const diffReqSeqRef = useRef(0);
-  const prevTaskIdRef = useRef(task.id);
+  const prevTaskIdRef = useRef(targetTaskId);
 
   const loadGitContext = useCallback(async () => {
     const reqSeq = ++gitCtxReqSeqRef.current;
     try {
-      const ctx = await api.getTaskGitContext(task.id);
+      const ctx = await api.getTaskGitContext(targetTaskId);
       if (reqSeq !== gitCtxReqSeqRef.current) return;
       setGitCtx(ctx);
     } catch {
       if (reqSeq !== gitCtxReqSeqRef.current) return;
       setGitCtx(null);
     }
-  }, [task.id]);
+  }, [targetTaskId]);
 
   const loadDiff = useCallback(async () => {
     const reqSeq = ++diffReqSeqRef.current;
     setDiffLoading(true);
     try {
-      const res = await api.getTaskDiff(task.id);
+      const res = await api.getTaskDiff(targetTaskId);
       if (reqSeq !== diffReqSeqRef.current) return;
       setDiff(res);
     } catch {
@@ -70,34 +116,34 @@ export function useTaskGitActions({
     } finally {
       if (reqSeq === diffReqSeqRef.current) setDiffLoading(false);
     }
-  }, [task.id]);
+  }, [targetTaskId]);
 
   useEffect(() => {
-    if (prevTaskIdRef.current !== task.id) {
-      prevTaskIdRef.current = task.id;
+    if (prevTaskIdRef.current !== targetTaskId) {
+      prevTaskIdRef.current = targetTaskId;
       diffReqSeqRef.current += 1;
       setDiff(null);
       setDiffLoading(false);
       setPrResult(null);
       setGitCtx(null);
     }
-  }, [task.id]);
+  }, [targetTaskId]);
 
   useEffect(() => {
     void loadGitContext();
-  }, [loadGitContext, task.status, task.prUrl]);
+  }, [loadGitContext, effectiveTask.status, effectiveTask.prUrl]);
 
   useEffect(() => {
     if (activeDiffTab) void loadDiff();
-  }, [activeDiffTab, loadDiff, task.status]);
+  }, [activeDiffTab, loadDiff, effectiveTask.status]);
 
   const effectiveBaseBranch =
-    task.baseBranch || gitCtx?.defaultBaseBranch || "HEAD";
+    effectiveTask.baseBranch || gitCtx?.defaultBaseBranch || "HEAD";
   const hasRemote = gitCtx ? gitCtx.hasRemote : true;
   const activePrUrl =
     prResult && !prResult.usedFallbackUrl
       ? prResult.prUrl
-      : task.prUrl || null;
+      : effectiveTask.prUrl || null;
   const isPrMerged = gitCtx?.prState === "merged";
   const isBranchMerged = gitCtx
     ? Boolean(gitCtx.branchMerged)
@@ -105,32 +151,34 @@ export function useTaskGitActions({
   const isLocallyMerged = !isPrMerged && isBranchMerged;
 
   const hasFeatureBranch = Boolean(
-    task.branchName && task.branchName !== effectiveBaseBranch
+    effectiveTask.branchName && effectiveTask.branchName !== effectiveBaseBranch
   );
-  const hasAnyChanges = hasDiff || (diff?.files?.length ?? 0) > 0;
+  const hasAnyChanges = targetHasDiff || (diff?.files?.length ?? 0) > 0;
   const hasUnmergedChanges = hasAnyChanges && !isBranchMerged && !isPrMerged;
   const canCreatePr =
-    task.isolationType === "worktree" &&
-    !isRunning &&
+    effectiveTask.isolationType === "worktree" &&
+    !targetIsRunning &&
     !isBranchMerged &&
     !isPrMerged &&
     hasFeatureBranch &&
-    (hasUnmergedChanges || isDone);
+    (hasUnmergedChanges || targetIsDone);
   const canMerge =
-    task.isolationType === "worktree" && !isRunning && hasUnmergedChanges;
+    effectiveTask.isolationType === "worktree" &&
+    !targetIsRunning &&
+    hasUnmergedChanges;
   const canDirectPush =
     hasRemote &&
-    !isRunning &&
-    !isStandby &&
+    !targetIsRunning &&
+    !targetIsStandby &&
     !canCreatePr &&
-    task.isolationType === "direct";
-  const pushTargetBranch = task.branchName || effectiveBaseBranch;
+    effectiveTask.isolationType === "direct";
+  const pushTargetBranch = effectiveTask.branchName || effectiveBaseBranch;
 
   const handleDirectPush = async () => {
     setPushing(true);
     setFeedback(null);
     try {
-      const res = await api.pushTaskBranch(task.id);
+      const res = await api.pushTaskBranch(targetTaskId);
       setFeedback({ type: "ok", text: res.message });
       void loadGitContext();
     } catch (e) {
@@ -148,7 +196,7 @@ export function useTaskGitActions({
     setCreatingPr(true);
     setFeedback(null);
     try {
-      const res = await api.createTaskPr(task.id, {
+      const res = await api.createTaskPr(targetTaskId, {
         title: options.title,
         draft: options.draft,
         baseBranch:
@@ -171,7 +219,7 @@ export function useTaskGitActions({
     setUpdatingPr(true);
     setFeedback(null);
     try {
-      const res = await api.updateTaskPr(task.id, commitMessage);
+      const res = await api.updateTaskPr(targetTaskId, commitMessage);
       setFeedback({ type: "ok", text: res.message });
       void loadDiff();
       void loadGitContext();
@@ -186,7 +234,7 @@ export function useTaskGitActions({
     setMerging(true);
     setFeedback(null);
     try {
-      await onQuickMerge(task.id);
+      await onQuickMerge(targetTaskId);
       void loadDiff();
       void loadGitContext();
     } finally {
@@ -199,7 +247,11 @@ export function useTaskGitActions({
     setDelivering(true);
     setFeedback(null);
     try {
-      const outcome = await api.deliverTask(task.id, "merge_and_cleanup", true);
+      const outcome = await api.deliverTask(
+        targetTaskId,
+        "merge_and_cleanup",
+        true
+      );
       if (outcome.downgradedReason) {
         const msg = t("delivery.downgradedNotice", {
           reason: outcome.downgradedReason,
@@ -227,7 +279,7 @@ export function useTaskGitActions({
     setCleaning(true);
     setFeedback(null);
     try {
-      const msg = await api.cleanupTaskWorktree(task.id, true);
+      const msg = await api.cleanupTaskWorktree(targetTaskId, true);
       setFeedback({ type: "ok", text: msg });
       void loadDiff();
       void loadGitContext();

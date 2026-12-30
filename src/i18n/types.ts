@@ -1043,6 +1043,39 @@ export interface TranslationDict {
     loadingDisbanded: string;
     loadingTeamDetail: string;
     backToBoard: string;
+    overviewLabel: string;
+    readOnlyBadge: string;
+    tabBoard: string;
+    tabChangesAndDelivery: string;
+    quoteTeamToMaster: string;
+    workspaceCountSummary: string;
+    conclusion: {
+      badgeExplicit: string;
+      badgeExplicitBy: string;
+      badgeAuto: string;
+      badgeInProgress: string;
+      copyFull: string;
+      goalLabel: string;
+      inProgressHint: string;
+      jumpToBoard: string;
+      jumpToChanges: string;
+      membersAccordion: string;
+      memberNoOutput: string;
+      inspectTimeline: string;
+    };
+    workspace: {
+      multiBarLabel: string;
+      ownerRole: string;
+      sharedRole: string;
+      mountedRoRole: string;
+      verifiedShort: string;
+      prOpenShort: string;
+      prMergedShort: string;
+      mergedShort: string;
+      pendingDeliveryShort: string;
+      noWorkspaces: string;
+      loadingWorkspaces: string;
+    };
   };
 
   filePreview: {

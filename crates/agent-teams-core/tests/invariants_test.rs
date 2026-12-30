@@ -335,6 +335,8 @@ impl WorktreeDeliveryFixture {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: agent_teams_core::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1344,6 +1346,8 @@ async fn invariant_approval_requested_persists_detail_into_waiting_reason_not_er
         inherit_workdir_from: None,
         workflow_run_id: None,
         workflow_step_id: None,
+        access_mode: agent_teams_core::models::WorkspaceAccessMode::ReadWrite,
+        mounted_task_ids: vec![],
         last_activity_at: now,
         created_at: now,
         updated_at: now,
@@ -2038,6 +2042,8 @@ async fn invariant_workspace_write_lock_and_cross_directory_protection_block_mai
         inherit_workdir_from: None,
         workflow_run_id: None,
         workflow_step_id: None,
+        access_mode: agent_teams_core::models::WorkspaceAccessMode::ReadWrite,
+        mounted_task_ids: vec![],
         last_activity_at: now,
         created_at: now,
         updated_at: now,
@@ -2170,6 +2176,10 @@ async fn test_restore_team_preserves_verification_receipt_and_mcp_plane_isolatio
             status: "completed".into(),
             max_handoff_rounds: 6,
             handoff_rounds_used: 2,
+            conclusion_markdown: String::new(),
+            conclusion_source: agent_teams_core::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         })
@@ -2302,4 +2312,154 @@ async fn test_restore_team_preserves_verification_receipt_and_mcp_plane_isolatio
         .await
         .unwrap();
     assert!(delivered.merged && delivered.cleaned_up && delivered.team_disbanded);
+}
+
+#[tokio::test]
+async fn test_shared_member_diff_resolution_and_cross_repo_read_only_mount_invariants() {
+    let mut fx_a = WorktreeDeliveryFixture::new(
+        "cross-repo-a",
+        Some("true"),
+        DeliveryPolicy::KeepWorktreeForReview,
+    )
+    .await;
+
+    // Seed a second independent git repo in the same harness for cross-repo team validation
+    let repo_b_dir = fx_a.harness.root_dir.join("repo-b");
+    std::fs::create_dir_all(&repo_b_dir).unwrap();
+    run_git(&repo_b_dir, &["init", "-b", "main"]);
+    run_git(&repo_b_dir, &["config", "user.email", "invariants@local"]);
+    run_git(&repo_b_dir, &["config", "user.name", "Invariants Test"]);
+    std::fs::write(repo_b_dir.join("api.txt"), "v1\n").unwrap();
+    run_git(&repo_b_dir, &["add", "-A"]);
+    run_git(&repo_b_dir, &["commit", "-m", "init repo-b"]);
+
+    let now = Utc::now().timestamp_millis();
+    let project_b_id = format!("proj-inv-b-{}", Uuid::new_v4());
+    fx_a.harness
+        .db
+        .upsert_project(&Project {
+            id: project_b_id.clone(),
+            name: "repo-b".into(),
+            path: repo_b_dir.to_string_lossy().to_string(),
+            description: "second repo".into(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("true".into()),
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+    // 1. Create a cross-repo team via Master MCP with 2 writers + 1 read-only reviewer mounting both
+    let (is_err, body) = fx_a
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "跨仓写审验证小队",
+                "goal": "前后端联调并跨仓只读审查",
+                "members": [
+                    {
+                        "member_name": "fe-dev",
+                        "project": fx_a.project_id,
+                        "prompt": "实现前端",
+                        "isolation": "worktree",
+                        "start_immediately": false
+                    },
+                    {
+                        "member_name": "be-dev",
+                        "project": project_b_id,
+                        "prompt": "实现后端",
+                        "isolation": "worktree",
+                        "start_immediately": false
+                    },
+                    {
+                        "member_name": "reviewer",
+                        "prompt": "只读跨仓审查",
+                        "access_mode": "read_only",
+                        "mount_members": ["fe-dev", "be-dev"],
+                        "start_immediately": false
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_err, "cross-repo create_team with read_only mount_members must succeed: {}", body);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    let team_id = parsed["team_id"].as_str().unwrap().to_string();
+    let detail = fx_a.harness.orch.get_team_detail(&team_id).unwrap();
+    let fe_task = detail.members.iter().find(|m| m.member_name == "fe-dev").unwrap();
+    let be_task = detail.members.iter().find(|m| m.member_name == "be-dev").unwrap();
+    let rev_task = detail.members.iter().find(|m| m.member_name == "reviewer").unwrap();
+
+    // Reviewer MUST NOT create a disposable worktree, MUST be ReadOnlyLocked, and MUST mount both devs
+    assert_eq!(rev_task.isolation_type, "direct");
+    assert_eq!(
+        rev_task.access_mode,
+        agent_teams_core::models::WorkspaceAccessMode::ReadOnly
+    );
+    assert_eq!(rev_task.mounted_task_ids, vec![fe_task.id.clone(), be_task.id.clone()]);
+    assert!(!rev_task.tracks_code_diff());
+    let rev_policy = agent_teams_core::worker::permission::WorkspaceWritePolicy::for_task(
+        rev_task,
+        None,
+        &fx_a.harness.db.list_projects().unwrap(),
+    );
+    assert!(rev_policy.is_read_only_locked());
+    assert!(rev_policy.enforce_cli_sandbox);
+
+    // Team deliverables MUST group into 2 concrete repos with @reviewer attached as mounted_ro on both
+    let deliverables = fx_a.harness.orch.get_team_workspaces(&team_id).unwrap();
+    assert_eq!(deliverables.len(), 2);
+    assert_eq!(deliverables[0].owner_task_id, fe_task.id);
+    assert_eq!(deliverables[1].owner_task_id, be_task.id);
+    for d in &deliverables {
+        assert!(d.participants.iter().any(|p| p.task_id == rev_task.id
+            && p.access == agent_teams_core::models::WorkspaceParticipantAccess::MountedRo));
+    }
+
+    // 2. Verify shared team member `get_task_diff` transparently resolves owner's committed diff
+    let owner = fx_a.create_committed_worktree_task("Owner feat", "feature.txt", "hello world\n");
+    fx_a.harness
+        .db
+        .insert_team(&agent_teams_core::models::Team {
+            id: "team-shared-diff".into(),
+            title: "单仓写审".into(),
+            goal: "diff透传".into(),
+            status: "active".into(),
+            max_handoff_rounds: 4,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: agent_teams_core::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    // Attach owner + shared reviewer to the same workdir
+    let mut owner_in_team = owner.clone();
+    owner_in_team.id = "t-shared-owner".into();
+    owner_in_team.team_id = Some("team-shared-diff".into());
+    owner_in_team.member_name = "coder".into();
+    fx_a.harness.db.insert_task(&owner_in_team).unwrap();
+
+    let mut shared_rev = owner_in_team.clone();
+    shared_rev.id = "t-shared-rev".into();
+    shared_rev.member_name = "reviewer".into();
+    shared_rev.isolation_type = "shared".into();
+    shared_rev.access_mode = agent_teams_core::models::WorkspaceAccessMode::ReadOnly;
+    shared_rev.diff_files_count = 0;
+    shared_rev.diff_additions = 0;
+    shared_rev.diff_deletions = 0;
+    fx_a.harness.db.insert_task(&shared_rev).unwrap();
+
+    assert!(!shared_rev.tracks_code_diff());
+    let rev_diff = fx_a.harness.orch.get_task_diff(&shared_rev.id).unwrap();
+    assert_eq!(rev_diff.files.len(), 1);
+    assert_eq!(rev_diff.files[0].path, "feature.txt");
+    assert_eq!(rev_diff.branch, owner_in_team.branch_name.unwrap_or_default());
 }

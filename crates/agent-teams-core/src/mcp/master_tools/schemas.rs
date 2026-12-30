@@ -30,6 +30,12 @@ fn team_master_tool_definitions() -> Vec<Value> {
                                 "model": { "type": "string", "description": "可选模型 ID" },
                                 "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略" },
                                 "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的工作目录/Worktree（非常适合异构 Code Review 或调研-复核闭环）" },
+                                "access_mode": { "type": "string", "enum": ["read_write", "read_only"], "description": "可选：成员工作区访问模式（默认 read_write；设为 read_only 强制只读锁，适合跨仓或同仓 Code Reviewer）" },
+                                "mount_members": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "可选：只读挂载同队前排多个成员的 Worktree 目录（非常适合跨仓只读 Reviewer 同时审查多个仓库改动）"
+                                },
                                 "native_team": { "type": "boolean", "description": "可选：该成员内部是否同时启用引擎原生多 Agent 模式" },
                                 "start_immediately": { "type": "boolean", "description": "是否立即启动；设为 false 可让审查者休眠待命，等实现者 @mention 时自动唤醒（默认 true）" },
                                 "depends_on_members": {

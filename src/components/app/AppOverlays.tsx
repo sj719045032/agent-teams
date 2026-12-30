@@ -25,16 +25,11 @@ import { SettingsModal } from "../SettingsModal";
 import { ProjectSettingsModal } from "../settings/ProjectSettingsModal";
 import { OnboardingTour } from "../onboarding";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
+import type { ActiveWorkDrawer, WorkDrawerTab } from "../WorkDrawer";
 
-const LazyTaskArtifactDrawer = lazy(() =>
-  import("../TaskArtifactDrawer").then((m) => ({
-    default: m.TaskArtifactDrawer,
-  }))
-);
-
-const LazyTeamBoardDrawer = lazy(() =>
-  import("../TeamBoardDrawer").then((m) => ({
-    default: m.TeamBoardDrawer,
+const LazyWorkDrawer = lazy(() =>
+  import("../WorkDrawer").then((m) => ({
+    default: m.WorkDrawer,
   }))
 );
 
@@ -68,18 +63,15 @@ interface AppOverlaysProps {
   onRunTaskVerification: (taskId: string) => Promise<void>;
   onDeliverTask: (taskId: string, action: DeliveryAction) => Promise<void>;
   teams: TeamDetail[];
-  teamBoardDrawer: { open: boolean; teamId: string | null };
-  setTeamBoardDrawer: React.Dispatch<
-    React.SetStateAction<{ open: boolean; teamId: string | null }>
-  >;
-  activeArtifactTask: Task | null;
-  inspectedTask: {
-    id: string;
-    tab?: ArtifactTab;
-    returnTeamId?: string | null;
-  } | null;
+  activeWorkDrawer: ActiveWorkDrawer;
+  hasActiveWorkDrawer: boolean;
   inspectedTaskEvents: TaskEvent[];
-  onCloseInspectedTask: () => void;
+  onCloseWorkDrawer: () => void;
+  onSelectWorkDrawerTeamMember: (
+    teamId: string,
+    memberId: string | null
+  ) => void;
+  onSelectWorkDrawerTab: (tab: WorkDrawerTab) => void;
   onInspectTask: (
     taskId: string,
     tab?: ArtifactTab,
@@ -99,6 +91,7 @@ interface AppOverlaysProps {
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task, hint?: string) => void;
+  onQuoteTeamToMaster: (detail: TeamDetail) => void;
   onPostTeamMessage: (
     teamId: string,
     content: string,
@@ -149,12 +142,12 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   onRunTaskVerification,
   onDeliverTask,
   teams,
-  teamBoardDrawer,
-  setTeamBoardDrawer,
-  activeArtifactTask,
-  inspectedTask,
+  activeWorkDrawer,
+  hasActiveWorkDrawer,
   inspectedTaskEvents,
-  onCloseInspectedTask,
+  onCloseWorkDrawer,
+  onSelectWorkDrawerTeamMember,
+  onSelectWorkDrawerTab,
   onInspectTask,
   onOpenTeamBoard,
   onRefreshEvents,
@@ -167,6 +160,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   onUnarchiveTask,
   onDeleteTask,
   onQuoteTaskToMaster,
+  onQuoteTeamToMaster,
   onPostTeamMessage,
   onResumeTeam,
   onRestoreTeam,
@@ -231,9 +225,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
               inbox={attentionInbox}
               pendingApprovals={pendingApprovals}
               tasks={tasks}
-              isTopLayer={
-                !activeArtifactTask && !teamBoardDrawer.open && !previewFile
-              }
+              isTopLayer={!hasActiveWorkDrawer && !previewFile}
               pinned={effectiveDrawerPinned}
               onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
               onClose={onCloseAttentionDrawer}
@@ -254,91 +246,46 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         </ErrorBoundary>
       )}
 
-      {teamBoardDrawer.open && (
+      {hasActiveWorkDrawer && activeWorkDrawer && (
         <ErrorBoundary
-          boundaryName="TeamBoardDrawer"
+          boundaryName="WorkDrawer"
           overlay
           fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
           retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
           dismissLabel={t("common.actions.close")}
-          onDismiss={() =>
-            setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
-          }
+          onDismiss={onCloseWorkDrawer}
         >
           <Suspense fallback={null}>
-            <LazyTeamBoardDrawer
+            <LazyWorkDrawer
+              active={activeWorkDrawer}
+              tasks={tasks}
               teams={teams}
-              activeTeamId={teamBoardDrawer.teamId}
+              inspectedEvents={inspectedTaskEvents}
               stacked={attentionDrawerOpen}
-              isTopLayer={!activeArtifactTask && !previewFile}
+              isTopLayer={!previewFile}
               pinned={effectiveDrawerPinned}
               nativeDropEnabled={drawerNativeDropEnabled}
-              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
-              onSelectTeam={(tid) =>
-                setTeamBoardDrawer({ open: true, teamId: tid })
-              }
-              onClose={() =>
-                setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
-              }
-              onInspectTask={(taskId, tab) => {
-                const sourceTeamId =
-                  teamBoardDrawer.teamId ??
-                  teams.find((x) => x.members.some((m) => m.id === taskId))
-                    ?.team.id ??
-                  null;
-                onInspectTask(taskId, tab, sourceTeamId);
-              }}
-              onPostMessage={onPostTeamMessage}
-              onResumeTeam={onResumeTeam}
-              onRestoreTeam={onRestoreTeam}
-              onDisbandTeam={onDisbandTeam}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
-
-      {activeArtifactTask && (
-        <ErrorBoundary
-          boundaryName="TaskArtifactDrawer"
-          overlay
-          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
-          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
-          dismissLabel={t("common.actions.close")}
-          onDismiss={onCloseInspectedTask}
-        >
-          <Suspense fallback={null}>
-            <LazyTaskArtifactDrawer
-              key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
-              task={activeArtifactTask}
-              events={inspectedTaskEvents}
-              initialTab={inspectedTask?.tab}
-              stacked={teamBoardDrawer.open || attentionDrawerOpen}
-              pinned={effectiveDrawerPinned}
-              nativeDropEnabled={drawerNativeDropEnabled}
-              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
               providers={providers}
-              onClose={onCloseInspectedTask}
-              onBackToTeam={
-                teamBoardDrawer.open
-                  ? onCloseInspectedTask
-                  : inspectedTask?.returnTeamId
-                  ? () => onOpenTeamBoard(inspectedTask.returnTeamId!)
-                  : undefined
-              }
-              onSwitchToTask={(nextId, tab) =>
-                onInspectTask(nextId, tab, inspectedTask?.returnTeamId)
-              }
+              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+              onClose={onCloseWorkDrawer}
+              onSelectTeamMember={onSelectWorkDrawerTeamMember}
+              onSelectTab={onSelectWorkDrawerTab}
+              onOpenTeamBoard={onOpenTeamBoard}
               onRefreshEvents={onRefreshEvents}
               onStopTask={onStopTask}
               onResumeTask={onResumeTask}
               onChangeTaskProvider={onChangeTaskProvider}
-              onOpenTeamBoard={onOpenTeamBoard}
               onQuickApprove={onQuickApprove}
               onQuickMerge={onQuickMerge}
               onArchiveTask={onArchiveTask}
               onUnarchiveTask={onUnarchiveTask}
               onDeleteTask={onDeleteTask}
-              onQuoteToMaster={onQuoteTaskToMaster}
+              onQuoteTaskToMaster={onQuoteTaskToMaster}
+              onQuoteTeamToMaster={onQuoteTeamToMaster}
+              onPostTeamMessage={onPostTeamMessage}
+              onResumeTeam={onResumeTeam}
+              onRestoreTeam={onRestoreTeam}
+              onDisbandTeam={onDisbandTeam}
             />
           </Suspense>
         </ErrorBoundary>

@@ -3,7 +3,7 @@
 
 use super::{extract_mentions, TeamService};
 use crate::logging;
-use crate::models::{Task, TaskStatus, Team, TeamMessage, TeamStatus};
+use crate::models::{Task, TaskStatus, Team, TeamConclusionSource, TeamMessage, TeamStatus};
 use crate::services::send_native_notification_if_enabled;
 use anyhow::{anyhow, Result};
 use std::collections::HashSet;
@@ -19,6 +19,30 @@ impl TeamService {
         content: &str,
         include_diff: bool,
         attachment_ids: &[String],
+    ) -> Result<TeamMessage> {
+        self.post_team_message_with_conclusion(
+            team_id,
+            sender_task_id,
+            sender_name,
+            explicit_mentions,
+            content,
+            include_diff,
+            attachment_ids,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_team_message_with_conclusion(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        explicit_mentions: &[String],
+        content: &str,
+        include_diff: bool,
+        attachment_ids: &[String],
+        is_conclusion: bool,
     ) -> Result<TeamMessage> {
         let resolved_attachments = if attachment_ids.is_empty() {
             Vec::new()
@@ -85,7 +109,7 @@ impl TeamService {
                 effective_status = Some(TeamStatus::Active);
             }
 
-            let msg = self.db.append_team_message_with_attachments(
+            let msg = self.db.append_team_message_full(
                 team_id,
                 sender_task_id,
                 sender_name,
@@ -93,7 +117,16 @@ impl TeamService {
                 &effective_content,
                 &artifact_summary,
                 &resolved_attachments,
+                is_conclusion,
             )?;
+            if is_conclusion {
+                let _ = self.db.update_team_conclusion(
+                    team_id,
+                    &effective_content,
+                    TeamConclusionSource::ExplicitBoard,
+                    sender_name,
+                );
+            }
             if let Some(tid) = sender_task_id {
                 let _ = self.db.update_task_last_read_team_seq(tid, msg.seq);
             }
@@ -446,6 +479,10 @@ mod tests {
             status: "active".into(),
             max_handoff_rounds: 4,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -482,6 +519,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,

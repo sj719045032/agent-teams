@@ -5,9 +5,11 @@ use super::{
 };
 use crate::git;
 use crate::models::{
-    CreateTeamInput, DispatchTaskInput, Project, Task, Team, TeamDetail, TeamStatus,
+    CreateTeamInput, DispatchTaskInput, Project, Task, Team, TeamConclusionSource, TeamDetail,
+    TeamStatus,
 };
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
+use crate::services::task_service::TaskDispatchOptions;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -43,6 +45,10 @@ impl TeamService {
                 .unwrap_or(DEFAULT_MAX_HANDOFF_ROUNDS)
                 .clamp(1, 30),
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -96,6 +102,18 @@ impl TeamService {
                     dep_ids.push(tid.clone());
                 }
             }
+            let mut mounted_task_ids = Vec::new();
+            if let Some(ref sid) = share_task_id {
+                mounted_task_ids.push(sid.clone());
+            }
+            for mount_name in &member.mount_members {
+                let key = sanitize_member_name(mount_name);
+                if let Some(tid) = name_to_task_id.get(&key) {
+                    if !mounted_task_ids.contains(tid) {
+                        mounted_task_ids.push(tid.clone());
+                    }
+                }
+            }
 
             let task_title = member
                 .title
@@ -105,24 +123,38 @@ impl TeamService {
                 .map(str::to_string)
                 .unwrap_or_else(|| title.clone());
 
-            match self.task_service.dispatch_task(DispatchTaskInput {
-                project_id: resolved_project.id,
-                title: task_title,
-                prompt: member.prompt,
-                isolation: member.isolation,
-                mode: None,
-                model: member.model,
-                provider: member.provider,
-                attachment_ids: vec![],
-                depends_on: dep_ids,
-                allow_mode_escalation: false,
-                native_team: member.native_team,
-                team_id: Some(team.id.clone()),
-                member_name: Some(norm_name.clone()),
-                share_workdir_from_task_id: share_task_id,
-                extra_dirs: vec![],
-                start_immediately: member.start_immediately,
-            }) {
+            let effective_isolation = if member.access_mode.is_read_only() && share_task_id.is_none()
+            {
+                Some("direct".to_string())
+            } else {
+                member.isolation
+            };
+
+            match self.task_service.dispatch_task_with_options(
+                DispatchTaskInput {
+                    project_id: resolved_project.id,
+                    title: task_title,
+                    prompt: member.prompt,
+                    isolation: effective_isolation,
+                    mode: None,
+                    model: member.model,
+                    provider: member.provider,
+                    attachment_ids: vec![],
+                    depends_on: dep_ids,
+                    allow_mode_escalation: false,
+                    native_team: member.native_team,
+                    team_id: Some(team.id.clone()),
+                    member_name: Some(norm_name.clone()),
+                    share_workdir_from_task_id: share_task_id,
+                    extra_dirs: vec![],
+                    start_immediately: member.start_immediately,
+                },
+                TaskDispatchOptions {
+                    access_mode: member.access_mode,
+                    mounted_task_ids,
+                    ..TaskDispatchOptions::default()
+                },
+            ) {
                 Ok(task) => {
                     name_to_task_id.insert(norm_name, task.id.clone());
                     created_tasks.push(task);
@@ -234,6 +266,24 @@ impl TeamService {
                     ));
                 }
             }
+            let mut first_mounted_project: Option<Project> = None;
+            for mount in &m.mount_members {
+                let mount_trim = mount.trim();
+                if mount_trim.is_empty() {
+                    continue;
+                }
+                let key = sanitize_member_name(mount_trim);
+                if !seen_prior_names.contains(&key) {
+                    return Err(anyhow!(
+                        "成员 @{} 的 mount_members 引用的前置成员 '{}' 不存在或排序在其后",
+                        norm_name,
+                        mount_trim
+                    ));
+                }
+                if first_mounted_project.is_none() {
+                    first_mounted_project = resolved_by_name.get(&key).cloned();
+                }
+            }
 
             let (inherited_project_id, inherited_source, enforce_inherited_match) =
                 if let Some(ref owner_proj) = shared_owner_project {
@@ -241,6 +291,12 @@ impl TeamService {
                         Some(owner_proj.id.as_str()),
                         Some("share_workdir_with"),
                         true,
+                    )
+                } else if m.access_mode.is_read_only() && first_mounted_project.is_some() {
+                    (
+                        first_mounted_project.as_ref().map(|p| p.id.as_str()),
+                        Some("mount_members"),
+                        false,
                     )
                 } else if let Some(ref team_proj) = team_level_project {
                     (Some(team_proj.id.as_str()), Some("team.project"), false)
@@ -475,6 +531,8 @@ done
                         model: None,
                         isolation: Some("worktree".into()),
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: true,
                         depends_on_members: vec![],
@@ -488,6 +546,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: Some("dev".into()),
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: true,
                         depends_on_members: vec![],
@@ -501,6 +561,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: Some("dev".into()),
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -696,6 +758,8 @@ done
                     isolation: Some("direct".to_string()),
                     native_team: false,
                     share_workdir_with: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mount_members: vec![],
                     depends_on_members: vec![],
                     start_immediately: false,
                 },
@@ -709,6 +773,8 @@ done
                     isolation: Some("direct".to_string()),
                     native_team: false,
                     share_workdir_with: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mount_members: vec![],
                     depends_on_members: vec![],
                     start_immediately: false,
                 },
@@ -735,6 +801,8 @@ done
                     isolation: Some("direct".to_string()),
                     native_team: false,
                     share_workdir_with: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mount_members: vec![],
                     depends_on_members: vec![],
                     start_immediately: false,
                 }],
@@ -859,6 +927,8 @@ done
                         model: None,
                         isolation: Some("worktree".into()),
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -872,6 +942,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -897,6 +969,8 @@ done
                     model: None,
                     isolation: None,
                     share_workdir_with: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                    mount_members: vec![],
                     native_team: false,
                     start_immediately: false,
                     depends_on_members: vec![],
@@ -922,6 +996,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -935,6 +1011,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: Some("coder".into()),
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -966,6 +1044,8 @@ done
                         model: None,
                         isolation: Some("worktree".into()),
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -979,6 +1059,8 @@ done
                         model: None,
                         isolation: None,
                         share_workdir_with: Some("coder".into()),
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],

@@ -26,6 +26,7 @@ pub mod verification_service;
 pub mod watchdog;
 pub mod worker_event_service;
 pub mod workflow_service;
+pub mod workspace_deliverable_service;
 
 /// Thread-safe per-key mutex registry shared across domain services (e.g. per-project Git locks
 /// and per-team lifecycle locks) without relying on process-global statics.

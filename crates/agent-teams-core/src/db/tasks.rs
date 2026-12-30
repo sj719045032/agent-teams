@@ -1,13 +1,16 @@
 //! Task CRUD, status CAS transitions, workspace updates, and verification counters on `Database`.
 
 use super::Database;
-use crate::models::Task;
+use crate::models::{Task, WorkspaceAccessMode};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
 
 impl Database {
     fn map_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+        let access_mode_raw: String = row.get(33).unwrap_or_default();
+        let mounted_raw: String = row.get(34).unwrap_or_else(|_| "[]".to_string());
+        let mounted_task_ids: Vec<String> = serde_json::from_str(&mounted_raw).unwrap_or_default();
         Ok(Task {
             id: row.get(0)?,
             project_id: row.get(1)?,
@@ -44,6 +47,8 @@ impl Database {
             inherit_workdir_from: row.get(30).unwrap_or(None),
             workflow_run_id: row.get(31).unwrap_or(None),
             workflow_step_id: row.get(32).unwrap_or(None),
+            access_mode: WorkspaceAccessMode::parse(&access_mode_raw),
+            mounted_task_ids,
         })
     }
 
@@ -54,6 +59,8 @@ impl Database {
         } else {
             t.latest_step_kind.as_str()
         };
+        let mounted_json =
+            serde_json::to_string(&t.mounted_task_ids).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "INSERT INTO tasks (
                 id, project_id, title, prompt, status, mode, model, provider, isolation_type,
@@ -61,14 +68,16 @@ impl Database {
                 latest_step_text, final_summary, error_message, waiting_reason,
                 total_tokens, diff_files_count, diff_additions, diff_deletions,
                 last_activity_at, created_at, updated_at, team_id, member_name, pr_url, latest_step_kind,
-                verify_retries_used, inherit_workdir_from, workflow_run_id, workflow_step_id
+                verify_retries_used, inherit_workdir_from, workflow_run_id, workflow_step_id,
+                access_mode, mounted_task_ids_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, ?12, ?13,
                 ?14, ?15, ?16, ?17,
                 ?18, ?19, ?20, ?21,
                 ?22, ?23, ?24, ?25, ?26, ?27, ?28,
-                ?29, ?30, ?31, ?32
+                ?29, ?30, ?31, ?32,
+                ?33, ?34
             )",
             params![
                 t.id,
@@ -103,6 +112,8 @@ impl Database {
                 t.inherit_workdir_from,
                 t.workflow_run_id,
                 t.workflow_step_id,
+                t.access_mode.as_str(),
+                mounted_json,
             ],
         )?;
         Ok(())
@@ -116,7 +127,8 @@ impl Database {
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
-                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              ORDER BY t.updated_at DESC"
@@ -126,7 +138,8 @@ impl Database {
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
-                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.status != 'archived'
@@ -145,7 +158,8 @@ impl Database {
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
-                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.id = ?1",
@@ -161,7 +175,8 @@ impl Database {
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
-                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.project_id = ?1",
@@ -178,7 +193,8 @@ impl Database {
                     t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
                     t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
                     t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
-                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json
              FROM tasks t
              JOIN projects p ON p.id = t.project_id
              WHERE t.team_id = ?1
@@ -697,6 +713,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,
@@ -800,6 +818,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,

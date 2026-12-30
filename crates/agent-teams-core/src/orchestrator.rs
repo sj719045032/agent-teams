@@ -29,7 +29,7 @@ use crate::models::{
     DispatchTaskInput, HealthStatus, MasterMessage, MergeResult, ModelInfo, PendingContinuation,
     Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup, Task, TaskArchivePreflight,
     TaskCiState, TaskEvent, TaskGitContext, Team, TeamDetail, TeamDisbandPreflight, TeamMessage,
-    UiActionEvent, VerificationReceipt, WorkflowGateDecision, WorkflowRun,
+    UiActionEvent, VerificationReceipt, WorkflowGateDecision, WorkflowRun, WorkspaceDeliverable,
 };
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
@@ -59,6 +59,7 @@ use crate::services::watchdog::{
 };
 use crate::services::worker_event_service::WorkerEventService;
 use crate::services::workflow_service::{WorkflowService, WorkflowStepOutcome, WorkflowStepSpec};
+use crate::services::workspace_deliverable_service::WorkspaceDeliverableService;
 use crate::services::KeyedLockMap;
 use crate::system_profile::SystemProfile;
 use crate::worker::approval::{ApprovalBroker, PendingApproval};
@@ -105,6 +106,7 @@ pub struct Orchestrator {
     pub diagnostics_service: Arc<DiagnosticsService>,
     pub workflow_service: Arc<WorkflowService>,
     pub git_service: Arc<GitService>,
+    pub workspace_deliverable_service: Arc<WorkspaceDeliverableService>,
     pub task_service: Arc<TaskService>,
     pub project_service: Arc<ProjectService>,
     pub continuation_service: Arc<ContinuationService>,
@@ -230,6 +232,10 @@ impl Orchestrator {
             Arc::clone(&project_git_locks),
             worktrees_root.clone(),
         ));
+        let workspace_deliverable_service = Arc::new(WorkspaceDeliverableService::new(
+            Arc::clone(&db),
+            Arc::clone(&git_service),
+        ));
 
         // Layer-3: Coordination domain services
         let task_service = Arc::new(TaskService::new(TaskServiceDeps {
@@ -346,6 +352,7 @@ impl Orchestrator {
             diagnostics_service,
             workflow_service,
             git_service,
+            workspace_deliverable_service,
             task_service,
             project_service,
             continuation_service,
@@ -1361,6 +1368,30 @@ impl Orchestrator {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_team_message_with_conclusion(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        explicit_mentions: &[String],
+        content: &str,
+        include_diff: bool,
+        attachment_ids: &[String],
+        is_conclusion: bool,
+    ) -> Result<TeamMessage> {
+        self.team_service.post_team_message_with_conclusion(
+            team_id,
+            sender_task_id,
+            sender_name,
+            explicit_mentions,
+            content,
+            include_diff,
+            attachment_ids,
+            is_conclusion,
+        )
+    }
+
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
         self.team_service.disband_team(team_id)
     }
@@ -1589,6 +1620,16 @@ impl Orchestrator {
 
     pub fn list_task_ci_states(&self) -> std::result::Result<Vec<TaskCiState>, String> {
         self.db.list_task_ci_states().map_err(|e| e.to_string())
+    }
+
+    pub fn get_team_workspaces(&self, team_id: &str) -> Result<Vec<WorkspaceDeliverable>> {
+        self.workspace_deliverable_service
+            .build_team_deliverables(team_id)
+    }
+
+    pub fn get_task_workspaces(&self, task_id: &str) -> Result<Vec<WorkspaceDeliverable>> {
+        self.workspace_deliverable_service
+            .build_task_deliverables(task_id)
     }
 
     pub fn emit_continuations_changed(&self) {

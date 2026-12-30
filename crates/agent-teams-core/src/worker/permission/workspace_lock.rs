@@ -76,6 +76,22 @@ impl WorkspaceWritePolicy {
         let is_unbound = is_builtin_workspace_id(&task.project_id)
             || project.is_some_and(Project::is_builtin_workspace);
 
+        // 0. Explicit read-only role (`access_mode == WorkspaceAccessMode::ReadOnly`):
+        //    unconditionally enforce ReadOnlyLocked + CLI sandbox across ALL modes (including Turbo)
+        //    so cross-repo and shared-worktree reviewers can never mutate any mounted directory.
+        if task.access_mode.is_read_only() {
+            return Self {
+                mode: WorkspaceWriteMode::ReadOnlyLocked {
+                    reason: "该成员被配置为只读角色（read_only），已强制锁定写权限，禁止修改任何仓库或工作区文件"
+                        .to_string(),
+                },
+                allowed_write_root: workdir_norm,
+                protected_repo_roots: all_user_repo_roots,
+                is_unbound_workspace: false,
+                enforce_cli_sandbox: true,
+            };
+        }
+
         // 1. Unbound / General workspace task: may only write inside its dedicated workspace
         //    subfolder; ALL registered user repositories & outside paths are write-protected
         //    and CLI sandbox/approval callbacks MUST stay active even in Turbo mode.
@@ -1462,6 +1478,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1,
             created_at: 1,
             updated_at: 1,
@@ -1749,6 +1767,43 @@ mod tests {
         assert!(policy
             .protected_repo_roots
             .contains(&resolve_path_best_effort(&main_repo)));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_read_only_access_mode_enforces_hard_lock_even_in_turbo_and_worktree() {
+        let root = std::env::temp_dir().join(format!("agent-teams-ro-lock-{}", uuid::Uuid::new_v4()));
+        let wt_dir = root.join("wt-dev");
+        std::fs::create_dir_all(&wt_dir).unwrap();
+
+        let mut task = make_task("proj-ro", "shared", &wt_dir);
+        task.mode = "turbo".to_string();
+        task.access_mode = crate::models::WorkspaceAccessMode::ReadOnly;
+
+        let policy = WorkspaceWritePolicy::for_task(&task, None, &[]);
+        assert!(policy.is_read_only_locked());
+        assert!(policy.enforce_cli_sandbox);
+
+        // Blocks both file writes and mutating shell commands inside the mounted worktree
+        let write_input = json!({ "file_path": wt_dir.join("src/app.ts").to_string_lossy() });
+        assert_eq!(
+            policy.check_file_write(Some(&write_input), None).unwrap_err().rule_id,
+            "workspace_read_only_lock"
+        );
+        assert_eq!(
+            policy.check_shell_command("touch hack.txt").unwrap_err().rule_id,
+            "workspace_read_only_lock"
+        );
+        assert!(policy.check_shell_command("git diff HEAD~1").is_ok());
+
+        // Codex app-server policy MUST downgrade to `read-only` sandbox even under Turbo!
+        let (approval, sandbox, _) = crate::worker::permission::PermissionPolicy::codex_app_server_policy_for_policy(
+            crate::worker::permission::PermissionMode::Turbo,
+            &policy,
+        );
+        assert_eq!(approval, "on-request");
+        assert_eq!(sandbox, "read-only");
 
         let _ = std::fs::remove_dir_all(&root);
     }

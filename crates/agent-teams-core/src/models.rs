@@ -839,6 +839,110 @@ impl TeamStatus {
     }
 }
 
+/// First-class provenance of a team's persisted conclusion (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamConclusionSource {
+    #[default]
+    None,
+    ExplicitBoard,
+    AutoSynthesized,
+}
+
+impl TeamConclusionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::ExplicitBoard => "explicit_board",
+            Self::AutoSynthesized => "auto_synthesized",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "explicit_board" | "explicit" => Self::ExplicitBoard,
+            "auto_synthesized" | "auto" => Self::AutoSynthesized,
+            _ => Self::None,
+        }
+    }
+}
+
+/// First-class workspace access mode for a task/team member (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceAccessMode {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+}
+
+impl WorkspaceAccessMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadWrite => "read_write",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "read_only" | "readonly" | "read-only" | "ro" => Self::ReadOnly,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::ReadOnly)
+    }
+}
+
+/// Role of a member participating in a [`WorkspaceDeliverable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceParticipantAccess {
+    OwnerRw,
+    SharedRw,
+    MountedRo,
+}
+
+/// Single member attached to a [`WorkspaceDeliverable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceParticipant {
+    pub task_id: String,
+    pub member_name: String,
+    pub provider: String,
+    pub status: String,
+    pub access: WorkspaceParticipantAccess,
+}
+
+/// Deduplicated workspace delivery unit bridging one or more execution members (`Task`)
+/// to a single concrete Git repository / working directory with authoritative ownership
+/// for Diff, VerificationReceipt, CI state, PR, and Merge/Cleanup actions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceDeliverable {
+    pub workspace_key: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub owner_task_id: String,
+    pub owner_member_name: String,
+    pub owner_status: String,
+    pub isolation_type: String,
+    pub workdir: String,
+    pub branch_name: Option<String>,
+    pub base_branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub diff_files_count: i64,
+    pub diff_additions: i64,
+    pub diff_deletions: i64,
+    pub git_context: Option<TaskGitContext>,
+    pub latest_verification: Option<VerificationReceipt>,
+    pub ci_state: Option<TaskCiState>,
+    pub participants: Vec<WorkspaceParticipant>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
@@ -881,6 +985,10 @@ pub struct Task {
     pub workflow_run_id: Option<String>,
     #[serde(default)]
     pub workflow_step_id: Option<String>,
+    #[serde(default)]
+    pub access_mode: WorkspaceAccessMode,
+    #[serde(default)]
+    pub mounted_task_ids: Vec<String>,
     pub last_activity_at: i64,
     pub created_at: i64,
     pub updated_at: i64,
@@ -937,6 +1045,7 @@ impl Task {
     /// while standalone DAG tasks inheriting an upstream workdir still track their own diffs.
     pub fn tracks_code_diff(&self) -> bool {
         self.isolation_type != ISOLATION_WORKTREE_CLEANED
+            && !self.access_mode.is_read_only()
             && !(self.team_id.is_some() && self.isolation_type == ISOLATION_SHARED)
     }
 }
@@ -951,6 +1060,14 @@ pub struct Team {
     pub status: String,
     pub max_handoff_rounds: i64,
     pub handoff_rounds_used: i64,
+    #[serde(default)]
+    pub conclusion_markdown: String,
+    #[serde(default)]
+    pub conclusion_source: TeamConclusionSource,
+    #[serde(default)]
+    pub conclusion_author: String,
+    #[serde(default)]
+    pub conclusion_updated_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -1001,6 +1118,8 @@ pub struct TeamMessage {
     pub artifact_summary: String,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub is_conclusion: bool,
     pub created_at: i64,
 }
 
@@ -1038,6 +1157,13 @@ pub struct CreateTeamMemberInput {
     /// (typically a read-only reviewer inspecting a coder's live worktree).
     #[serde(default)]
     pub share_workdir_with: Option<String>,
+    /// Explicit workspace access mode (`read_write` default | `read_only` hard write lock).
+    #[serde(default)]
+    pub access_mode: WorkspaceAccessMode,
+    /// Optional list of prior member names whose materialized worktrees should be mounted
+    /// read-only into this member (ideal for cross-repo reviewers).
+    #[serde(default)]
+    pub mount_members: Vec<String>,
     #[serde(default)]
     pub native_team: bool,
     /// If `false`, the member is registered idle/asleep until woken by an `@mention`

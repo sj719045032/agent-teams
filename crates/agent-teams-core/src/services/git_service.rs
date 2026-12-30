@@ -13,6 +13,7 @@ use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
 use crate::services::backlog_service::BacklogService;
 use crate::services::verification_service::VerificationService;
+use crate::services::workspace_deliverable_service::resolve_workspace_owner_task_in_db;
 use crate::services::KeyedLockMap;
 use crate::worker::WorkerPool;
 use anyhow::{anyhow, Result};
@@ -94,10 +95,11 @@ impl GitService {
     }
 
     pub fn get_task_git_context(&self, task_id: &str) -> Result<TaskGitContext> {
-        let task = self
+        let raw_task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let task = resolve_workspace_owner_task_in_db(&self.db, &raw_task);
         let project = self
             .db
             .get_project(&task.project_id)?
@@ -120,7 +122,7 @@ impl GitService {
         if task.isolation_type == ISOLATION_WORKTREE {
             let baseline = self
                 .db
-                .get_task_workspace_baseline(task_id)
+                .get_task_workspace_baseline(&task.id)
                 .ok()
                 .flatten();
             let effective_base = task
@@ -144,11 +146,26 @@ impl GitService {
 
     /// Pure read-only diff query for UI inspection, Master MCP `get_task_diff`, and team board
     /// diff snapshots. Never mutates persisted task diff statistics or emits `task-updated`.
+    ///
+    /// For `shared` / `read_only` team members sharing an owner's workspace, transparently
+    /// resolves to the authoritative workspace owner so committed & uncommitted diffs and
+    /// branch metadata remain visible while `Task::tracks_code_diff()` keeps aggregate stats
+    /// deduplicated.
     pub fn get_task_diff(&self, task_id: &str) -> Result<DiffResult> {
-        let task = self
+        let raw_task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        let task = if raw_task.tracks_code_diff() {
+            raw_task
+        } else {
+            let owner = resolve_workspace_owner_task_in_db(&self.db, &raw_task);
+            if owner.id != raw_task.id && owner.tracks_code_diff() {
+                owner
+            } else {
+                raw_task
+            }
+        };
         if !task.tracks_code_diff() {
             return Ok(DiffResult {
                 files: vec![],
@@ -158,12 +175,12 @@ impl GitService {
                 branch: task.branch_name.unwrap_or_default(),
                 is_git_repo: git::is_git_repo(&task.workdir),
                 scope: DiffScope::NotTracked,
-                base_ref: None,
+                base_ref: task.base_branch.clone(),
             });
         }
         let baseline = self
             .db
-            .get_task_workspace_baseline(task_id)
+            .get_task_workspace_baseline(&task.id)
             .ok()
             .flatten();
         let effective_base = task
@@ -184,12 +201,20 @@ impl GitService {
                     })
                     .map(|p| git::detect_default_base_branch(&p.path))
             });
-        let outcome = git::get_diff_since_baseline(
+        let mut outcome = git::get_diff_since_baseline(
             &task.workdir,
             effective_base.as_deref(),
             &task.isolation_type,
             baseline.as_ref(),
         )?;
+        if outcome.diff.branch.trim().is_empty() {
+            if let Some(br) = task.branch_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                outcome.diff.branch = br.to_string();
+            }
+        }
+        if outcome.diff.base_ref.is_none() {
+            outcome.diff.base_ref = effective_base;
+        }
         Ok(outcome.diff)
     }
 
@@ -1424,6 +1449,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1460,6 +1487,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1520,6 +1549,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1627,6 +1658,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -1748,6 +1781,8 @@ mod tests {
                 inherit_workdir_from: None,
                 workflow_run_id: None,
                 workflow_step_id: None,
+                access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                mounted_task_ids: vec![],
                 last_activity_at: now,
                 created_at: now,
                 updated_at: now,
@@ -2014,6 +2049,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -2272,6 +2309,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
