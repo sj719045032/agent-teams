@@ -400,6 +400,12 @@ export interface DiffFile {
   deletions: number;
 }
 
+export type DiffScope =
+  | "working"
+  | "merged_branch"
+  | "committed_direct"
+  | "not_tracked";
+
 export interface DiffResult {
   files: DiffFile[];
   rawDiff: string;
@@ -407,6 +413,8 @@ export interface DiffResult {
   totalDeletions: number;
   branch: string;
   isGitRepo: boolean;
+  scope?: DiffScope;
+  baseRef?: string | null;
 }
 
 export interface CreatePrResult {
@@ -430,6 +438,7 @@ export interface TaskGitContext {
   defaultBaseBranch: string;
   targetBranches: string[];
   prState: "open" | "merged" | "closed" | null;
+  branchMerged?: boolean;
 }
 
 export interface UiActionEvent {

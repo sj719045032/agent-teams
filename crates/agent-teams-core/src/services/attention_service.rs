@@ -11,18 +11,42 @@
 //!    that already opened a PR) carrying local code changes awaiting review & delivery.
 
 use crate::db::Database;
+use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::models::{
     clamp_auto_verify_retries, is_builtin_workspace_id, AppSettings, AttentionApprovalKind,
     AttentionCategory, AttentionCounts, AttentionInboxSnapshot, AttentionItem,
     AttentionPrimaryAction, Project, Task, TaskStatus, Team, TeamStatus, VerificationReceipt,
-    ISOLATION_WORKTREE,
+    ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE,
 };
 use crate::worker::approval::{ApprovalBroker, PendingApproval};
 use anyhow::Result;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
+
+/// Live unmerged/pending diff counters probed from Git when persisted counters may be stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveDiffStats {
+    pub files_count: i64,
+    pub additions: i64,
+    pub deletions: i64,
+}
+
+/// Live Git delivery state probed by [`AttentionService::compute_inbox`] so already-merged
+/// worktrees, deleted worktrees, and reverted direct workspaces never pollute the inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskLiveDeliveryState {
+    /// Workspace currently holds unmerged / unreverted changes awaiting review or delivery.
+    HasPendingChanges(Option<LiveDiffStats>),
+    /// Worktree branch is already merged into `base_branch` (clean tree, zero unmerged diff).
+    AlreadyMerged,
+    /// Worktree directory no longer exists or is no longer a valid Git worktree.
+    WorktreeMissing,
+    /// Workspace matches launch baseline or has zero live inspectable changes.
+    NoLiveChanges,
+}
 
 /// Pure input bundle for deterministic attention inbox aggregation.
 pub struct AttentionAggregationInput<'a> {
@@ -32,6 +56,7 @@ pub struct AttentionAggregationInput<'a> {
     pub teams: &'a [Team],
     pub latest_receipts: &'a HashMap<String, VerificationReceipt>,
     pub settings: &'a AppSettings,
+    pub live_delivery_states: Option<&'a HashMap<String, TaskLiveDeliveryState>>,
 }
 
 pub struct AttentionService {
@@ -61,6 +86,7 @@ impl AttentionService {
         let teams = self.db.list_teams_tiered(500)?;
         let latest_receipts = self.db.list_latest_verification_receipts()?;
         let settings = self.db.load_settings().unwrap_or_default();
+        let live_delivery_states = self.probe_live_delivery_states(&tasks, &projects, &teams);
 
         Ok(build_attention_inbox(AttentionAggregationInput {
             pending_approvals: &pending_approvals,
@@ -69,7 +95,216 @@ impl AttentionService {
             teams: &teams,
             latest_receipts: &latest_receipts,
             settings: &settings,
+            live_delivery_states: Some(&live_delivery_states),
         }))
+    }
+
+    /// Probes real local Git workspaces for candidate completed tasks so already-merged
+    /// worktrees, deleted worktrees, and reverted direct workspaces are never falsely shown
+    /// in "Needs Attention", while preserving historical diff stats in SQLite.
+    fn probe_live_delivery_states(
+        &self,
+        tasks: &[Task],
+        projects: &[Project],
+        teams: &[Team],
+    ) -> HashMap<String, TaskLiveDeliveryState> {
+        let project_map: HashMap<&str, &Project> =
+            projects.iter().map(|p| (p.id.as_str(), p)).collect();
+        let team_map: HashMap<&str, &Team> = teams.iter().map(|t| (t.id.as_str(), t)).collect();
+        let mut project_default_base_cache: HashMap<&str, Option<String>> = HashMap::new();
+        let mut states = HashMap::new();
+
+        for task in tasks {
+            if !task.has_status(TaskStatus::Done)
+                || !task.tracks_code_diff()
+                || is_builtin_workspace_id(&task.project_id)
+                || is_team_disbanded(task, &team_map)
+            {
+                continue;
+            }
+            let Some(project) = project_map.get(task.project_id.as_str()).copied() else {
+                continue;
+            };
+            if project.is_builtin_workspace() {
+                continue;
+            }
+            let default_base_opt = project_default_base_cache
+                .entry(project.id.as_str())
+                .or_insert_with(|| {
+                    (Path::new(&project.path).exists() && git::is_git_repo(&project.path))
+                        .then(|| git::detect_default_base_branch(&project.path))
+                })
+                .as_deref();
+            let Some(default_base) = default_base_opt else {
+                continue;
+            };
+            let effective_base = task
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_base);
+
+            let is_worktree_like = task.isolation_type == ISOLATION_WORKTREE
+                || (task.team_id.is_none() && task.isolation_type == ISOLATION_SHARED);
+
+            if is_worktree_like {
+                let wt_path = Path::new(&task.workdir);
+                if !wt_path.exists() || !git::is_git_repo(&task.workdir) {
+                    states.insert(task.id.clone(), TaskLiveDeliveryState::WorktreeMissing);
+                    continue;
+                }
+                let baseline = self
+                    .db
+                    .get_task_workspace_baseline(&task.id)
+                    .ok()
+                    .flatten();
+                if baseline.as_ref().is_some_and(|b| {
+                    git::workspace_changed_since_baseline(wt_path, b) == Some(false)
+                }) {
+                    states.insert(task.id.clone(), TaskLiveDeliveryState::NoLiveChanges);
+                    continue;
+                }
+                // Fail-Closed: if `effective_base` does not resolve a valid merge-base (e.g.
+                // deleted base branch), NEVER classify the worktree as `AlreadyMerged`.
+                if !git::has_valid_merge_base(&task.workdir, Some(effective_base)) {
+                    if git::is_dirty(&task.workdir) {
+                        let live_stats = if !task_has_local_diff(task) {
+                            git::get_diff(&task.workdir, None, &task.isolation_type)
+                                .ok()
+                                .map(|d| LiveDiffStats {
+                                    files_count: d.files.len() as i64,
+                                    additions: d.total_additions,
+                                    deletions: d.total_deletions,
+                                })
+                        } else {
+                            None
+                        };
+                        states.insert(
+                            task.id.clone(),
+                            TaskLiveDeliveryState::HasPendingChanges(live_stats),
+                        );
+                    } else if let Some(ref b) = baseline {
+                        if git::workspace_changed_since_baseline(wt_path, b) == Some(true) {
+                            let live_stats = if !task_has_local_diff(task) {
+                                git::get_diff_since_baseline(
+                                    &task.workdir,
+                                    None,
+                                    &task.isolation_type,
+                                    Some(b),
+                                )
+                                .ok()
+                                .map(|o| LiveDiffStats {
+                                    files_count: o.diff.files.len() as i64,
+                                    additions: o.diff.total_additions,
+                                    deletions: o.diff.total_deletions,
+                                })
+                            } else {
+                                None
+                            };
+                            states.insert(
+                                task.id.clone(),
+                                TaskLiveDeliveryState::HasPendingChanges(live_stats),
+                            );
+                        }
+                    }
+                    continue;
+                }
+                if !git::worktree_has_unmerged_changes(&task.workdir, Some(effective_base)) {
+                    states.insert(task.id.clone(), TaskLiveDeliveryState::AlreadyMerged);
+                    continue;
+                }
+                let live_stats = if !task_has_local_diff(task) {
+                    git::get_diff(&task.workdir, Some(effective_base), &task.isolation_type)
+                        .ok()
+                        .map(|d| LiveDiffStats {
+                            files_count: d.files.len() as i64,
+                            additions: d.total_additions,
+                            deletions: d.total_deletions,
+                        })
+                } else {
+                    None
+                };
+                states.insert(
+                    task.id.clone(),
+                    TaskLiveDeliveryState::HasPendingChanges(live_stats),
+                );
+            } else if task.isolation_type == ISOLATION_DIRECT {
+                let wt_path = Path::new(&task.workdir);
+                if !wt_path.exists() || !git::is_git_repo(&task.workdir) {
+                    states.insert(task.id.clone(), TaskLiveDeliveryState::NoLiveChanges);
+                    continue;
+                }
+                // Direct-mode tasks share the main repository directory: a read-only/no-op
+                // direct task (`diff == 0 && !workspace_mutated`) must NEVER be pulled into
+                // Needs Attention merely because later tasks or the user advanced `HEAD`.
+                let was_mutated = self
+                    .db
+                    .is_task_workspace_mutated(&task.id)
+                    .unwrap_or(false);
+                if !task_has_local_diff(task) && !was_mutated {
+                    states.insert(task.id.clone(), TaskLiveDeliveryState::NoLiveChanges);
+                    continue;
+                }
+                let baseline = self
+                    .db
+                    .get_task_workspace_baseline(&task.id)
+                    .ok()
+                    .flatten();
+                match baseline {
+                    Some(b) => match git::workspace_changed_since_baseline(wt_path, &b) {
+                        Some(false) => {
+                            states.insert(task.id.clone(), TaskLiveDeliveryState::NoLiveChanges);
+                        }
+                        Some(true) => {
+                            if let Ok(outcome) = git::get_diff_since_baseline(
+                                &task.workdir,
+                                Some(effective_base),
+                                &task.isolation_type,
+                                Some(&b),
+                            ) {
+                                let files_count = outcome.diff.files.len() as i64;
+                                let additions = outcome.diff.total_additions;
+                                let deletions = outcome.diff.total_deletions;
+                                if files_count > 0 || additions > 0 || deletions > 0 {
+                                    let live_stats = if !task_has_local_diff(task) {
+                                        Some(LiveDiffStats {
+                                            files_count,
+                                            additions,
+                                            deletions,
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    states.insert(
+                                        task.id.clone(),
+                                        TaskLiveDeliveryState::HasPendingChanges(live_stats),
+                                    );
+                                } else {
+                                    states.insert(
+                                        task.id.clone(),
+                                        TaskLiveDeliveryState::NoLiveChanges,
+                                    );
+                                }
+                            }
+                        }
+                        None => {}
+                    },
+                    None => {
+                        if task_has_local_diff(task) && git::is_dirty(&task.workdir) {
+                            states.insert(
+                                task.id.clone(),
+                                TaskLiveDeliveryState::HasPendingChanges(None),
+                            );
+                        } else {
+                            states.insert(task.id.clone(), TaskLiveDeliveryState::NoLiveChanges);
+                        }
+                    }
+                }
+            }
+        }
+
+        states
     }
 
     /// Recomputes and emits `"attention-inbox-updated"` to the host bridge.
@@ -100,8 +335,19 @@ fn task_has_local_diff(task: &Task) -> bool {
     task.diff_files_count > 0 || task.diff_additions > 0 || task.diff_deletions > 0
 }
 
-fn task_can_create_pr(task: &Task) -> bool {
-    if task.isolation_type != ISOLATION_WORKTREE || !task_has_local_diff(task) {
+fn live_state_suppresses_delivery(live_state: Option<TaskLiveDeliveryState>) -> bool {
+    matches!(
+        live_state,
+        Some(
+            TaskLiveDeliveryState::AlreadyMerged
+                | TaskLiveDeliveryState::WorktreeMissing
+                | TaskLiveDeliveryState::NoLiveChanges
+        )
+    )
+}
+
+fn task_can_create_pr(task: &Task, has_effective_diff: bool) -> bool {
+    if task.isolation_type != ISOLATION_WORKTREE || !has_effective_diff {
         return false;
     }
     let Some(branch) = non_empty_trimmed(task.branch_name.as_deref()) else {
@@ -216,6 +462,7 @@ fn is_verification_exhausted(
     project: Option<&Project>,
     latest_receipt: Option<&VerificationReceipt>,
     max_retries: u8,
+    live_state: Option<TaskLiveDeliveryState>,
 ) -> Option<VerificationReceipt> {
     if !task.has_status(TaskStatus::Done) || !task.tracks_code_diff() {
         return None;
@@ -223,6 +470,9 @@ fn is_verification_exhausted(
     if is_builtin_workspace_id(&task.project_id)
         || project.is_some_and(Project::is_builtin_workspace)
     {
+        return None;
+    }
+    if live_state_suppresses_delivery(live_state) {
         return None;
     }
     let receipt = matching_project_receipt(project, latest_receipt)?;
@@ -240,6 +490,7 @@ fn is_ready_for_delivery(
     project: Option<&Project>,
     team_map: &HashMap<&str, &Team>,
     teams_with_live_members: &HashSet<&str>,
+    live_state: Option<TaskLiveDeliveryState>,
 ) -> bool {
     if !task.has_status(TaskStatus::Done) || !task.tracks_code_diff() {
         return false;
@@ -255,7 +506,15 @@ fn is_ready_for_delivery(
     if non_empty_trimmed(task.pr_url.as_deref()).is_some() {
         return false;
     }
-    task_has_local_diff(task)
+    match live_state {
+        Some(TaskLiveDeliveryState::HasPendingChanges(_)) => true,
+        Some(
+            TaskLiveDeliveryState::AlreadyMerged
+            | TaskLiveDeliveryState::WorktreeMissing
+            | TaskLiveDeliveryState::NoLiveChanges,
+        ) => false,
+        None => task_has_local_diff(task),
+    }
 }
 
 fn build_verification_exhausted_item(
@@ -313,6 +572,7 @@ fn build_ready_for_delivery_item(
     team_map: &HashMap<&str, &Team>,
     latest_receipt: Option<&VerificationReceipt>,
     max_retries: u8,
+    live_state: Option<TaskLiveDeliveryState>,
 ) -> AttentionItem {
     let linked_team = task
         .team_id
@@ -323,6 +583,22 @@ fn build_ready_for_delivery_item(
         .unwrap_or_default();
     let has_verify_command = project_verify_command(project).is_some();
     let effective_receipt = matching_project_receipt(project, latest_receipt);
+    let (diff_files_count, diff_additions, diff_deletions) = match live_state {
+        Some(TaskLiveDeliveryState::HasPendingChanges(Some(s)))
+            if s.files_count > 0 || s.additions > 0 || s.deletions > 0 =>
+        {
+            (s.files_count, s.additions, s.deletions)
+        }
+        _ => (
+            task.diff_files_count,
+            task.diff_additions,
+            task.diff_deletions,
+        ),
+    };
+    let has_effective_diff = diff_files_count > 0
+        || diff_additions > 0
+        || diff_deletions > 0
+        || matches!(live_state, Some(TaskLiveDeliveryState::HasPendingChanges(_)));
 
     AttentionItem {
         id: format!("deliver:{}", task.id),
@@ -345,17 +621,17 @@ fn build_ready_for_delivery_item(
         provider: non_empty_trimmed(Some(task.provider.as_str())),
         branch_name: task.branch_name.clone(),
         pr_url: task.pr_url.clone(),
-        diff_files_count: task.diff_files_count,
-        diff_additions: task.diff_additions,
-        diff_deletions: task.diff_deletions,
+        diff_files_count,
+        diff_additions,
+        diff_deletions,
         verify_retries_used: task.verify_retries_used,
         max_auto_verify_retries: max_retries,
         latest_receipt_passed: effective_receipt.map(|r| r.passed),
         latest_receipt_exit_code: effective_receipt.map(|r| r.exit_code),
         latest_receipt_command: effective_receipt.map(|r| r.command.clone()),
         has_verify_command,
-        can_merge_locally: task.isolation_type == ISOLATION_WORKTREE && task_has_local_diff(task),
-        can_create_pr: task_can_create_pr(task),
+        can_merge_locally: task.isolation_type == ISOLATION_WORKTREE && has_effective_diff,
+        can_create_pr: task_can_create_pr(task, has_effective_diff),
         created_at: task.created_at,
         updated_at: task.updated_at,
     }
@@ -415,9 +691,12 @@ pub fn build_attention_inbox(input: AttentionAggregationInput<'_>) -> AttentionI
         }
         let project = project_map.get(task.project_id.as_str()).copied();
         let latest_receipt = input.latest_receipts.get(&task.id);
+        let live_state = input
+            .live_delivery_states
+            .and_then(|states| states.get(&task.id).copied());
 
         if let Some(failed_receipt) =
-            is_verification_exhausted(task, project, latest_receipt, max_retries)
+            is_verification_exhausted(task, project, latest_receipt, max_retries, live_state)
         {
             items.push(build_verification_exhausted_item(
                 task,
@@ -429,13 +708,14 @@ pub fn build_attention_inbox(input: AttentionAggregationInput<'_>) -> AttentionI
             continue;
         }
 
-        if is_ready_for_delivery(task, project, &team_map, &teams_with_live_members) {
+        if is_ready_for_delivery(task, project, &team_map, &teams_with_live_members, live_state) {
             items.push(build_ready_for_delivery_item(
                 task,
                 project,
                 &team_map,
                 latest_receipt,
                 max_retries,
+                live_state,
             ));
             counts.ready_for_delivery += 1;
         }
@@ -655,6 +935,7 @@ mod tests {
             teams: &[],
             latest_receipts: &receipts,
             settings: &settings,
+            live_delivery_states: None,
         });
 
         assert_eq!(
@@ -782,6 +1063,7 @@ mod tests {
             teams: &[],
             latest_receipts: &receipts,
             settings: &settings,
+            live_delivery_states: None,
         });
 
         assert_eq!(snapshot.counts.verification_exhausted, 0);
@@ -820,6 +1102,7 @@ mod tests {
             teams: &[],
             latest_receipts: &receipts,
             settings: &settings,
+            live_delivery_states: None,
         });
 
         assert_eq!(snapshot.counts.verification_exhausted, 1);
@@ -900,6 +1183,7 @@ mod tests {
             teams: &[active_team, completed_team, disbanded_team],
             latest_receipts: &HashMap::new(),
             settings: &AppSettings::default(),
+            live_delivery_states: None,
         });
 
         assert_eq!(snapshot.counts.total, 1);
@@ -1001,6 +1285,7 @@ mod tests {
             teams: &[],
             latest_receipts: &receipts,
             settings: &AppSettings::default(),
+            live_delivery_states: None,
         });
 
         assert_eq!(snapshot.counts.ready_for_delivery, 3);
@@ -1029,5 +1314,339 @@ mod tests {
         assert_eq!(unconfigured.latest_receipt_passed, None);
         assert_eq!(unconfigured.latest_receipt_exit_code, None);
         assert_eq!(unconfigured.latest_receipt_command, None);
+    }
+
+    #[test]
+    fn test_attention_service_live_git_excludes_merged_missing_and_reverted_tasks() {
+        use std::process::Command;
+
+        let base_dir = std::env::temp_dir().join(format!("baton-att-git-{}", Uuid::new_v4()));
+        let repo_dir = base_dir.join("repo");
+        let wt_root = base_dir.join("worktrees");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_str, &["init", "-b", "main"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let host = Arc::new(RecordingHost::default());
+
+        let mut proj = make_project("p-git", None);
+        proj.path = repo_str.clone();
+        db.upsert_project(&proj).unwrap();
+
+        // 1. Worktree with unmerged changes (even with DB diff stats previously corrupted to 0!) -> INCLUDED with recovered stats
+        let wt_pending = git::prepare_workdir_in_root(
+            &repo_str,
+            "repo-p-git",
+            "t-wt-pending",
+            "Pending feature",
+            ISOLATION_WORKTREE,
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let bl_pending = git::snapshot_workspace_baseline(Path::new(&wt_pending.workdir)).unwrap();
+        std::fs::write(Path::new(&wt_pending.workdir).join("pending.rs"), "pub fn p() {}\n")
+            .unwrap();
+        let mut t_pending = make_task("t-wt-pending", "p-git", TaskStatus::Done);
+        t_pending.workdir = wt_pending.workdir.clone();
+        t_pending.branch_name = wt_pending.branch_name.clone();
+        t_pending.base_branch = wt_pending.base_branch.clone();
+        t_pending.diff_files_count = 0;
+        t_pending.diff_additions = 0;
+        t_pending.diff_deletions = 0;
+        db.insert_task(&t_pending).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-wt-pending", &bl_pending)
+            .unwrap();
+
+        // 2. Worktree already merged into main while DB retains historical `+1380 -215` -> EXCLUDED
+        let wt_merged = git::prepare_workdir_in_root(
+            &repo_str,
+            "repo-p-git",
+            "t-wt-merged",
+            "Merged feature",
+            ISOLATION_WORKTREE,
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let bl_merged = git::snapshot_workspace_baseline(Path::new(&wt_merged.workdir)).unwrap();
+        std::fs::write(Path::new(&wt_merged.workdir).join("merged.rs"), "pub fn m() {}\n").unwrap();
+        run_git(&wt_merged.workdir, &["add", "-A"]);
+        run_git(&wt_merged.workdir, &["commit", "-m", "feat: merged"]);
+        let merge_res = git::merge_worktree(
+            &repo_str,
+            &wt_merged.workdir,
+            wt_merged.branch_name.as_deref().unwrap(),
+            "main",
+            "Merged feature",
+        )
+        .unwrap();
+        assert!(merge_res.success);
+
+        let mut t_merged = make_task("t-wt-merged", "p-git", TaskStatus::Done);
+        t_merged.workdir = wt_merged.workdir.clone();
+        t_merged.branch_name = wt_merged.branch_name.clone();
+        t_merged.base_branch = wt_merged.base_branch.clone();
+        t_merged.diff_files_count = 12;
+        t_merged.diff_additions = 1380;
+        t_merged.diff_deletions = 215;
+        db.insert_task(&t_merged).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-wt-merged", &bl_merged)
+            .unwrap();
+
+        // 3. Worktree directory missing on disk -> EXCLUDED
+        let mut t_missing = make_task("t-wt-missing", "p-git", TaskStatus::Done);
+        t_missing.workdir = wt_root.join("does-not-exist").to_string_lossy().to_string();
+        db.insert_task(&t_missing).unwrap();
+
+        // 4. Direct task whose workspace still matches launch baseline -> EXCLUDED
+        let bl_direct = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        let mut t_direct_reverted = make_task("t-direct-reverted", "p-git", TaskStatus::Done);
+        t_direct_reverted.isolation_type = ISOLATION_DIRECT.to_string();
+        t_direct_reverted.workdir = repo_str.clone();
+        t_direct_reverted.branch_name = Some("main".to_string());
+        db.insert_task(&t_direct_reverted).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-direct-reverted", &bl_direct)
+            .unwrap();
+
+        let svc = AttentionService::new(Arc::clone(&db), approvals, host);
+        let snap = svc.compute_inbox().unwrap();
+
+        assert_eq!(snap.counts.total, 1);
+        assert_eq!(snap.counts.ready_for_delivery, 1);
+        assert_eq!(snap.items[0].id, "deliver:t-wt-pending");
+        assert_eq!(snap.items[0].diff_files_count, 1);
+        assert_eq!(snap.items[0].diff_additions, 1);
+        assert!(snap.items[0].can_merge_locally);
+        assert!(snap.items[0].can_create_pr);
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &wt_pending.workdir,
+            wt_pending.branch_name.as_deref(),
+            true,
+        );
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &wt_merged.workdir,
+            wt_merged.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn test_attention_service_direct_readonly_isolation_revert_and_missing_base_fail_closed() {
+        use std::process::Command;
+
+        let base_dir =
+            std::env::temp_dir().join(format!("baton-att-review-fix-{}", Uuid::new_v4()));
+        let repo_dir = base_dir.join("repo");
+        let wt_root = base_dir.join("worktrees");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_str, &["init", "-b", "main"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let host = Arc::new(RecordingHost::default());
+
+        let mut proj = make_project("p-rev", None);
+        proj.path = repo_str.clone();
+        db.upsert_project(&proj).unwrap();
+
+        // P1 #1a: Read-only direct task completes with baseline (diff=0, workspace_mutated=false).
+        let bl_ro_direct = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        let mut t_ro_direct = make_task("t-direct-ro", "p-rev", TaskStatus::Done);
+        t_ro_direct.isolation_type = ISOLATION_DIRECT.to_string();
+        t_ro_direct.workdir = repo_str.clone();
+        t_ro_direct.branch_name = Some("main".to_string());
+        t_ro_direct.diff_files_count = 0;
+        t_ro_direct.diff_additions = 0;
+        t_ro_direct.diff_deletions = 0;
+        db.insert_task(&t_ro_direct).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-direct-ro", &bl_ro_direct)
+            .unwrap();
+
+        // P1 #1b: Mutating direct task whose commit is later cancelled out by a revert commit (net 0 files).
+        let bl_reverted_commit = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        std::fs::write(repo_dir.join("temp.txt"), "will revert\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "feat: temp"]);
+        std::fs::remove_file(repo_dir.join("temp.txt")).unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "revert: temp"]);
+
+        let mut t_direct_reverted_commit =
+            make_task("t-direct-net-zero", "p-rev", TaskStatus::Done);
+        t_direct_reverted_commit.isolation_type = ISOLATION_DIRECT.to_string();
+        t_direct_reverted_commit.workdir = repo_str.clone();
+        t_direct_reverted_commit.branch_name = Some("main".to_string());
+        t_direct_reverted_commit.diff_files_count = 1;
+        t_direct_reverted_commit.diff_additions = 1;
+        t_direct_reverted_commit.diff_deletions = 0;
+        db.insert_task(&t_direct_reverted_commit).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-direct-net-zero", &bl_reverted_commit)
+            .unwrap();
+        db.mark_task_workspace_mutated("t-direct-net-zero", true)
+            .unwrap();
+
+        // Now advance main repo further (simulating another task merging into main)
+        // — must NOT pull `t-direct-ro` into AttentionInbox!
+        // Note: test net-zero first before advancing main with unrelated files.
+        let svc = AttentionService::new(Arc::clone(&db), Arc::clone(&approvals), host.clone());
+        let snap_net_zero = svc.compute_inbox().unwrap();
+        assert_eq!(
+            snap_net_zero.counts.total, 0,
+            "read-only direct task and net-zero reverted direct task must not appear"
+        );
+
+        // Advance main with a real commit + dirty file: `t-direct-ro` MUST STILL stay excluded!
+        std::fs::write(repo_dir.join("unrelated.txt"), "other task\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "chore: other task"]);
+        std::fs::write(repo_dir.join("local_wip.txt"), "wip\n").unwrap();
+
+        let snap_after_main_advance = svc.compute_inbox().unwrap();
+        assert!(
+            !snap_after_main_advance
+                .items
+                .iter()
+                .any(|i| i.task_id.as_deref() == Some("t-direct-ro")),
+            "read-only direct task must stay excluded even after main repo advances and becomes dirty"
+        );
+
+        // Clean up local_wip.txt before worktree tests
+        std::fs::remove_file(repo_dir.join("local_wip.txt")).unwrap();
+
+        // P1 #2a: Worktree task with `base_branch: None` and unmerged commit -> fallback default base, INCLUDED
+        let wt_no_base = git::prepare_workdir_in_root(
+            &repo_str,
+            "repo-p-rev",
+            "t-wt-no-base",
+            "No base branch",
+            ISOLATION_WORKTREE,
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let bl_no_base = git::snapshot_workspace_baseline(Path::new(&wt_no_base.workdir)).unwrap();
+        std::fs::write(Path::new(&wt_no_base.workdir).join("nb.rs"), "pub fn nb() {}\n").unwrap();
+        run_git(&wt_no_base.workdir, &["add", "-A"]);
+        run_git(&wt_no_base.workdir, &["commit", "-m", "feat: nb"]);
+
+        let mut t_no_base = make_task("t-wt-no-base", "p-rev", TaskStatus::Done);
+        t_no_base.workdir = wt_no_base.workdir.clone();
+        t_no_base.branch_name = wt_no_base.branch_name.clone();
+        t_no_base.base_branch = None;
+        t_no_base.diff_files_count = 1;
+        t_no_base.diff_additions = 1;
+        t_no_base.diff_deletions = 0;
+        db.insert_task(&t_no_base).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-wt-no-base", &bl_no_base)
+            .unwrap();
+
+        // P1 #2b: Worktree task whose `base_branch` was deleted -> Fail-Closed, MUST NOT be marked AlreadyMerged
+        let wt_del_base = git::prepare_workdir_in_root(
+            &repo_str,
+            "repo-p-rev",
+            "t-wt-del-base",
+            "Deleted base branch",
+            ISOLATION_WORKTREE,
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let bl_del_base =
+            git::snapshot_workspace_baseline(Path::new(&wt_del_base.workdir)).unwrap();
+        std::fs::write(Path::new(&wt_del_base.workdir).join("db.rs"), "pub fn db() {}\n").unwrap();
+        run_git(&wt_del_base.workdir, &["add", "-A"]);
+        run_git(&wt_del_base.workdir, &["commit", "-m", "feat: db"]);
+
+        let mut t_del_base = make_task("t-wt-del-base", "p-rev", TaskStatus::Done);
+        t_del_base.workdir = wt_del_base.workdir.clone();
+        t_del_base.branch_name = wt_del_base.branch_name.clone();
+        t_del_base.base_branch = Some("deleted-base-branch".to_string());
+        t_del_base.diff_files_count = 1;
+        t_del_base.diff_additions = 1;
+        t_del_base.diff_deletions = 0;
+        db.insert_task(&t_del_base).unwrap();
+        db.set_task_workspace_baseline_if_absent("t-wt-del-base", &bl_del_base)
+            .unwrap();
+
+        let snap_wt = svc.compute_inbox().unwrap();
+        let task_ids: Vec<&str> = snap_wt
+            .items
+            .iter()
+            .filter_map(|i| i.task_id.as_deref())
+            .collect();
+        assert!(
+            task_ids.contains(&"t-wt-no-base"),
+            "worktree with base_branch=None must fall back to default base branch and stay in inbox"
+        );
+        assert!(
+            task_ids.contains(&"t-wt-del-base"),
+            "worktree with deleted base_branch must fail-closed and never be misclassified as AlreadyMerged"
+        );
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &wt_no_base.workdir,
+            wt_no_base.branch_name.as_deref(),
+            true,
+        );
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &wt_del_base.workdir,
+            wt_del_base.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

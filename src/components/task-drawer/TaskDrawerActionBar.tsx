@@ -47,6 +47,7 @@ interface TaskDrawerActionBarProps {
   hasRemote: boolean;
   activePrUrl: string | null;
   isPrMerged: boolean;
+  isLocallyMerged?: boolean;
   canCreatePr: boolean;
   canMerge: boolean;
   canDirectPush: boolean;
@@ -86,6 +87,7 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
   hasRemote,
   activePrUrl,
   isPrMerged,
+  isLocallyMerged = false,
   canCreatePr,
   canMerge,
   canDirectPush,
@@ -301,6 +303,41 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                   </UpdatePrPopover>
                 )
               )}
+            </>
+          ) : isLocallyMerged ? (
+            <>
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-emerald-200 bg-emerald-500/15 border border-emerald-400/30 select-none">
+                <CheckCircle2 className="w-3 h-3 text-emerald-400" />
+                {t("artifactDrawer.git.branchMerged", {
+                  branch: effectiveBaseBranch,
+                })}
+              </span>
+              {task.isolationType === "worktree" &&
+                !isRunning &&
+                !isArchived && (
+                  <ConfirmPopover
+                    title={t("common.confirm.cleanupWorktreeTitle")}
+                    description={t("common.confirm.cleanupWorktreeDesc")}
+                    okText={t("common.confirm.cleanupWorktreeOk")}
+                    cancelText={t("common.actions.cancel")}
+                    danger
+                    disabled={cleaning}
+                    onConfirm={onCleanupWorktree}
+                  >
+                    <button
+                      type="button"
+                      disabled={cleaning}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-emerald-100 bg-emerald-600/85 hover:bg-emerald-500 disabled:opacity-40 transition-colors cursor-pointer"
+                    >
+                      {cleaning ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Archive className="w-3.5 h-3.5" />
+                      )}
+                      {t("artifactDrawer.pr.cleanAndArchive")}
+                    </button>
+                  </ConfirmPopover>
+                )}
             </>
           ) : hasRemote && canCreatePr && task.branchName ? (
             <CreatePrPopover

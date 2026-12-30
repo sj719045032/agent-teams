@@ -1,5 +1,9 @@
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { I18nProvider } from "../i18n";
 import {
+  TaskChangesPanel,
   isRawDiffTruncated,
   normalizeChangedStatus,
   parseChangedFiles,
@@ -153,5 +157,153 @@ describe("parseChangedFiles", () => {
       isRawDiffTruncated("diff --git a/a.ts b/a.ts\n... [Diff 过大，已截断，仅显示前 300KB]")
     ).toBe(true);
     expect(isRawDiffTruncated("x".repeat(295_000))).toBe(true);
+  });
+});
+
+describe("TaskChangesPanel diff scopes and historical fallback", () => {
+  it("renders merged_branch badge and changed files instead of empty state", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TaskChangesPanel, {
+          diff: {
+            files: [
+              {
+                path: "src/app.ts",
+                status: "M",
+                additions: 1380,
+                deletions: 215,
+              },
+            ],
+            rawDiff: "",
+            totalAdditions: 1380,
+            totalDeletions: 215,
+            branch: "feat/demo",
+            isGitRepo: true,
+            scope: "merged_branch",
+            baseRef: "main",
+          },
+          loading: false,
+          workdir: "/tmp/wt-demo",
+          baseBranch: "main",
+          isolationType: "worktree",
+        }),
+      })
+    );
+    expect(html).toContain("diff-scope-merged-badge");
+    expect(html).toContain("已合入 main · 历史变更");
+    expect(html).toContain("+1380");
+    expect(html).toContain("-215");
+    expect(html).toContain("app.ts");
+  });
+
+  it("renders committed_direct badge with baseline reference", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TaskChangesPanel, {
+          diff: {
+            files: [
+              {
+                path: "src/direct.ts",
+                status: "A",
+                additions: 42,
+                deletions: 0,
+              },
+            ],
+            rawDiff: "",
+            totalAdditions: 42,
+            totalDeletions: 0,
+            branch: "main",
+            isGitRepo: true,
+            scope: "committed_direct",
+            baseRef: "abc1234",
+          },
+          loading: false,
+          workdir: "/tmp/repo",
+          baseBranch: "main",
+          isolationType: "direct",
+        }),
+      })
+    );
+    expect(html).toContain("diff-scope-committed-badge");
+    expect(html).toContain("已提交至当前分支 · 相对基线 abc1234");
+    expect(html).toContain("direct.ts");
+  });
+
+  it("renders historical stats notice when live diff is empty but task had recorded changes", () => {
+    const html = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TaskChangesPanel, {
+          diff: {
+            files: [],
+            rawDiff: "",
+            totalAdditions: 0,
+            totalDeletions: 0,
+            branch: "feat/legacy",
+            isGitRepo: true,
+            scope: "working",
+          },
+          loading: false,
+          workdir: "/tmp/wt-legacy",
+          baseBranch: "main",
+          isolationType: "worktree",
+          historicalStats: {
+            filesCount: 8,
+            additions: 1380,
+            deletions: 215,
+          },
+        }),
+      })
+    );
+    expect(html).toContain("8 个文件 +1380 -215");
+    expect(html).not.toContain("暂无代码改动。");
+  });
+
+  it("renders worktree cleaned notice for cleaned worktrees and standard empty state for zero-diff tasks", () => {
+    const cleanedHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TaskChangesPanel, {
+          diff: {
+            files: [],
+            rawDiff: "",
+            totalAdditions: 0,
+            totalDeletions: 0,
+            branch: "feat/cleaned",
+            isGitRepo: true,
+            scope: "not_tracked",
+          },
+          loading: false,
+          workdir: "/tmp/repo",
+          baseBranch: "main",
+          isolationType: "worktree_cleaned",
+        }),
+      })
+    );
+    expect(cleanedHtml).toContain("独立 Worktree 已清理并归档");
+
+    const zeroHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TaskChangesPanel, {
+          diff: {
+            files: [],
+            rawDiff: "",
+            totalAdditions: 0,
+            totalDeletions: 0,
+            branch: "feat/empty",
+            isGitRepo: true,
+            scope: "working",
+          },
+          loading: false,
+          workdir: "/tmp/wt-empty",
+          baseBranch: "main",
+          isolationType: "worktree",
+        }),
+      })
+    );
+    expect(zeroHtml).toContain("暂无代码改动。");
   });
 });

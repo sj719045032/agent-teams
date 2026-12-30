@@ -89,7 +89,7 @@ export function useTaskGitActions({
 
   useEffect(() => {
     if (activeDiffTab) void loadDiff();
-  }, [activeDiffTab, loadDiff]);
+  }, [activeDiffTab, loadDiff, task.status]);
 
   const effectiveBaseBranch =
     task.baseBranch || gitCtx?.defaultBaseBranch || "HEAD";
@@ -99,18 +99,25 @@ export function useTaskGitActions({
       ? prResult.prUrl
       : task.prUrl || null;
   const isPrMerged = gitCtx?.prState === "merged";
+  const isBranchMerged = gitCtx
+    ? Boolean(gitCtx.branchMerged)
+    : diff?.scope === "merged_branch";
+  const isLocallyMerged = !isPrMerged && isBranchMerged;
 
   const hasFeatureBranch = Boolean(
     task.branchName && task.branchName !== effectiveBaseBranch
   );
   const hasAnyChanges = hasDiff || (diff?.files?.length ?? 0) > 0;
+  const hasUnmergedChanges = hasAnyChanges && !isBranchMerged && !isPrMerged;
   const canCreatePr =
     task.isolationType === "worktree" &&
     !isRunning &&
+    !isBranchMerged &&
+    !isPrMerged &&
     hasFeatureBranch &&
-    (hasAnyChanges || isDone);
+    (hasUnmergedChanges || isDone);
   const canMerge =
-    task.isolationType === "worktree" && !isRunning && hasAnyChanges;
+    task.isolationType === "worktree" && !isRunning && hasUnmergedChanges;
   const canDirectPush =
     hasRemote &&
     !isRunning &&
@@ -247,6 +254,8 @@ export function useTaskGitActions({
     hasRemote,
     activePrUrl,
     isPrMerged,
+    isBranchMerged,
+    isLocallyMerged,
     canCreatePr,
     canMerge,
     canDirectPush,

@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -7,6 +8,7 @@ import {
   FileCode2,
   FileDiff,
   GitBranch,
+  GitCommit,
   Loader2,
 } from "lucide-react";
 import type { DiffResult, VerificationReceipt } from "../types";
@@ -65,6 +67,11 @@ interface TaskChangesPanelProps {
   workdir: string;
   baseBranch?: string | null;
   isolationType?: string;
+  historicalStats?: {
+    filesCount: number;
+    additions: number;
+    deletions: number;
+  };
 }
 
 const RAW_DIFF_INITIAL_LINES = 1000;
@@ -78,11 +85,21 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   workdir,
   baseBranch,
   isolationType,
+  historicalStats,
 }) => {
   const { t } = useI18n();
   const [rawOpen, setRawOpen] = useState(false);
   const [visibleRawLines, setVisibleRawLines] = useState(RAW_DIFF_INITIAL_LINES);
-  const diffBaseline = resolveDiffBaseline(isolationType, baseBranch);
+  const diffBaseline =
+    diff?.baseRef?.trim() || resolveDiffBaseline(isolationType, baseBranch);
+  const isMergedBranchScope = diff?.scope === "merged_branch";
+  const isCommittedDirectScope = diff?.scope === "committed_direct";
+  const hasHistoricalStats = Boolean(
+    historicalStats &&
+      (historicalStats.filesCount > 0 ||
+        historicalStats.additions > 0 ||
+        historicalStats.deletions > 0)
+  );
 
   const rawDiff = diff?.rawDiff ?? "";
   const rawDiffLines = useMemo(
@@ -158,6 +175,16 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
   }
 
   if (files.length === 0) {
+    const emptyMessage =
+      isolationType === "worktree_cleaned"
+        ? t("artifactDrawer.changes.worktreeCleanedNotice")
+        : hasHistoricalStats && historicalStats
+        ? t("artifactDrawer.changes.noLiveChangesWithHistory", {
+            files: historicalStats.filesCount,
+            add: historicalStats.additions,
+            del: historicalStats.deletions,
+          })
+        : t("artifactDrawer.changes.noChanges");
     return (
       <div className="flex-1 flex flex-col min-h-0 overflow-hidden bg-chrome">
         {taskId && (
@@ -170,7 +197,7 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
         )}
         <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500 text-[13px] px-6 text-center min-h-0">
           <FileCode2 className="w-7 h-7 text-slate-600" />
-          <p>{t("artifactDrawer.changes.noChanges")}</p>
+          <p className="max-w-md leading-relaxed">{emptyMessage}</p>
           {workdir && (
             <button
               type="button"
@@ -200,6 +227,32 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
             <span className="text-emerald-400">+{totalAdditions}</span>
             <span className="text-rose-400">-{totalDeletions}</span>
           </span>
+          {isMergedBranchScope && (
+            <span
+              data-testid="diff-scope-merged-badge"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-400/30 text-emerald-200 text-[10.5px] font-medium shrink-0"
+            >
+              <CheckCircle2 className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span>
+                {t("artifactDrawer.changes.mergedBranchBadge", {
+                  base: diffBaseline,
+                })}
+              </span>
+            </span>
+          )}
+          {isCommittedDirectScope && (
+            <span
+              data-testid="diff-scope-committed-badge"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-sky-500/15 border border-sky-400/30 text-sky-200 text-[10.5px] font-medium shrink-0"
+            >
+              <GitCommit className="w-3 h-3 text-sky-300 shrink-0" />
+              <span>
+                {t("artifactDrawer.changes.committedDirectBadge", {
+                  base: diffBaseline,
+                })}
+              </span>
+            </span>
+          )}
           {diff.branch ? (
             <span
               title={`${diff.branch} · ${t("artifactDrawer.changes.vsBase", {

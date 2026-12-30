@@ -930,8 +930,11 @@ impl Orchestrator {
         draft: bool,
         base_branch: Option<&str>,
     ) -> Result<CreatePrResult> {
-        self.git_service
-            .create_task_pr(task_id, title, body, draft, base_branch)
+        let res = self
+            .git_service
+            .create_task_pr(task_id, title, body, draft, base_branch)?;
+        self.attention_service.emit_inbox_updated();
+        Ok(res)
     }
 
     pub fn update_task_pr(
@@ -943,7 +946,11 @@ impl Orchestrator {
     }
 
     pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
-        self.git_service.merge_task_worktree(task_id)
+        let res = self.git_service.merge_task_worktree(task_id)?;
+        if res.success {
+            self.attention_service.emit_inbox_updated();
+        }
+        Ok(res)
     }
 
     pub fn push_task_branch(&self, task_id: &str) -> Result<PushBranchResult> {
@@ -951,10 +958,13 @@ impl Orchestrator {
     }
 
     pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
-        self.git_service
+        let msg = self
+            .git_service
             .cleanup_task_worktree(task_id, delete_branch, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
-            })
+            })?;
+        self.attention_service.emit_inbox_updated();
+        Ok(msg)
     }
 
     pub fn cleanup_merged_worktrees(
@@ -962,10 +972,15 @@ impl Orchestrator {
         project_filter: Option<&str>,
         dry_run: bool,
     ) -> Result<CleanupMergedWorktreesReport> {
-        self.git_service
+        let report = self
+            .git_service
             .cleanup_merged_worktrees(project_filter, dry_run, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
-            })
+            })?;
+        if !dry_run && !report.cleaned.is_empty() {
+            self.attention_service.emit_inbox_updated();
+        }
+        Ok(report)
     }
 
     pub fn sync_merged_prs(&self) -> Result<PrMergeSyncReport> {
@@ -1742,7 +1757,7 @@ impl DeliveryRuntime for Orchestrator {
     }
 
     fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
-        self.git_service.merge_task_worktree(task_id)
+        Orchestrator::merge_task_worktree(self, task_id)
     }
 
     fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
@@ -1758,7 +1773,6 @@ impl DeliveryRuntime for Orchestrator {
     }
 
     fn create_task_pr(&self, task_id: &str, draft: bool) -> Result<CreatePrResult> {
-        self.git_service
-            .create_task_pr(task_id, None, None, draft, None)
+        Orchestrator::create_task_pr(self, task_id, None, None, draft, None)
     }
 }
