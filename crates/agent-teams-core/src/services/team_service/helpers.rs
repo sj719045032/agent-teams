@@ -139,17 +139,7 @@ pub fn derive_team_mcp_url(
 }
 
 fn hydrate_team_details(db: &Database, teams: Vec<Team>) -> Result<Vec<TeamDetail>> {
-    let mut out = Vec::with_capacity(teams.len());
-    for team in teams {
-        let members = db.list_tasks_for_team(&team.id)?;
-        let messages = db.list_team_messages(&team.id, None, 120)?;
-        out.push(TeamDetail {
-            team,
-            members,
-            messages,
-        });
-    }
-    Ok(out)
+    db.hydrate_team_details_batch(teams, 120)
 }
 
 pub(crate) fn list_team_details_for_db(db: &Database) -> Result<Vec<TeamDetail>> {
@@ -555,6 +545,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -805,6 +796,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),

@@ -534,6 +534,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: "step".to_string(),
@@ -1471,7 +1472,16 @@ mod tests {
         t_empty_commit.base_branch = wt_empty_commit.base_branch.clone();
         db.insert_task(&t_empty_commit).unwrap();
 
-        let res_empty_commit = orch.archive_task_safe("t-empty-commit", false).unwrap();
+        // With the 2ms `is-ancestor` formula, an unmerged `--allow-empty` commit is already
+        // caught as `UnmergedWorktree` at preflight (blocking silent archive), and even after
+        // explicit force-archival the worktree & branch MUST remain preserved on disk.
+        let res_blocked = orch.archive_task_safe("t-empty-commit", false).unwrap();
+        assert!(!res_blocked.archived);
+        assert!(res_blocked
+            .preflight
+            .reasons
+            .contains(&TaskArchiveRiskReason::UnmergedWorktree));
+        let res_empty_commit = orch.archive_task_safe("t-empty-commit", true).unwrap();
         assert!(res_empty_commit.archived);
         let after_empty_commit = db.get_task("t-empty-commit").unwrap().unwrap();
         assert_eq!(after_empty_commit.isolation_type, ISOLATION_WORKTREE);

@@ -8,8 +8,31 @@ use crate::models::{
     CiStatus, PushBranchResult, RemotePrCheckItem, RemotePrChecks, RemotePrInfo, TaskGitContext,
 };
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const GH_TOKEN_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct CachedGhToken {
+    token: String,
+    cached_at: Instant,
+}
+
+fn gh_token_cache() -> &'static Mutex<HashMap<(String, String), CachedGhToken>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), CachedGhToken>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn invalidate_github_token_cache(host: &str, owner: &str) {
+    let key = (host.to_ascii_lowercase(), owner.to_ascii_lowercase());
+    gh_token_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum GitHostKind {
@@ -258,12 +281,23 @@ fn extract_github_owner(remote_url: &str) -> Option<(String, String)> {
     Some((parsed.host, owner.to_string()))
 }
 
-/// Read-only lookup of a matching `gh` token for the remote's GitHub owner.
-/// NEVER runs `gh auth switch` or mutates global `gh` active account state.
-pub(super) fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) -> Option<String> {
-    let (host, owner) = extract_github_owner(remote_url)?;
+fn resolve_github_token_for_host_owner(
+    repo_dir: &str,
+    host: &str,
+    owner: &str,
+) -> Option<String> {
+    let key = (host.to_ascii_lowercase(), owner.to_ascii_lowercase());
+    {
+        let cache = gh_token_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(&key) {
+            if entry.cached_at.elapsed() < GH_TOKEN_CACHE_TTL {
+                return Some(entry.token.clone());
+            }
+        }
+    }
+
     let mut cmd = Command::new("gh");
-    cmd.args(["auth", "token", "--hostname", &host, "--user", &owner])
+    cmd.args(["auth", "token", "--hostname", host, "--user", owner])
         .current_dir(repo_dir)
         .env("PATH", crate::worker::enriched_path_env());
     let out = run_cmd_with_timeout(cmd, GH_AUTH_TIMEOUT, "gh auth token").ok()?;
@@ -274,8 +308,23 @@ pub(super) fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) 
     if token.is_empty() {
         None
     } else {
+        gh_token_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
+            key,
+            CachedGhToken {
+                token: token.clone(),
+                cached_at: Instant::now(),
+            },
+        );
         Some(token)
     }
+}
+
+/// Read-only lookup of a matching `gh` token for the remote's GitHub owner, cached in-process
+/// per `(host, owner)` for 5 minutes (invalidated automatically on 401/NotAuthenticated).
+/// NEVER runs `gh auth switch` or mutates global `gh` active account state.
+pub(super) fn resolve_github_token_for_remote(repo_dir: &str, remote_url: &str) -> Option<String> {
+    let (host, owner) = extract_github_owner(remote_url)?;
+    resolve_github_token_for_host_owner(repo_dir, &host, &owner)
 }
 
 /// Runs `git push` with per-subprocess GitHub token injection when the repo owner
@@ -597,11 +646,238 @@ pub fn probe_github_pr_info(
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(classify_gh_pr_view_stderr(&stderr));
+        let err = classify_gh_pr_view_stderr(&stderr);
+        if err == RemotePrLookupError::NotAuthenticated {
+            if let Some((host, owner)) = extract_github_owner(&remote_url) {
+                invalidate_github_token_cache(&host, &owner);
+            }
+        }
+        return Err(err);
     }
 
     parse_gh_pr_info_json(&out.stdout)
         .ok_or_else(|| RemotePrLookupError::Other("invalid gh pr view json".to_string()))
+}
+
+/// Parses a GitHub Pull Request URL (`https://<host>/<owner>/<repo>/pull/<number>`) into
+/// `(host, owner, repo, pr_number)`.
+pub fn parse_github_pr_url(pr_url: &str) -> Option<(String, String, String, u64)> {
+    let trimmed = pr_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let (authority, path_raw) = rest.split_once('/')?;
+    let host_and_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host_and_port.split(':').next()?.trim();
+    if host.is_empty() || classify_git_host(host) != GitHostKind::GitHub {
+        return None;
+    }
+    let path_clean = path_raw.split(['?', '#']).next().unwrap_or(path_raw);
+    let segments: Vec<&str> = path_clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() < 4 || segments[2] != "pull" {
+        return None;
+    }
+    let owner = segments[0];
+    let repo = segments[1];
+    let valid_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !valid_ident(owner) || !valid_ident(repo) {
+        return None;
+    }
+    let number = segments[3].parse::<u64>().ok()?;
+    if number == 0 {
+        return None;
+    }
+    Some((
+        host.to_ascii_lowercase(),
+        owner.to_string(),
+        repo.to_string(),
+        number,
+    ))
+}
+
+fn parse_graphql_pr_node(val: &serde_json::Value) -> Option<RemotePrInfo> {
+    let raw = val.get("state").and_then(|v| v.as_str())?.trim();
+    let state = match raw.to_ascii_uppercase().as_str() {
+        "OPEN" => "open".to_string(),
+        "MERGED" => "merged".to_string(),
+        "CLOSED" => "closed".to_string(),
+        _ => return None,
+    };
+    let url = val
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+        .map(str::to_string);
+    let merged_at = val
+        .get("mergedAt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let head_ref_oid = val
+        .get("headRefOid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(RemotePrInfo {
+        url,
+        state,
+        merged_at,
+        head_ref_oid,
+    })
+}
+
+/// Parses a batched `gh api graphql` response containing aliased `pr_<idx>` pullRequest nodes
+/// back into a map keyed by `task_id`.
+pub fn parse_github_prs_batch_graphql_json(
+    stdout: &[u8],
+    targets: &[(String, u64)],
+) -> Option<HashMap<String, RemotePrInfo>> {
+    let root = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let repo_node = root.get("data")?.get("repository")?;
+    let mut out = HashMap::with_capacity(targets.len());
+    for (idx, (task_id, _)) in targets.iter().enumerate() {
+        let alias = format!("pr_{}", idx);
+        if let Some(node) = repo_node.get(&alias) {
+            if let Some(info) = parse_graphql_pr_node(node) {
+                out.insert(task_id.clone(), info);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Batch-queries multiple GitHub Pull Requests belonging to the explicit `(host, owner, repo)`
+/// parsed from each task's `pr_url` in a single `gh api graphql` request (returning
+/// `target_key -> RemotePrInfo`).
+///
+/// Uses the explicit `(host, owner, repo)` rather than reading `origin`, so Fork workflows
+/// (where `origin` is `fork-user/repo` but `pr_url` points to `upstream-org/repo/pull/42`)
+/// always query the exact target upstream repository.
+pub fn probe_github_prs_batch(
+    repo_dir: &str,
+    host: &str,
+    owner: &str,
+    repo: &str,
+    targets: &[(String, u64)],
+) -> std::result::Result<HashMap<String, RemotePrInfo>, RemotePrLookupError> {
+    if targets.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let host_trimmed = host.trim();
+    let owner_trimmed = owner.trim();
+    let repo_trimmed = repo.trim();
+    let valid_host = !host_trimmed.is_empty()
+        && host_trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && classify_git_host(host_trimmed) == GitHostKind::GitHub;
+    let valid_ident = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !valid_host || !valid_ident(owner_trimmed) || !valid_ident(repo_trimmed) {
+        return Err(RemotePrLookupError::UnsupportedRemote);
+    }
+
+    // Prefer a cached `gh` token matching `(host, owner)`; for fork-to-upstream org PRs where
+    // the local user's `gh` account matches `origin`'s owner on the same GitHub host, fall back
+    // to that same-host owner's token without overriding the GraphQL target `(owner, repo)`.
+    let mut token_owner: Option<String> = None;
+    let mut token = resolve_github_token_for_host_owner(repo_dir, host_trimmed, owner_trimmed);
+    if token.is_some() {
+        token_owner = Some(owner_trimmed.to_string());
+    } else if let Ok(origin_url) = resolve_github_remote_url(repo_dir) {
+        if let Some((origin_host, origin_owner)) = extract_github_owner(&origin_url) {
+            if origin_host.eq_ignore_ascii_case(host_trimmed) {
+                if let Some(origin_tok) =
+                    resolve_github_token_for_host_owner(repo_dir, &origin_host, &origin_owner)
+                {
+                    token = Some(origin_tok);
+                    token_owner = Some(origin_owner);
+                }
+            }
+        }
+    }
+
+    let mut all_results: HashMap<String, RemotePrInfo> = HashMap::with_capacity(targets.len());
+
+    // Chunk up to 50 PRs per GraphQL query to keep payloads compact and within GitHub limits.
+    for chunk in targets.chunks(50) {
+        let mut fields = String::new();
+        for (idx, (_, number)) in chunk.iter().enumerate() {
+            fields.push_str(&format!(
+                "pr_{idx}: pullRequest(number: {number}) {{ url state mergedAt headRefOid }}\n"
+            ));
+        }
+        let query = format!(
+            "query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{ {} }} }}",
+            fields
+        );
+        let query_arg = format!("query={}", query);
+        let owner_arg = format!("owner={}", owner_trimmed);
+        let repo_arg = format!("repo={}", repo_trimmed);
+
+        let out = match run_gh_cmd(
+            repo_dir,
+            &[
+                "api",
+                "graphql",
+                "--hostname",
+                host_trimmed,
+                "-f",
+                &query_arg,
+                "-f",
+                &owner_arg,
+                "-f",
+                &repo_arg,
+            ],
+            token.as_deref(),
+        ) {
+            Ok(out) => out,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(RemotePrLookupError::CliUnavailable);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(RemotePrLookupError::NetworkOrTimeout);
+            }
+            Err(err) => {
+                return Err(RemotePrLookupError::Other(err.to_string()));
+            }
+        };
+
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let err = classify_gh_pr_view_stderr(&stderr);
+            if err == RemotePrLookupError::NotAuthenticated {
+                invalidate_github_token_cache(host_trimmed, owner_trimmed);
+                if let Some(ref tok_owner) = token_owner {
+                    invalidate_github_token_cache(host_trimmed, tok_owner);
+                }
+            }
+            return Err(err);
+        }
+
+        let parsed_chunk = parse_github_prs_batch_graphql_json(&out.stdout, chunk)
+            .ok_or_else(|| RemotePrLookupError::Other("invalid gh graphql batch json".to_string()))?;
+        all_results.extend(parsed_chunk);
+    }
+
+    Ok(all_results)
 }
 
 /// Extracts a strictly numeric GitHub Actions workflow `run_id` from a check details URL
@@ -1569,5 +1845,79 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_parse_github_pr_url_and_graphql_batch_response() {
+        assert_eq!(
+            parse_github_pr_url("https://github.com/acme/agent-teams/pull/42"),
+            Some((
+                "github.com".to_string(),
+                "acme".to_string(),
+                "agent-teams".to_string(),
+                42
+            ))
+        );
+        assert_eq!(
+            parse_github_pr_url("https://github.corp.example/org/repo/pull/108/files?w=1"),
+            Some((
+                "github.corp.example".to_string(),
+                "org".to_string(),
+                "repo".to_string(),
+                108
+            ))
+        );
+        assert_eq!(
+            parse_github_pr_url("https://gitlab.com/org/repo/-/merge_requests/5"),
+            None
+        );
+        assert_eq!(
+            parse_github_pr_url("https://github.com/acme/repo/issues/12"),
+            None
+        );
+
+        let targets = vec![
+            ("task-open".to_string(), 10u64),
+            ("task-merged".to_string(), 11u64),
+            ("task-closed".to_string(), 12u64),
+        ];
+        let payload = br#"{
+            "data": {
+                "repository": {
+                    "pr_0": {
+                        "url": "https://github.com/acme/repo/pull/10",
+                        "state": "OPEN",
+                        "mergedAt": null,
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    },
+                    "pr_1": {
+                        "url": "https://github.com/acme/repo/pull/11",
+                        "state": "MERGED",
+                        "mergedAt": "2026-12-30T10:00:00Z",
+                        "headRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    },
+                    "pr_2": {
+                        "url": "https://github.com/acme/repo/pull/12",
+                        "state": "CLOSED",
+                        "mergedAt": null,
+                        "headRefOid": "cccccccccccccccccccccccccccccccccccccccc"
+                    }
+                }
+            }
+        }"#;
+
+        let parsed = parse_github_prs_batch_graphql_json(payload, &targets).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert!(parsed["task-open"].is_open());
+        assert!(parsed["task-merged"].is_merged());
+        assert_eq!(
+            parsed["task-merged"].head_ref_oid.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            parsed["task-merged"].merged_at.as_deref(),
+            Some("2026-12-30T10:00:00Z")
+        );
+        assert_eq!(parsed["task-closed"].state, "closed");
     }
 }

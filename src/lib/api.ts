@@ -216,6 +216,7 @@ export const api = {
     }),
   disbandTeam: (teamId: string) =>
     invoke<Team>("disband_team", { teamId }),
+  notifyWindowFocused: () => invoke<void>("notify_window_focused"),
   preflightDisbandTeam: (teamId: string) =>
     invoke<TeamDisbandPreflight>("preflight_disband_team", { teamId }),
   disbandTeamSafe: (teamId: string, force?: boolean) =>

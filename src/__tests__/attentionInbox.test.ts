@@ -410,32 +410,41 @@ describe("useBackendBridge attention inbox hydration and coalesced refresh", () 
       { api: mockApi, store }
     );
 
-    await bridge.start();
-    expect(selectAttentionBadgeCount(store.getState())).toBe(5);
-    expect(getAttentionInbox).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    try {
+      await bridge.start();
+      expect(selectAttentionBadgeCount(store.getState())).toBe(5);
+      expect(getAttentionInbox).toHaveBeenCalledTimes(1);
 
-    // Burst of two task updates coalesces into a single getAttentionInbox refresh
-    emitTaskUpdated?.(makeTask("task-1"));
-    emitTaskUpdated?.(makeTask("task-2"));
-    await Promise.resolve();
-    await Promise.resolve();
+      // Burst of five rapid task/team updates coalesces into a single 250ms debounced refresh
+      emitTaskUpdated?.(makeTask("task-1"));
+      emitTaskUpdated?.(makeTask("task-2"));
+      emitTaskUpdated?.(makeTask("task-3"));
+      emitTaskUpdated?.(makeTask("task-4"));
+      emitTaskUpdated?.(makeTask("task-5"));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(getAttentionInbox).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60);
 
-    expect(getAttentionInbox).toHaveBeenCalledTimes(2);
-    expect(selectAttentionBadgeCount(store.getState())).toBe(1);
+      expect(getAttentionInbox).toHaveBeenCalledTimes(2);
+      expect(selectAttentionBadgeCount(store.getState())).toBe(1);
 
-    // Direct push event immediately updates store
-    emitAttentionUpdated?.({
-      counts: {
-        total: 0,
-        pendingApprovals: 0,
-        verificationExhausted: 0,
-        readyForDelivery: 0,
-      },
-      items: [],
-    });
-    expect(selectAttentionBadgeCount(store.getState())).toBe(0);
+      // Direct push event immediately updates store
+      emitAttentionUpdated?.({
+        counts: {
+          total: 0,
+          pendingApprovals: 0,
+          verificationExhausted: 0,
+          readyForDelivery: 0,
+        },
+        items: [],
+      });
+      expect(selectAttentionBadgeCount(store.getState())).toBe(0);
 
-    bridge.dispose();
+      bridge.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("ignores slow hydration getAttentionInbox when a newer approval event refresh resolves first", async () => {
@@ -529,21 +538,25 @@ describe("useBackendBridge attention inbox hydration and coalesced refresh", () 
       { api: mockApi, store }
     );
 
-    await bridge.start();
-    // Arrival of live approval triggers reqSeq #2 before slow hydration reqSeq #1 resolves
-    emitApprovalRequested?.(makeSampleApprovals()[0]);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(selectAttentionBadgeCount(store.getState())).toBe(1);
+    vi.useFakeTimers();
+    try {
+      await bridge.start();
+      // Arrival of live approval triggers reqSeq #2 after debounce before slow hydration reqSeq #1 resolves
+      emitApprovalRequested?.(makeSampleApprovals()[0]);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(selectAttentionBadgeCount(store.getState())).toBe(1);
 
-    // Slow hydration now finishes with stale empty snapshot — must be discarded
-    resolveSlowHydration(staleHydrationSnapshot);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(selectAttentionBadgeCount(store.getState())).toBe(1);
-    expect(selectAttentionInbox(store.getState())).toEqual(freshSnapshot);
+      // Slow hydration now finishes with stale empty snapshot — must be discarded
+      resolveSlowHydration(staleHydrationSnapshot);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(selectAttentionBadgeCount(store.getState())).toBe(1);
+      expect(selectAttentionInbox(store.getState())).toEqual(freshSnapshot);
 
-    bridge.dispose();
+      bridge.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("skips attention refresh on streaming running step/token heartbeats and refreshes on state transitions", async () => {
@@ -634,22 +647,25 @@ describe("useBackendBridge attention inbox hydration and coalesced refresh", () 
       { api: mockApi, store }
     );
 
-    await bridge.start();
-    expect(getAttentionInbox).toHaveBeenCalledTimes(1);
+    vi.useFakeTimers();
+    try {
+      await bridge.start();
+      expect(getAttentionInbox).toHaveBeenCalledTimes(1);
 
-    // Pure streaming progress heartbeat must NOT trigger a backend query
-    emitTaskUpdated?.(heartbeatTask);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(getAttentionInbox).toHaveBeenCalledTimes(1);
+      // Pure streaming progress heartbeat must NOT trigger a backend query
+      emitTaskUpdated?.(heartbeatTask);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(getAttentionInbox).toHaveBeenCalledTimes(1);
 
-    // Transition to done MUST trigger a backend query
-    emitTaskUpdated?.(doneTask);
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(getAttentionInbox).toHaveBeenCalledTimes(2);
+      // Transition to done MUST trigger a backend query after debounce
+      emitTaskUpdated?.(doneTask);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(getAttentionInbox).toHaveBeenCalledTimes(2);
 
-    bridge.dispose();
+      bridge.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

@@ -656,6 +656,39 @@ impl WorkerPool {
         false
     }
 
+    /// Non-blocking variant of [`Self::detach_and_stop`]: detaches the run, fires `cancel_tx`,
+    /// and immediately delivers `SIGTERM` to the process group (zero `sleep`).
+    ///
+    /// Returns `Some(pid)` ONLY when no live interactive runner received `cancel_tx` (so the
+    /// caller can run async `SIGKILL` escalation via [`kill_process_group_async`]). When
+    /// `cancel_tx.send(())` succeeds, the runner owns `Child` and exclusively executes
+    /// `kill_process_group_async(pid)` BEFORE `child.wait()`, preventing any PID reuse race.
+    pub fn detach_and_send_sigterm(&self, task_id: &str) -> Option<u32> {
+        let mut map = self.lock_entries();
+        if let Some(mut entry) = map.remove(task_id) {
+            let pid = entry.pid.take();
+            let runner_notified = entry
+                .cancel_tx
+                .take()
+                .is_some_and(|tx| tx.send(()).is_ok());
+            drop(map);
+            if let Some(p) = pid {
+                if p != 0 {
+                    #[cfg(unix)]
+                    unsafe {
+                        let pgid = -(p as libc::pid_t);
+                        let _ = libc::kill(pgid, libc::SIGTERM);
+                        let _ = libc::kill(p as libc::pid_t, libc::SIGTERM);
+                    }
+                    if !runner_notified {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn stop_all(&self) {
         let drained: Vec<RunningEntry> = {
             let mut map = self.lock_entries();
@@ -869,5 +902,35 @@ mod tests {
         let slash = prepend_transient_worker_preamble(g, "/swarm refactor auth module");
         assert!(slash.starts_with("/swarm refactor auth module"));
         assert!(slash.contains("[Autonomous Execution Guidance"));
+    }
+
+    #[test]
+    fn test_detach_and_send_sigterm_defers_sigkill_to_live_runner_and_returns_pid_only_when_unowned(
+    ) {
+        let pool = WorkerPool::new();
+
+        // Case 1: Live runner still holds `cancel_rx` -> returns None so runner exclusively runs
+        // `kill_process_group_async(pid)` before `child.wait()` (zero PID reuse risk).
+        let (tx_live, mut rx_live) = oneshot::channel();
+        let run_live = pool.start_new_run("task-live".to_string(), tx_live);
+        // Use a non-existent high PID (never matches a real user process; kill() returns ESRCH safely)
+        pool.set_pid("task-live", run_live, u32::MAX / 2);
+        let fallback_pid = pool.detach_and_send_sigterm("task-live");
+        assert_eq!(
+            fallback_pid, None,
+            "live runner notified via cancel_tx must own delayed SIGKILL + child.wait()"
+        );
+        assert!(rx_live.try_recv().is_ok());
+        assert!(!pool.is_current_run("task-live", run_live));
+
+        // Case 2: `cancel_rx` was already dropped -> returns Some(pid) for caller fallback cleanup.
+        let (tx_dropped, rx_dropped) = oneshot::channel();
+        let run_orphan = pool.start_new_run("task-orphan".to_string(), tx_dropped);
+        drop(rx_dropped);
+        let dummy_pid = u32::MAX / 2;
+        pool.set_pid("task-orphan", run_orphan, dummy_pid);
+        let orphan_pid = pool.detach_and_send_sigterm("task-orphan");
+        assert_eq!(orphan_pid, Some(dummy_pid));
+        assert!(!pool.is_current_run("task-orphan", run_orphan));
     }
 }

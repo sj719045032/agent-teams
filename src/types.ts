@@ -330,6 +330,7 @@ export interface Task {
   branchName: string | null;
   baseBranch: string | null;
   prUrl?: string | null;
+  mergedPrHeadSha?: string | null;
   agyConversationId: string | null;
   latestStepText: string;
   latestStepKind?: TaskStepKind;

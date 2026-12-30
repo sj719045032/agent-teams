@@ -1262,9 +1262,7 @@ fn verify_existing_worktree_empty_and_branch_safe(
     branch_name: Option<&str>,
     base_branch: Option<&str>,
 ) -> Option<bool> {
-    let local_safety =
-        git::evaluate_worktree_cleanup_safety_with_pr(workdir, base_branch, false, None);
-    if !local_safety.safe || git::worktree_has_unmerged_changes(workdir, base_branch) {
+    if !git::is_worktree_safe_to_clean_local(workdir, base_branch, None) {
         return None;
     }
 
@@ -1285,10 +1283,6 @@ fn verify_existing_worktree_empty_and_branch_safe(
         return Some(false);
     }
 
-    let head_sha = git::head_commit_sha(Path::new(workdir)).ok()?;
-    if !git::is_commit_ancestor(workdir, &head_sha, valid_base) {
-        return None;
-    }
     Some(false)
 }
 
@@ -1433,6 +1427,7 @@ mod tests {
             branch_name: Some(br.clone()),
             base_branch: wt.base_branch.clone(),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -1471,6 +1466,7 @@ mod tests {
             branch_name: Some("master".into()),
             base_branch: Some("master".into()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -1533,6 +1529,7 @@ mod tests {
             branch_name: Some("master".into()),
             base_branch: Some("master".into()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -1642,6 +1639,7 @@ mod tests {
             branch_name: Some("feat/test".into()),
             base_branch: Some("main".into()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -1765,6 +1763,7 @@ mod tests {
                 branch_name: wt.branch_name.clone(),
                 base_branch: wt.base_branch.clone(),
                 pr_url: pr_url.map(str::to_string),
+                merged_pr_head_sha: None,
                 agy_conversation_id: Some(format!("conv-{}", id)),
                 latest_step_text: "done".into(),
                 latest_step_kind: crate::models::default_step_kind(),
@@ -2033,6 +2032,7 @@ mod tests {
             branch_name: wt.branch_name.clone(),
             base_branch: wt.base_branch.clone(),
             pr_url: Some("https://github.com/acme/toctou/pull/1".into()),
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -2293,6 +2293,7 @@ mod tests {
             branch_name: wt.branch_name.clone(),
             base_branch: wt.base_branch.clone(),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),

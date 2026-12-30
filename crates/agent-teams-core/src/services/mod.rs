@@ -12,6 +12,7 @@ pub mod delivery_service;
 pub mod diagnostics_service;
 pub mod file_preview;
 pub mod git_service;
+pub mod local_merge_sync_service;
 pub mod master_session_service;
 pub mod native_swarm;
 pub mod pr_sync_service;
@@ -27,6 +28,7 @@ pub mod watchdog;
 pub mod worker_event_service;
 pub mod workflow_service;
 pub mod workspace_deliverable_service;
+pub mod worktree_cleanup_service;
 
 /// Thread-safe per-key mutex registry shared across domain services (e.g. per-project Git locks
 /// and per-team lifecycle locks) without relying on process-global statics.

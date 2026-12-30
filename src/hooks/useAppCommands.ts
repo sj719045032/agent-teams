@@ -14,7 +14,7 @@ import type {
   Task,
   TeamDetail,
 } from "../types";
-import { appStoreActions } from "../store/appStore";
+import { appStore, appStoreActions } from "../store/appStore";
 import { useI18n } from "../i18n";
 import {
   projectToMention,
@@ -251,12 +251,17 @@ export function useAppCommands({
           );
           return false;
         }
-        const [refreshedTeams, refreshedTasks] = await Promise.all([
-          api.listTeams(),
-          api.listTasks(true),
-        ]);
-        appStoreActions.setTeams(refreshedTeams);
-        appStoreActions.setTasks(refreshedTasks);
+        // Apply immediate local team status patch from `outcome.team` to avoid flicker
+        // while relying on backend `teams-updated` / `tasks-updated` push (no redundant IPC).
+        if (outcome.team) {
+          const currentTeams = appStore.getState().teams;
+          const patched = currentTeams.map((detail) =>
+            detail.team.id === outcome.team!.id
+              ? { ...detail, team: outcome.team! }
+              : detail
+          );
+          appStoreActions.setTeams(patched);
+        }
         showToast("info", tRef.current("team.statusDisbanded"));
         return true;
       } catch (e) {
@@ -274,14 +279,7 @@ export function useAppCommands({
         const report = await api.disbandCompletedTeams({
           teamIds: completedTeams.map((item) => item.team.id),
         });
-        if (report.disbandedCount > 0) {
-          const [refreshedTeams, refreshedTasks] = await Promise.all([
-            api.listTeams(),
-            api.listTasks(true),
-          ]);
-          appStoreActions.setTeams(refreshedTeams);
-          appStoreActions.setTasks(refreshedTasks);
-        }
+        // Backend emits a single coalesced `teams-updated` + `tasks-updated` broadcast.
         const skippedReasons = formatTeamDisbandReasons(
           report.skipped.flatMap((item) => item.reasons),
           tRef.current

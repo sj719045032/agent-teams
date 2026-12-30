@@ -887,6 +887,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: Some("conv-1".into()),
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),

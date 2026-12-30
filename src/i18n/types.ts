@@ -1303,6 +1303,7 @@ export interface TranslationDict {
     singleTeamConfirmTitleHighRisk: string;
     singleTeamConfirmDesc: string;
     singleTeamConfirmOk: string;
+    singleTeamCheckingHint: string;
     singleTeamBlockedToast: string;
     batchTeamCleanedToast: string;
     batchTeamSkippedToast: string;

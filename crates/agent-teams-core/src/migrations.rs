@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 22;
+pub const LATEST_SCHEMA_VERSION: u32 = 23;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -346,6 +346,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 22,
         name: "team_conclusion_and_workspace_access",
         up: migrate_v22_team_conclusion_and_workspace_access,
+    },
+    Migration {
+        version: 23,
+        name: "worktree_cleanup_queue_and_merged_pr_sha",
+        up: migrate_v23_worktree_cleanup_queue_and_merged_pr_sha,
     },
 ];
 
@@ -1311,6 +1316,35 @@ fn migrate_v22_team_conclusion_and_workspace_access(conn: &Connection) -> Result
         "tasks",
         "mounted_task_ids_json",
         "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    Ok(())
+}
+
+fn migrate_v23_worktree_cleanup_queue_and_merged_pr_sha(conn: &Connection) -> Result<()> {
+    ensure_column(conn, "tasks", "merged_pr_head_sha", "TEXT")?;
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS pending_worktree_cleanups (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            team_id TEXT,
+            workdir TEXT NOT NULL,
+            branch_name TEXT,
+            base_branch TEXT,
+            owner_task_ids_json TEXT NOT NULL,
+            member_task_ids_json TEXT NOT NULL,
+            member_labels_json TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            reason TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_pending_wt_cleanups_status_created
+            ON pending_worktree_cleanups(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_pending_wt_cleanups_team_id
+            ON pending_worktree_cleanups(team_id);
+        ",
     )?;
     Ok(())
 }
@@ -2536,6 +2570,53 @@ mod tests {
             assert!(
                 column_exists(&conn, "tasks", col).unwrap(),
                 "expected tasks.{col}"
+            );
+        }
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v23_worktree_cleanup_queue_and_merged_pr_sha_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v22: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 22)
+            .collect();
+        run_migration_list(&conn, &up_to_v22).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 22);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 22);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (23..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        assert!(column_exists(&conn, "tasks", "merged_pr_head_sha").unwrap());
+        assert!(table_exists(&conn, "pending_worktree_cleanups").unwrap());
+        for col in [
+            "id",
+            "project_id",
+            "team_id",
+            "workdir",
+            "branch_name",
+            "base_branch",
+            "owner_task_ids_json",
+            "member_task_ids_json",
+            "member_labels_json",
+            "status",
+            "reason",
+            "attempts",
+            "created_at",
+            "updated_at",
+        ] {
+            assert!(
+                column_exists(&conn, "pending_worktree_cleanups", col).unwrap(),
+                "expected pending_worktree_cleanups.{col}"
             );
         }
 

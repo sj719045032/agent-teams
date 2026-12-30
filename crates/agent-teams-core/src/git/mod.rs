@@ -16,8 +16,8 @@ pub use cache::{
     SkippedDepLink, WorktreeCacheReport,
 };
 pub use diff::{
-    get_diff, get_diff_since_baseline, has_valid_merge_base, is_worktree_branch_locally_merged,
-    truncate_utf8_safely, TaskDiffOutcome,
+    get_diff, get_diff_since_baseline, get_diff_stats_only, has_valid_merge_base,
+    is_worktree_branch_locally_merged, truncate_utf8_safely, TaskDiffOutcome,
 };
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{
@@ -28,21 +28,23 @@ pub use pr::{
 pub use remote::{
     build_web_pr_url, execute_current_branch_push, extract_github_actions_run_id,
     fetch_github_run_failed_log, format_ci_failure_summary, inspect_git_context,
-    inspect_github_pr_info, parse_gh_pr_checks_json, prepare_current_branch_push,
-    probe_github_pr_checks, probe_github_pr_info, push_current_branch, strip_ansi_escape_codes,
+    inspect_github_pr_info, parse_gh_pr_checks_json, parse_github_pr_url,
+    parse_github_prs_batch_graphql_json, prepare_current_branch_push, probe_github_pr_checks,
+    probe_github_pr_info, probe_github_prs_batch, push_current_branch, strip_ansi_escape_codes,
     PreparedBranchPush, RemotePrLookupError,
 };
 pub use worktree::{
     cleanup_worktree, create_worktree_dir, evaluate_worktree_cleanup_safety,
-    evaluate_worktree_cleanup_safety_with_pr, is_commit_ancestor, merge_worktree,
-    normalize_workdir_key, plan_workdir_with_prompt, plan_workdir_with_prompt_in_root,
-    prepare_workdir, prepare_workdir_in_root, prepare_workdir_with_prompt, prune_worktrees,
-    recreate_worktree_from_base_in_root, repair_missing_worktree, run_worktree_init_script,
-    run_worktree_init_script_with_env, worktree_has_unmerged_changes, PreparedWorkdir,
-    WorkdirPlan, WorktreeRepairOutcome,
+    evaluate_worktree_cleanup_safety_with_pr, is_commit_ancestor, is_worktree_safe_to_clean_local,
+    merge_worktree, normalize_workdir_key, plan_workdir_with_prompt,
+    plan_workdir_with_prompt_in_root, prepare_workdir, prepare_workdir_in_root,
+    prepare_workdir_with_prompt, prune_worktrees, recreate_worktree_from_base_in_root,
+    repair_missing_worktree, run_worktree_init_script, run_worktree_init_script_with_env,
+    worktree_has_unmerged_changes, PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
 };
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -302,17 +304,197 @@ pub fn snapshot_workspace_baseline(workdir: &Path) -> Result<WorkspaceBaseline, 
 
 /// Compares `workdir`'s live state against `baseline`.
 ///
-/// Returns:
-/// - `Some(false)` when both `HEAD` commit SHA and working-tree hash match `baseline` exactly
-///   (proving the task introduced zero net workspace changes).
-/// - `Some(true)` when either `HEAD` or the working-tree hash differs from `baseline`.
-/// - `None` when the workspace state cannot be snapshotted (Fail-Closed fallback).
+/// Fast-path avoids spawning `git read-tree + git add -A + git write-tree` in the common cases:
+/// 1. `git rev-parse HEAD` differs from `baseline.head_commit_sha` -> immediately `Some(true)`.
+/// 2. `git status --porcelain` is empty -> compares `git rev-parse HEAD^{tree}` against
+///    `baseline.worktree_tree_hash` in ~1ms (zero temp index / zero working-tree staging).
+/// 3. Only when `HEAD` matches AND the working tree is currently dirty does it fall back to
+///    `compute_worktree_tree_hash_inner` to verify exact byte-level equivalence.
+///
+/// Returns `None` when the workspace state cannot be inspected (Fail-Closed fallback).
 pub fn workspace_changed_since_baseline(
     workdir: &Path,
     baseline: &WorkspaceBaseline,
 ) -> Option<bool> {
-    let current = snapshot_workspace_baseline(workdir).ok()?;
-    Some(&current != baseline)
+    if !workdir.exists() {
+        return None;
+    }
+    let dir_str = workdir.to_string_lossy();
+
+    // Step 1: Fast HEAD commit SHA check (1ms).
+    let head_out = git_cmd(&dir_str, &["rev-parse", "HEAD"]).ok()?;
+    let current_head = if head_out.status.success() {
+        String::from_utf8_lossy(&head_out.stdout).trim().to_string()
+    } else {
+        if !is_git_repo(&dir_str) {
+            return None;
+        }
+        String::new()
+    };
+
+    if current_head != baseline.head_commit_sha {
+        return Some(true);
+    }
+
+    // Step 2: Check cleanliness via `git status --porcelain` (1ms).
+    let status_out = git_cmd(&dir_str, &["status", "--porcelain"]).ok()?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let is_clean = String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
+    let has_head = !current_head.is_empty();
+
+    if is_clean && has_head {
+        let tree_out = git_cmd(&dir_str, &["rev-parse", "HEAD^{tree}"]).ok()?;
+        if tree_out.status.success() {
+            let tree_hash = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+            if !tree_hash.is_empty() {
+                return Some(tree_hash != baseline.worktree_tree_hash);
+            }
+        }
+    }
+
+    // Step 3: HEAD matches baseline and working tree is dirty -> exact non-mutating tree hash compare.
+    let current_tree = compute_worktree_tree_hash_inner(&dir_str, has_head).ok()?;
+    Some(current_tree != baseline.worktree_tree_hash)
+}
+
+/// Resolves the common `.git` directory for a standard repository or linked worktree
+/// purely via filesystem inspection (zero subprocesses).
+fn resolve_common_git_dir_fast(project_path: &Path) -> Option<PathBuf> {
+    let dot_git = project_path.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if !dot_git.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let raw_dir = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let git_dir = if Path::new(raw_dir).is_absolute() {
+        PathBuf::from(raw_dir)
+    } else {
+        project_path.join(raw_dir)
+    };
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.is_file() {
+        if let Ok(rel) = std::fs::read_to_string(&commondir_file) {
+            let trimmed = rel.trim();
+            if !trimmed.is_empty() {
+                let common = if Path::new(trimmed).is_absolute() {
+                    PathBuf::from(trimmed)
+                } else {
+                    git_dir.join(trimmed)
+                };
+                return Some(common);
+            }
+        }
+    }
+    Some(git_dir)
+}
+
+fn read_ref_from_common_dir(common_dir: &Path, full_ref: &str, depth: u8) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    let loose_path = common_dir.join(full_ref);
+    if loose_path.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&loose_path) {
+            let trimmed = content.trim();
+            if let Some(target) = trimmed.strip_prefix("ref:") {
+                let next_ref = target.trim();
+                if !next_ref.is_empty() && !next_ref.contains("..") {
+                    return read_ref_from_common_dir(common_dir, next_ref, depth + 1);
+                }
+            } else if trimmed.len() >= 40 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+
+    let packed_path = common_dir.join("packed-refs");
+    if packed_path.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&packed_path) {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('^') {
+                    continue;
+                }
+                let mut parts = trimmed.split_whitespace();
+                let (Some(sha), Some(ref_name)) = (parts.next(), parts.next()) else {
+                    continue;
+                };
+                if ref_name == full_ref
+                    && sha.len() >= 40
+                    && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Some(sha.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Zero-subprocess local branch tip SHA reader (<0.1ms).
+/// Reads `.git/refs/heads/<branch>` first and falls back to `.git/packed-refs`.
+pub fn read_local_branch_head_fast(project_path: &Path, branch: &str) -> Option<String> {
+    let br = branch.trim();
+    if br.is_empty()
+        || br.starts_with('-')
+        || br.starts_with('/')
+        || br.contains("..")
+        || br.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let common_dir = resolve_common_git_dir_fast(project_path)?;
+    let full_ref = format!("refs/heads/{}", br);
+    read_ref_from_common_dir(&common_dir, &full_ref, 0)
+}
+
+/// Executes a single `git branch --merged <base_branch> --format=%(refname:short) %(objectname)`
+/// command to return all local branches already merged into `base_branch` with their tip SHAs.
+pub fn list_merged_local_branches(
+    project_path: &str,
+    base_branch: &str,
+) -> Result<HashMap<String, String>> {
+    let base = base_branch.trim();
+    if base.is_empty() || base.starts_with('-') {
+        return Err(anyhow!("无效的基线分支名: {:?}", base_branch));
+    }
+    let out = git_cmd(
+        project_path,
+        &[
+            "branch",
+            "--merged",
+            base,
+            "--format=%(refname:short) %(objectname)",
+        ],
+    )?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!("查询已合并本地分支失败: {}", stderr));
+    }
+    let mut map = HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(name), Some(sha)) = (parts.next(), parts.next()) {
+            if !name.is_empty() && !sha.is_empty() {
+                map.insert(name.to_string(), sha.to_string());
+            }
+        }
+    }
+    Ok(map)
 }
 
 /// Detects the repository's real default base branch without hardcoded `"main"` assumptions:
@@ -529,6 +711,88 @@ mod tests {
             Some(true),
             "HEAD advancement must be detected as a workspace mutation even when tree hash matches"
         );
+
+        // Clean baseline fast-path parity: clean repo matches clean baseline (`HEAD^{tree}` path)
+        let clean_baseline = snapshot_workspace_baseline(&repo).unwrap();
+        assert_eq!(
+            workspace_changed_since_baseline(&repo, &clean_baseline),
+            Some(false)
+        );
+        // Clean repo compared against earlier dirty baseline -> Some(true)
+        assert_eq!(
+            workspace_changed_since_baseline(&repo, &baseline),
+            Some(true)
+        );
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_read_local_branch_head_fast_loose_and_packed_refs_and_list_merged() {
+        let repo = init_temp_repo("agent-teams-ref-sentinel");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let expected_main = head_commit_sha(&repo).unwrap();
+        // 1. Loose ref `.git/refs/heads/main`
+        assert_eq!(
+            read_local_branch_head_fast(&repo, "main").as_deref(),
+            Some(expected_main.as_str())
+        );
+        assert_eq!(read_local_branch_head_fast(&repo, "../HEAD"), None);
+        assert_eq!(read_local_branch_head_fast(&repo, "-main"), None);
+
+        // Create two feature branches: merge one into main, leave the other unmerged.
+        assert!(git_cmd(&repo_str, &["checkout", "-b", "feat/merged-fast"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(repo.join("m1.txt"), "merged\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: merged"])
+            .unwrap()
+            .status
+            .success());
+        let merged_sha = head_commit_sha(&repo).unwrap();
+
+        assert!(git_cmd(&repo_str, &["checkout", "main"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["merge", "--no-ff", "feat/merged-fast", "-m", "merge"])
+            .unwrap()
+            .status
+            .success());
+        let new_main = head_commit_sha(&repo).unwrap();
+        assert_ne!(new_main, expected_main);
+
+        assert!(git_cmd(&repo_str, &["checkout", "-b", "feat/unmerged-fast"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(repo.join("u1.txt"), "unmerged\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "feat: unmerged"])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["checkout", "main"]).unwrap().status.success());
+
+        // 2. Pack all refs so `.git/refs/heads/main` is removed and lives in `.git/packed-refs`
+        assert!(git_cmd(&repo_str, &["pack-refs", "--all", "--prune"])
+            .unwrap()
+            .status
+            .success());
+        assert!(!repo.join(".git/refs/heads/main").exists());
+        assert_eq!(
+            read_local_branch_head_fast(&repo, "main").as_deref(),
+            Some(new_main.as_str())
+        );
+
+        // 3. Single `list_merged_local_branches` returns merged branch + main, excluding unmerged
+        let merged_map = list_merged_local_branches(&repo_str, "main").unwrap();
+        assert_eq!(
+            merged_map.get("feat/merged-fast").map(String::as_str),
+            Some(merged_sha.as_str())
+        );
+        assert!(merged_map.contains_key("main"));
+        assert!(!merged_map.contains_key("feat/unmerged-fast"));
 
         let _ = fs::remove_dir_all(&repo);
     }

@@ -5,7 +5,6 @@ use super::TaskService;
 use crate::git;
 use crate::models::{normalize_mode, normalize_provider_id, Task, TaskEvent, TaskStatus};
 use anyhow::{anyhow, Result};
-use std::path::Path;
 
 pub const MAX_TASK_TITLE_CHARS: usize = 120;
 
@@ -196,27 +195,6 @@ impl TaskService {
     pub fn delete_task(&self, task_id: &str) -> Result<()> {
         let task_before = self.db.get_task(task_id).ok().flatten();
         if let Some(ref task) = task_before {
-            // Pre-evaluate cleanup safety (including optional remote PR merge check) OUTSIDE
-            // `project_git_lock` so slow network `gh` calls never stall concurrent project git ops.
-            let prechecked_safety = if task.isolation_type == crate::models::ISOLATION_WORKTREE {
-                self.db
-                    .get_project(&task.project_id)
-                    .ok()
-                    .flatten()
-                    .map(|proj| {
-                        git::evaluate_worktree_cleanup_safety(
-                            &proj.path,
-                            &task.workdir,
-                            task.branch_name.as_deref(),
-                            task.base_branch.as_deref(),
-                            task.pr_url.as_deref(),
-                            false,
-                        )
-                    })
-            } else {
-                None
-            };
-
             let git_lock = self.project_git_lock(&task.project_id);
             let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -258,27 +236,14 @@ impl TaskService {
                     self.clear_queued_task_followups(task_id);
                     self.cancel_task_approvals(task_id);
                 } else {
-                    let locally_unmerged = git::worktree_has_unmerged_changes(
+                    // Pure 2ms local safety check (zero synchronous `gh` network calls):
+                    // covers clean 0-commit, local merges, and remote PR merges persisted by `PrSyncService`.
+                    let safe_to_clean = git::is_worktree_safe_to_clean_local(
                         &locked_task.workdir,
                         locked_task.base_branch.as_deref(),
+                        locked_task.merged_pr_head_sha.as_deref(),
                     );
-                    let safe_via_merged_pr = if locally_unmerged {
-                        prechecked_safety.as_ref().is_some_and(|s| {
-                            s.safe
-                                && s.safe_reason
-                                    == Some(crate::models::WorktreeCleanupSafeReason::PrMerged)
-                                && !git::is_dirty(&locked_task.workdir)
-                                && s.verified_head_sha.as_deref().is_some_and(|expected_head| {
-                                    git::head_commit_sha(Path::new(&locked_task.workdir))
-                                        .ok()
-                                        .as_deref()
-                                        == Some(expected_head)
-                                })
-                        })
-                    } else {
-                        true
-                    };
-                    if locally_unmerged && !safe_via_merged_pr {
+                    if !safe_to_clean {
                         let branch_hint = locked_task.branch_name.as_deref().unwrap_or("worktree");
                         return Err(anyhow!(
                             "该任务的 Worktree ({}) 存在未合并或未提交的代码改动，请先合并或显式清理 Worktree 后再删除任务。",
@@ -414,6 +379,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: Some("agy-sess-123".to_string()),
             latest_step_text: "done".to_string(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -528,6 +494,7 @@ mod tests {
             branch_name: wt.branch_name.clone(),
             base_branch: wt.base_branch.clone(),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -607,6 +574,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -693,6 +661,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),

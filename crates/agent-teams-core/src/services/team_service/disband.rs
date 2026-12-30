@@ -3,106 +3,159 @@
 
 use super::TeamService;
 use crate::git;
-use crate::logging;
-use crate::models::{Task, TaskStatus, Team, TeamStatus};
+use crate::models::{
+    PendingWorktreeCleanupJob, Task, TaskStatus, Team, TeamStatus, WorktreeCleanupJobStatus,
+};
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, HashSet};
+use chrono::Utc;
+use std::collections::HashMap;
+use uuid::Uuid;
 
 struct WorktreeGroup {
     project_id: String,
     workdir: String,
     branch_name: Option<String>,
     base_branch: Option<String>,
-    pr_url: Option<String>,
     has_worktree_owner: bool,
-    owner_task_ids: HashSet<String>,
+    owner_task_ids: Vec<String>,
     member_ids: Vec<String>,
     member_labels: Vec<String>,
 }
 
 impl TeamService {
-    /// Disbands a collaboration team safely in two phases (see `docs/ARCHITECTURE.md` §4.2):
-    /// - Phase 1: Stops & detaches ALL active members (`running | queued | waiting_input`) first
-    ///   so no worker can still be executing inside any shared worktree.
-    /// - Phase 2: Deduplicates worktree paths (when multiple members share one worktree via
-    ///   `share_workdir_with`), checks uncommitted/unmerged changes, and ONLY auto-cleans clean
-    ///   worktrees once no member or external task is using them; strictly preserves dirty/unmerged
-    ///   worktrees and notifies the user.
-    /// - Finally archives non-error members cleanly while retaining error members for inspection.
+    /// Disbands a collaboration team via fast/slow path separation:
+    /// - Fast path (<50ms, zero `git`/`gh` subprocesses, zero synchronous `sleep(80ms)`):
+    ///   1. Non-blocking detach + immediate `SIGTERM` for all live members, offloading the 80ms
+    ///      `SIGKILL` escalation to a single Tokio task via `kill_process_group_async`.
+    ///   2. Single SQLite savepoint transaction (`commit_team_disband_tx`) atomically marking
+    ///      stopped/archived members, updating team status to `disbanded`, appending the initial
+    ///      system board notice, and enqueueing owned worktrees into `pending_worktree_cleanups`.
+    ///   3. Releases `team_lock`, notifies scheduler terminal callbacks, wakes
+    ///      `WorktreeCleanupService`, and emits `tasks-updated` / `teams-updated`.
+    /// - Slow path (asynchronous in `WorktreeCleanupService`):
+    ///   Acquires `team_lock -> project_git_lock`, re-verifies team is still `disbanded` and runs
+    ///   the 2ms local TOCTOU gate before `git worktree remove --force`; strictly preserves dirty,
+    ///   unmerged, restored, or externally referenced worktrees.
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
-        let t_lock = self.team_locks.get(team_id);
-        let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.disband_team_internal(team_id, true)
+    }
 
-        let _ = self
-            .db
-            .get_team(team_id)?
-            .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
-        let members = self.db.list_tasks_for_team(team_id)?;
-        let team_member_ids: HashSet<String> = members.iter().map(|m| m.id.clone()).collect();
-        let error_member_ids: HashSet<String> = members
-            .iter()
-            .filter(|m| m.has_status(TaskStatus::Error))
-            .map(|m| m.id.clone())
-            .collect();
+    pub(crate) fn disband_team_internal(&self, team_id: &str, emit_events: bool) -> Result<Team> {
+        let (disbanded_team, stopped_live_members, pids_to_kill, enqueued_cleanup_count) = {
+            let t_lock = self.team_locks.get(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        // Phase 1: Stop & detach ALL active members BEFORE inspecting or cleaning any worktree.
-        self.stop_active_team_members(&members);
+            let _ = self
+                .db
+                .get_team(team_id)?
+                .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+            let members = self.db.list_tasks_for_team(team_id)?;
 
-        // Phase 2: Deduplicate worktree paths across members (including `share_workdir_with` peers),
-        // check uncommitted/unmerged changes, and only auto-clean clean worktrees with no active users.
-        let worktree_groups = group_team_worktrees(&members);
-        let (cleaned_members, preserved_members, cleaned_task_ids) =
-            self.cleanup_team_worktree_groups(worktree_groups, &team_member_ids);
+            // Phase 1: Non-blocking stop & detach ALL active members (zero synchronous `sleep`).
+            let mut stopped_live_members: Vec<Task> = Vec::new();
+            let mut live_member_ids: Vec<String> = Vec::new();
+            let mut pids_to_kill: Vec<u32> = Vec::new();
+            let mut archive_member_ids: Vec<String> = Vec::new();
 
-        // Archive non-error members cleanly while retaining error members for inspection.
-        for m in &members {
-            if !error_member_ids.contains(&m.id) && !m.has_status(TaskStatus::Archived) {
-                let step = if cleaned_task_ids.contains(&m.id) {
-                    "已清理 Worktree 并归档"
-                } else {
-                    "小队已解散并归档"
-                };
-                let _ = self.db.update_task_status_if(
-                    &m.id,
-                    TaskStatus::DISBAND_ARCHIVE_STATUS_STRS,
-                    TaskStatus::Archived.as_str(),
-                    Some(step),
-                    None,
-                    None,
-                    None,
-                );
+            for m in &members {
+                self.task_service.clear_worktree_tracking(&m.id);
+                if m.is_live() {
+                    self.approval_service.cancel_for_task(&m.id);
+                    self.stall_alerts.clear(&m.id);
+                    self.task_service.remove_queued_launch(&m.id);
+                    if let Some(pid) = self
+                        .task_service
+                        .detach_and_stop_task_worker_nonblocking(&m.id)
+                    {
+                        pids_to_kill.push(pid);
+                    }
+                    live_member_ids.push(m.id.clone());
+                    stopped_live_members.push(m.clone());
+                }
+                if !m.has_status(TaskStatus::Error) && !m.has_status(TaskStatus::Archived) {
+                    archive_member_ids.push(m.id.clone());
+                }
             }
+
+            // Phase 2: Group owned worktrees into persistent cleanup jobs (zero Git I/O here).
+            let now = Utc::now().timestamp_millis();
+            let cleanup_jobs: Vec<PendingWorktreeCleanupJob> = group_team_worktrees(&members)
+                .into_iter()
+                .filter(|g| g.has_worktree_owner)
+                .map(|g| PendingWorktreeCleanupJob {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: g.project_id,
+                    team_id: Some(team_id.to_string()),
+                    workdir: g.workdir,
+                    branch_name: g.branch_name,
+                    base_branch: g.base_branch,
+                    owner_task_ids: g.owner_task_ids,
+                    member_task_ids: g.member_ids,
+                    member_labels: g.member_labels,
+                    status: WorktreeCleanupJobStatus::Pending,
+                    reason: Some("team_disband".to_string()),
+                    attempts: 0,
+                    created_at: now,
+                    updated_at: now,
+                })
+                .collect();
+
+            let initial_note = if cleanup_jobs.is_empty() {
+                "小队已解散，所有活跃成员已停止。".to_string()
+            } else {
+                "小队已解散，所有活跃成员已停止。后台正在安全核验并清理无改动的临时 Worktree。"
+                    .to_string()
+            };
+
+            let disbanded_team = self.db.commit_team_disband_tx(
+                team_id,
+                &live_member_ids,
+                &archive_member_ids,
+                &initial_note,
+                &cleanup_jobs,
+            )?;
+
+            (
+                disbanded_team,
+                stopped_live_members,
+                pids_to_kill,
+                cleanup_jobs.len(),
+            )
+        };
+
+        // Release `team_lock` BEFORE async process escalation, scheduler callbacks, and event emission.
+        if !pids_to_kill.is_empty() {
+            self.runtime.spawn(async move {
+                let mut handles = Vec::with_capacity(pids_to_kill.len());
+                for pid in pids_to_kill {
+                    handles.push(tokio::spawn(crate::worker::kill_process_group_async(pid)));
+                }
+                for h in handles {
+                    let _ = h.await;
+                }
+            });
         }
 
-        self.db
-            .update_team_status(team_id, TeamStatus::Disbanded.as_str())?;
+        for m in &stopped_live_members {
+            self.task_service.on_task_terminal_state(
+                Some(m),
+                &m.id,
+                TaskStatus::Stopped.as_str(),
+                None,
+                true,
+            );
+        }
 
-        let mut note_parts = vec!["小队已解散，所有活跃成员已停止。".to_string()];
-        if !cleaned_members.is_empty() {
-            note_parts.push(format!(
-                "已自动清理无改动的临时 Worktree：{}。",
-                cleaned_members.join("、")
-            ));
+        if enqueued_cleanup_count > 0 {
+            self.worktree_cleanup_service.notify();
         }
-        if !preserved_members.is_empty() {
-            note_parts.push(format!(
-                "⚠ 以下成员仍有未合并的代码改动，已保留其 Worktree，请点开成员详情先验收/合并：{}。",
-                preserved_members.join("、")
-            ));
+
+        if emit_events {
+            self.task_service.emit_tasks_changed();
+            self.emit_teams_changed();
         }
-        let _ = self.db.append_team_message(
-            team_id,
-            None,
-            "system",
-            &[],
-            &note_parts.join("\n"),
-            "",
-        );
-        self.task_service.emit_tasks_changed();
-        self.emit_teams_changed();
-        self.db
-            .get_team(team_id)?
-            .ok_or_else(|| anyhow!("读取解散后的小队失败"))
+
+        Ok(disbanded_team)
     }
 
     /// Restores (undisbands) a `TeamStatus::Disbanded` collaboration team safely:
@@ -201,6 +254,10 @@ impl TeamService {
                 return Err(anyhow!("小队状态已发生变化，无法恢复"));
             }
 
+            // Immediately cancel any queued background worktree cleanups for this team under
+            // `team_lock` so restored worktrees can never be removed asynchronously.
+            let _ = self.db.cancel_pending_worktree_cleanups_for_team(team_id);
+
             // Normalize any worktree whose on-disk directory vanished while disbanded (e.g. manual
             // deletion or GC) to `worktree_cleaned` so subsequent `@mention` wake / resume runs
             // `ensure_worktree_for_cleaned_task` and recreates a clean isolated worktree instead
@@ -282,162 +339,6 @@ impl TeamService {
         self.emit_teams_changed();
         self.get_team_detail(team_id)
     }
-
-    fn stop_active_team_members(&self, members: &[Task]) {
-        for m in members {
-            self.task_service.clear_worktree_tracking(&m.id);
-            if m.is_live() {
-                self.approval_service.cancel_for_task(&m.id);
-                self.stall_alerts.clear(&m.id);
-                self.task_service.remove_queued_launch(&m.id);
-                self.task_service.detach_and_stop_task_worker(&m.id);
-                let _ = self.db.update_task_status_if(
-                    &m.id,
-                    TaskStatus::LIVE_STATUS_STRS,
-                    TaskStatus::Stopped.as_str(),
-                    Some("小队解散，已停止成员"),
-                    None,
-                    None,
-                    None,
-                );
-                let _ = self.db.append_task_event(
-                    &m.id,
-                    TaskStatus::Stopped.as_str(),
-                    None,
-                    None,
-                    "小队解散，进程已中止",
-                );
-                self.task_service.on_task_terminal_state(
-                    Some(m),
-                    &m.id,
-                    TaskStatus::Stopped.as_str(),
-                    None,
-                    true,
-                );
-            }
-        }
-    }
-
-    fn cleanup_team_worktree_groups(
-        &self,
-        worktree_groups: Vec<WorktreeGroup>,
-        team_member_ids: &HashSet<String>,
-    ) -> (Vec<String>, Vec<String>, HashSet<String>) {
-        let mut cleaned_members: Vec<String> = Vec::new();
-        let mut preserved_members: Vec<String> = Vec::new();
-        let mut cleaned_task_ids: HashSet<String> = HashSet::new();
-
-        for group in worktree_groups {
-            if !group.has_worktree_owner {
-                // Only `shared` references to an externally-owned worktree; never clean it here.
-                continue;
-            }
-            let group_key = git::normalize_workdir_key(&group.workdir);
-            let group_label = group.member_labels.join("、");
-            let branch_hint = group.branch_name.as_deref().unwrap_or("worktree");
-
-            let Ok(Some(project)) = self.db.get_project(&group.project_id) else {
-                preserved_members.push(format!("{} ({})", group_label, branch_hint));
-                continue;
-            };
-
-            // Pre-evaluate cleanup safety (including optional remote PR merge check) OUTSIDE
-            // `project_git_lock` so network `gh` calls never stall concurrent git operations.
-            let prechecked_safety = git::evaluate_worktree_cleanup_safety(
-                &project.path,
-                &group.workdir,
-                group.branch_name.as_deref(),
-                group.base_branch.as_deref(),
-                group.pr_url.as_deref(),
-                false,
-            );
-
-            // Hold project_git_lock across active-ref check, TOCTOU safety re-check, and cleanup
-            // so no concurrent task dispatch/edit can race with worktree removal.
-            let git_lock = self.project_git_locks.get(&group.project_id);
-            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-            let project_tasks = self
-                .db
-                .list_tasks_for_project(&group.project_id)
-                .unwrap_or_default();
-            let any_active_in_wt = project_tasks
-                .iter()
-                .any(|t| git::normalize_workdir_key(&t.workdir) == group_key && t.is_live());
-            let any_external_ref = project_tasks.iter().any(|t| {
-                !team_member_ids.contains(&t.id)
-                    && git::normalize_workdir_key(&t.workdir) == group_key
-            });
-
-            if any_active_in_wt || any_external_ref {
-                preserved_members.push(format!("{} ({})", group_label, branch_hint));
-                continue;
-            }
-
-            let locally_unmerged =
-                git::worktree_has_unmerged_changes(&group.workdir, group.base_branch.as_deref());
-            let safe_via_merged_pr = if locally_unmerged {
-                prechecked_safety.safe
-                    && prechecked_safety.safe_reason
-                        == Some(crate::models::WorktreeCleanupSafeReason::PrMerged)
-                    && !git::is_dirty(&group.workdir)
-                    && prechecked_safety
-                        .verified_head_sha
-                        .as_deref()
-                        .is_some_and(|expected_head| {
-                            git::head_commit_sha(std::path::Path::new(&group.workdir))
-                                .ok()
-                                .as_deref()
-                                == Some(expected_head)
-                        })
-            } else {
-                true
-            };
-            if locally_unmerged && !safe_via_merged_pr {
-                preserved_members.push(format!("{} ({})", group_label, branch_hint));
-                continue;
-            }
-
-            match git::cleanup_worktree(
-                &project.path,
-                &group.workdir,
-                group.branch_name.as_deref(),
-                true,
-            ) {
-                Ok(msg) => {
-                    for tid in &group.member_ids {
-                        let next_iso = if group.owner_task_ids.contains(tid) {
-                            crate::models::ISOLATION_WORKTREE_CLEANED
-                        } else {
-                            crate::models::ISOLATION_DIRECT
-                        };
-                        let _ = self.db.update_task_workdir_and_isolation(
-                            tid,
-                            next_iso,
-                            &project.path,
-                            group.base_branch.as_deref(),
-                        );
-                        let _ = self.db.clear_task_conversation_id(tid);
-                        if group.owner_task_ids.contains(tid) {
-                            let _ = self.db.update_task_diff_stats(tid, 0, 0, 0);
-                        }
-                        let _ = self.db.append_task_event(tid, "cleanup", None, None, &msg);
-                        cleaned_task_ids.insert(tid.clone());
-                    }
-                    cleaned_members.push(group_label);
-                }
-                Err(e) => {
-                    logging::warn(
-                        "team-disband",
-                        &format!("解散小队自动清理 Worktree {} 失败: {}", group.workdir, e),
-                    );
-                    preserved_members.push(format!("{} ({})", group_label, branch_hint));
-                }
-            }
-        }
-
-        (cleaned_members, preserved_members, cleaned_task_ids)
-    }
 }
 
 fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
@@ -461,7 +362,9 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
             let g = &mut worktree_groups[idx];
             if m.isolation_type == "worktree" {
                 g.has_worktree_owner = true;
-                g.owner_task_ids.insert(m.id.clone());
+                if !g.owner_task_ids.contains(&m.id) {
+                    g.owner_task_ids.push(m.id.clone());
+                }
                 if g.branch_name.is_none() {
                     g.branch_name = m.branch_name.clone();
                 }
@@ -469,24 +372,21 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
                     g.base_branch = m.base_branch.clone();
                 }
             }
-            if g.pr_url.is_none() {
-                g.pr_url = m.pr_url.clone();
-            }
             g.member_ids.push(m.id.clone());
             g.member_labels.push(label);
         } else {
             let idx = worktree_groups.len();
             group_idx_by_key.insert(key, idx);
-            let mut owner_task_ids = HashSet::new();
-            if m.isolation_type == "worktree" {
-                owner_task_ids.insert(m.id.clone());
-            }
+            let owner_task_ids = if m.isolation_type == "worktree" {
+                vec![m.id.clone()]
+            } else {
+                Vec::new()
+            };
             worktree_groups.push(WorktreeGroup {
                 project_id: m.project_id.clone(),
                 workdir: m.workdir.clone(),
                 branch_name: m.branch_name.clone(),
                 base_branch: m.base_branch.clone(),
-                pr_url: m.pr_url.clone(),
                 has_worktree_owner: m.isolation_type == "worktree",
                 owner_task_ids,
                 member_ids: vec![m.id.clone()],
@@ -628,6 +528,7 @@ mod tests {
                 branch_name: br.map(str::to_string),
                 base_branch: Some("main".into()),
                 pr_url: None,
+                merged_pr_head_sha: None,
                 agy_conversation_id: None,
                 latest_step_text: String::new(),
                 latest_step_kind: crate::models::default_step_kind(),
@@ -704,6 +605,16 @@ mod tests {
         assert!(!orch.workers.is_current_run("m-clean", r3));
         assert_eq!(orch.scheduler.snapshot().running_count, 0);
 
+        // Fast path returns immediately with team disbanded & members archived; worktrees are
+        // queued for background WorktreeCleanupService.
+        assert_eq!(db.count_pending_worktree_cleanups().unwrap(), 2);
+
+        // Drain background cleanup queue deterministically.
+        let processed = orch
+            .worktree_cleanup_service
+            .drain_pending_cleanups_blocking();
+        assert_eq!(processed, 2);
+
         // Phase 2 guarantees shared dirty worktree is preserved intact while clean worktree is removed
         assert!(
             dirty_file.exists(),
@@ -727,10 +638,14 @@ mod tests {
         assert_eq!(m_owner_after.isolation_type, "worktree");
 
         let msgs = db.list_team_messages("team-disband-1", None, 20).unwrap();
-        let last_msg = &msgs.last().unwrap().content;
-        assert!(last_msg.contains("@helper-agy"));
-        assert!(last_msg.contains("@dev-codex"));
-        assert!(last_msg.contains("@reviewer-claude"));
+        let combined_msgs = msgs
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(combined_msgs.contains("@helper-agy"));
+        assert!(combined_msgs.contains("@dev-codex"));
+        assert!(combined_msgs.contains("@reviewer-claude"));
 
         let _ = git::cleanup_worktree(
             &repo_str,
@@ -862,6 +777,7 @@ mod tests {
             branch_name: br.map(str::to_string),
             base_branch: Some("main".into()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: String::new(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -911,8 +827,10 @@ mod tests {
         // Cannot restore a team that is NOT disbanded
         assert!(orch.restore_team("team-restore-completed").is_err());
 
-        // Disband -> clean_wt removed, dirty_wt preserved, members archived
+        // Disband -> enqueue cleanups, then drain background cleanup worker
         orch.disband_team("team-restore-completed").unwrap();
+        orch.worktree_cleanup_service
+            .drain_pending_cleanups_blocking();
         assert!(!Path::new(&clean_wt.workdir).exists());
         assert!(dirty_file.exists());
         assert_eq!(
@@ -1146,6 +1064,7 @@ mod tests {
             branch_name: wt.branch_name.clone(),
             base_branch: Some("main".into()),
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: Some("old-conv".into()),
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),
@@ -1212,6 +1131,319 @@ mod tests {
             true,
         );
         let _ = std::fs::remove_dir_all(db.worktrees_root());
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_disband_then_immediate_restore_cancels_pending_cleanup_and_preserves_clean_worktree(
+    ) {
+        let repo_dir =
+            std::env::temp_dir().join(format!("agent-teams-race-restore-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&crate::models::Project {
+            id: "proj-race".into(),
+            name: "race-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let clean_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "race-demo",
+            "cccc3333-race",
+            "clean wt race",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+
+        db.insert_team(&Team {
+            id: "team-race".into(),
+            title: "Race Team".into(),
+            goal: "Verify restore cancels cleanup".into(),
+            status: TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        db.insert_task(&Task {
+            id: "m-race".into(),
+            project_id: "proj-race".into(),
+            project_name: "race-demo".into(),
+            title: "coder".into(),
+            prompt: "work".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: clean_wt.workdir.clone(),
+            branch_name: clean_wt.branch_name.clone(),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-race".into()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // 1. Disband enqueues pending cleanup job
+        orch.disband_team("team-race").unwrap();
+        assert_eq!(db.count_pending_worktree_cleanups().unwrap(), 1);
+
+        // 2. User immediately clicks Restore BEFORE background cleanup runs
+        let restored = orch.restore_team("team-race").unwrap();
+        assert_eq!(restored.team.status, TeamStatus::Completed.as_str());
+        assert_eq!(db.count_pending_worktree_cleanups().unwrap(), 0);
+        let jobs = db.list_worktree_cleanup_jobs_for_team("team-race").unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, WorktreeCleanupJobStatus::Cancelled);
+
+        // 3. Even if a stale claimed job executes after restore, `team_lock` + DB status check
+        //    MUST cancel it and NEVER delete the restored worktree!
+        let stale_job = jobs[0].clone();
+        let outcome = orch
+            .worktree_cleanup_service
+            .execute_single_job_blocking(stale_job);
+        assert_eq!(outcome.status, Some(WorktreeCleanupJobStatus::Cancelled));
+        assert!(
+            Path::new(&clean_wt.workdir).exists(),
+            "restored team's clean worktree MUST NEVER be deleted"
+        );
+        assert_eq!(
+            db.get_task("m-race").unwrap().unwrap().isolation_type,
+            "worktree"
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &clean_wt.workdir, clean_wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_worktree_cleanup_crash_recovery_resumes_running_job_once() {
+        let repo_dir =
+            std::env::temp_dir().join(format!("agent-teams-crash-wt-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&crate::models::Project {
+            id: "proj-crash".into(),
+            name: "crash-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let clean_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "crash-demo",
+            "dddd4444-crash",
+            "crash recovery wt",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+
+        db.insert_team(&Team {
+            id: "team-crash".into(),
+            title: "Crash Team".into(),
+            goal: "Recover running job".into(),
+            status: TeamStatus::Disbanded.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "m-crash".into(),
+            project_id: "proj-crash".into(),
+            project_name: "crash-demo".into(),
+            title: "coder".into(),
+            prompt: "work".into(),
+            status: TaskStatus::Archived.as_str().into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: clean_wt.workdir.clone(),
+            branch_name: clean_wt.branch_name.clone(),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: "archived".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-crash".into()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // Simulate a job left stuck in `running` when the app crashed mid-cleanup
+        db.enqueue_worktree_cleanup_jobs(&[PendingWorktreeCleanupJob {
+            id: "job-stuck-running".into(),
+            project_id: "proj-crash".into(),
+            team_id: Some("team-crash".into()),
+            workdir: clean_wt.workdir.clone(),
+            branch_name: clean_wt.branch_name.clone(),
+            base_branch: Some("main".into()),
+            owner_task_ids: vec!["m-crash".into()],
+            member_task_ids: vec!["m-crash".into()],
+            member_labels: vec!["@coder".into()],
+            status: WorktreeCleanupJobStatus::Running,
+            reason: Some("team_disband".into()),
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+        }])
+        .unwrap();
+
+        // Before startup reset, drain finds 0 pending jobs
+        assert_eq!(
+            orch.worktree_cleanup_service
+                .drain_pending_cleanups_blocking(),
+            0
+        );
+        assert!(Path::new(&clean_wt.workdir).exists());
+
+        // Startup recovery resets `running` -> `pending`, then drain cleans once and marks `done`
+        let reset = db.reset_running_worktree_cleanups_on_startup().unwrap();
+        assert_eq!(reset, 1);
+        assert_eq!(
+            orch.worktree_cleanup_service
+                .drain_pending_cleanups_blocking(),
+            1
+        );
+        assert!(!Path::new(&clean_wt.workdir).exists());
+        let jobs = db.list_worktree_cleanup_jobs_for_team("team-crash").unwrap();
+        assert_eq!(jobs[0].status, WorktreeCleanupJobStatus::Done);
+        assert_eq!(
+            db.get_task("m-crash").unwrap().unwrap().isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
+
+        // Second drain is strictly a no-op (never double-deletes)
+        assert_eq!(
+            orch.worktree_cleanup_service
+                .drain_pending_cleanups_blocking(),
+            0
+        );
+
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

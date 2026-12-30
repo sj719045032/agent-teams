@@ -1,10 +1,15 @@
 //! Team lifecycle and team collaboration board message persistence on `Database`.
 
+use super::worktree_cleanups::enqueue_worktree_cleanup_jobs_in_tx;
 use super::Database;
-use crate::models::{Attachment, Team, TeamConclusionSource, TeamMessage, TeamStatus};
-use anyhow::Result;
+use crate::models::{
+    Attachment, PendingWorktreeCleanupJob, Task, TaskStatus, Team, TeamConclusionSource,
+    TeamDetail, TeamMessage, TeamStatus,
+};
+use anyhow::{anyhow, Result};
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 
 fn escape_like_pattern(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
@@ -513,6 +518,275 @@ impl Database {
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         }
     }
+
+    fn map_team_message_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TeamMessage> {
+        let m_raw: String = row.get(4)?;
+        let mentions: Vec<String> = serde_json::from_str(&m_raw).unwrap_or_default();
+        let att_raw: String = row.get(7).unwrap_or_else(|_| "[]".to_string());
+        let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
+        let is_conclusion_int: i64 = row.get(9).unwrap_or(0);
+        Ok(TeamMessage {
+            seq: row.get(0)?,
+            team_id: row.get(1)?,
+            sender_task_id: row.get(2)?,
+            sender_name: row.get(3)?,
+            mentions,
+            content: row.get(5)?,
+            artifact_summary: row.get(6)?,
+            attachments,
+            is_conclusion: is_conclusion_int != 0,
+            created_at: row.get(8)?,
+        })
+    }
+
+    fn list_tasks_for_teams_on_conn(
+        conn: &Connection,
+        team_ids: &[String],
+    ) -> Result<HashMap<String, Vec<Task>>> {
+        let mut by_team: HashMap<String, Vec<Task>> = HashMap::new();
+        if team_ids.is_empty() {
+            return Ok(by_team);
+        }
+        let placeholders = (1..=team_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT t.id, t.project_id, p.name, t.title, t.prompt, t.status, t.mode, t.model, t.provider, t.isolation_type,
+                    t.workdir, t.branch_name, t.base_branch, t.agy_conversation_id,
+                    t.latest_step_text, t.final_summary, t.error_message, t.waiting_reason,
+                    t.total_tokens, t.diff_files_count, t.diff_additions, t.diff_deletions,
+                    t.last_activity_at, t.created_at, t.updated_at, t.team_id, t.member_name, t.pr_url, t.latest_step_kind,
+                    t.verify_retries_used, t.inherit_workdir_from, t.workflow_run_id, t.workflow_step_id,
+                    t.access_mode, t.mounted_task_ids_json, t.merged_pr_head_sha
+             FROM tasks t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.team_id IN ({placeholders})
+             ORDER BY t.created_at ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(team_ids.iter()), Self::map_task_row)?;
+        for row in rows {
+            let task = row?;
+            if let Some(tid) = task.team_id.clone() {
+                by_team.entry(tid).or_default().push(task);
+            }
+        }
+        Ok(by_team)
+    }
+
+    fn list_recent_team_messages_for_teams_on_conn(
+        conn: &Connection,
+        team_ids: &[String],
+        per_team_limit: i64,
+    ) -> Result<HashMap<String, Vec<TeamMessage>>> {
+        let mut by_team: HashMap<String, Vec<TeamMessage>> = HashMap::new();
+        if team_ids.is_empty() {
+            return Ok(by_team);
+        }
+        let lim = per_team_limit.clamp(1, 500);
+        let placeholders = (1..=team_ids.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_idx = team_ids.len() + 1;
+        let sql = format!(
+            "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content,
+                    artifact_summary, attachments_json, created_at, is_conclusion
+             FROM (
+                 SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content,
+                        artifact_summary, attachments_json, created_at, is_conclusion,
+                        ROW_NUMBER() OVER (PARTITION BY team_id ORDER BY seq DESC) AS rn
+                 FROM team_messages
+                 WHERE team_id IN ({placeholders})
+             )
+             WHERE rn <= ?{limit_idx}
+             ORDER BY team_id ASC, seq ASC"
+        );
+        let mut param_values: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(team_ids.len() + 1);
+        for id in team_ids {
+            param_values.push(rusqlite::types::Value::Text(id.clone()));
+        }
+        param_values.push(rusqlite::types::Value::Integer(lim));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(param_values),
+            Self::map_team_message_row,
+        )?;
+        for row in rows {
+            let msg = row?;
+            by_team.entry(msg.team_id.clone()).or_default().push(msg);
+        }
+        Ok(by_team)
+    }
+
+    /// Batch-fetches all member tasks for the given `team_ids` in a single query.
+    pub fn list_tasks_for_teams(&self, team_ids: &[String]) -> Result<HashMap<String, Vec<Task>>> {
+        let conn = self.lock_conn();
+        Self::list_tasks_for_teams_on_conn(&conn, team_ids)
+    }
+
+    /// Batch-fetches the most recent `per_team_limit` board messages for every team in `team_ids`
+    /// using a single SQLite window-function query (eliminating N+1 queries in `hydrate_team_details`).
+    pub fn list_recent_team_messages_for_teams(
+        &self,
+        team_ids: &[String],
+        per_team_limit: i64,
+    ) -> Result<HashMap<String, Vec<TeamMessage>>> {
+        let conn = self.lock_conn();
+        Self::list_recent_team_messages_for_teams_on_conn(&conn, team_ids, per_team_limit)
+    }
+
+    /// Hydrates a list of [`Team`]s into [`TeamDetail`]s under a single SQLite connection lock
+    /// (2 batched queries total instead of 2N queries).
+    pub fn hydrate_team_details_batch(
+        &self,
+        teams: Vec<Team>,
+        per_team_msg_limit: i64,
+    ) -> Result<Vec<TeamDetail>> {
+        if teams.is_empty() {
+            return Ok(Vec::new());
+        }
+        let team_ids: Vec<String> = teams.iter().map(|t| t.id.clone()).collect();
+        let conn = self.lock_conn();
+        let mut tasks_by_team = Self::list_tasks_for_teams_on_conn(&conn, &team_ids)?;
+        let mut msgs_by_team =
+            Self::list_recent_team_messages_for_teams_on_conn(&conn, &team_ids, per_team_msg_limit)?;
+        let mut out = Vec::with_capacity(teams.len());
+        for team in teams {
+            let members = tasks_by_team.remove(&team.id).unwrap_or_default();
+            let messages = msgs_by_team.remove(&team.id).unwrap_or_default();
+            out.push(TeamDetail {
+                team,
+                members,
+                messages,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Single-transaction fast-path disband commit:
+    /// - Marks live members `stopped` + appends `stopped` task event;
+    /// - Archives non-error, non-archived members;
+    /// - Transitions team status to `disbanded`;
+    /// - Appends system disband notice to `team_messages`;
+    /// - Enqueues `cleanup_jobs` into `pending_worktree_cleanups`.
+    pub fn commit_team_disband_tx(
+        &self,
+        team_id: &str,
+        live_member_ids: &[String],
+        archive_member_ids: &[String],
+        system_note: &str,
+        cleanup_jobs: &[PendingWorktreeCleanupJob],
+    ) -> Result<Team> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute_batch("SAVEPOINT team_disband_tx;")?;
+
+        let result: Result<Team> = (|| {
+            // 1. Mark stopped for live members + record stopped task event
+            for mid in live_member_ids {
+                let changed = conn.execute(
+                    "UPDATE tasks
+                     SET status = ?1,
+                         latest_step_text = ?2,
+                         latest_step_kind = 'step',
+                         error_message = NULL,
+                         waiting_reason = NULL,
+                         last_activity_at = ?3,
+                         updated_at = ?3
+                     WHERE id = ?4 AND status IN (?5, ?6, ?7)",
+                    params![
+                        TaskStatus::Stopped.as_str(),
+                        "小队解散，已停止成员",
+                        now,
+                        mid,
+                        TaskStatus::Running.as_str(),
+                        TaskStatus::Queued.as_str(),
+                        TaskStatus::WaitingInput.as_str(),
+                    ],
+                )?;
+                if changed > 0 {
+                    conn.execute(
+                        "INSERT INTO task_events (task_id, event_type, step_index, step_type, content, attachments_json, created_at)
+                         VALUES (?1, ?2, NULL, NULL, ?3, '[]', ?4)",
+                        params![mid, TaskStatus::Stopped.as_str(), "小队解散，进程已中止", now],
+                    )?;
+                }
+            }
+
+            // 2. Archive non-error, non-archived members cleanly
+            for mid in archive_member_ids {
+                conn.execute(
+                    "UPDATE tasks
+                     SET status = ?1,
+                         latest_step_text = ?2,
+                         latest_step_kind = 'step',
+                         error_message = NULL,
+                         waiting_reason = NULL,
+                         last_activity_at = ?3,
+                         updated_at = ?3
+                     WHERE id = ?4 AND status IN (?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        TaskStatus::Archived.as_str(),
+                        "小队已解散并归档",
+                        now,
+                        mid,
+                        TaskStatus::Queued.as_str(),
+                        TaskStatus::Running.as_str(),
+                        TaskStatus::Standby.as_str(),
+                        TaskStatus::WaitingInput.as_str(),
+                        TaskStatus::Done.as_str(),
+                        TaskStatus::Stopped.as_str(),
+                    ],
+                )?;
+            }
+
+            // 3. Transition team status to Disbanded
+            conn.execute(
+                "UPDATE teams SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                params![TeamStatus::Disbanded.as_str(), now, team_id],
+            )?;
+
+            // 4. Append system notice to team board
+            conn.execute(
+                "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, is_conclusion, created_at)
+                 VALUES (?1, NULL, 'system', '[]', ?2, '', '[]', 0, ?3)",
+                params![team_id, system_note, now],
+            )?;
+
+            // 5. Enqueue background worktree cleanup jobs
+            enqueue_worktree_cleanup_jobs_in_tx(&conn, cleanup_jobs)?;
+
+            // 6. Read back updated Team
+            let team = conn
+                .query_row(
+                    "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                            conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
+                     FROM teams WHERE id = ?1",
+                    params![team_id],
+                    Self::map_team_row,
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("读取解散后的小队失败"))?;
+            Ok(team)
+        })();
+
+        match result {
+            Ok(team) => {
+                conn.execute_batch("RELEASE SAVEPOINT team_disband_tx;")?;
+                Ok(team)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(
+                    "ROLLBACK TO SAVEPOINT team_disband_tx; RELEASE SAVEPOINT team_disband_tx;",
+                );
+                Err(err)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -588,6 +862,7 @@ mod tests {
             branch_name: None,
             base_branch: None,
             pr_url: None,
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "waiting approval".to_string(),
             latest_step_kind: crate::models::default_step_kind(),

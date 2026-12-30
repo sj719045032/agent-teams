@@ -166,6 +166,7 @@ mod tests {
             branch_name: Some("feat/ci".into()),
             base_branch: Some("main".into()),
             pr_url: Some("https://github.com/acme/repo/pull/1".into()),
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),

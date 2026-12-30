@@ -45,6 +45,9 @@ export function doesTaskUpdateAffectAttention(
   );
 }
 
+export const ATTENTION_REFRESH_DEBOUNCE_MS = 250;
+export const WINDOW_FOCUS_NOTIFY_THROTTLE_MS = 15_000;
+
 /**
  * Pure bridge controller decoupled from React lifecycle for deterministic testing.
  * Guarantees listener-first startup, monotonic epoch & per-slice dirty version
@@ -56,12 +59,22 @@ export function createBackendBridge(
 ): BackendBridgeController {
   const bridgeApi = deps.api ?? api;
   const store = deps.store ?? appStore;
+  const attentionDebounceMs = Math.max(
+    0,
+    deps.attentionRefreshDebounceMs ?? ATTENTION_REFRESH_DEBOUNCE_MS
+  );
+  const focusThrottleMs = Math.max(
+    0,
+    deps.windowFocusThrottleMs ?? WINDOW_FOCUS_NOTIFY_THROTTLE_MS
+  );
 
   let cancelled = false;
   let syncEpoch = 0;
   let skillsReqSeq = 0;
   let attentionReqSeq = 0;
-  let attentionRefreshQueued = false;
+  let attentionRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastFocusNotifiedAt = 0;
+  let removeFocusListener: (() => void) | null = null;
   const unsubs: Array<() => void> = [];
   const sliceVersions = createInitialSliceVersions();
 
@@ -84,14 +97,17 @@ export function createBackendBridge(
   };
 
   const scheduleAttentionRefresh = () => {
-    if (!bridgeApi.getAttentionInbox || cancelled || attentionRefreshQueued) {
+    if (!bridgeApi.getAttentionInbox || cancelled) {
       return;
     }
-    attentionRefreshQueued = true;
-    queueMicrotask(() => {
-      attentionRefreshQueued = false;
+    if (attentionRefreshTimer !== null) {
+      clearTimeout(attentionRefreshTimer);
+      attentionRefreshTimer = null;
+    }
+    attentionRefreshTimer = setTimeout(() => {
+      attentionRefreshTimer = null;
       fetchAttentionInboxGuarded();
-    });
+    }, attentionDebounceMs);
   };
 
   const fetchSkillsGuarded = () => {
@@ -406,6 +422,26 @@ export function createBackendBridge(
     }
 
     if (cancelled) return;
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function" &&
+      bridgeApi.notifyWindowFocused &&
+      !removeFocusListener
+    ) {
+      const onWindowFocus = () => {
+        if (cancelled) return;
+        const now = Date.now();
+        if (now - lastFocusNotifiedAt < focusThrottleMs) {
+          return;
+        }
+        lastFocusNotifiedAt = now;
+        void bridgeApi.notifyWindowFocused?.().catch(() => {});
+      };
+      window.addEventListener("focus", onWindowFocus);
+      removeFocusListener = () => {
+        window.removeEventListener("focus", onWindowFocus);
+      };
+    }
     await reloadAll();
   };
 
@@ -414,7 +450,14 @@ export function createBackendBridge(
     syncEpoch += 1;
     skillsReqSeq += 1;
     attentionReqSeq += 1;
-    attentionRefreshQueued = false;
+    if (attentionRefreshTimer !== null) {
+      clearTimeout(attentionRefreshTimer);
+      attentionRefreshTimer = null;
+    }
+    if (removeFocusListener) {
+      removeFocusListener();
+      removeFocusListener = null;
+    }
     activeTaskTrackers.clear();
     activeApprovalTrackers.clear();
     activeWorkflowTrackers.clear();

@@ -587,6 +587,7 @@ mod tests {
             branch_name: wt.branch_name.clone(),
             base_branch: wt.base_branch.clone(),
             pr_url: Some("https://github.com/acme/repo/pull/42".into()),
+            merged_pr_head_sha: None,
             agy_conversation_id: None,
             latest_step_text: "done".into(),
             latest_step_kind: crate::models::default_step_kind(),

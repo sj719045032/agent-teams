@@ -13,6 +13,7 @@ mod tasks;
 mod teams;
 mod ui_stats;
 mod workflows;
+mod worktree_cleanups;
 
 pub use master_messages::MasterUserMessageInsertOutcome;
 pub use master_sessions::{RecalledMasterMessageSnippet, RecalledMasterSession};
