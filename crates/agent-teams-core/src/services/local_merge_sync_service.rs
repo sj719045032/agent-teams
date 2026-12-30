@@ -14,7 +14,6 @@ use crate::db::Database;
 use crate::git;
 use crate::logging;
 use crate::models::{Project, Task, TaskStatus, ISOLATION_WORKTREE};
-use crate::services::attention_service::AttentionService;
 use crate::services::worktree_cleanup_service::{
     build_standalone_worktree_cleanup_job, WorktreeCleanupService,
 };
@@ -41,14 +40,12 @@ pub struct LocalMergeSyncReport {
 pub struct LocalMergeSyncServiceDeps {
     pub db: Arc<Database>,
     pub worktree_cleanup_service: Arc<WorktreeCleanupService>,
-    pub attention_service: Arc<AttentionService>,
     pub shutting_down: Arc<AtomicBool>,
 }
 
 pub struct LocalMergeSyncService {
     db: Arc<Database>,
     worktree_cleanup_service: Arc<WorktreeCleanupService>,
-    attention_service: Arc<AttentionService>,
     shutting_down: Arc<AtomicBool>,
     wakeup_notify: Arc<Notify>,
     /// Keyed by `(project_id, effective_base_branch)` so multi-base repositories
@@ -62,7 +59,6 @@ impl LocalMergeSyncService {
         Self {
             db: deps.db,
             worktree_cleanup_service: deps.worktree_cleanup_service,
-            attention_service: deps.attention_service,
             shutting_down: deps.shutting_down,
             wakeup_notify: Arc::new(Notify::new()),
             last_seen_base_sha: Mutex::new(HashMap::new()),
@@ -141,7 +137,6 @@ impl LocalMergeSyncService {
         }
 
         let mut jobs_to_enqueue = Vec::new();
-        let mut should_refresh_attention = false;
 
         for ((project_id, effective_base), tasks) in candidates_by_base {
             if self.shutting_down.load(Ordering::SeqCst) {
@@ -228,7 +223,6 @@ impl LocalMergeSyncService {
                 }
 
                 report.matched_task_ids.push(task.id.clone());
-                should_refresh_attention = true;
                 jobs_to_enqueue.push(build_standalone_worktree_cleanup_job(
                     &task,
                     &effective_base,
@@ -241,10 +235,6 @@ impl LocalMergeSyncService {
                 .worktree_cleanup_service
                 .enqueue_and_notify(&jobs_to_enqueue)?;
             report.enqueued_cleanups = inserted;
-        }
-
-        if should_refresh_attention {
-            self.attention_service.emit_inbox_updated();
         }
 
         Ok(report)

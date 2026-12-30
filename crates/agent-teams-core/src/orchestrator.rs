@@ -22,7 +22,7 @@ use crate::master::{
 };
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::{
-    AppSettings, ArchiveTaskOutcome, AttachContinuationResult, Attachment, AttentionInboxSnapshot,
+    AppSettings, ArchiveTaskOutcome, AttachContinuationResult, Attachment,
     AutonomyLevel, BacklogItem, BacklogStatus, BatchArchiveReport, BatchDisbandTeamsReport,
     CleanupMergedWorktreesReport, ContinuationUpdateMode, CreatePrResult, CreateTeamInput,
     DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DisbandTeamOutcome,
@@ -34,7 +34,6 @@ use crate::models::{
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
 use crate::services::approval_service::ApprovalService;
-use crate::services::attention_service::AttentionService;
 use crate::services::backlog_service::{
     BacklogCreateSource, BacklogService, CreateBacklogRequest, UpdateBacklogRequest,
 };
@@ -101,7 +100,6 @@ pub struct Orchestrator {
     // Independent domain services composed via explicit dependency injection
     pub recovery: Arc<StartupRecoveryService>,
     pub approval_service: Arc<ApprovalService>,
-    pub attention_service: Arc<AttentionService>,
     pub backlog_service: Arc<BacklogService>,
     pub delivery_service: Arc<DeliveryService>,
     pub master_session_service: Arc<MasterSessionService>,
@@ -187,11 +185,6 @@ impl Orchestrator {
             Arc::clone(&approvals),
             Arc::clone(&host),
             Arc::clone(&stall_alerts),
-        ));
-        let attention_service = Arc::new(AttentionService::new(
-            Arc::clone(&db),
-            Arc::clone(&approvals),
-            Arc::clone(&host),
         ));
         let backlog_service = Arc::new(BacklogService::new(Arc::clone(&db), Arc::clone(&host)));
         let delivery_service = Arc::new(DeliveryService::new(Arc::clone(&db), Arc::clone(&host)));
@@ -305,7 +298,6 @@ impl Orchestrator {
             LocalMergeSyncServiceDeps {
                 db: Arc::clone(&db),
                 worktree_cleanup_service: Arc::clone(&worktree_cleanup_service),
-                attention_service: Arc::clone(&attention_service),
                 shutting_down: Arc::clone(&shutting_down),
             },
         ));
@@ -369,7 +361,6 @@ impl Orchestrator {
             runtime: runtime.clone(),
             recovery,
             approval_service,
-            attention_service,
             backlog_service,
             delivery_service,
             master_session_service,
@@ -492,14 +483,10 @@ impl Orchestrator {
         self.pr_sync_service.notify_focus_wakeup();
     }
 
-    // ---------- Approval & Attention Service Facade ----------
+    // ---------- Approval Service Facade ----------
 
     pub fn list_pending_approvals(&self) -> Vec<PendingApproval> {
         self.approval_service.list_pending()
-    }
-
-    pub fn get_attention_inbox(&self) -> Result<AttentionInboxSnapshot> {
-        self.attention_service.compute_inbox()
     }
 
     pub fn resolve_approval(
@@ -986,11 +973,8 @@ impl Orchestrator {
         draft: bool,
         base_branch: Option<&str>,
     ) -> Result<CreatePrResult> {
-        let res = self
-            .git_service
-            .create_task_pr(task_id, title, body, draft, base_branch)?;
-        self.attention_service.emit_inbox_updated();
-        Ok(res)
+        self.git_service
+            .create_task_pr(task_id, title, body, draft, base_branch)
     }
 
     pub fn update_task_pr(
@@ -1002,11 +986,7 @@ impl Orchestrator {
     }
 
     pub fn merge_task_worktree(&self, task_id: &str) -> Result<MergeResult> {
-        let res = self.git_service.merge_task_worktree(task_id)?;
-        if res.success {
-            self.attention_service.emit_inbox_updated();
-        }
-        Ok(res)
+        self.git_service.merge_task_worktree(task_id)
     }
 
     pub fn push_task_branch(&self, task_id: &str) -> Result<PushBranchResult> {
@@ -1014,13 +994,10 @@ impl Orchestrator {
     }
 
     pub fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<String> {
-        let msg = self
-            .git_service
+        self.git_service
             .cleanup_task_worktree(task_id, delete_branch, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
-            })?;
-        self.attention_service.emit_inbox_updated();
-        Ok(msg)
+            })
     }
 
     pub fn cleanup_merged_worktrees(
@@ -1028,15 +1005,10 @@ impl Orchestrator {
         project_filter: Option<&str>,
         dry_run: bool,
     ) -> Result<CleanupMergedWorktreesReport> {
-        let report = self
-            .git_service
+        self.git_service
             .cleanup_merged_worktrees(project_filter, dry_run, |promoted_id| {
                 self.task_service.launch_promoted_task(promoted_id);
-            })?;
-        if !dry_run && !report.cleaned.is_empty() {
-            self.attention_service.emit_inbox_updated();
-        }
-        Ok(report)
+            })
     }
 
     pub fn sync_merged_prs(&self) -> Result<PrMergeSyncReport> {

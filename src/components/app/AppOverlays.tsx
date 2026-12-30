@@ -2,12 +2,8 @@ import React, { Suspense, lazy } from "react";
 import { api } from "../../lib/api";
 import type {
   AppSettings,
-  ApprovalDecisionAction,
-  AttentionInboxSnapshot,
-  DeliveryAction,
   HealthStatus,
   ModelInfo,
-  PendingApproval,
   Project,
   ProviderBinaryStatus,
   Task,
@@ -39,29 +35,9 @@ const LazyFilePreviewDrawer = lazy(() =>
   }))
 );
 
-const LazyAttentionInboxDrawer = lazy(() =>
-  import("../AttentionInboxDrawer").then((m) => ({
-    default: m.AttentionInboxDrawer,
-  }))
-);
-
 interface AppOverlaysProps {
   onOpenOnboarding: () => void;
-  attentionDrawerOpen: boolean;
-  onCloseAttentionDrawer: () => void;
-  attentionInbox: AttentionInboxSnapshot;
-  pendingApprovals: PendingApproval[];
   tasks: Task[];
-  onRefreshAttentionInbox: () => Promise<void>;
-  onResolveApproval: (
-    approvalId: string,
-    decision: ApprovalDecisionAction,
-    reason?: string,
-    answers?: Record<string, string[]>,
-    overrides?: Record<string, unknown>
-  ) => Promise<void>;
-  onRunTaskVerification: (taskId: string) => Promise<void>;
-  onDeliverTask: (taskId: string, action: DeliveryAction) => Promise<void>;
   teams: TeamDetail[];
   activeWorkDrawer: ActiveWorkDrawer;
   hasActiveWorkDrawer: boolean;
@@ -132,15 +108,7 @@ interface AppOverlaysProps {
 
 export const AppOverlays: React.FC<AppOverlaysProps> = ({
   onOpenOnboarding,
-  attentionDrawerOpen,
-  onCloseAttentionDrawer,
-  attentionInbox,
-  pendingApprovals,
   tasks,
-  onRefreshAttentionInbox,
-  onResolveApproval,
-  onRunTaskVerification,
-  onDeliverTask,
   teams,
   activeWorkDrawer,
   hasActiveWorkDrawer,
@@ -211,41 +179,6 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         </div>
       )}
 
-      {attentionDrawerOpen && (
-        <ErrorBoundary
-          boundaryName="AttentionInboxDrawer"
-          overlay
-          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
-          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
-          dismissLabel={t("common.actions.close")}
-          onDismiss={onCloseAttentionDrawer}
-        >
-          <Suspense fallback={null}>
-            <LazyAttentionInboxDrawer
-              inbox={attentionInbox}
-              pendingApprovals={pendingApprovals}
-              tasks={tasks}
-              isTopLayer={!hasActiveWorkDrawer && !previewFile}
-              pinned={effectiveDrawerPinned}
-              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
-              onClose={onCloseAttentionDrawer}
-              onRefresh={onRefreshAttentionInbox}
-              onResolveApproval={onResolveApproval}
-              onInspectTask={(taskId, tab) => onInspectTask(taskId, tab)}
-              onOpenTeamBoard={(teamId) => onOpenTeamBoard(teamId)}
-              onRunVerification={onRunTaskVerification}
-              onDeliverTask={onDeliverTask}
-              onResumeTask={onResumeTask}
-              onArchiveTask={onArchiveTask}
-              onQuoteTaskToMaster={(task) => {
-                onCloseAttentionDrawer();
-                onQuoteTaskToMaster(task);
-              }}
-            />
-          </Suspense>
-        </ErrorBoundary>
-      )}
-
       {hasActiveWorkDrawer && activeWorkDrawer && (
         <ErrorBoundary
           boundaryName="WorkDrawer"
@@ -261,7 +194,6 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
               tasks={tasks}
               teams={teams}
               inspectedEvents={inspectedTaskEvents}
-              stacked={attentionDrawerOpen}
               isTopLayer={!previewFile}
               pinned={effectiveDrawerPinned}
               nativeDropEnabled={drawerNativeDropEnabled}

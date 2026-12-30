@@ -16,8 +16,8 @@ pub use cache::{
     SkippedDepLink, WorktreeCacheReport,
 };
 pub use diff::{
-    get_diff, get_diff_since_baseline, get_diff_stats_only, has_valid_merge_base,
-    is_worktree_branch_locally_merged, truncate_utf8_safely, TaskDiffOutcome,
+    get_diff, get_diff_since_baseline, has_valid_merge_base, is_worktree_branch_locally_merged,
+    truncate_utf8_safely, TaskDiffOutcome,
 };
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{

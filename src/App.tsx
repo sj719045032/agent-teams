@@ -11,7 +11,6 @@ import { appUpdater } from "./lib/appUpdater";
 import type { AppSettings, UiActionEvent } from "./types";
 import {
   appStoreActions,
-  selectAttentionInbox,
   selectStandaloneTaskCounts,
   useAppStore,
 } from "./store/appStore";
@@ -59,7 +58,6 @@ function AppWorkspace({
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
-  const attentionInbox = useAppStore(selectAttentionInbox);
   const messages = useAppStore((s) => s.masterMessages);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
@@ -68,7 +66,6 @@ function AppWorkspace({
   const providers = useAppStore((s) => s.providers);
   const previewFile = useAppStore((s) => s.previewFile);
 
-  const [attentionDrawerOpen, setAttentionDrawerOpen] = useState(false);
   const [compact, setCompact] = useState(false);
   const [activeWorkDrawer, setActiveWorkDrawer] =
     useState<ActiveWorkDrawer>(null);
@@ -122,10 +119,6 @@ function AppWorkspace({
   settingsRef.current = settings;
   const compactRef = useRef(compact);
   compactRef.current = compact;
-  const attentionDrawerOpenRef = useRef(attentionDrawerOpen);
-  attentionDrawerOpenRef.current = attentionDrawerOpen;
-  const activeWorkDrawerRef = useRef(activeWorkDrawer);
-  activeWorkDrawerRef.current = activeWorkDrawer;
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
   const teamsRef = useRef(teams);
@@ -352,29 +345,6 @@ function AppWorkspace({
     setActiveWorkDrawer((prev) => (prev ? { ...prev, tab } : prev));
   }, []);
 
-  const handleOpenAttentionInbox = useCallback(() => {
-    if (compactRef.current) {
-      setCompact(false);
-      void api.setCompactMode(false);
-    }
-    setActiveWorkDrawer(null);
-    setAttentionDrawerOpen(true);
-    void commands.handleRefreshAttentionInbox();
-  }, [commands.handleRefreshAttentionInbox]);
-
-  const handleCloseAttentionInbox = useCallback(() => {
-    setAttentionDrawerOpen(false);
-  }, []);
-
-  const handleToggleAttentionInbox = useCallback(() => {
-    const isCovered = Boolean(activeWorkDrawerRef.current);
-    if (!attentionDrawerOpenRef.current || isCovered) {
-      handleOpenAttentionInbox();
-    } else {
-      setAttentionDrawerOpen(false);
-    }
-  }, [handleOpenAttentionInbox]);
-
   const handleClearPrefill = useCallback(() => setChatPrefill(undefined), []);
 
   const widgetContext = useMemo<WidgetContext>(
@@ -417,7 +387,7 @@ function AppWorkspace({
     ? projects.find((p) => p.id === editingProjectId) ?? null
     : null;
 
-  const anyDrawerOpen = attentionDrawerOpen || hasActiveWorkDrawer;
+  const anyDrawerOpen = hasActiveWorkDrawer;
   const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
   const pinnedRightOffset =
     effectiveDrawerPinned && anyDrawerOpen
@@ -433,7 +403,6 @@ function AppWorkspace({
 
   const nativeDropEnabled =
     (!hasActiveWorkDrawer &&
-      !attentionDrawerOpen &&
       !previewFile &&
       !settingsOpen &&
       !editingProject) ||
@@ -524,10 +493,6 @@ function AppWorkspace({
         teams={teams}
         runningCount={runningCount}
         attentionCount={attentionCount}
-        attentionCounts={attentionInbox.counts}
-        attentionDrawerOpen={attentionDrawerOpen}
-        onToggleAttentionInbox={handleToggleAttentionInbox}
-        onCloseAttentionInbox={handleCloseAttentionInbox}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
@@ -624,15 +589,7 @@ function AppWorkspace({
 
       <AppOverlays
         onOpenOnboarding={handleOpenOnboardingGuide}
-        attentionDrawerOpen={attentionDrawerOpen}
-        onCloseAttentionDrawer={handleCloseAttentionInbox}
-        attentionInbox={attentionInbox}
-        pendingApprovals={pendingApprovals}
         tasks={tasks}
-        onRefreshAttentionInbox={commands.handleRefreshAttentionInbox}
-        onResolveApproval={commands.handleResolveApproval}
-        onRunTaskVerification={commands.handleRunTaskVerification}
-        onDeliverTask={commands.handleDeliverTask}
         teams={teams}
         activeWorkDrawer={activeWorkDrawer}
         hasActiveWorkDrawer={hasActiveWorkDrawer}

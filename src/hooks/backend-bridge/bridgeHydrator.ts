@@ -25,7 +25,6 @@ export interface HydrateBackendParams {
   isCurrentEpoch: () => boolean;
   isCancelled: () => boolean;
   fetchSkillsGuarded: () => void;
-  fetchAttentionInboxGuarded: () => void;
   activeTaskTrackers: Set<Map<string, Task>>;
   activeApprovalTrackers: Set<ApprovalDelta[]>;
   activeWorkflowTrackers: Set<Map<string, WorkflowRun>>;
@@ -40,7 +39,6 @@ export async function hydrateBackendState({
   isCurrentEpoch,
   isCancelled,
   fetchSkillsGuarded,
-  fetchAttentionInboxGuarded,
   activeTaskTrackers,
   activeApprovalTrackers,
   activeWorkflowTrackers,
@@ -71,7 +69,6 @@ export async function hydrateBackendState({
     .catch(() => {});
 
   fetchSkillsGuarded();
-  fetchAttentionInboxGuarded();
 
   bridgeApi
     .checkHealth()

@@ -1,6 +1,5 @@
 import type {
   AppSettings,
-  AttentionInboxSnapshot,
   BacklogItem,
   HealthStatus,
   MasterBusyEvent,
@@ -67,7 +66,6 @@ export interface AppState {
   taskArchivePreflights: Record<string, TaskArchivePreflight>;
   taskArchivePreflightMeta: Record<string, TaskArchivePreflightCacheMeta>;
   pendingApprovals: PendingApproval[];
-  attentionInbox: AttentionInboxSnapshot | null;
   masterMessages: MasterMessage[];
   settings: AppSettings;
   health: HealthStatus | null;
@@ -137,7 +135,6 @@ export function createInitialAppState(): AppState {
     taskArchivePreflights: {},
     taskArchivePreflightMeta: {},
     pendingApprovals: [],
-    attentionInbox: null,
     masterMessages: [],
     settings: { ...DEFAULT_SETTINGS, providerPaths: {} },
     health: null,
@@ -187,8 +184,6 @@ export interface AppStoreActions {
   setPendingApprovals: (approvals: PendingApproval[]) => void;
   upsertPendingApproval: (approval: PendingApproval) => void;
   removePendingApproval: (approvalId: string) => void;
-  setAttentionInbox: (snapshot: AttentionInboxSnapshot) => void;
-  removeAttentionItem: (itemId: string) => void;
   setMasterMessages: (messages: MasterMessage[]) => void;
   appendMasterMessage: (message: MasterMessage) => void;
   setSettings: (settings: AppSettings) => void;
