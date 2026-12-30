@@ -340,6 +340,11 @@ fn resume_team(state: State<'_, AppState>, team_id: String) -> Result<models::Te
 }
 
 #[tauri::command]
+fn restore_team(state: State<'_, AppState>, team_id: String) -> Result<models::TeamDetail, String> {
+    state.orch.restore_team(&team_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_startup_recovery(
     state: State<'_, AppState>,
 ) -> Option<agent_teams_core::orchestrator::StartupRecoveryState> {
@@ -1605,6 +1610,7 @@ pub fn run() {
             disband_team_safe,
             disband_completed_teams,
             resume_team,
+            restore_team,
             get_startup_recovery,
             resume_interrupted_work,
             dismiss_startup_recovery,

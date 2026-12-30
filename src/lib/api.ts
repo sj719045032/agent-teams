@@ -227,6 +227,8 @@ export const api = {
     }),
   resumeTeam: (teamId: string) =>
     invoke<TeamDetail>("resume_team", { teamId }),
+  restoreTeam: (teamId: string) =>
+    invoke<TeamDetail>("restore_team", { teamId }),
   getStartupRecovery: () =>
     invoke<StartupRecoveryState | null>("get_startup_recovery"),
   resumeInterruptedWork: () =>

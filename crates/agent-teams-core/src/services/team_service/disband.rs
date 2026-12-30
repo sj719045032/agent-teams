@@ -105,6 +105,184 @@ impl TeamService {
             .ok_or_else(|| anyhow!("读取解散后的小队失败"))
     }
 
+    /// Restores (undisbands) a `TeamStatus::Disbanded` collaboration team safely:
+    /// - Guarded by `team_lock` + atomic CAS (`WHERE status = 'disbanded'`) resetting
+    ///   `handoff_rounds_used = 0` so concurrent callers cannot double-restore or race.
+    /// - Unarchives every `TaskStatus::Archived` member consistently with `unarchive_task`
+    ///   (non-empty `final_summary` -> `TaskStatus::Done`, otherwise `TaskStatus::Stopped`),
+    ///   while retaining `TaskStatus::Error` members for inspection.
+    /// - Derives the restored `TeamStatus` strictly from member states (`AGENTS.md §1.2`):
+    ///   `TeamStatus::Completed` iff ALL members are `Done` (zero `Error`/`Stopped`/`Standby`),
+    ///   otherwise `TeamStatus::Paused`. Never auto-spawns workers or bypasses `VerificationReceipt`.
+    /// - Preserved dirty/unmerged worktrees remain immediately inspectable & deliverable;
+    ///   previously cleaned worktrees (`worktree_cleaned`) auto-recreate cleanly on next wake/resume.
+    pub fn restore_team(&self, team_id: &str) -> Result<crate::models::TeamDetail> {
+        {
+            let t_lock = self.team_locks.get(team_id);
+            let _team_guard = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+            let team = self
+                .db
+                .get_team(team_id)?
+                .ok_or_else(|| anyhow!("找不到协作小队: {}", team_id))?;
+            if !team.is_restorable() {
+                return Err(anyhow!("该协作小队未处于已解散状态，无需恢复"));
+            }
+
+            let members = self.db.list_tasks_for_team(team_id)?;
+            if members.is_empty() {
+                return Err(anyhow!("该协作小队没有可恢复的成员"));
+            }
+
+            let mut member_restore_plans: Vec<(&Task, TaskStatus, &'static str)> =
+                Vec::with_capacity(members.len());
+            let mut missing_worktree_members: Vec<&Task> = Vec::new();
+            let mut preserved_worktrees: Vec<String> = Vec::new();
+            let mut cleaned_worktrees: Vec<String> = Vec::new();
+            let mut all_members_done = true;
+
+            for m in &members {
+                let label = if m.member_name.trim().is_empty() {
+                    m.title.clone()
+                } else {
+                    format!("@{}", m.member_name)
+                };
+                let mut needs_worktree_recreate = false;
+                if m.isolation_type == crate::models::ISOLATION_WORKTREE {
+                    if std::path::Path::new(&m.workdir).exists() {
+                        preserved_worktrees.push(label);
+                    } else {
+                        needs_worktree_recreate = true;
+                        missing_worktree_members.push(m);
+                        cleaned_worktrees.push(label);
+                    }
+                } else if m.isolation_type == crate::models::ISOLATION_WORKTREE_CLEANED {
+                    needs_worktree_recreate = true;
+                    cleaned_worktrees.push(label);
+                }
+
+                if m.has_status(TaskStatus::Archived) {
+                    let target_status = if m
+                        .final_summary
+                        .as_deref()
+                        .map(|s| !s.trim().is_empty())
+                        .unwrap_or(false)
+                    {
+                        TaskStatus::Done
+                    } else {
+                        TaskStatus::Stopped
+                    };
+                    if target_status != TaskStatus::Done {
+                        all_members_done = false;
+                    }
+                    let step_text = if needs_worktree_recreate {
+                        "已撤销解散（原 Worktree 已清理，续跑时将自动重建）"
+                    } else {
+                        "已撤销解散，可继续协作或验收"
+                    };
+                    member_restore_plans.push((m, target_status, step_text));
+                } else if !m.has_status(TaskStatus::Done) {
+                    all_members_done = false;
+                }
+            }
+
+            let next_team_status = if all_members_done {
+                TeamStatus::Completed
+            } else {
+                TeamStatus::Paused
+            };
+
+            // Atomic CAS (`WHERE status = 'disbanded'`) BEFORE unarchiving members so racing
+            // callers never leave partially unarchived members.
+            if !self
+                .db
+                .restore_disbanded_team_status(team_id, next_team_status.as_str())?
+            {
+                return Err(anyhow!("小队状态已发生变化，无法恢复"));
+            }
+
+            // Normalize any worktree whose on-disk directory vanished while disbanded (e.g. manual
+            // deletion or GC) to `worktree_cleaned` so subsequent `@mention` wake / resume runs
+            // `ensure_worktree_for_cleaned_task` and recreates a clean isolated worktree instead
+            // of failing on a missing directory.
+            for m in &missing_worktree_members {
+                let fallback_workdir = self
+                    .db
+                    .get_project(&m.project_id)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.path)
+                    .unwrap_or_else(|| m.workdir.clone());
+                let _ = self.db.update_task_workdir_and_isolation(
+                    &m.id,
+                    crate::models::ISOLATION_WORKTREE_CLEANED,
+                    &fallback_workdir,
+                    m.base_branch.as_deref(),
+                );
+                let _ = self.db.clear_task_conversation_id(&m.id);
+                let _ = self.db.update_task_diff_stats(&m.id, 0, 0, 0);
+            }
+
+            for (m, target_status, step_text) in &member_restore_plans {
+                let _ = self.db.update_task_status_if(
+                    &m.id,
+                    &[TaskStatus::Archived.as_str()],
+                    target_status.as_str(),
+                    Some(step_text),
+                    None,
+                    None,
+                    None,
+                );
+            }
+
+            let status_label = if next_team_status == TeamStatus::Completed {
+                "已完成"
+            } else {
+                "已暂停"
+            };
+            let mut note_parts = vec![format!(
+                "已撤销小队解散，状态已恢复为「{}」。可在留言板 @ 成员继续协作，或直接验收/合并代码改动。",
+                status_label
+            )];
+            if !preserved_worktrees.is_empty() {
+                note_parts.push(format!(
+                    "保留中的 Worktree 可继续验收或交付：{}。",
+                    preserved_worktrees.join("、")
+                ));
+            }
+            if !cleaned_worktrees.is_empty() {
+                note_parts.push(format!(
+                    "以下成员原 Worktree 已被清理，后续 @ 唤醒或续跑时将自动基于最新主分支重建隔离 Worktree：{}。",
+                    cleaned_worktrees.join("、")
+                ));
+            }
+            let _ = self.db.append_team_message(
+                team_id,
+                None,
+                "system",
+                &[],
+                &note_parts.join("\n"),
+                "",
+            );
+            let _ = self.db.record_audit_log(
+                None,
+                "team_restore",
+                team_id,
+                next_team_status.as_str(),
+                &format!(
+                    "unarchived_members={} preserved_wt={} cleaned_wt={}",
+                    member_restore_plans.len(),
+                    preserved_worktrees.len(),
+                    cleaned_worktrees.len()
+                ),
+            );
+        }
+
+        self.task_service.emit_tasks_changed();
+        self.emit_teams_changed();
+        self.get_team_detail(team_id)
+    }
+
     fn stop_active_team_members(&self, members: &[Task]) {
         for m in members {
             self.task_service.clear_worktree_tracking(&m.id);
@@ -554,6 +732,464 @@ mod tests {
             dirty_wt.branch_name.as_deref(),
             true,
         );
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_restore_team_state_transitions_worktree_preservation_and_cleaned_wake_recreation() {
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir =
+            std::env::temp_dir().join(format!("agent-teams-restore-repo-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&crate::models::Project {
+            id: "proj-restore".into(),
+            name: "restore-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // Team A: all members had final_summary; one dirty worktree preserved + one clean worktree cleaned
+        let dirty_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "restore-demo",
+            "aaaa3333-dirty",
+            "dirty restore",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let clean_wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "restore-demo",
+            "bbbb4444-clean",
+            "clean restore",
+            "worktree",
+            1,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let dirty_file = Path::new(&dirty_wt.workdir).join("kept.rs");
+        std::fs::write(&dirty_file, "pub fn kept() {}\n").unwrap();
+
+        db.insert_team(&Team {
+            id: "team-restore-completed".into(),
+            title: "已完成恢复测试小队".into(),
+            goal: "测试撤销解散".into(),
+            status: TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 4,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let mk_member = |id: &str,
+                         team_id: &str,
+                         name: &str,
+                         status: TaskStatus,
+                         iso: &str,
+                         wd: &str,
+                         br: Option<&str>,
+                         summary: Option<&str>| Task {
+            id: id.into(),
+            project_id: "proj-restore".into(),
+            project_name: "restore-demo".into(),
+            title: name.into(),
+            prompt: "work".into(),
+            status: status.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "unsupported-cli".into(),
+            isolation_type: iso.into(),
+            workdir: wd.into(),
+            branch_name: br.map(str::to_string),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: summary.map(str::to_string),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some(team_id.into()),
+            member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.insert_task(&mk_member(
+            "mr-dirty",
+            "team-restore-completed",
+            "coder",
+            TaskStatus::Done,
+            "worktree",
+            &dirty_wt.workdir,
+            dirty_wt.branch_name.as_deref(),
+            Some("implemented"),
+        ))
+        .unwrap();
+        db.insert_task(&mk_member(
+            "mr-clean",
+            "team-restore-completed",
+            "helper",
+            TaskStatus::Done,
+            "worktree",
+            &clean_wt.workdir,
+            clean_wt.branch_name.as_deref(),
+            Some("checked"),
+        ))
+        .unwrap();
+
+        // Cannot restore a team that is NOT disbanded
+        assert!(orch.restore_team("team-restore-completed").is_err());
+
+        // Disband -> clean_wt removed, dirty_wt preserved, members archived
+        orch.disband_team("team-restore-completed").unwrap();
+        assert!(!Path::new(&clean_wt.workdir).exists());
+        assert!(dirty_file.exists());
+        assert_eq!(
+            db.get_task("mr-clean").unwrap().unwrap().isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
+
+        // Restore -> team returns to `completed` with handoff_rounds_used reset to 0 and members unarchived to `done`
+        let restored = orch.restore_team("team-restore-completed").unwrap();
+        assert_eq!(restored.team.status, TeamStatus::Completed.as_str());
+        assert_eq!(restored.team.handoff_rounds_used, 0);
+        let dirty_after = db.get_task("mr-dirty").unwrap().unwrap();
+        let clean_after = db.get_task("mr-clean").unwrap().unwrap();
+        assert_eq!(dirty_after.status, TaskStatus::Done.as_str());
+        assert_eq!(clean_after.status, TaskStatus::Done.as_str());
+        assert!(dirty_file.exists());
+        assert_eq!(dirty_after.isolation_type, "worktree");
+        assert_eq!(
+            clean_after.isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
+        assert!(restored
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("已撤销小队解散"));
+
+        // Second restore attempt rejects cleanly (already restored)
+        assert!(orch.restore_team("team-restore-completed").is_err());
+
+        // Waking the `worktree_cleaned` member via `@helper` on the board MUST recreate a fresh
+        // isolated worktree rather than falling back to editing the main repository!
+        let _ = orch
+            .post_team_message(
+                "team-restore-completed",
+                None,
+                "user",
+                &[],
+                "@helper 请补充回归测试",
+                false,
+                &[],
+            )
+            .unwrap();
+        let helper_woken = db.get_task("mr-clean").unwrap().unwrap();
+        assert_eq!(
+            helper_woken.isolation_type,
+            crate::models::ISOLATION_WORKTREE,
+            "waking a worktree_cleaned restored member must recreate an isolated worktree"
+        );
+        assert_ne!(helper_woken.workdir, repo_str);
+        assert!(Path::new(&helper_woken.workdir).join(".git").exists());
+
+        // Team B: mixed interrupted/error members restore into `paused` (never `completed`)
+        db.insert_team(&Team {
+            id: "team-restore-paused".into(),
+            title: "异常中断恢复测试小队".into(),
+            goal: "验证 paused 推导".into(),
+            status: TeamStatus::Paused.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 2,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.insert_task(&mk_member(
+            "mp-done",
+            "team-restore-paused",
+            "m1",
+            TaskStatus::Done,
+            "direct",
+            &repo_str,
+            None,
+            Some("ok"),
+        ))
+        .unwrap();
+        db.insert_task(&mk_member(
+            "mp-stopped",
+            "team-restore-paused",
+            "m2",
+            TaskStatus::Stopped,
+            "direct",
+            &repo_str,
+            None,
+            None,
+        ))
+        .unwrap();
+        db.insert_task(&mk_member(
+            "mp-err",
+            "team-restore-paused",
+            "m3",
+            TaskStatus::Error,
+            "direct",
+            &repo_str,
+            None,
+            None,
+        ))
+        .unwrap();
+
+        orch.disband_team("team-restore-paused").unwrap();
+        let restored_paused = orch.restore_team("team-restore-paused").unwrap();
+        assert_eq!(restored_paused.team.status, TeamStatus::Paused.as_str());
+        assert_eq!(
+            db.get_task("mp-done").unwrap().unwrap().status,
+            TaskStatus::Done.as_str()
+        );
+        assert_eq!(
+            db.get_task("mp-stopped").unwrap().unwrap().status,
+            TaskStatus::Stopped.as_str()
+        );
+        assert_eq!(
+            db.get_task("mp-err").unwrap().unwrap().status,
+            TaskStatus::Error.as_str()
+        );
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &helper_woken.workdir,
+            helper_woken.branch_name.as_deref(),
+            true,
+        );
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &dirty_wt.workdir,
+            dirty_wt.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(db.worktrees_root());
+        let _ = std::fs::remove_dir_all(&repo_dir);
+    }
+
+    #[tokio::test]
+    async fn test_restore_team_normalizes_missing_on_disk_worktree_to_cleaned_and_recreates_on_wake(
+    ) {
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let repo_dir = std::env::temp_dir().join(format!(
+            "agent-teams-restore-missing-wt-{}",
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(repo_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&crate::models::Project {
+            id: "proj-missing-wt".into(),
+            name: "missing-wt-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "missing-wt-demo",
+            "cccc5555-vanished",
+            "vanished worktree",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        std::fs::write(Path::new(&wt.workdir).join("wip.txt"), "dirty\n").unwrap();
+
+        db.insert_team(&Team {
+            id: "team-missing-wt".into(),
+            title: "缺失目录恢复测试小队".into(),
+            goal: "验证缺失目录归一重建".into(),
+            status: TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 1,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "m-vanished".into(),
+            project_id: "proj-missing-wt".into(),
+            project_name: "missing-wt-demo".into(),
+            title: "coder".into(),
+            prompt: "work".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "unsupported-cli".into(),
+            isolation_type: crate::models::ISOLATION_WORKTREE.into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: Some("old-conv".into()),
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: Some("team-missing-wt".into()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        // Disband preserves dirty worktree, then simulate manual deletion / GC removing it from disk.
+        orch.disband_team("team-missing-wt").unwrap();
+        git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true).unwrap();
+        assert!(!Path::new(&wt.workdir).exists());
+
+        // Restore MUST normalize DB state to `worktree_cleaned` + `project.path` + clear old session/diff.
+        let restored = orch.restore_team("team-missing-wt").unwrap();
+        assert_eq!(restored.team.status, TeamStatus::Completed.as_str());
+        let member_after = db.get_task("m-vanished").unwrap().unwrap();
+        assert_eq!(
+            member_after.isolation_type,
+            crate::models::ISOLATION_WORKTREE_CLEANED
+        );
+        assert_eq!(member_after.workdir, repo_str);
+        assert_eq!(member_after.agy_conversation_id, None);
+        assert_eq!(member_after.diff_files_count, 0);
+        assert!(member_after.latest_step_text.contains("自动重建"));
+
+        // Subsequent `@coder` board wake cleanly recreates a fresh isolated worktree!
+        let _ = orch
+            .post_team_message(
+                "team-missing-wt",
+                None,
+                "user",
+                &[],
+                "@coder 继续完善",
+                false,
+                &[],
+            )
+            .unwrap();
+        let recreated = db.get_task("m-vanished").unwrap().unwrap();
+        assert_eq!(recreated.isolation_type, crate::models::ISOLATION_WORKTREE);
+        assert_ne!(recreated.workdir, repo_str);
+        assert!(Path::new(&recreated.workdir).join(".git").exists());
+
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &recreated.workdir,
+            recreated.branch_name.as_deref(),
+            true,
+        );
+        let _ = std::fs::remove_dir_all(db.worktrees_root());
         let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }

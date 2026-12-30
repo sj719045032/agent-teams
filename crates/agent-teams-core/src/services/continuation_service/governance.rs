@@ -17,12 +17,77 @@ use std::sync::Arc;
 #[derive(Default)]
 struct TeamGovernanceAccumulator {
     delivered_notes: Vec<String>,
+    milestone_notes: Vec<String>,
     downgraded_notes: Vec<String>,
     blocked_notes: Vec<String>,
     failed_notes: Vec<String>,
     last_receipt_id: Option<String>,
     any_verified_passed: bool,
     any_verified_failed: bool,
+}
+
+impl TeamGovernanceAccumulator {
+    fn format_extra_section(&self) -> String {
+        let mut sections: Vec<String> = Vec::new();
+        if !self.delivered_notes.is_empty() {
+            sections.push(format!(
+                "[自动交付完成]\n{}",
+                self.delivered_notes.join("\n")
+            ));
+        }
+        if !self.milestone_notes.is_empty() {
+            sections.push(format!(
+                "[验证门禁已通过，待交付验收]\n{}",
+                self.milestone_notes.join("\n")
+            ));
+        }
+        if !self.downgraded_notes.is_empty() {
+            sections.push(format!(
+                "[自动交付降级保留 Worktree]\n{}",
+                self.downgraded_notes.join("\n")
+            ));
+        }
+        if !self.blocked_notes.is_empty() {
+            sections.push(format!(
+                "[自动交付受阻（Worktree 已保留）]\n{}",
+                self.blocked_notes.join("\n")
+            ));
+        }
+        if !self.failed_notes.is_empty() {
+            sections.push(format!(
+                "[验证门禁未通过]\n{}",
+                self.failed_notes.join("\n")
+            ));
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n{}", sections.join("\n\n"))
+        }
+    }
+}
+
+/// Unified verification-stage outcome shared by standalone tasks and writable team members
+/// so both execute the exact same `decide_post_task_action -> run_task_verification` pipeline.
+enum TaskVerificationStageOutcome {
+    AbortedSuperseded,
+    VerificationExecError(String),
+    Resolved {
+        directive: PostTaskDirective,
+        verify_cmd: Option<String>,
+        fresh_receipt_id: Option<String>,
+    },
+}
+
+/// Phase-1 control flow for team post-completion verification across writable members.
+enum TeamVerifyStepFlow {
+    /// Continue verifying remaining writable members.
+    Continue,
+    /// Stop Phase 1 early (e.g., retry dispatch failed and team rolled back to `Paused`)
+    /// and proceed directly to Phase 2 / board summary / callback reporting.
+    StopAndReport,
+    /// Abort silently without emitting a callback (team superseded externally or retry dispatched).
+    AbortSilently,
 }
 
 impl ContinuationService {
@@ -50,6 +115,117 @@ impl ContinuationService {
         });
     }
 
+    /// Single-source-of-truth verification evaluation shared by standalone tasks and writable
+    /// team members (`build_task_post_context` -> `decide_post_task_action` ->
+    /// `VerificationService::run_task_verification` -> re-decision + consistent step text updates).
+    async fn evaluate_task_verification_stage<F>(
+        &self,
+        task: &Task,
+        settings: &AppSettings,
+        forced_code_changes: Option<bool>,
+        still_settled: F,
+    ) -> TaskVerificationStageOutcome
+    where
+        F: Fn() -> bool,
+    {
+        let (verify_cmd, mut ctx) = self
+            .build_task_post_context(task, settings, forced_code_changes)
+            .await;
+        if forced_code_changes == Some(true) {
+            ctx.task_failed_or_stopped = false;
+        }
+        let mut directive = decide_post_task_action(&ctx);
+        let is_team_member = task.team_id.is_some();
+
+        if directive == PostTaskDirective::RunVerification {
+            self.update_settled_task_step_text(
+                &task.id,
+                is_team_member,
+                "正在执行确定性验证门禁...",
+            );
+
+            match self.verification_service.run_task_verification(&task.id).await {
+                Ok(receipt) => {
+                    if !still_settled() {
+                        return TaskVerificationStageOutcome::AbortedSuperseded;
+                    }
+                    ctx.fresh_receipt = Some(PostTaskReceiptSnapshot {
+                        receipt_id: receipt.id,
+                        passed: receipt.passed,
+                        output_tail: receipt.output_tail,
+                    });
+                    directive = decide_post_task_action(&ctx);
+                }
+                Err(err_msg) => {
+                    if !still_settled() {
+                        return TaskVerificationStageOutcome::AbortedSuperseded;
+                    }
+                    self.update_settled_task_step_text(
+                        &task.id,
+                        is_team_member,
+                        "验证门禁执行异常，待人工处理",
+                    );
+                    return TaskVerificationStageOutcome::VerificationExecError(err_msg);
+                }
+            }
+        }
+
+        match &directive {
+            PostTaskDirective::PauseVerificationExhausted { .. } => {
+                self.update_settled_task_step_text(
+                    &task.id,
+                    is_team_member,
+                    "验证门禁未通过（重试耗尽，待人工处理）",
+                );
+            }
+            PostTaskDirective::AwaitMilestoneDeliveryGate { receipt_id }
+                if receipt_id.is_some() =>
+            {
+                self.update_settled_task_step_text(
+                    &task.id,
+                    is_team_member,
+                    "验证门禁已通过，待交付验收",
+                );
+            }
+            _ => {}
+        }
+
+        let fresh_receipt_id = ctx.fresh_receipt.as_ref().map(|r| r.receipt_id.clone());
+        TaskVerificationStageOutcome::Resolved {
+            directive,
+            verify_cmd,
+            fresh_receipt_id,
+        }
+    }
+
+    fn update_settled_task_step_text(&self, task_id: &str, is_team_member: bool, step_text: &str) {
+        let _ = self.db.update_task_status_if(
+            task_id,
+            &[TaskStatus::Done.as_str()],
+            TaskStatus::Done.as_str(),
+            Some(step_text),
+            None,
+            None,
+            None,
+        );
+        self.emit_task_updated(task_id);
+        if is_team_member {
+            self.emit_teams_changed();
+        }
+    }
+
+    fn is_task_still_done_and_idle(&self, task_id: &str) -> bool {
+        self.db
+            .get_task(task_id)
+            .ok()
+            .flatten()
+            .map(|cur| {
+                cur.has_status(TaskStatus::Done)
+                    && self.workers.runtime_activity(task_id).is_none()
+            })
+            .unwrap_or(false)
+    }
+
     /// Runs deterministic post-task governance for a single settled standalone task and emits
     /// the resulting `SystemCallbackEvent` (unless a bounded verification self-heal retry was
     /// automatically dispatched to the worker).
@@ -61,74 +237,48 @@ impl ContinuationService {
         has_auto_promoted_downstream: bool,
     ) {
         let settings = self.db.load_settings().unwrap_or_default();
-        let (verify_cmd, mut ctx) = self.build_task_post_context(&task, &settings, None).await;
-        let mut directive = decide_post_task_action(&ctx);
+        let stage = self
+            .evaluate_task_verification_stage(&task, &settings, None, || {
+                self.is_task_still_done_and_idle(&task.id)
+            })
+            .await;
 
-        // Execute deterministic verification gate when required.
-        if directive == PostTaskDirective::RunVerification {
-            let _ = self.db.update_task_status_if(
-                &task.id,
-                &[TaskStatus::Done.as_str()],
-                TaskStatus::Done.as_str(),
-                Some("正在执行确定性验证门禁..."),
-                None,
-                None,
-                None,
-            );
-            self.emit_task_updated(&task.id);
-
-            match self.verification_service.run_task_verification(&task.id).await {
-                Ok(receipt) => {
-                    // Abort silently if user/Master superseded the task while verification ran.
-                    let still_done = self
-                        .db
-                        .get_task(&task.id)
-                        .ok()
-                        .flatten()
-                        .map(|cur| {
-                            cur.has_status(TaskStatus::Done)
-                                && self.workers.runtime_activity(&task.id).is_none()
-                        })
-                        .unwrap_or(false);
-                    if !still_done {
-                        self.continuation.end_settlement_in_flight(&task.id);
-                        return;
-                    }
-                    ctx.fresh_receipt = Some(PostTaskReceiptSnapshot {
-                        receipt_id: receipt.id,
-                        passed: receipt.passed,
-                        output_tail: receipt.output_tail,
-                    });
-                    directive = decide_post_task_action(&ctx);
-                }
-                Err(err_msg) => {
-                    let outcome = PostTaskOutcomeSummary {
-                        verification_passed: Some(false),
-                        delivery_blocked_reason: Some(err_msg.clone()),
-                        ..Default::default()
-                    };
-                    let detail = format!("{}\n\n[验证门禁执行异常]\n{}", base_detail, err_msg);
-                    let entity_id = task.id.clone();
-                    self.send_in_flight_callback(
-                        &entity_id,
-                        SystemCallbackEvent::new(
-                            task.id,
-                            task.project_name,
-                            task.title,
-                            "verification_failed",
-                            detail,
-                        )
-                        .with_project_id(task.project_id)
-                        .with_workflow(task.workflow_run_id, task.workflow_step_id)
-                        .with_auto_promoted_downstream(has_auto_promoted_downstream)
-                        .with_post_task_outcome(outcome),
-                    );
-                    return;
-                }
+        let (directive, verify_cmd, fresh_receipt_id) = match stage {
+            TaskVerificationStageOutcome::AbortedSuperseded => {
+                self.continuation.end_settlement_in_flight(&task.id);
+                return;
             }
-        }
+            TaskVerificationStageOutcome::VerificationExecError(err_msg) => {
+                let outcome = PostTaskOutcomeSummary {
+                    verification_passed: Some(false),
+                    delivery_blocked_reason: Some(err_msg.clone()),
+                    ..Default::default()
+                };
+                let detail = format!("{}\n\n[验证门禁执行异常]\n{}", base_detail, err_msg);
+                let entity_id = task.id.clone();
+                self.send_in_flight_callback(
+                    &entity_id,
+                    SystemCallbackEvent::new(
+                        task.id,
+                        task.project_name,
+                        task.title,
+                        "verification_failed",
+                        detail,
+                    )
+                    .with_project_id(task.project_id)
+                    .with_workflow(task.workflow_run_id, task.workflow_step_id)
+                    .with_auto_promoted_downstream(has_auto_promoted_downstream)
+                    .with_post_task_outcome(outcome),
+                );
+                return;
+            }
+            TaskVerificationStageOutcome::Resolved {
+                directive,
+                verify_cmd,
+                fresh_receipt_id,
+            } => (directive, verify_cmd, fresh_receipt_id),
+        };
 
-        let fresh_receipt_id = ctx.fresh_receipt.as_ref().map(|r| r.receipt_id.clone());
         match directive {
             PostTaskDirective::PassiveReport | PostTaskDirective::RunVerification => {
                 let entity_id = task.id.clone();
@@ -162,16 +312,6 @@ impl ContinuationService {
                 );
             }
             PostTaskDirective::PauseVerificationExhausted { failure_tail } => {
-                let _ = self.db.update_task_status_if(
-                    &task.id,
-                    &[TaskStatus::Done.as_str()],
-                    TaskStatus::Done.as_str(),
-                    Some("验证门禁未通过（重试耗尽，待人工处理）"),
-                    None,
-                    None,
-                    None,
-                );
-                self.emit_task_updated(&task.id);
                 let outcome = PostTaskOutcomeSummary {
                     verification_receipt_id: fresh_receipt_id,
                     verification_passed: Some(false),
@@ -208,18 +348,6 @@ impl ContinuationService {
                 .await;
             }
             PostTaskDirective::AwaitMilestoneDeliveryGate { receipt_id } => {
-                if receipt_id.is_some() {
-                    let _ = self.db.update_task_status_if(
-                        &task.id,
-                        &[TaskStatus::Done.as_str()],
-                        TaskStatus::Done.as_str(),
-                        Some("验证门禁已通过，待交付验收"),
-                        None,
-                        None,
-                        None,
-                    );
-                    self.emit_task_updated(&task.id);
-                }
                 let outcome = PostTaskOutcomeSummary {
                     verification_receipt_id: receipt_id.clone(),
                     verification_passed: receipt_id.as_ref().map(|_| true),
@@ -517,52 +645,98 @@ impl ContinuationService {
         .unwrap_or_default();
 
         let mut acc = TeamGovernanceAccumulator::default();
+        let mut auto_deliver_queue: Vec<(Task, Option<String>)> = Vec::new();
+
+        // Phase 1: Deterministic verification & bounded self-heal across ALL writable members
+        // BEFORE executing any merge/delivery, ensuring zero partial merges when another member
+        // still requires verification retry or fails the gate.
         for member in &writable_members {
-            let abort_early = self
-                .process_writable_team_member(
-                    delivery_runtime.as_ref(),
+            match self
+                .verify_writable_team_member(
                     &team,
                     member,
                     &settings,
                     &mut acc,
+                    &mut auto_deliver_queue,
                 )
-                .await;
-            if abort_early {
-                return;
+                .await
+            {
+                TeamVerifyStepFlow::Continue => {}
+                TeamVerifyStepFlow::StopAndReport => break,
+                TeamVerifyStepFlow::AbortSilently => return,
             }
         }
 
-        let (cb_kind, extra_section) = if !acc.failed_notes.is_empty() {
-            (
-                "verification_failed",
-                format!("\n\n[验证门禁未通过]\n{}", acc.failed_notes.join("\n")),
-            )
+        // Phase 2: Policy-driven auto-delivery for `HandsFree` members once Phase 1 is clean.
+        if !auto_deliver_queue.is_empty() {
+            if !acc.failed_notes.is_empty() {
+                for (member, _) in &auto_deliver_queue {
+                    let name = team_member_label(member);
+                    acc.downgraded_notes.push(format!(
+                        "{}: 同队存在验证未通过成员，暂缓自动交付并保留 Worktree",
+                        name
+                    ));
+                }
+            } else {
+                for (member, receipt_id) in auto_deliver_queue {
+                    // Abort silently only when nothing was delivered yet and the team was
+                    // reactivated/superseded externally; if earlier members already delivered,
+                    // break so their delivery receipts and callback are NEVER silently dropped.
+                    let team_still_settled = self
+                        .db
+                        .get_team(&team.id)
+                        .ok()
+                        .flatten()
+                        .map(|cur| cur.has_status(TeamStatus::Completed))
+                        .unwrap_or(false);
+                    if !team_still_settled || !self.is_task_still_done_and_idle(&member.id) {
+                        if acc.delivered_notes.is_empty()
+                            && acc.milestone_notes.is_empty()
+                            && acc.downgraded_notes.is_empty()
+                            && acc.blocked_notes.is_empty()
+                            && acc.failed_notes.is_empty()
+                        {
+                            self.continuation
+                                .end_settlement_in_flight(&format!("team:{}", team.id));
+                            return;
+                        }
+                        break;
+                    }
+                    self.deliver_writable_team_member(
+                        delivery_runtime.as_ref(),
+                        &member,
+                        receipt_id,
+                        &mut acc,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        let extra_section = acc.format_extra_section();
+        let cb_kind = if !acc.failed_notes.is_empty() {
+            "verification_failed"
         } else if !acc.blocked_notes.is_empty() {
-            (
-                "delivery_blocked",
-                format!(
-                    "\n\n[自动交付受阻（Worktree 已保留）]\n{}",
-                    acc.blocked_notes.join("\n")
-                ),
-            )
+            "delivery_blocked"
         } else if !acc.delivered_notes.is_empty()
             && acc.delivered_notes.len() == writable_members.len()
         {
-            (
-                "delivered",
-                format!("\n\n[自动交付完成]\n{}", acc.delivered_notes.join("\n")),
-            )
-        } else if !acc.downgraded_notes.is_empty() {
-            (
-                "team_completed",
-                format!(
-                    "\n\n[自动交付降级保留 Worktree]\n{}",
-                    acc.downgraded_notes.join("\n")
-                ),
-            )
+            "delivered"
         } else {
-            ("team_completed", String::new())
+            "team_completed"
         };
+
+        if !extra_section.is_empty() {
+            let _ = self.db.append_team_message(
+                &team.id,
+                None,
+                "system",
+                &[],
+                extra_section.trim(),
+                "",
+            );
+            self.emit_teams_changed();
+        }
 
         let outcome = PostTaskOutcomeSummary {
             verification_receipt_id: acc.last_receipt_id,
@@ -601,57 +775,49 @@ impl ContinuationService {
         self.send_in_flight_callback(&team_entity_id, ev);
     }
 
-    /// Runs post-completion verification/self-heal/auto-delivery for a single writable team member.
-    /// Returns `true` if governance must abort early (team superseded or retry dispatched).
-    async fn process_writable_team_member(
+    /// Phase 1 helper: evaluates the shared single-task verification stage for a writable team
+    /// member, dispatching bounded self-heal retry or queueing eligible `AutoDeliverByPolicy`
+    /// members for Phase 2.
+    async fn verify_writable_team_member(
         &self,
-        delivery_runtime: &dyn DeliveryRuntime,
         team: &Team,
         member: &Task,
         settings: &AppSettings,
         acc: &mut TeamGovernanceAccumulator,
-    ) -> bool {
-        let (verify_cmd, mut ctx) = self
-            .build_task_post_context(member, settings, Some(true))
+        auto_deliver_queue: &mut Vec<(Task, Option<String>)>,
+    ) -> TeamVerifyStepFlow {
+        let member_label = team_member_label(member);
+        let stage = self
+            .evaluate_task_verification_stage(member, settings, Some(true), || {
+                let team_completed = self
+                    .db
+                    .get_team(&team.id)
+                    .ok()
+                    .flatten()
+                    .map(|cur| cur.has_status(TeamStatus::Completed))
+                    .unwrap_or(false);
+                team_completed && self.is_task_still_done_and_idle(&member.id)
+            })
             .await;
-        ctx.task_failed_or_stopped = false;
 
-        let mut directive = decide_post_task_action(&ctx);
-        if directive == PostTaskDirective::RunVerification {
-            match self
-                .verification_service
-                .run_task_verification(&member.id)
-                .await
-            {
-                Ok(receipt) => {
-                    // Abort silently if user/Master reactivated or disbanded the team while verification ran.
-                    let still_completed = self
-                        .db
-                        .get_team(&team.id)
-                        .ok()
-                        .flatten()
-                        .map(|cur| cur.has_status(TeamStatus::Completed))
-                        .unwrap_or(false);
-                    if !still_completed {
-                        self.continuation
-                            .end_settlement_in_flight(&format!("team:{}", team.id));
-                        return true;
-                    }
-                    ctx.fresh_receipt = Some(PostTaskReceiptSnapshot {
-                        receipt_id: receipt.id,
-                        passed: receipt.passed,
-                        output_tail: receipt.output_tail,
-                    });
-                    directive = decide_post_task_action(&ctx);
-                }
-                Err(err_msg) => {
-                    acc.any_verified_failed = true;
-                    acc.failed_notes
-                        .push(format!("@{}: {}", member.member_name, err_msg));
-                    return false;
-                }
+        let (directive, verify_cmd, fresh_receipt_id) = match stage {
+            TaskVerificationStageOutcome::AbortedSuperseded => {
+                self.continuation
+                    .end_settlement_in_flight(&format!("team:{}", team.id));
+                return TeamVerifyStepFlow::AbortSilently;
             }
-        }
+            TaskVerificationStageOutcome::VerificationExecError(err_msg) => {
+                acc.any_verified_failed = true;
+                acc.failed_notes
+                    .push(format!("{}: {}", member_label, err_msg));
+                return TeamVerifyStepFlow::Continue;
+            }
+            TaskVerificationStageOutcome::Resolved {
+                directive,
+                verify_cmd,
+                fresh_receipt_id,
+            } => (directive, verify_cmd, fresh_receipt_id),
+        };
 
         match directive {
             PostTaskDirective::RetryVerificationFailure {
@@ -659,10 +825,8 @@ impl ContinuationService {
                 max_retries,
                 failure_tail,
             } => {
-                let _ = self.db.increment_task_verify_retries(&member.id);
-                let cmd_label = verify_cmd.as_deref().unwrap_or("verify_command");
-                let retry_prompt =
-                    build_verify_retry_prompt(cmd_label, attempt, max_retries, &failure_tail);
+                // Atomic CAS `Completed -> Active` FIRST before consuming retry budget so a
+                // concurrently reactivated or disbanded team never burns a retry or emits stale failure.
                 let reactivated = {
                     let t_lock = self.team_locks.get(&team.id);
                     let _g = t_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -674,91 +838,150 @@ impl ContinuationService {
                         )
                         .unwrap_or(false)
                 };
-                if reactivated {
-                    let _ = self.db.append_team_message(
-                        &team.id,
-                        None,
-                        "system",
-                        std::slice::from_ref(&member.member_name),
-                        &format!(
-                            "验证门禁未通过，已自动唤醒 @{} 修复（第 {}/{} 次重试）。",
-                            member.member_name, attempt, max_retries
-                        ),
-                        "",
-                    );
-                    self.emit_teams_changed();
-                    if self
-                        .task_service
-                        .send_to_task_for_verify_retry(&member.id, retry_prompt)
-                        .is_ok()
-                    {
-                        // Wait for the retry cycle to settle before reporting team completion
+                if !reactivated {
+                    self.continuation
+                        .end_settlement_in_flight(&format!("team:{}", team.id));
+                    return TeamVerifyStepFlow::AbortSilently;
+                }
+
+                let _ = self.db.increment_task_verify_retries(&member.id);
+                let cmd_label = verify_cmd.as_deref().unwrap_or("verify_command");
+                let retry_prompt =
+                    build_verify_retry_prompt(cmd_label, attempt, max_retries, &failure_tail);
+                let _ = self.db.append_team_message(
+                    &team.id,
+                    None,
+                    "system",
+                    std::slice::from_ref(&member.member_name),
+                    &format!(
+                        "验证门禁未通过，已自动唤醒 {} 修复（第 {}/{} 次重试）。",
+                        member_label, attempt, max_retries
+                    ),
+                    "",
+                );
+                self.emit_teams_changed();
+                match self
+                    .task_service
+                    .send_to_task_for_verify_retry(&member.id, retry_prompt)
+                {
+                    Ok(_) => {
+                        // Wait for the retry cycle to settle before reporting team completion.
                         self.continuation
                             .end_settlement_in_flight(&format!("team:{}", team.id));
-                        return true;
+                        return TeamVerifyStepFlow::AbortSilently;
+                    }
+                    Err(err) => {
+                        // Roll back `active` -> `paused` so the team never wedges in `active`
+                        // with zero live members, then stop Phase 1 and report failure cleanly
+                        // so subsequent members don't hit `AbortedSuperseded` and swallow callbacks.
+                        {
+                            let t_lock = self.team_locks.get(&team.id);
+                            let _g = t_lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = self.db.update_team_status_if(
+                                &team.id,
+                                TeamStatus::Active.as_str(),
+                                TeamStatus::Paused.as_str(),
+                            );
+                        }
+                        self.emit_teams_changed();
+                        logging::warn(
+                            "post-team-verify",
+                            &format!(
+                                "触发小队 {} 成员 {} 验证失败自动修复失败: {}",
+                                team.id, member.id, err
+                            ),
+                        );
+                        acc.any_verified_failed = true;
+                        acc.last_receipt_id = fresh_receipt_id;
+                        acc.failed_notes
+                            .push(format!("{}: 验证未通过（自动自愈唤醒失败）", member_label));
+                        return TeamVerifyStepFlow::StopAndReport;
                     }
                 }
-                acc.any_verified_failed = true;
-                acc.failed_notes.push(format!(
-                    "@{}: 验证未通过（自动自愈唤醒失败）",
-                    member.member_name
-                ));
             }
             PostTaskDirective::PauseVerificationExhausted { failure_tail } => {
                 acc.any_verified_failed = true;
+                acc.last_receipt_id = fresh_receipt_id;
                 let short: String = failure_tail.chars().take(400).collect();
                 acc.failed_notes
-                    .push(format!("@{}: {}", member.member_name, short));
+                    .push(format!("{}: {}", member_label, short));
             }
             PostTaskDirective::AutoDeliverByPolicy => {
                 acc.any_verified_passed = true;
-                acc.last_receipt_id = ctx.fresh_receipt.as_ref().map(|r| r.receipt_id.clone());
-                match self
-                    .auto_deliver_via_runtime(delivery_runtime, &member.id)
-                    .await
-                {
-                    Ok(deliv) if deliv.merged || deliv.pr_url.is_some() => {
-                        let label = if deliv.merged {
-                            format!(
-                                "@{} 已自动合入主分支并清理 Worktree{}",
-                                member.member_name,
-                                if deliv.team_disbanded {
-                                    "（小队已自动解散）"
-                                } else {
-                                    ""
-                                }
-                            )
-                        } else {
-                            format!(
-                                "@{} 已自动创建 PR：{}",
-                                member.member_name,
-                                deliv.pr_url.as_deref().unwrap_or("")
-                            )
-                        };
-                        acc.delivered_notes.push(label);
-                    }
-                    Ok(deliv) => {
-                        if let Some(reason) = deliv.downgraded_reason {
-                            acc.downgraded_notes
-                                .push(format!("@{}: {}", member.member_name, reason));
-                        }
-                    }
-                    Err(err_msg) => {
-                        acc.blocked_notes
-                            .push(format!("@{}: {}", member.member_name, err_msg));
-                    }
-                }
+                acc.last_receipt_id = fresh_receipt_id.clone();
+                auto_deliver_queue.push((member.clone(), fresh_receipt_id));
             }
             PostTaskDirective::AwaitMilestoneDeliveryGate { receipt_id } => {
                 if let Some(rid) = receipt_id {
                     acc.any_verified_passed = true;
                     acc.last_receipt_id = Some(rid);
+                    acc.milestone_notes
+                        .push(format!("{} 已通过验证门禁，待交付验收", member_label));
                 }
             }
             PostTaskDirective::PassiveReport | PostTaskDirective::RunVerification => {}
         }
 
-        false
+        TeamVerifyStepFlow::Continue
+    }
+
+    /// Phase 2 helper: runs `DeliveryService::auto_deliver_task_by_policy` for one verified
+    /// writable team member and records its structured outcome into `acc`.
+    async fn deliver_writable_team_member(
+        &self,
+        delivery_runtime: &dyn DeliveryRuntime,
+        member: &Task,
+        fresh_receipt_id: Option<String>,
+        acc: &mut TeamGovernanceAccumulator,
+    ) {
+        let member_label = team_member_label(member);
+        self.update_settled_task_step_text(&member.id, true, "验证门禁已通过，正在执行自动交付...");
+        match self
+            .auto_deliver_via_runtime(delivery_runtime, &member.id)
+            .await
+        {
+            Ok(deliv) if deliv.merged || deliv.pr_url.is_some() => {
+                acc.last_receipt_id = deliv.receipt_id.or(fresh_receipt_id).or(acc.last_receipt_id.take());
+                let label = if deliv.merged {
+                    format!(
+                        "{} 已自动合入主分支并清理 Worktree{}",
+                        member_label,
+                        if deliv.team_disbanded {
+                            "（小队已自动解散）"
+                        } else {
+                            ""
+                        }
+                    )
+                } else {
+                    format!(
+                        "{} 已自动创建 PR：{}",
+                        member_label,
+                        deliv.pr_url.as_deref().unwrap_or("")
+                    )
+                };
+                acc.delivered_notes.push(label);
+            }
+            Ok(deliv) => {
+                acc.last_receipt_id = deliv.receipt_id.or(fresh_receipt_id).or(acc.last_receipt_id.take());
+                if let Some(reason) = deliv.downgraded_reason {
+                    acc.downgraded_notes
+                        .push(format!("{}: {}", member_label, reason));
+                }
+            }
+            Err(err_msg) => {
+                acc.blocked_notes
+                    .push(format!("{}: {}", member_label, err_msg));
+            }
+        }
+    }
+}
+
+fn team_member_label(member: &Task) -> String {
+    let trimmed = member.member_name.trim();
+    if trimmed.is_empty() {
+        member.title.clone()
+    } else {
+        format!("@{}", trimmed)
     }
 }
 
@@ -1145,6 +1368,519 @@ mod tests {
         assert!(coder_receipts[0].passed);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(db.worktrees_root());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_team_post_completion_governance_reuses_single_task_verify_and_auto_deliver_pipeline()
+    {
+        let suffix = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("baton-team-gov-pipe-{}", suffix));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let db = Arc::new(crate::db::Database::open(root.join("data.db")).unwrap());
+        let mut settings = db.load_settings().unwrap();
+        settings.max_auto_verify_retries = 0;
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        let proj_name = format!("team-pipe-{}", &suffix.to_string()[..8]);
+
+        db.upsert_project(&Project {
+            id: "proj-team-pipe".into(),
+            name: proj_name.clone(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("test -f team_hf.txt".into()),
+            delivery_policy: DeliveryPolicy::LocalMergeAndCleanup,
+            autonomy_override: Some(AutonomyLevel::HandsFree),
+            created_at: now,
+        })
+        .unwrap();
+
+        let mk_team_pair = |team_id: &str, filename: &str| -> (Team, Task, Task) {
+            let team = Team {
+                id: team_id.into(),
+                title: format!("Team {}", team_id),
+                goal: "Build and review".into(),
+                status: TeamStatus::Completed.as_str().into(),
+                max_handoff_rounds: 6,
+                handoff_rounds_used: 1,
+                created_at: now,
+                updated_at: now,
+            };
+            db.insert_team(&team).unwrap();
+
+            let coder_id = format!("{}-coder", team_id);
+            let wt = git::prepare_workdir_in_root(
+                &repo_str,
+                &proj_name,
+                &coder_id,
+                "Implement feature",
+                "worktree",
+                0,
+                None,
+                db.worktrees_root(),
+            )
+            .unwrap();
+            std::fs::write(std::path::Path::new(&wt.workdir).join(filename), "ship\n").unwrap();
+
+            let coder = Task {
+                id: coder_id,
+                project_id: "proj-team-pipe".into(),
+                project_name: proj_name.clone(),
+                title: "Coder".into(),
+                prompt: "impl".into(),
+                status: TaskStatus::Done.as_str().into(),
+                mode: "turbo".into(),
+                model: String::new(),
+                provider: "agy".into(),
+                isolation_type: "worktree".into(),
+                workdir: wt.workdir.clone(),
+                branch_name: wt.branch_name.clone(),
+                base_branch: wt.base_branch.clone(),
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: "done".into(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: Some("implemented".into()),
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 1,
+                diff_additions: 1,
+                diff_deletions: 0,
+                team_id: Some(team_id.into()),
+                member_name: "coder".into(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            };
+            let reviewer = Task {
+                id: format!("{}-reviewer", team_id),
+                project_id: "proj-team-pipe".into(),
+                project_name: proj_name.clone(),
+                title: "Reviewer".into(),
+                prompt: "review".into(),
+                status: TaskStatus::Done.as_str().into(),
+                mode: "auto".into(),
+                model: String::new(),
+                provider: "claude".into(),
+                isolation_type: "shared".into(),
+                workdir: wt.workdir,
+                branch_name: wt.branch_name,
+                base_branch: wt.base_branch,
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: "LGTM".into(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: Some("LGTM".into()),
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 0,
+                diff_additions: 0,
+                diff_deletions: 0,
+                team_id: Some(team_id.into()),
+                member_name: "reviewer".into(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            };
+            db.insert_task(&coder).unwrap();
+            db.insert_task(&reviewer).unwrap();
+            (team, coder, reviewer)
+        };
+
+        // 1. HandsFree + LocalMergeAndCleanup -> verifies, merges to main, cleans worktree, archives & disbands
+        let (hf_team, hf_coder, hf_reviewer) = mk_team_pair("team-hf", "team_hf.txt");
+        orch.run_team_post_completion_governance_and_notify(
+            hf_team.clone(),
+            vec![hf_coder.clone(), hf_reviewer.clone()],
+            "team completed".into(),
+        )
+        .await;
+
+        let hf_receipts = orch.list_task_verifications(&hf_coder.id).unwrap();
+        assert_eq!(hf_receipts.len(), 1);
+        assert!(hf_receipts[0].passed);
+        assert!(repo_dir.join("team_hf.txt").exists());
+        assert!(!std::path::Path::new(&hf_coder.workdir).exists());
+        assert_eq!(
+            db.get_task(&hf_coder.id).unwrap().unwrap().status,
+            TaskStatus::Archived.as_str()
+        );
+        assert_eq!(
+            db.get_task(&hf_reviewer.id).unwrap().unwrap().status,
+            TaskStatus::Archived.as_str()
+        );
+        assert_eq!(
+            db.get_team(&hf_team.id).unwrap().unwrap().status,
+            TeamStatus::Disbanded.as_str()
+        );
+        let hf_board = db.list_team_messages(&hf_team.id, None, 20).unwrap();
+        assert!(
+            hf_board
+                .iter()
+                .any(|m| m.content.contains("自动交付完成") && m.content.contains("@coder")),
+            "team board should record post-completion auto-delivery summary"
+        );
+
+        // 2. Milestone + LocalMergeAndCleanup -> verifies, updates step text, keeps worktree & completed team
+        db.update_project_autonomy_config(
+            "proj-team-pipe",
+            Some("test -f team_ms.txt"),
+            DeliveryPolicy::LocalMergeAndCleanup,
+            Some(AutonomyLevel::Milestone),
+        )
+        .unwrap();
+        let (ms_team, ms_coder, ms_reviewer) = mk_team_pair("team-ms", "team_ms.txt");
+        orch.run_team_post_completion_governance_and_notify(
+            ms_team.clone(),
+            vec![ms_coder.clone(), ms_reviewer.clone()],
+            "team completed".into(),
+        )
+        .await;
+        assert_eq!(orch.list_task_verifications(&ms_coder.id).unwrap().len(), 1);
+        assert!(std::path::Path::new(&ms_coder.workdir).exists());
+        assert!(!repo_dir.join("team_ms.txt").exists());
+        assert_eq!(
+            db.get_team(&ms_team.id).unwrap().unwrap().status,
+            TeamStatus::Completed.as_str()
+        );
+        assert!(db
+            .get_task(&ms_coder.id)
+            .unwrap()
+            .unwrap()
+            .latest_step_text
+            .contains("验证门禁已通过"));
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &ms_coder.workdir,
+            ms_coder.branch_name.as_deref(),
+            true,
+        );
+
+        // 3. Supervised -> skips verification & delivery
+        db.update_project_autonomy_config(
+            "proj-team-pipe",
+            Some("test -f team_sup.txt"),
+            DeliveryPolicy::LocalMergeAndCleanup,
+            Some(AutonomyLevel::Supervised),
+        )
+        .unwrap();
+        let (sup_team, sup_coder, sup_reviewer) = mk_team_pair("team-sup", "team_sup.txt");
+        orch.run_team_post_completion_governance_and_notify(
+            sup_team.clone(),
+            vec![sup_coder.clone(), sup_reviewer.clone()],
+            "team completed".into(),
+        )
+        .await;
+        assert!(orch
+            .list_task_verifications(&sup_coder.id)
+            .unwrap()
+            .is_empty());
+        assert!(std::path::Path::new(&sup_coder.workdir).exists());
+        assert_eq!(
+            db.get_team(&sup_team.id).unwrap().unwrap().status,
+            TeamStatus::Completed.as_str()
+        );
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &sup_coder.workdir,
+            sup_coder.branch_name.as_deref(),
+            true,
+        );
+
+        // 4. HandsFree WITHOUT verify_command -> VerificationReceipt invariant blocks auto-merge!
+        db.update_project_autonomy_config(
+            "proj-team-pipe",
+            None,
+            DeliveryPolicy::LocalMergeAndCleanup,
+            Some(AutonomyLevel::HandsFree),
+        )
+        .unwrap();
+        let (nv_team, nv_coder, nv_reviewer) = mk_team_pair("team-noverify", "team_nv.txt");
+        orch.run_team_post_completion_governance_and_notify(
+            nv_team.clone(),
+            vec![nv_coder.clone(), nv_reviewer.clone()],
+            "team completed".into(),
+        )
+        .await;
+        assert!(std::path::Path::new(&nv_coder.workdir).exists());
+        assert!(!repo_dir.join("team_nv.txt").exists());
+        assert_eq!(
+            db.get_team(&nv_team.id).unwrap().unwrap().status,
+            TeamStatus::Completed.as_str()
+        );
+        let _ = git::cleanup_worktree(
+            &repo_str,
+            &nv_coder.workdir,
+            nv_coder.branch_name.as_deref(),
+            true,
+        );
+
+        let _ = std::fs::remove_dir_all(db.worktrees_root());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_team_two_phase_governance_blocks_partial_merge_and_rolls_back_retry_failure() {
+        let suffix = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("baton-team-2phase-{}", suffix));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "initial"]);
+
+        let db = Arc::new(crate::db::Database::open(root.join("data.db")).unwrap());
+        let mut settings = db.load_settings().unwrap();
+        settings.max_auto_verify_retries = 0;
+        db.save_settings(&settings).unwrap();
+
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        let proj_name = format!("two-phase-{}", &suffix.to_string()[..8]);
+
+        // Verify passes ONLY when `pass.txt` exists
+        db.upsert_project(&Project {
+            id: "proj-2p".into(),
+            name: proj_name.clone(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("test -f pass.txt".into()),
+            delivery_policy: DeliveryPolicy::LocalMergeAndCleanup,
+            autonomy_override: Some(AutonomyLevel::HandsFree),
+            created_at: now,
+        })
+        .unwrap();
+
+        let team = Team {
+            id: "team-2p".into(),
+            title: "Two-phase team".into(),
+            goal: "Verify all before merging".into(),
+            status: TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_team(&team).unwrap();
+
+        let wt_a = git::prepare_workdir_in_root(
+            &repo_str,
+            &proj_name,
+            "m-pass",
+            "Pass member",
+            "worktree",
+            0,
+            None,
+            db.worktrees_root(),
+        )
+        .unwrap();
+        std::fs::write(std::path::Path::new(&wt_a.workdir).join("pass.txt"), "ok\n").unwrap();
+
+        let wt_b = git::prepare_workdir_in_root(
+            &repo_str,
+            &proj_name,
+            "m-fail",
+            "Fail member",
+            "worktree",
+            1,
+            None,
+            db.worktrees_root(),
+        )
+        .unwrap();
+        std::fs::write(std::path::Path::new(&wt_b.workdir).join("broken.txt"), "fail\n").unwrap();
+
+        let mk_member = |id: &str, name: &str, provider: &str, wt: &git::PreparedWorkdir| Task {
+            id: id.into(),
+            project_id: "proj-2p".into(),
+            project_name: proj_name.clone(),
+            title: name.into(),
+            prompt: "impl".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: provider.into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: Some("team-2p".into()),
+            member_name: name.into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let m_pass = mk_member("m-pass", "coder-a", "agy", &wt_a);
+        let m_fail = mk_member("m-fail", "coder-b", "unsupported-cli", &wt_b);
+        db.insert_task(&m_pass).unwrap();
+        db.insert_task(&m_fail).unwrap();
+
+        // Phase 1 sees m_fail failed verification -> Phase 2 MUST hold back m_pass (zero partial merge!)
+        orch.run_team_post_completion_governance_and_notify(
+            team.clone(),
+            vec![m_pass.clone(), m_fail.clone()],
+            "settled".into(),
+        )
+        .await;
+
+        assert!(
+            !repo_dir.join("pass.txt").exists(),
+            "passed sibling must NOT be auto-merged when another member failed verification"
+        );
+        assert!(std::path::Path::new(&wt_a.workdir).exists());
+        assert!(std::path::Path::new(&wt_b.workdir).exists());
+        assert_eq!(
+            db.get_team("team-2p").unwrap().unwrap().status,
+            TeamStatus::Completed.as_str()
+        );
+
+        // Now allow 1 auto-retry on unsupported-cli with BOTH [m_fail, m_pass] in Phase 1:
+        // m_fail retry dispatch fails -> rolls back `active` -> `paused` AND stops Phase 1 cleanly
+        // so m_pass does NOT trigger AbortedSuperseded and swallow the board summary / callback!
+        settings.max_auto_verify_retries = 1;
+        db.save_settings(&settings).unwrap();
+        let board_count_before = db.list_team_messages("team-2p", None, 50).unwrap().len();
+        orch.run_team_post_completion_governance_and_notify(
+            team.clone(),
+            vec![m_fail.clone(), m_pass.clone()],
+            "settled".into(),
+        )
+        .await;
+        assert_eq!(
+            db.get_team("team-2p").unwrap().unwrap().status,
+            TeamStatus::Paused.as_str(),
+            "team must roll back from active to paused if verify retry dispatch fails"
+        );
+        let board_after = db.list_team_messages("team-2p", None, 50).unwrap();
+        assert!(board_after.len() > board_count_before);
+        assert!(
+            board_after
+                .iter()
+                .skip(board_count_before)
+                .any(|m| m.content.contains("验证门禁未通过") && m.content.contains("@coder-b")),
+            "retry dispatch failure in multi-member team must STILL emit board failure summary instead of aborting silently"
+        );
+        assert!(
+            !repo_dir.join("pass.txt").exists(),
+            "m_pass must not be merged after m_fail retry rollback"
+        );
+
+        // Concurrent external status change BEFORE retry CAS MUST NOT burn `verify_retries_used`
+        // (team is currently `Paused`, NOT `Completed`).
+        let retries_before_external_race = db
+            .get_task("m-fail")
+            .unwrap()
+            .unwrap()
+            .verify_retries_used;
+        db.update_task_status_if(
+            "m-fail",
+            &[TaskStatus::Error.as_str()],
+            TaskStatus::Done.as_str(),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        settings.max_auto_verify_retries = 3;
+        db.save_settings(&settings).unwrap();
+        orch.run_team_post_completion_governance_and_notify(
+            team,
+            vec![db.get_task("m-fail").unwrap().unwrap()],
+            "settled".into(),
+        )
+        .await;
+        assert_eq!(
+            db.get_task("m-fail").unwrap().unwrap().verify_retries_used,
+            retries_before_external_race,
+            "stale team status (non-Completed) must abort before incrementing verify_retries_used"
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &wt_a.workdir, wt_a.branch_name.as_deref(), true);
+        let _ = git::cleanup_worktree(&repo_str, &wt_b.workdir, wt_b.branch_name.as_deref(), true);
         let _ = std::fs::remove_dir_all(db.worktrees_root());
         let _ = std::fs::remove_dir_all(&root);
     }

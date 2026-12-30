@@ -35,6 +35,7 @@ interface TopBarTeamsPopoverProps {
   onInspectTask?: (taskId: string, tab?: ArtifactTab) => void;
   onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onResumeTeam?: (teamId: string) => void;
+  onRestoreTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string, force?: boolean) => void;
   onDisbandCompletedTeams?: (completedTeams: TeamDetail[]) => void;
 }
@@ -48,6 +49,7 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
   onInspectTask,
   onQuoteTeamToMaster,
   onResumeTeam,
+  onRestoreTeam,
   onDisbandTeam,
   onDisbandCompletedTeams,
 }) => {
@@ -81,6 +83,7 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
     teamFilter,
     search: teamSearch,
     fallbackDisbandedTeams,
+    activeTeamsCount: activeTeams.length,
   });
 
   const completedTeams = useMemo(
@@ -272,6 +275,7 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
                         : undefined
                     }
                     onResumeTeam={onResumeTeam}
+                    onRestoreTeam={onRestoreTeam}
                     onDisbandTeam={onDisbandTeam}
                   />
                 ))}

@@ -1378,6 +1378,10 @@ impl Orchestrator {
         self.team_service.resume_team(team_id)
     }
 
+    pub fn restore_team(&self, team_id: &str) -> Result<TeamDetail> {
+        self.team_service.restore_team(team_id)
+    }
+
     pub fn reconcile_team_lifecycle(self: &Arc<Self>, team_id: &str) {
         self.team_service
             .reconcile_team_lifecycle(team_id, Arc::clone(self) as Arc<dyn DeliveryRuntime>);

@@ -4,6 +4,7 @@ import {
   getTaskStatusFlags,
   isTaskResumableMember,
   isTaskStoppedOrError,
+  isTeamDisbanded,
   isTeamNotDisbanded,
   isTeamPaused,
 } from "./status";
@@ -75,6 +76,7 @@ export function resolveTaskCardCapabilities(
 export interface TeamCardCapabilities {
   running: boolean;
   canResume: boolean;
+  canRestore: boolean;
   hasTeamDiff: boolean;
   totalAdditions: number;
   totalDeletions: number;
@@ -97,6 +99,7 @@ export function resolveTeamCardCapabilities(
     !running &&
     hasResumableMember &&
     (isTeamPaused(team) || members.some(isTaskStoppedOrError));
+  const canRestore = isTeamDisbanded(team);
 
   let totalAdditions = 0;
   let totalDeletions = 0;
@@ -126,6 +129,7 @@ export function resolveTeamCardCapabilities(
   return {
     running,
     canResume,
+    canRestore,
     hasTeamDiff: totalAdditions > 0 || totalDeletions > 0 || maxDiffScore > 0,
     totalAdditions,
     totalDeletions,

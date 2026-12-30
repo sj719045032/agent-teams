@@ -1,5 +1,5 @@
 import React, { useMemo } from "react";
-import { Code2, CornerDownLeft, FileDiff, Play, Users } from "lucide-react";
+import { Code2, CornerDownLeft, FileDiff, Play, RotateCcw, Users } from "lucide-react";
 import type { TeamDetail } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
@@ -32,6 +32,7 @@ interface TeamSummaryRowProps {
   onInspectTask?: (taskId: string, tab?: ArtifactTab) => void;
   onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onResumeTeam?: (teamId: string) => void;
+  onRestoreTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string, force?: boolean) => void;
 }
 
@@ -47,6 +48,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
     onInspectTask,
     onQuoteTeamToMaster,
     onResumeTeam,
+    onRestoreTeam,
     onDisbandTeam,
   }) => {
     const { t, formatRelativeTime } = useI18n();
@@ -84,7 +86,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
       );
     };
 
-    const { running, canResume } = caps;
+    const { running, canResume, canRestore } = caps;
 
     const statusMeta = isTeamPaused(team)
       ? {
@@ -204,6 +206,18 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 >
                   <Play className="w-2.5 h-2.5 fill-current" />
                   <span>{t("team.resume")}</span>
+                </button>
+              )}
+              {canRestore && onRestoreTeam && (
+                <button
+                  type="button"
+                  data-testid={`team-restore-btn-${team.id}`}
+                  onClick={() => onRestoreTeam(team.id)}
+                  title={t("team.restoreTitle")}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>{t("team.restore")}</span>
                 </button>
               )}
               <button
@@ -349,6 +363,18 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               >
                 <Play className="w-2.5 h-2.5 fill-current" />
                 <span>{t("team.resume")}</span>
+              </button>
+            )}
+            {canRestore && onRestoreTeam && (
+              <button
+                type="button"
+                data-testid={`team-restore-btn-${team.id}`}
+                onClick={() => onRestoreTeam(team.id)}
+                title={t("team.restoreTitle")}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
+              >
+                <RotateCcw className="w-2.5 h-2.5" />
+                <span>{t("team.restore")}</span>
               </button>
             )}
             {caps.primaryWorkdir && !isTeamDisbanded(team) && (

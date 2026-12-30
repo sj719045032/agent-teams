@@ -520,6 +520,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
                   supersededTasks={visibleSupersededTasks}
                   onOpenTeam={handleOpenTeam}
                   onResumeTeam={widgetContext.onResumeTeam}
+                  onRestoreTeam={widgetContext.onRestoreTeam}
                   onDisbandTeam={widgetContext.onDisbandTeam}
                   onInspectTask={onInspectTask}
                   onStopTask={onStopTask}

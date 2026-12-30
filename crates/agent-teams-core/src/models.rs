@@ -829,6 +829,11 @@ impl TeamStatus {
         matches!(self, Self::Paused | Self::Completed)
     }
 
+    /// True when a disbanded team can be restored (undo disbandment) back to `completed` or `paused`.
+    pub const fn is_restorable(self) -> bool {
+        matches!(self, Self::Disbanded)
+    }
+
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Disbanded)
     }
@@ -974,6 +979,11 @@ impl Team {
     /// Returns true when this team is settled (`paused | completed`) and resumable.
     pub fn is_resumable(&self) -> bool {
         self.status_enum().is_some_and(TeamStatus::is_resumable)
+    }
+
+    /// Returns true when this team is `disbanded` and eligible for restore (undo disbandment).
+    pub fn is_restorable(&self) -> bool {
+        self.status_enum().is_some_and(TeamStatus::is_restorable)
     }
 }
 

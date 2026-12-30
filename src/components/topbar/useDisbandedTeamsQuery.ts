@@ -142,9 +142,14 @@ export class DisbandedTeamsQueryController {
     this.onChange(this.state);
   }
 
-  async fetchFirstPage(search: string): Promise<DisbandedTeamsQueryState> {
+  async fetchFirstPage(
+    search: string,
+    options?: { refreshUnfilteredTotal?: boolean }
+  ): Promise<DisbandedTeamsQueryState> {
     const normalized = search.trim();
     const seq = ++this.requestSeq;
+    const shouldRefreshUnfiltered =
+      Boolean(normalized) && Boolean(options?.refreshUnfilteredTotal);
     this.setState((prev) => ({
       ...prev,
       loading: true,
@@ -152,11 +157,20 @@ export class DisbandedTeamsQueryController {
     }));
 
     try {
-      const page = await this.fetcher({
-        limit: this.pageSize,
-        offset: 0,
-        search: normalized || null,
-      });
+      const [page, unfilteredPage] = await Promise.all([
+        this.fetcher({
+          limit: this.pageSize,
+          offset: 0,
+          search: normalized || null,
+        }),
+        shouldRefreshUnfiltered
+          ? this.fetcher({
+              limit: 1,
+              offset: 0,
+              search: null,
+            }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
       if (seq !== this.requestSeq) {
         return this.state;
       }
@@ -165,7 +179,11 @@ export class DisbandedTeamsQueryController {
         ...prev,
         items: merged,
         total: page.total,
-        unfilteredTotal: normalized ? prev.unfilteredTotal : page.total,
+        unfilteredTotal: !normalized
+          ? page.total
+          : unfilteredPage
+          ? unfilteredPage.total
+          : prev.unfilteredTotal,
         hasMore: page.hasMore,
         loading: false,
         loadingMore: false,
@@ -239,9 +257,17 @@ export function useDisbandedTeamsQuery(params: {
   teamFilter: "active" | "disbanded";
   search: string;
   fallbackDisbandedTeams: TeamDetail[];
+  activeTeamsCount?: number;
   fetcher?: DisbandedTeamsPageFetcher;
 }) {
-  const { isOpen, teamFilter, search, fallbackDisbandedTeams, fetcher } = params;
+  const {
+    isOpen,
+    teamFilter,
+    search,
+    fallbackDisbandedTeams,
+    activeTeamsCount = 0,
+    fetcher,
+  } = params;
   const [queryState, setQueryState] = useState<DisbandedTeamsQueryState>(
     createInitialDisbandedTeamsQueryState
   );
@@ -267,8 +293,8 @@ export function useDisbandedTeamsQuery(params: {
 
   const disbandedVersionKey = useMemo(() => {
     const head = fallbackDisbandedTeams[0];
-    return `${fallbackDisbandedTeams.length}:${head?.team.id ?? ""}:${head?.team.updatedAt ?? 0}`;
-  }, [fallbackDisbandedTeams]);
+    return `${activeTeamsCount}:${fallbackDisbandedTeams.length}:${head?.team.id ?? ""}:${head?.team.updatedAt ?? 0}`;
+  }, [activeTeamsCount, fallbackDisbandedTeams]);
 
   const effectiveSearch = teamFilter === "disbanded" ? search.trim() : "";
   const prevTeamFilterRef = useRef<"active" | "disbanded">(teamFilter);
@@ -301,17 +327,24 @@ export function useDisbandedTeamsQuery(params: {
       return;
     }
 
-    const shouldDebounce = !switchedTab && effectiveSearch.length > 0;
+    const refreshUnfilteredTotal =
+      versionChanged && effectiveSearch.length > 0;
+    const shouldDebounce =
+      !switchedTab && searchChanged && effectiveSearch.length > 0;
     if (shouldDebounce) {
       const timer = setTimeout(() => {
         lastFetchedVersionRef.current = disbandedVersionKey;
-        void controller.fetchFirstPage(effectiveSearch);
+        void controller.fetchFirstPage(effectiveSearch, {
+          refreshUnfilteredTotal,
+        });
       }, DISBANDED_SEARCH_DEBOUNCE_MS);
       return () => clearTimeout(timer);
     }
 
     lastFetchedVersionRef.current = disbandedVersionKey;
-    void controller.fetchFirstPage(effectiveSearch);
+    void controller.fetchFirstPage(effectiveSearch, {
+      refreshUnfilteredTotal,
+    });
   }, [isOpen, teamFilter, effectiveSearch, disbandedVersionKey]);
 
   useEffect(() => {

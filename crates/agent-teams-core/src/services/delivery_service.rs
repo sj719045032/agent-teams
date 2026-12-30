@@ -11,7 +11,7 @@ use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::models::{
     CreatePrResult, DeliveryAction, DeliveryOutcome, DeliveryPolicy, MergeResult, Project,
-    TaskStatus, TeamStatus, VerificationReceipt,
+    TaskStatus, VerificationReceipt,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -252,27 +252,17 @@ impl DeliveryService {
         };
 
         // If task belongs to a team, auto-disband the team ONLY when no other member
-        // is still active or holds an unmerged worktree.
+        // is still non-terminal / stopped / error or holds pending deliverables
+        // (unmerged worktree, open PR, or unarchived direct workspace changes).
         let mut team_disbanded = false;
         if let Some(team_id) = team_id {
             let should_disband = match (
                 self.db.get_team(team_id).ok().flatten(),
                 self.db.list_tasks_for_team(team_id).ok(),
             ) {
-                (Some(team), Some(members)) if team.status_enum() != Some(TeamStatus::Disbanded) => {
-                    let any_other_active = members.iter().any(|m| {
-                        m.id != task_id && m.status_enum().is_some_and(|s| s.is_active())
-                    });
-                    let any_other_unmerged_worktree = members.iter().any(|m| {
-                        m.id != task_id
-                            && m.isolation_type == "worktree"
-                            && git::worktree_has_unmerged_changes(
-                                &m.workdir,
-                                m.base_branch.as_deref(),
-                            )
-                    });
-                    !any_other_active && !any_other_unmerged_worktree
-                }
+                (Some(team), Some(members)) if !team.is_disbanded() => !members
+                    .iter()
+                    .any(|m| other_team_member_blocks_auto_disband(&self.db, m, task_id)),
                 _ => false,
             };
 
@@ -542,14 +532,76 @@ impl DeliveryService {
                     .await
             }
             DeliveryPolicy::LocalMergeAndCleanup => {
-                if let Err(reason) = runtime.enforce_verification_gate(task_id, &project) {
-                    return Ok(downgrade(DeliveryAction::MergeAndCleanup, reason));
+                let receipt = match runtime.enforce_verification_gate(task_id, &project) {
+                    Ok(r) => r,
+                    Err(reason) => {
+                        return Ok(downgrade(DeliveryAction::MergeAndCleanup, reason));
+                    }
+                };
+                if task.isolation_type != crate::models::ISOLATION_WORKTREE {
+                    let mut outcome = downgrade(
+                        DeliveryAction::MergeAndCleanup,
+                        "该任务直接在主目录运行，无需合并 Worktree（已通过验证门禁，请人工确认）。"
+                            .to_string(),
+                    );
+                    outcome.receipt_id = Some(receipt.id);
+                    return Ok(outcome);
                 }
                 self.deliver_task(runtime, task_id, DeliveryAction::MergeAndCleanup, true)
                     .await
             }
         }
     }
+}
+
+/// Returns `true` when another member in the same team prevents auto-disbanding the team
+/// after `delivered_task_id` has been merged and cleaned up.
+fn other_team_member_blocks_auto_disband(
+    db: &Database,
+    member: &crate::models::Task,
+    delivered_task_id: &str,
+) -> bool {
+    if member.id == delivered_task_id {
+        return false;
+    }
+    if member.is_non_terminal()
+        || member
+            .status_enum()
+            .is_some_and(TaskStatus::is_stopped_or_error)
+    {
+        return true;
+    }
+    if member.has_status(TaskStatus::Archived) {
+        return false;
+    }
+    if member.isolation_type == crate::models::ISOLATION_WORKTREE
+        && git::worktree_has_unmerged_changes(&member.workdir, member.base_branch.as_deref())
+    {
+        return true;
+    }
+    if member
+        .pr_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|u| !u.is_empty())
+        && member.isolation_type != crate::models::ISOLATION_WORKTREE_CLEANED
+    {
+        return true;
+    }
+    if member.isolation_type == crate::models::ISOLATION_DIRECT && member.tracks_code_diff() {
+        if let Ok(Some(baseline)) = db.get_task_workspace_baseline(&member.id) {
+            if let Some(changed) =
+                git::workspace_changed_since_baseline(std::path::Path::new(&member.workdir), &baseline)
+            {
+                return changed;
+            }
+        }
+        return member.diff_files_count > 0
+            || member.diff_additions > 0
+            || member.diff_deletions > 0
+            || db.is_task_workspace_mutated(&member.id).unwrap_or(false);
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1193,5 +1245,115 @@ mod tests {
         assert!(passing_rt.merge_called.load(std::sync::atomic::Ordering::SeqCst));
 
         let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[tokio::test]
+    async fn test_other_team_member_blocks_auto_disband_checks_direct_baseline_changes() {
+        let mut fx = DeliveryFixture::new(Some("echo ok"), DeliveryPolicy::LocalMergeAndCleanup);
+        let now = Utc::now().timestamp_millis();
+        fx.db
+            .insert_team(&Team {
+                id: "team-direct-bl".into(),
+                title: "Mixed worktree+direct team".into(),
+                goal: "Check baseline parity".into(),
+                status: "completed".into(),
+                max_handoff_rounds: 6,
+                handoff_rounds_used: 0,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+
+        let coder_wt = fx.create_worktree_task("WT feature", Some("team-direct-bl"), "coder-wt");
+        std::fs::write(Path::new(&coder_wt.workdir).join("wt.txt"), "ok\n").unwrap();
+
+        // Sibling `direct` member has cached diff = 0, yet its recorded baseline differs from current repo!
+        let direct_repo = std::env::temp_dir().join(format!("baton-dir-sib-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&direct_repo).unwrap();
+        let direct_str = direct_repo.to_string_lossy().to_string();
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.email", "test@local"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&direct_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        std::fs::write(direct_repo.join("base.txt"), "v1\n").unwrap();
+        for args in [&["add", "-A"][..], &["commit", "-m", "init"][..]] {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&direct_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        }
+        let baseline = git::snapshot_workspace_baseline(&direct_repo).unwrap();
+        // Mutate direct repo after baseline while keeping DB cached diff counters at 0!
+        std::fs::write(direct_repo.join("direct_change.txt"), "new\n").unwrap();
+
+        let direct_member = Task {
+            id: "m-direct-sib".into(),
+            project_id: "proj-deliv".into(),
+            project_name: fx.project_name.clone(),
+            title: "Direct sibling".into(),
+            prompt: "edit".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: crate::models::ISOLATION_DIRECT.into(),
+            workdir: direct_str,
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("edited".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("team-direct-bl".into()),
+            member_name: "coder-direct".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        fx.db.insert_task(&direct_member).unwrap();
+        fx.db
+            .set_task_workspace_baseline_if_absent(&direct_member.id, &baseline)
+            .unwrap();
+
+        assert!(fx.orch.run_task_verification(&coder_wt.id).await.unwrap().passed);
+        let outcome = fx
+            .orch
+            .auto_deliver_task_by_policy(&coder_wt.id)
+            .await
+            .unwrap();
+        assert!(outcome.merged);
+        assert!(
+            !outcome.team_disbanded,
+            "team must NOT auto-disband while a sibling direct member has baseline-detected changes"
+        );
+        assert_eq!(
+            fx.db.get_team("team-direct-bl").unwrap().unwrap().status,
+            "completed"
+        );
+
+        let _ = std::fs::remove_dir_all(&direct_repo);
     }
 }

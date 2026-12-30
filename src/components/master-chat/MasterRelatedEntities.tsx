@@ -32,6 +32,7 @@ interface MasterRelatedEntitiesProps {
   supersededTasks: Task[];
   onOpenTeam: (teamId: string) => void;
   onResumeTeam?: (teamId: string) => void;
+  onRestoreTeam?: (teamId: string) => void;
   onDisbandTeam?: (teamId: string, force?: boolean) => void;
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onStopTask: (taskId: string) => void;
@@ -55,6 +56,7 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
   supersededTasks,
   onOpenTeam,
   onResumeTeam,
+  onRestoreTeam,
   onDisbandTeam,
   onInspectTask,
   onStopTask,
@@ -130,6 +132,16 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
                   className="px-1.5 py-0.2 rounded bg-emerald-500/20 hover:bg-emerald-500/32 border border-emerald-400/30 text-[10.5px] font-medium text-emerald-100 cursor-pointer shrink-0"
                 >
                   {t("team.resume")}
+                </button>
+              )}
+              {isTeamDisbanded(detail) && onRestoreTeam && (
+                <button
+                  type="button"
+                  onClick={() => onRestoreTeam(detail.team.id)}
+                  title={t("team.restoreTitle")}
+                  className="px-1.5 py-0.2 rounded bg-sky-500/20 hover:bg-sky-500/32 border border-sky-400/30 text-[10.5px] font-medium text-sky-100 cursor-pointer shrink-0"
+                >
+                  {t("team.restore")}
                 </button>
               )}
               <button
@@ -236,6 +248,7 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
           onInspectTask={onInspectTask}
           onQuoteTeamToMaster={onQuoteTeamToMaster}
           onResumeTeam={onResumeTeam}
+          onRestoreTeam={onRestoreTeam}
           onDisbandTeam={onDisbandTeam}
         />
       ))}

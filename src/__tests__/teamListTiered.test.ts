@@ -5,6 +5,8 @@ import type { Task, TeamDetail, TeamPage, TeamStatus } from "../types";
 import { I18nProvider } from "../i18n";
 import { TopBarTeamsPopover } from "../components/topbar/TopBarTeamsPopover";
 import { TeamBoardDrawer } from "../components/TeamBoardDrawer";
+import { TeamSummaryRow } from "../components/TeamSummaryRow";
+import { resolveTeamCardCapabilities } from "../utils/cardQuickActions";
 import {
   DISBANDED_TEAMS_PAGE_SIZE,
   DisbandedTeamsQueryController,
@@ -316,5 +318,108 @@ describe("tiered team list & disbanded pagination/search", () => {
 
     expect(html).toContain("正在加载小队详情...");
     expect(html).not.toContain("Unrelated Active Team");
+  });
+
+  it("exposes restore action only for disbanded teams across card capabilities, TeamSummaryRow, and TeamBoardDrawer", () => {
+    const activeTeam = makeTeamDetail("active-restore-check", "active", {
+      title: "Active Team",
+    });
+    const disbandedTeam = makeTeamDetail("disbanded-restore-1", "disbanded", {
+      title: "Disbanded Team",
+    });
+
+    expect(resolveTeamCardCapabilities(activeTeam).canRestore).toBe(false);
+    expect(resolveTeamCardCapabilities(disbandedTeam).canRestore).toBe(true);
+
+    const activeRowHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TeamSummaryRow, {
+          detail: activeTeam,
+          density: "popover",
+          onOpenTeamBoard: () => {},
+          onRestoreTeam: () => {},
+        }),
+      })
+    );
+    expect(activeRowHtml).not.toContain("team-restore-btn-active-restore-check");
+
+    const disbandedRowHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TeamSummaryRow, {
+          detail: disbandedTeam,
+          density: "popover",
+          onOpenTeamBoard: () => {},
+          onRestoreTeam: () => {},
+        }),
+      })
+    );
+    expect(disbandedRowHtml).toContain("team-restore-btn-disbanded-restore-1");
+    expect(disbandedRowHtml).toContain("恢复小队");
+
+    const drawerHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TeamBoardDrawer, {
+          teams: [disbandedTeam],
+          activeTeamId: "disbanded-restore-1",
+          onSelectTeam: () => {},
+          onClose: () => {},
+          onInspectTask: () => {},
+          onPostMessage: async () => {},
+          onRestoreTeam: async () => {},
+          onDisbandTeam: async () => {},
+        }),
+      })
+    );
+    expect(drawerHtml).toContain("team-drawer-restore-btn");
+    expect(drawerHtml).toContain("team-drawer-footer-restore-btn");
+    expect(drawerHtml).toContain("该协作小队已解散");
+  });
+
+  it("refreshes unfilteredTotal alongside filtered results when restoring a team while searching disbanded teams", async () => {
+    let unfilteredCount = 5;
+    let searchItems = [
+      makeTeamDetail("d-match-1", "disbanded", { title: "Alpha Squad" }),
+      makeTeamDetail("d-match-2", "disbanded", { title: "Alpha Review" }),
+    ];
+
+    const controller = new DisbandedTeamsQueryController({
+      pageSize: 10,
+      fetcher: async ({ search }) => {
+        if (!search) {
+          return {
+            items: searchItems.slice(0, 1),
+            total: unfilteredCount,
+            hasMore: unfilteredCount > 1,
+          };
+        }
+        return {
+          items: searchItems,
+          total: searchItems.length,
+          hasMore: false,
+        };
+      },
+    });
+
+    // Prime unfiltered total = 5, then search "Alpha" (2 matches, unfilteredTotal stays 5)
+    await controller.fetchFirstPage("");
+    expect(controller.getState().unfilteredTotal).toBe(5);
+
+    await controller.fetchFirstPage("Alpha");
+    expect(controller.getState().total).toBe(2);
+    expect(controller.getState().unfilteredTotal).toBe(5);
+
+    // Simulate restoring one matching disbanded team while keeping the "Alpha" search active
+    unfilteredCount = 4;
+    searchItems = [searchItems[1]];
+    await controller.fetchFirstPage("Alpha", { refreshUnfilteredTotal: true });
+
+    expect(controller.getState().items.map((x) => x.team.id)).toEqual([
+      "d-match-2",
+    ]);
+    expect(controller.getState().total).toBe(1);
+    expect(controller.getState().unfilteredTotal).toBe(4);
   });
 });

@@ -15,6 +15,7 @@ export interface WidgetContext {
   onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
   onOpenTeamBoard: (teamId: string) => void;
   onResumeTeam?: (teamId: string) => void;
+  onRestoreTeam?: (teamId: string) => void;
   onDisbandTeam: (teamId: string, force?: boolean) => void;
   onStopTask: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
