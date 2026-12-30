@@ -48,6 +48,7 @@ import {
   QuickActionRow,
   type QuickActionRowCallbacks,
 } from "./quick-actions/QuickActionRow";
+import { useTaskArchivePreflights } from "../hooks/useTaskArchivePreflights";
 import {
   QuickActionsHeader,
   type QuickActionCategoryTab,
@@ -135,6 +136,7 @@ export const QuickActionsPalette: React.FC<QuickActionsPaletteProps> = ({
   const skills = useAppStore((s) => s.skills);
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
   const verificationsByTask = useAppStore((s) => s.verificationsByTask);
   const isMasterWorking = useAppStore((s) => s.masterBusy);
 
@@ -189,6 +191,7 @@ export const QuickActionsPalette: React.FC<QuickActionsPaletteProps> = ({
         workflowRuns,
         pendingContinuations,
         pendingApprovals,
+        livePreflights,
         verificationsByTask,
         hasMessages,
         isMasterWorking,
@@ -207,6 +210,7 @@ export const QuickActionsPalette: React.FC<QuickActionsPaletteProps> = ({
       workflowRuns,
       pendingContinuations,
       pendingApprovals,
+      livePreflights,
       verificationsByTask,
       hasMessages,
       isMasterWorking,
@@ -237,6 +241,7 @@ export const QuickActionsPalette: React.FC<QuickActionsPaletteProps> = ({
     () => selectStandaloneTasks(tasks).filter(isTaskUnarchived),
     [tasks]
   );
+  useTaskArchivePreflights(standaloneActiveTasks, open);
   const doneStandaloneTasks = useMemo(
     () => standaloneActiveTasks.filter(isTaskDone),
     [standaloneActiveTasks]

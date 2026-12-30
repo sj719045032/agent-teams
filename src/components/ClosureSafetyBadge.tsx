@@ -1,5 +1,12 @@
 import React from "react";
-import { GitBranch, GitPullRequest, Layers, Link2, ShieldAlert } from "lucide-react";
+import {
+  GitBranch,
+  GitPullRequest,
+  Layers,
+  Link2,
+  ShieldAlert,
+  ShieldCheck,
+} from "lucide-react";
 import type {
   TaskArchivePreflight,
   TaskArchiveRiskReason,
@@ -78,6 +85,25 @@ export function formatTeamDisbandReasons(
   return unique.map((r) => translateTeamRiskReason(r, t)).join(" · ");
 }
 
+export function formatTaskArchiveButtonTitle(
+  preflight: TaskArchivePreflight,
+  t: TranslateFn
+): string {
+  if (
+    preflight.closureStage === "closed" &&
+    preflight.riskLevel === "safe" &&
+    preflight.safeForBatchArchive
+  ) {
+    return t("archiveSafety.archiveBtnSafeTitle");
+  }
+  if (preflight.requiresConfirmation && preflight.reasons.length > 0) {
+    return t("archiveSafety.archiveBtnRiskTitle", {
+      reasons: formatTaskArchiveReasons(preflight.reasons, t),
+    });
+  }
+  return t("topBar.tasks.archiveTitle");
+}
+
 const ClosureBadgeChip: React.FC<{
   badge: ClosureDisplayBadge;
   tooltip: string;
@@ -86,14 +112,18 @@ const ClosureBadgeChip: React.FC<{
   const { t } = useI18n();
   const label = t(`archiveSafety.badges.${badge.key}`);
   const toneClass =
-    badge.tone === "violet"
+    badge.tone === "emerald"
+      ? "bg-emerald-500/12 text-emerald-300 border-emerald-400/30"
+      : badge.tone === "violet"
       ? "bg-violet-500/15 text-violet-200 border-violet-400/30"
       : badge.tone === "sky"
       ? "bg-sky-500/15 text-sky-200 border-sky-400/30"
       : "bg-amber-500/15 text-amber-200 border-amber-400/35";
 
   const icon =
-    badge.key === "activeWorkflow" ? (
+    badge.key === "safeToArchive" ? (
+      <ShieldCheck className="w-2.5 h-2.5 shrink-0" />
+    ) : badge.key === "activeWorkflow" ? (
       <Layers className="w-2.5 h-2.5 shrink-0" />
     ) : badge.key === "pendingContinuation" ? (
       <Link2 className="w-2.5 h-2.5 shrink-0" />
@@ -126,7 +156,10 @@ export const TaskClosureBadge: React.FC<{
   const { t } = useI18n();
   const badge = getTaskClosureDisplayBadge(preflight);
   if (!badge) return null;
-  const tooltip = formatTaskArchiveReasons(preflight.reasons, t);
+  const tooltip =
+    badge.key === "safeToArchive"
+      ? t("archiveSafety.safeToArchiveTooltip")
+      : formatTaskArchiveReasons(preflight.reasons, t);
   return <ClosureBadgeChip badge={badge} tooltip={tooltip} compact={compact} />;
 };
 

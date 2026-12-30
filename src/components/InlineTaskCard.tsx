@@ -39,7 +39,10 @@ import { ProviderBadge } from "./ProviderBadge";
 import { CiStatusBadge } from "./CiStatusBadge";
 import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
-import { TaskClosureBadge } from "./ClosureSafetyBadge";
+import {
+  TaskClosureBadge,
+  formatTaskArchiveButtonTitle,
+} from "./ClosureSafetyBadge";
 import { TaskArchiveAction } from "./SafeArchiveAction";
 import { ConfirmPopover } from "./ConfirmPopover";
 
@@ -81,6 +84,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     const workflowRuns = useAppStore((s) => s.workflowRuns);
     const pendingContinuations = useAppStore((s) => s.pendingContinuations);
     const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+    const livePreflights = useAppStore((s) => s.taskArchivePreflights);
     const [verifying, setVerifying] = useState(false);
     const [merging, setMerging] = useState(false);
 
@@ -94,8 +98,9 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
           workflowRuns,
           pendingContinuations,
           pendingApprovals,
+          livePreflights,
         }),
-      [task, workflowRuns, pendingContinuations, pendingApprovals]
+      [task, workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
     );
     const {
       isRunning,
@@ -426,10 +431,12 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
                 <button
                   type="button"
                   data-testid={`inline-archive-task-${task.id}`}
-                  title={t("topBar.tasks.archiveTitle")}
+                  title={formatTaskArchiveButtonTitle(preflight, t)}
                   className={`p-1 rounded-md transition-colors cursor-pointer ${
                     preflight.requiresConfirmation
-                      ? "text-amber-400/80 hover:text-amber-200 hover:bg-amber-500/15"
+                      ? "text-amber-400/90 hover:text-amber-200 hover:bg-amber-500/15"
+                      : preflight.safeForBatchArchive
+                      ? "text-emerald-400/80 hover:text-emerald-200 hover:bg-emerald-500/15"
                       : "text-slate-500 hover:text-slate-100 hover:bg-tint-strong"
                   }`}
                 >

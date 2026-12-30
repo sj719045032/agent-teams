@@ -4,18 +4,21 @@ import { afterEach, describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { zhCN } from "../i18n/locales/zh-CN";
 import { enUS } from "../i18n/locales/en-US";
-import { appStoreActions } from "../store/appStore";
+import { appStoreActions, createAppStore } from "../store/appStore";
 import {
   assessTaskArchiveSafety,
   assessTeamDisbandSafety,
+  computeTaskArchiveFingerprint,
   getTaskClosureDisplayBadge,
   getTeamClosureDisplayBadge,
   partitionBatchArchiveCandidates,
   partitionBatchDisbandTeams,
 } from "../utils/closureSafety";
+import { refreshTaskArchivePreflights } from "../hooks/useTaskArchivePreflights";
 import { TopBarTasksPopover } from "../components/topbar/TopBarTasksPopover";
 import { TopBarTeamsPopover } from "../components/topbar/TopBarTeamsPopover";
 import { InlineTaskCard } from "../components/InlineTaskCard";
+import { resolveAndSyncTaskArchivePreflight } from "../components/SafeArchiveAction";
 import type {
   PendingApproval,
   PendingContinuation,
@@ -171,13 +174,33 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       pendingApprovals: approvals,
     };
 
-    // Settled research task -> closed & safe
+    // Settled research task -> closed & safe -> surfaces "safeToArchive" emerald badge
     const clean = assessTaskArchiveSafety(makeTask({ id: "task-clean" }), ctx);
     expect(clean.status).toBe("done");
     expect(clean.closureStage).toBe("closed");
     expect(clean.riskLevel).toBe("safe");
     expect(clean.safeForBatchArchive).toBe(true);
-    expect(getTaskClosureDisplayBadge(clean)).toBeNull();
+    expect(getTaskClosureDisplayBadge(clean)).toEqual({
+      key: "safeToArchive",
+      tone: "emerald",
+    });
+
+    // Running, clean stopped, and archived tasks must NOT display "safeToArchive"
+    const runningPf = assessTaskArchiveSafety(
+      makeTask({ id: "task-run", status: "running" }),
+      ctx
+    );
+    expect(getTaskClosureDisplayBadge(runningPf)).toBeNull();
+    const stoppedCleanPf = assessTaskArchiveSafety(
+      makeTask({ id: "task-stop-clean", status: "stopped" }),
+      ctx
+    );
+    expect(getTaskClosureDisplayBadge(stoppedCleanPf)).toBeNull();
+    const archivedPf = assessTaskArchiveSafety(
+      makeTask({ id: "task-arch", status: "archived" }),
+      ctx
+    );
+    expect(getTaskClosureDisplayBadge(archivedPf)).toBeNull();
 
     // Done task in active workflow -> orchestration_active & protected
     const wfTask = assessTaskArchiveSafety(makeTask({ id: "task-wf" }), ctx);
@@ -440,8 +463,11 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       })
     );
     expect(tasksPopoverHtml).toContain("归档已完结 (1) · 保护跳过 2");
+    expect(tasksPopoverHtml).toContain("可安全归档");
+    expect(tasksPopoverHtml).toContain("closure-badge-safeToArchive");
     expect(tasksPopoverHtml).toContain("工作流中");
-    expect(tasksPopoverHtml).toContain("未合入");
+    expect(tasksPopoverHtml).toContain("有未合入改动");
+    expect(tasksPopoverHtml).toContain("closure-badge-unmergedWorktree");
 
     const inlineHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
@@ -568,5 +594,485 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       expect(label).not.toContain("waiting_input");
       expect(label).not.toContain("standby");
     }
+  });
+
+  it("merges non-blocking live backend worktree preflight signals and invalidates cleanly on task mutation", async () => {
+    const store = createAppStore();
+    const dirtyWorktreeTask = makeTask({
+      id: "task-disk-dirty",
+      title: "Disk dirty worktree",
+      isolationType: "worktree",
+      branchName: "feat/disk-dirty",
+      diffFilesCount: 0,
+      diffAdditions: 0,
+      diffDeletions: 0,
+      updatedAt: 1_700_000_000_000,
+    });
+    const cleanWorktreeTask = makeTask({
+      id: "task-disk-clean",
+      title: "Disk clean worktree",
+      isolationType: "worktree",
+      branchName: "feat/disk-clean",
+      diffFilesCount: 0,
+      updatedAt: 1_700_000_000_000,
+    });
+    const runningTask = makeTask({
+      id: "task-still-running",
+      status: "running",
+      isolationType: "worktree",
+    });
+    store.setTasks([dirtyWorktreeTask, cleanWorktreeTask, runningTask]);
+
+    // Before live backend preflight resolves, sync fallback renders immediately (non-blocking)
+    const beforePreflight = assessTaskArchiveSafety(dirtyWorktreeTask, {
+      workflowRuns: [],
+      pendingContinuations: [],
+      pendingApprovals: [],
+      livePreflights: store.getState().taskArchivePreflights,
+    });
+    expect(getTaskClosureDisplayBadge(beforePreflight)?.key).toBe("safeToArchive");
+
+    let fetchCalls = 0;
+    const requestedBatches: string[][] = [];
+    const inFlight = new Set<string>();
+    const fakeFetcher = async (ids: string[]) => {
+      fetchCalls += 1;
+      requestedBatches.push(ids);
+      return ids.map((id) =>
+        id === "task-disk-dirty"
+          ? {
+              taskId: id,
+              taskTitle: "Disk dirty worktree",
+              status: "done" as const,
+              closureStage: "pending_acceptance" as const,
+              riskLevel: "high_risk" as const,
+              safeForBatchArchive: false,
+              requiresConfirmation: true,
+              reasons: ["unmerged_worktree" as const],
+              activeWorkflowIds: [],
+              pendingContinuationIds: [],
+              detail: "高风险归档：存在未合入的独立 Worktree 分支改动",
+            }
+          : {
+              taskId: id,
+              taskTitle: "Disk clean worktree",
+              status: "done" as const,
+              closureStage: "closed" as const,
+              riskLevel: "safe" as const,
+              safeForBatchArchive: true,
+              requiresConfirmation: false,
+              reasons: [],
+              activeWorkflowIds: [],
+              pendingContinuationIds: [],
+              detail: "可安全归档",
+            }
+      );
+    };
+
+    // Concurrent calls deduplicate via inFlight set and only query Done tasks
+    await Promise.all([
+      refreshTaskArchivePreflights(store.getState().tasks, {
+        store,
+        fetcher: fakeFetcher,
+        inFlightIds: inFlight,
+        now: () => 10_000,
+      }),
+      refreshTaskArchivePreflights(store.getState().tasks, {
+        store,
+        fetcher: fakeFetcher,
+        inFlightIds: inFlight,
+        now: () => 10_000,
+      }),
+    ]);
+    expect(fetchCalls).toBe(1);
+    expect(requestedBatches[0]).toEqual(["task-disk-dirty", "task-disk-clean"]);
+
+    // Subsequent call within TTL is a no-op (zero extra IPC)
+    await refreshTaskArchivePreflights(store.getState().tasks, {
+      store,
+      fetcher: fakeFetcher,
+      inFlightIds: inFlight,
+      ttlMs: 10_000,
+      now: () => 15_000,
+    });
+    expect(fetchCalls).toBe(1);
+
+    // Live disk signal upgrades dirty worktree (even with diffFilesCount === 0) to unmergedWorktree
+    const liveCtx = {
+      workflowRuns: [],
+      pendingContinuations: [],
+      pendingApprovals: [],
+      livePreflights: store.getState().taskArchivePreflights,
+    };
+    const afterDirty = assessTaskArchiveSafety(dirtyWorktreeTask, liveCtx);
+    expect(afterDirty.closureStage).toBe("pending_acceptance");
+    expect(afterDirty.riskLevel).toBe("high_risk");
+    expect(afterDirty.safeForBatchArchive).toBe(false);
+    expect(afterDirty.reasons).toContain("unmerged_worktree");
+    expect(getTaskClosureDisplayBadge(afterDirty)).toEqual({
+      key: "unmergedWorktree",
+      tone: "amber",
+    });
+
+    const afterClean = assessTaskArchiveSafety(cleanWorktreeTask, liveCtx);
+    expect(afterClean.closureStage).toBe("closed");
+    expect(afterClean.safeForBatchArchive).toBe(true);
+    expect(getTaskClosureDisplayBadge(afterClean)).toEqual({
+      key: "safeToArchive",
+      tone: "emerald",
+    });
+
+    // Batch partition also respects live backend disk signal
+    const partition = partitionBatchArchiveCandidates(
+      [dirtyWorktreeTask, cleanWorktreeTask],
+      liveCtx
+    );
+    expect(partition.safeToArchive.map((t) => t.id)).toEqual(["task-disk-clean"]);
+    expect(partition.unmergedSkipped.map((x) => x.task.id)).toEqual([
+      "task-disk-dirty",
+    ]);
+
+    // When the task is cleaned/merged, store automatically invalidates stale preflight entry
+    store.upsertTask({
+      ...dirtyWorktreeTask,
+      isolationType: "worktree_cleaned",
+      updatedAt: 1_700_000_005_000,
+    });
+    expect(store.getState().taskArchivePreflights["task-disk-dirty"]).toBeUndefined();
+    expect(store.getState().taskArchivePreflights["task-disk-clean"]).toBeDefined();
+
+    // Popover & InlineTaskCard render live preflight badges from appStore
+    appStoreActions.setTasks([dirtyWorktreeTask, cleanWorktreeTask]);
+    appStoreActions.upsertTaskArchivePreflights([
+      {
+        preflight: afterDirty,
+        fingerprint: computeTaskArchiveFingerprint(dirtyWorktreeTask),
+      },
+      {
+        preflight: afterClean,
+        fingerprint: computeTaskArchiveFingerprint(cleanWorktreeTask),
+      },
+    ]);
+
+    const livePopoverHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(TopBarTasksPopover, {
+          standaloneTasks: [dirtyWorktreeTask, cleanWorktreeTask],
+          runningCount: 0,
+          attentionCount: 0,
+          compact: false,
+          isOpen: true,
+          onToggle: () => {},
+          onClose: () => {},
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onQuickMerge: () => {},
+          onArchiveTask: () => {},
+          onArchiveAllDone: () => {},
+          onUnarchiveTask: () => {},
+          onDeleteTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+    expect(livePopoverHtml).toContain("归档已完结 (1) · 保护跳过 1");
+    expect(livePopoverHtml).toContain("可安全归档");
+    expect(livePopoverHtml).toContain("有未合入改动");
+
+    const liveInlineDirtyHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(InlineTaskCard, {
+          task: dirtyWorktreeTask,
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onArchiveTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+    expect(liveInlineDirtyHtml).toContain("Unmerged changes");
+    expect(liveInlineDirtyHtml).toContain("Confirmation required before archiving");
+
+    const liveInlineCleanHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(InlineTaskCard, {
+          task: cleanWorktreeTask,
+          onInspectTask: () => {},
+          onStopTask: () => {},
+          onResumeTask: () => {},
+          onQuickApprove: () => {},
+          onArchiveTask: () => {},
+          onQuoteTaskToMaster: () => {},
+        }),
+      })
+    );
+    expect(liveInlineCleanHtml).toContain("Safe to archive");
+    expect(liveInlineCleanHtml).toContain(
+      "No unmerged changes or active planning links"
+    );
+  });
+
+  it("invalidates cached archive preflights on continuation/workflow changes, includes stopped worktree tasks, and drops stale in-flight races", async () => {
+    const store = createAppStore();
+    const contTask = makeTask({
+      id: "task-cont-cached",
+      title: "Continuation task",
+      isolationType: "direct",
+    });
+    const wfTask = makeTask({
+      id: "task-wf-cached",
+      title: "Workflow task",
+      isolationType: "direct",
+    });
+    const stoppedWtTask = makeTask({
+      id: "task-stopped-wt-disk",
+      title: "Stopped dirty worktree",
+      status: "stopped",
+      isolationType: "worktree",
+      diffFilesCount: 0,
+    });
+    const stoppedDirectTask = makeTask({
+      id: "task-stopped-direct",
+      title: "Stopped direct",
+      status: "stopped",
+      isolationType: "direct",
+      diffFilesCount: 0,
+    });
+    store.setTasks([contTask, wfTask, stoppedWtTask, stoppedDirectTask]);
+    store.setWorkflowRuns([
+      makeWorkflowRun({
+        id: "wf-live-1",
+        status: "running",
+        steps: [
+          {
+            ...makeWorkflowRun().steps[0],
+            workflowRunId: "wf-live-1",
+            linkedTaskId: "task-wf-cached",
+          },
+        ],
+      }),
+    ]);
+    store.setPendingContinuations([
+      {
+        id: "cont-live-1",
+        sessionId: "s-1",
+        triggerIds: ["task-cont-cached"],
+        goal: "Release build",
+        backlogItemId: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ]);
+
+    // Populate live cached preflights with pending_continuation, active_workflow, and stopped unmerged_worktree
+    store.upsertTaskArchivePreflights([
+      {
+        preflight: {
+          taskId: "task-cont-cached",
+          taskTitle: contTask.title,
+          status: "done",
+          closureStage: "orchestration_active",
+          riskLevel: "protected",
+          safeForBatchArchive: false,
+          requiresConfirmation: true,
+          reasons: ["pending_continuation"],
+          activeWorkflowIds: [],
+          pendingContinuationIds: ["cont-live-1"],
+          detail: "",
+        },
+        fingerprint: computeTaskArchiveFingerprint(contTask),
+        fetchedAt: 1_000,
+      },
+      {
+        preflight: {
+          taskId: "task-wf-cached",
+          taskTitle: wfTask.title,
+          status: "done",
+          closureStage: "orchestration_active",
+          riskLevel: "protected",
+          safeForBatchArchive: false,
+          requiresConfirmation: true,
+          reasons: ["active_workflow"],
+          activeWorkflowIds: ["wf-live-1"],
+          pendingContinuationIds: [],
+          detail: "",
+        },
+        fingerprint: computeTaskArchiveFingerprint(wfTask),
+        fetchedAt: 1_000,
+      },
+      {
+        preflight: {
+          taskId: "task-stopped-wt-disk",
+          taskTitle: stoppedWtTask.title,
+          status: "stopped",
+          closureStage: "needs_attention",
+          riskLevel: "high_risk",
+          safeForBatchArchive: false,
+          requiresConfirmation: true,
+          reasons: ["unmerged_worktree"],
+          activeWorkflowIds: [],
+          pendingContinuationIds: [],
+          detail: "",
+        },
+        fingerprint: computeTaskArchiveFingerprint(stoppedWtTask),
+        fetchedAt: 1_000,
+      },
+    ]);
+
+    // Clearing pendingContinuations invalidates pending_continuation cache WITHOUT mutating task
+    store.setPendingContinuations([]);
+    expect(store.getState().taskArchivePreflights["task-cont-cached"]).toBeUndefined();
+    expect(store.getState().taskArchivePreflights["task-wf-cached"]).toBeDefined();
+    expect(store.getState().taskArchivePreflights["task-stopped-wt-disk"]).toBeDefined();
+
+    const restoredCont = assessTaskArchiveSafety(contTask, {
+      workflowRuns: store.getState().workflowRuns,
+      pendingContinuations: store.getState().pendingContinuations,
+      pendingApprovals: [],
+      livePreflights: store.getState().taskArchivePreflights,
+    });
+    expect(restoredCont.closureStage).toBe("closed");
+    expect(restoredCont.safeForBatchArchive).toBe(true);
+    expect(getTaskClosureDisplayBadge(restoredCont)).toEqual({
+      key: "safeToArchive",
+      tone: "emerald",
+    });
+
+    // Removing workflowRun invalidates active_workflow cache WITHOUT mutating task
+    store.removeWorkflowRun("wf-live-1");
+    expect(store.getState().taskArchivePreflights["task-wf-cached"]).toBeUndefined();
+    const restoredWf = assessTaskArchiveSafety(wfTask, {
+      workflowRuns: store.getState().workflowRuns,
+      pendingContinuations: store.getState().pendingContinuations,
+      pendingApprovals: [],
+      livePreflights: store.getState().taskArchivePreflights,
+    });
+    expect(restoredWf.closureStage).toBe("closed");
+    expect(getTaskClosureDisplayBadge(restoredWf)).toEqual({
+      key: "safeToArchive",
+      tone: "emerald",
+    });
+
+    // refreshTaskArchivePreflights includes stopped worktree task (excludes stopped direct task)
+    // and discards stale in-flight results if task mutated while IPC was pending
+    store.removeTaskArchivePreflight("task-stopped-wt-disk");
+    const queriedIds: string[] = [];
+    await refreshTaskArchivePreflights(store.getState().tasks, {
+      store,
+      inFlightIds: new Set<string>(),
+      now: () => 20_000,
+      fetcher: async (ids) => {
+        queriedIds.push(...ids);
+        // Simulate task-cont-cached mutating mid-flight (e.g. archived while IPC in flight)
+        store.upsertTask({
+          ...contTask,
+          status: "archived",
+          updatedAt: contTask.updatedAt + 5_000,
+        });
+        return ids.map((id) => ({
+          taskId: id,
+          taskTitle: id,
+          status: id === "task-stopped-wt-disk" ? "stopped" : "done",
+          closureStage:
+            id === "task-stopped-wt-disk" ? "needs_attention" : "closed",
+          riskLevel: id === "task-stopped-wt-disk" ? "high_risk" : "safe",
+          safeForBatchArchive: id !== "task-stopped-wt-disk",
+          requiresConfirmation: id === "task-stopped-wt-disk",
+          reasons: id === "task-stopped-wt-disk" ? ["unmerged_worktree"] : [],
+          activeWorkflowIds: [],
+          pendingContinuationIds: [],
+          detail: "",
+        }));
+      },
+    });
+    expect(queriedIds).toEqual([
+      "task-cont-cached",
+      "task-wf-cached",
+      "task-stopped-wt-disk",
+    ]);
+    // Mutated mid-flight task must NOT have stale preflight committed
+    expect(store.getState().taskArchivePreflights["task-cont-cached"]).toBeUndefined();
+    // Stopped worktree task now has live unmerged_worktree cached
+    expect(
+      store.getState().taskArchivePreflights["task-stopped-wt-disk"]?.reasons
+    ).toContain("unmerged_worktree");
+  });
+
+  it("resolveAndSyncTaskArchivePreflight never caches IPC fallback errors or stale mid-flight mutations", async () => {
+    const store = createAppStore();
+    const task = makeTask({
+      id: "task-click-sync",
+      isolationType: "worktree",
+      diffFilesCount: 0,
+    });
+    store.setTasks([task]);
+
+    const fallback = assessTaskArchiveSafety(task, {
+      workflowRuns: [],
+      pendingContinuations: [],
+      pendingApprovals: [],
+    });
+
+    // 1. IPC error returns fallback for UI confirmation flow, but MUST NOT pollute store cache
+    const errored = await resolveAndSyncTaskArchivePreflight(
+      fallback,
+      async () => {
+        throw new Error("IPC timeout");
+      },
+      store
+    );
+    expect(errored).toEqual(fallback);
+    expect(store.getState().taskArchivePreflights[task.id]).toBeUndefined();
+    expect(store.getState().taskArchivePreflightMeta[task.id]).toBeUndefined();
+
+    // 2. Concurrent task mutation while IPC is in flight MUST NOT write stale preflight onto new fingerprint
+    const staleResult = {
+      ...fallback,
+      closureStage: "pending_acceptance" as const,
+      riskLevel: "high_risk" as const,
+      safeForBatchArchive: false,
+      requiresConfirmation: true,
+      reasons: ["unmerged_worktree" as const],
+    };
+    await resolveAndSyncTaskArchivePreflight(
+      fallback,
+      async () => {
+        store.upsertTask({
+          ...task,
+          isolationType: "worktree_cleaned",
+          updatedAt: task.updatedAt + 1_000,
+        });
+        return staleResult;
+      },
+      store
+    );
+    expect(store.getState().taskArchivePreflights[task.id]).toBeUndefined();
+
+    // 3. Clean successful fetch with unchanged fingerprint writes live preflight into store
+    const cleanedTask = store.getState().tasks[0];
+    const cleanedFallback = assessTaskArchiveSafety(cleanedTask, {
+      workflowRuns: [],
+      pendingContinuations: [],
+      pendingApprovals: [],
+    });
+    const okResult = await resolveAndSyncTaskArchivePreflight(
+      cleanedFallback,
+      async () => cleanedFallback,
+      store
+    );
+    expect(okResult).toEqual(cleanedFallback);
+    expect(store.getState().taskArchivePreflights[task.id]).toEqual(
+      cleanedFallback
+    );
+    expect(store.getState().taskArchivePreflightMeta[task.id]?.fingerprint).toBe(
+      computeTaskArchiveFingerprint(cleanedTask)
+    );
   });
 });

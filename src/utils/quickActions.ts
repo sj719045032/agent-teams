@@ -6,6 +6,7 @@ import type {
   PendingContinuation,
   Project,
   Task,
+  TaskArchivePreflight,
   TeamDetail,
   VerificationReceipt,
   WorkflowRun,
@@ -131,6 +132,7 @@ export interface BuildQuickActionGroupsInput {
   workflowRuns: WorkflowRun[];
   pendingContinuations: PendingContinuation[];
   pendingApprovals: PendingApproval[];
+  livePreflights?: Record<string, TaskArchivePreflight>;
   verificationsByTask: Record<string, VerificationReceipt[]>;
   hasMessages: boolean;
   isMasterWorking: boolean;
@@ -167,6 +169,7 @@ export function buildQuickActionGroups(
     workflowRuns,
     pendingContinuations,
     pendingApprovals,
+    livePreflights,
     verificationsByTask,
     hasMessages,
     isMasterWorking,
@@ -190,6 +193,7 @@ export function buildQuickActionGroups(
     workflowRuns,
     pendingContinuations,
     pendingApprovals,
+    livePreflights,
   };
 
   // 1. Attention items

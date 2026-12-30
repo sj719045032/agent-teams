@@ -16,6 +16,7 @@ import type {
   QueuedTaskFollowup,
   SkillDef,
   Task,
+  TaskArchivePreflight,
   TaskCiState,
   TaskStreamEvent,
   TeamDetail,
@@ -43,6 +44,17 @@ export interface PreviewFileTarget {
   baseDir?: string;
 }
 
+export interface TaskArchivePreflightCacheMeta {
+  fingerprint: string;
+  fetchedAt: number;
+}
+
+export interface TaskArchivePreflightUpsertInput {
+  preflight: TaskArchivePreflight;
+  fingerprint: string;
+  fetchedAt?: number;
+}
+
 export interface AppState {
   projects: Project[];
   tasks: Task[];
@@ -52,6 +64,8 @@ export interface AppState {
   pendingContinuations: PendingContinuation[];
   verificationsByTask: Record<string, VerificationReceipt[]>;
   ciStatesByTask: Record<string, TaskCiState>;
+  taskArchivePreflights: Record<string, TaskArchivePreflight>;
+  taskArchivePreflightMeta: Record<string, TaskArchivePreflightCacheMeta>;
   pendingApprovals: PendingApproval[];
   attentionInbox: AttentionInboxSnapshot | null;
   masterMessages: MasterMessage[];
@@ -120,6 +134,8 @@ export function createInitialAppState(): AppState {
     pendingContinuations: [],
     verificationsByTask: {},
     ciStatesByTask: {},
+    taskArchivePreflights: {},
+    taskArchivePreflightMeta: {},
     pendingApprovals: [],
     attentionInbox: null,
     masterMessages: [],
@@ -166,6 +182,8 @@ export interface AppStoreActions {
   setTaskCiStates: (states: TaskCiState[]) => void;
   upsertTaskCiState: (ciState: TaskCiState) => void;
   removeTaskCiState: (taskId: string) => void;
+  upsertTaskArchivePreflights: (entries: TaskArchivePreflightUpsertInput[]) => void;
+  removeTaskArchivePreflight: (taskId: string) => void;
   setPendingApprovals: (approvals: PendingApproval[]) => void;
   upsertPendingApproval: (approval: PendingApproval) => void;
   removePendingApproval: (approvalId: string) => void;

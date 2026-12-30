@@ -38,8 +38,12 @@ import { resolveTaskCardCapabilities } from "../../utils/cardQuickActions";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
-import { TaskClosureBadge } from "../ClosureSafetyBadge";
+import {
+  TaskClosureBadge,
+  formatTaskArchiveButtonTitle,
+} from "../ClosureSafetyBadge";
 import { TaskArchiveAction } from "../SafeArchiveAction";
+import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge } from "../RunLocationBadge";
@@ -99,6 +103,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
   const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
   const [taskSearch, setTaskSearch] = useState("");
   const [nowTs, setNowTs] = useState(() => Date.now());
@@ -111,8 +116,13 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
   }, [projects]);
 
   const safetyCtx = useMemo(
-    () => ({ workflowRuns, pendingContinuations, pendingApprovals }),
-    [workflowRuns, pendingContinuations, pendingApprovals]
+    () => ({
+      workflowRuns,
+      pendingContinuations,
+      pendingApprovals,
+      livePreflights,
+    }),
+    [workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
   );
 
   useEffect(() => {
@@ -133,6 +143,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
     () => activeTasks.filter(isTaskDone),
     [activeTasks]
   );
+  useTaskArchivePreflights(activeTasks, isOpen);
   const doneBatchPartition = useMemo(
     () => partitionBatchArchiveCandidates(doneTasks, safetyCtx),
     [doneTasks, safetyCtx]
@@ -543,10 +554,12 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                             <button
                               type="button"
                               data-testid={`topbar-archive-task-${task.id}`}
-                              title={t("topBar.tasks.archiveTitle")}
+                              title={formatTaskArchiveButtonTitle(preflight, t)}
                               className={`p-1 rounded cursor-pointer ${
                                 preflight.requiresConfirmation
-                                  ? "text-amber-400/80 hover:text-amber-200 hover:bg-amber-500/15"
+                                  ? "text-amber-400/90 hover:text-amber-200 hover:bg-amber-500/15"
+                                  : preflight.safeForBatchArchive
+                                  ? "text-emerald-400/80 hover:text-emerald-200 hover:bg-emerald-500/15"
                                   : "text-slate-500 hover:text-slate-200 hover:bg-tint-strong"
                               }`}
                             >

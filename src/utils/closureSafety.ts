@@ -39,6 +39,49 @@ export interface ClosureSafetyContext {
   workflowRuns: WorkflowRun[];
   pendingContinuations: PendingContinuation[];
   pendingApprovals?: PendingApproval[];
+  /**
+   * Optional non-blocking live backend preflight results (e.g. disk-level
+   * `worktree_has_unmerged_changes` checks and cross-session continuations).
+   */
+  livePreflights?: Record<string, TaskArchivePreflight>;
+}
+
+/**
+ * Deterministic fingerprint of task fields that can alter archive safety preflight.
+ * Used to automatically invalidate cached live backend preflights when a task mutates.
+ */
+export function computeTaskArchiveFingerprint(
+  task: Pick<
+    Task,
+    | "id"
+    | "status"
+    | "isolationType"
+    | "workdir"
+    | "branchName"
+    | "baseBranch"
+    | "prUrl"
+    | "diffFilesCount"
+    | "diffAdditions"
+    | "diffDeletions"
+    | "workflowRunId"
+    | "teamId"
+    | "updatedAt"
+  >
+): string {
+  return [
+    task.status,
+    task.isolationType,
+    task.workdir,
+    task.branchName ?? "",
+    task.baseBranch ?? "",
+    task.prUrl ?? "",
+    task.diffFilesCount,
+    task.diffAdditions,
+    task.diffDeletions,
+    task.workflowRunId ?? "",
+    task.teamId ?? "",
+    task.updatedAt,
+  ].join("|");
 }
 
 export function isTaskRiskReasonHardProtected(
@@ -92,6 +135,30 @@ export function taskTracksCodeDiff(
   return (
     task.isolationType !== "worktree_cleaned" &&
     !(Boolean(task.teamId) && task.isolationType === "shared")
+  );
+}
+
+/** True when the task owns an isolated worktree (or standalone DAG inherited worktree). */
+export function isTaskWorktreeLike(
+  task: Pick<Task, "isolationType" | "teamId">
+): boolean {
+  return (
+    task.isolationType === "worktree" ||
+    (!task.teamId && task.isolationType === "shared")
+  );
+}
+
+/**
+ * True when a task benefits from non-blocking live backend archive preflight:
+ * - Any `done` task (for "safe to archive" vs disk-level unmerged/continuation detection)
+ * - Stopped / errored tasks owning a worktree (for disk-level unmerged warning badges)
+ */
+export function isTaskArchivePreflightCandidate(
+  task: Pick<Task, "status" | "isolationType" | "teamId">
+): boolean {
+  return (
+    isTaskDone(task) ||
+    (isTaskStoppedOrError(task) && isTaskWorktreeLike(task))
   );
 }
 
@@ -180,9 +247,7 @@ export function assessTaskArchiveSafety(
   const hasOpenPr =
     Boolean(task.prUrl?.trim()) && task.isolationType !== "worktree_cleaned";
 
-  const isWorktreeLike =
-    task.isolationType === "worktree" ||
-    (!task.teamId && task.isolationType === "shared");
+  const isWorktreeLike = isTaskWorktreeLike(task);
   if (isWorktreeLike && hasTrackedDiff) {
     reasons.push("unmerged_worktree");
   }
@@ -193,11 +258,74 @@ export function assessTaskArchiveSafety(
     reasons.push("unreviewed_changes");
   }
 
+  // Merge non-blocking live backend preflight signals (such as disk-level
+  // `worktree_has_unmerged_changes` when cached `diffFilesCount === 0` or
+  // cross-session pending continuations) without overriding newer local state.
+  const live = ctx.livePreflights?.[task.id];
+  if (live && live.taskId === task.id && live.status === task.status) {
+    if (
+      live.reasons.includes("unmerged_worktree") &&
+      isWorktreeLike &&
+      !reasons.includes("unmerged_worktree")
+    ) {
+      reasons.push("unmerged_worktree");
+    }
+    if (
+      live.reasons.includes("open_pr") &&
+      task.isolationType !== "worktree_cleaned" &&
+      !reasons.includes("open_pr")
+    ) {
+      reasons.push("open_pr");
+    }
+    if (
+      live.reasons.includes("unreviewed_changes") &&
+      task.isolationType === "direct" &&
+      !reasons.includes("unreviewed_changes")
+    ) {
+      reasons.push("unreviewed_changes");
+    }
+    if (live.reasons.includes("pending_continuation")) {
+      if (!reasons.includes("pending_continuation")) {
+        reasons.push("pending_continuation");
+      }
+      for (const contId of live.pendingContinuationIds) {
+        if (!pendingContinuationIds.includes(contId)) {
+          pendingContinuationIds.push(contId);
+        }
+      }
+    }
+    if (live.reasons.includes("active_workflow")) {
+      const terminalWorkflowIds = new Set(
+        ctx.workflowRuns.filter(isWorkflowRunTerminal).map((r) => r.id)
+      );
+      const nonTerminalLiveWfIds = live.activeWorkflowIds.filter(
+        (id) => !terminalWorkflowIds.has(id)
+      );
+      const shouldKeepLiveWorkflow =
+        live.activeWorkflowIds.length === 0 || nonTerminalLiveWfIds.length > 0;
+      if (shouldKeepLiveWorkflow) {
+        if (!reasons.includes("active_workflow")) {
+          reasons.push("active_workflow");
+        }
+        for (const wfId of nonTerminalLiveWfIds) {
+          if (!activeWorkflowIds.includes(wfId)) {
+            activeWorkflowIds.push(wfId);
+          }
+        }
+      }
+    }
+  }
+
   const hasHardProtection = reasons.some(isTaskRiskReasonHardProtected);
   const hasDeliveryPending = reasons.some(isTaskRiskReasonDeliveryPending);
 
   let closureStage: TaskClosureStage;
-  if (activeWorkflowIds.length > 0 || pendingContinuationIds.length > 0) {
+  if (
+    reasons.includes("active_workflow") ||
+    reasons.includes("pending_continuation") ||
+    activeWorkflowIds.length > 0 ||
+    pendingContinuationIds.length > 0
+  ) {
     closureStage = "orchestration_active";
   } else if (
     isTaskRunning(task) ||
@@ -499,10 +627,11 @@ export function partitionBatchDisbandTeams(
   return { safeToDisband, protectedSkipped, unmergedSkipped };
 }
 
-export type ClosureBadgeTone = "violet" | "amber" | "sky";
+export type ClosureBadgeTone = "violet" | "amber" | "sky" | "emerald";
 
 export interface ClosureDisplayBadge {
   key:
+    | "safeToArchive"
     | "activeWorkflow"
     | "pendingContinuation"
     | "unmergedWorktree"
@@ -512,14 +641,15 @@ export interface ClosureDisplayBadge {
 }
 
 /**
- * Computes the orthogonal business-closure badge to display on a task row/card/header
- * when execution converged (e.g. `TaskStatus::Done`) or paused, yet the business matter
- * is NOT closed (carries active workflow, pending continuation, unmerged worktree, or open PR).
+ * Computes the orthogonal business-closure badge to display on a task row/card/header:
+ * - Completed & settled without active planning or unmerged changes -> `"safeToArchive"` (emerald)
+ * - Active workflow / pending continuation -> violet protection badge
+ * - Unmerged worktree / open PR / unreviewed changes -> amber/sky warning badge
  */
 export function getTaskClosureDisplayBadge(
   preflight: Pick<
     TaskArchivePreflight,
-    "closureStage" | "reasons" | "status"
+    "closureStage" | "riskLevel" | "safeForBatchArchive" | "reasons" | "status"
   >
 ): ClosureDisplayBadge | null {
   if (preflight.closureStage === "orchestration_active") {
@@ -543,6 +673,13 @@ export function getTaskClosureDisplayBadge(
     if (preflight.reasons.includes("unreviewed_changes")) {
       return { key: "pendingAcceptance", tone: "amber" };
     }
+  }
+  if (
+    preflight.closureStage === "closed" &&
+    preflight.riskLevel === "safe" &&
+    preflight.safeForBatchArchive
+  ) {
+    return { key: "safeToArchive", tone: "emerald" };
   }
   return null;
 }
