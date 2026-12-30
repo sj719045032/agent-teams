@@ -8,6 +8,7 @@ use crate::models::{
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 
 impl Database {
     // ---------- Verification Receipts ----------
@@ -96,6 +97,32 @@ impl Database {
         Ok(stmt
             .query_row(params![task_id], Self::map_verification_receipt_row)
             .optional()?)
+    }
+
+    /// Returns the single most recent `VerificationReceipt` per `task_id` in one query.
+    pub fn list_latest_verification_receipts(&self) -> Result<HashMap<String, VerificationReceipt>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, task_id, workdir, head_commit_sha, worktree_tree_hash,
+                    command, passed, exit_code, duration_ms, output_tail, created_at
+             FROM (
+                 SELECT id, task_id, workdir, head_commit_sha, worktree_tree_hash,
+                        command, passed, exit_code, duration_ms, output_tail, created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY task_id
+                            ORDER BY created_at DESC, rowid DESC
+                        ) AS rn
+                 FROM task_verifications
+             )
+             WHERE rn = 1",
+        )?;
+        let rows = stmt.query_map([], Self::map_verification_receipt_row)?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let receipt = row?;
+            out.insert(receipt.task_id.clone(), receipt);
+        }
+        Ok(out)
     }
 
     // ---------- Workflow Runs & Steps ----------
@@ -569,6 +596,9 @@ mod tests {
             db.get_latest_verification_receipt("task-auto-1").unwrap(),
             Some(r2.clone())
         );
+        let latest_map = db.list_latest_verification_receipts().unwrap();
+        assert_eq!(latest_map.len(), 1);
+        assert_eq!(latest_map.get("task-auto-1"), Some(&r2));
         assert_eq!(db.get_verification_receipt("rcpt-1").unwrap(), Some(r1));
 
         // 5. Workflow runs & steps CRUD

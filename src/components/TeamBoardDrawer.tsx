@@ -34,6 +34,7 @@ import { TeamMessageList } from "./team-board/TeamMessageList";
 interface TeamBoardDrawerProps {
   teams: TeamDetail[];
   activeTeamId: string | null;
+  stacked?: boolean;
   isTopLayer?: boolean;
   pinned?: boolean;
   nativeDropEnabled?: boolean;
@@ -53,6 +54,7 @@ interface TeamBoardDrawerProps {
 export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   teams,
   activeTeamId,
+  stacked = false,
   isTopLayer = true,
   pinned = false,
   nativeDropEnabled = true,
@@ -162,12 +164,17 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     <SlideDrawer
       width={
         pinned
-          ? "46vw"
+          ? stacked
+            ? "44vw"
+            : "46vw"
           : expanded
           ? "min(1180px, 92vw)"
+          : stacked
+          ? "min(680px, 52vw)"
           : "min(760px, 60vw)"
       }
       pinned={pinned}
+      stacked={stacked}
       covered={!isTopLayer}
       isTopLayer={isTopLayer}
       onClose={onClose}

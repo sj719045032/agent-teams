@@ -20,6 +20,32 @@ export type {
 };
 
 /**
+ * Returns true only when a `task-updated` payload changes fields that can alter
+ * the backend Needs Attention inbox (skipping high-frequency streaming step/token heartbeats).
+ */
+export function doesTaskUpdateAffectAttention(
+  prev: Task | undefined,
+  next: Task
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.status !== next.status ||
+    prev.title !== next.title ||
+    (prev.teamId ?? null) !== (next.teamId ?? null) ||
+    (prev.memberName ?? "") !== (next.memberName ?? "") ||
+    prev.isolationType !== next.isolationType ||
+    (prev.branchName ?? null) !== (next.branchName ?? null) ||
+    (prev.baseBranch ?? null) !== (next.baseBranch ?? null) ||
+    (prev.prUrl ?? null) !== (next.prUrl ?? null) ||
+    prev.diffFilesCount !== next.diffFilesCount ||
+    prev.diffAdditions !== next.diffAdditions ||
+    prev.diffDeletions !== next.diffDeletions ||
+    (prev.verifyRetriesUsed ?? 0) !== (next.verifyRetriesUsed ?? 0) ||
+    (prev.finalSummary ?? null) !== (next.finalSummary ?? null)
+  );
+}
+
+/**
  * Pure bridge controller decoupled from React lifecycle for deterministic testing.
  * Guarantees listener-first startup, monotonic epoch & per-slice dirty version
  * protection during hydration, and leak-free cancellation on mid-setup dispose.
@@ -34,8 +60,39 @@ export function createBackendBridge(
   let cancelled = false;
   let syncEpoch = 0;
   let skillsReqSeq = 0;
+  let attentionReqSeq = 0;
+  let attentionRefreshQueued = false;
   const unsubs: Array<() => void> = [];
   const sliceVersions = createInitialSliceVersions();
+
+  const fetchAttentionInboxGuarded = () => {
+    if (!bridgeApi.getAttentionInbox || cancelled) return;
+    const reqSeq = ++attentionReqSeq;
+    const attentionVersion = sliceVersions.attentionInbox;
+    bridgeApi
+      .getAttentionInbox()
+      .then((snapshot) => {
+        if (
+          !cancelled &&
+          reqSeq === attentionReqSeq &&
+          sliceVersions.attentionInbox === attentionVersion
+        ) {
+          store.setAttentionInbox(snapshot);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const scheduleAttentionRefresh = () => {
+    if (!bridgeApi.getAttentionInbox || cancelled || attentionRefreshQueued) {
+      return;
+    }
+    attentionRefreshQueued = true;
+    queueMicrotask(() => {
+      attentionRefreshQueued = false;
+      fetchAttentionInboxGuarded();
+    });
+  };
 
   const fetchSkillsGuarded = () => {
     const reqSeq = ++skillsReqSeq;
@@ -70,6 +127,7 @@ export function createBackendBridge(
       isCurrentEpoch: () => !cancelled && epoch === syncEpoch,
       isCancelled: () => cancelled,
       fetchSkillsGuarded,
+      fetchAttentionInboxGuarded,
       activeTaskTrackers,
       activeApprovalTrackers,
       activeWorkflowTrackers,
@@ -95,15 +153,22 @@ export function createBackendBridge(
             sliceVersions.tasks += 1;
             for (const tracker of activeTaskTrackers) tracker.clear();
             store.setTasks(tasks);
+            scheduleAttentionRefresh();
           })
         ),
         attach(
           bridgeApi.onTaskUpdated((task) => {
             if (cancelled) return;
+            const prevTask = store
+              .getState()
+              .tasks.find((existing) => existing.id === task.id);
             for (const tracker of activeTaskTrackers) {
               tracker.set(task.id, task);
             }
             store.upsertTask(task);
+            if (doesTaskUpdateAffectAttention(prevTask, task)) {
+              scheduleAttentionRefresh();
+            }
           })
         ),
         attach(
@@ -111,6 +176,7 @@ export function createBackendBridge(
             if (cancelled) return;
             sliceVersions.projects += 1;
             store.setProjects(projects);
+            scheduleAttentionRefresh();
           })
         ),
         attach(
@@ -178,6 +244,7 @@ export function createBackendBridge(
             sliceVersions.settings += 1;
             const prevLang = store.getState().settings.language;
             store.setSettings(settings);
+            scheduleAttentionRefresh();
             if (settings.language) {
               options.onSyncBackendLocale(settings.language);
               if (settings.language !== prevLang) {
@@ -205,6 +272,7 @@ export function createBackendBridge(
               tracker.push({ kind: "upsert", approval });
             }
             store.upsertPendingApproval(approval);
+            scheduleAttentionRefresh();
           })
         ),
         attach(
@@ -214,13 +282,28 @@ export function createBackendBridge(
               tracker.push({ kind: "remove", approvalId: evt.approvalId });
             }
             store.removePendingApproval(evt.approvalId);
+            store.removeAttentionItem(`approval:${evt.approvalId}`);
+            scheduleAttentionRefresh();
           })
         ),
+        ...(bridgeApi.onAttentionInboxUpdated
+          ? [
+              attach(
+                bridgeApi.onAttentionInboxUpdated((snapshot) => {
+                  if (cancelled) return;
+                  attentionReqSeq += 1;
+                  sliceVersions.attentionInbox += 1;
+                  store.setAttentionInbox(snapshot);
+                })
+              ),
+            ]
+          : []),
         attach(
           bridgeApi.onTeamsUpdated((teams) => {
             if (cancelled) return;
             sliceVersions.teams += 1;
             store.setTeams(teams);
+            scheduleAttentionRefresh();
           })
         ),
         attach(
@@ -240,6 +323,7 @@ export function createBackendBridge(
                     ...evt.receipt,
                     taskId: evt.receipt.taskId || evt.taskId,
                   });
+                  scheduleAttentionRefresh();
                 })
               ),
             ]
@@ -329,6 +413,8 @@ export function createBackendBridge(
     cancelled = true;
     syncEpoch += 1;
     skillsReqSeq += 1;
+    attentionReqSeq += 1;
+    attentionRefreshQueued = false;
     activeTaskTrackers.clear();
     activeApprovalTrackers.clear();
     activeWorkflowTrackers.clear();

@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  AttentionInboxSnapshot,
   BacklogItem,
   HealthStatus,
   MasterBusyEvent,
@@ -33,6 +34,7 @@ import {
   type StoreListener,
 } from "./appStoreTypes";
 import { shallowEqual } from "./appStoreSelectors";
+import { computeAttentionCounts } from "./attentionSelectors";
 
 export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
   const initialSnapshot = (): AppState => ({
@@ -401,6 +403,33 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     });
   };
 
+  const setAttentionInbox = (attentionInbox: AttentionInboxSnapshot) => {
+    setState((prev) =>
+      Object.is(prev.attentionInbox, attentionInbox)
+        ? prev
+        : { ...prev, attentionInbox }
+    );
+  };
+
+  const removeAttentionItem = (itemId: string) => {
+    setState((prev) => {
+      if (!prev.attentionInbox) return prev;
+      if (!prev.attentionInbox.items.some((item) => item.id === itemId)) {
+        return prev;
+      }
+      const nextItems = prev.attentionInbox.items.filter(
+        (item) => item.id !== itemId
+      );
+      return {
+        ...prev,
+        attentionInbox: {
+          counts: computeAttentionCounts(nextItems),
+          items: nextItems,
+        },
+      };
+    });
+  };
+
   const setMasterBusy = (
     busyOrEvent: boolean | MasterBusyEvent,
     statusText?: string
@@ -544,6 +573,8 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setPendingApprovals,
     upsertPendingApproval,
     removePendingApproval,
+    setAttentionInbox,
+    removeAttentionItem,
     setMasterMessages,
     appendMasterMessage,
     setSettings,

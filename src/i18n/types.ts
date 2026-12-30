@@ -206,6 +206,12 @@ export interface TranslationDict {
       expandTitle: string;
       collapseTitle: string;
     };
+    attention: {
+      label: string;
+      compactCount: string;
+      tooltipEmpty: string;
+      tooltipBreakdown: string;
+    };
     theme: {
       toggleTitle: string;
       dark: string;
@@ -1184,6 +1190,48 @@ export interface TranslationDict {
     mergedAndCleanedToast: string;
     mergedOnlyToast: string;
     downgradedNotice: string;
+  };
+
+  attentionInbox: {
+    title: string;
+    subtitle: string;
+    refreshTitle: string;
+    tabAll: string;
+    tabApprovals: string;
+    tabVerification: string;
+    tabDelivery: string;
+    sectionApprovals: string;
+    sectionVerification: string;
+    sectionDelivery: string;
+    emptyAllTitle: string;
+    emptyAllDesc: string;
+    emptyCategoryDesc: string;
+    badgeApproval: string;
+    badgeQuestion: string;
+    badgeWorkflowGate: string;
+    badgeVerifyExhausted: string;
+    badgeReadyDelivery: string;
+    verifiedPassedTag: string;
+    verifiedFailedTag: string;
+    unverifiedTag: string;
+    diffSummary: string;
+    exitCodeLabel: string;
+    actionAllowOnce: string;
+    actionAllowTask: string;
+    actionDeny: string;
+    actionInspectTask: string;
+    actionInspectDiff: string;
+    actionOpenTeam: string;
+    actionReverify: string;
+    actionVerifyNow: string;
+    actionResumeFix: string;
+    actionMergeAndCleanup: string;
+    actionArchive: string;
+    actionQuoteToMaster: string;
+    expandDetails: string;
+    collapseDetails: string;
+    pinDrawerTitle: string;
+    unpinDrawerTitle: string;
   };
 }
 

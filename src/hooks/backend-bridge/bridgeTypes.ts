@@ -52,6 +52,8 @@ export type BackendBridgeApi = Pick<
     Pick<
       typeof api,
       | "listWorkflowRuns"
+      | "getAttentionInbox"
+      | "onAttentionInboxUpdated"
       | "onTaskVerificationUpdated"
       | "listTaskCiStates"
       | "onTaskCiUpdated"
@@ -92,6 +94,7 @@ export interface BridgeSliceVersions {
   skills: number;
   backlogItems: number;
   pendingContinuations: number;
+  attentionInbox: number;
 }
 
 export function createInitialSliceVersions(): BridgeSliceVersions {
@@ -109,6 +112,7 @@ export function createInitialSliceVersions(): BridgeSliceVersions {
     skills: 0,
     backlogItems: 0,
     pendingContinuations: 0,
+    attentionInbox: 0,
   };
 }
 
