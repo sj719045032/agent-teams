@@ -157,6 +157,46 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       [msg, relatedTeams, relatedTasks]
     );
 
+    const {
+      visibleRelatedTeams,
+      visibleRelatedTasks,
+      visibleLiveTeams,
+      visibleSupersededTeams,
+      visibleLiveTasks,
+      visibleSupersededTasks,
+    } = useMemo(() => {
+      const covered = template?.scopedTasksCardIds;
+      if (!covered || covered.size === 0) {
+        return {
+          visibleRelatedTeams: relatedTeams,
+          visibleRelatedTasks: relatedTasks,
+          visibleLiveTeams: liveTeams,
+          visibleSupersededTeams: supersededTeams,
+          visibleLiveTasks: liveTasks,
+          visibleSupersededTasks: supersededTasks,
+        };
+      }
+      const keepTeam = (d: TeamDetail) =>
+        !covered.has(d.team.id) && !covered.has(`team:${d.team.id}`);
+      const keepTask = (t: Task) => !covered.has(t.id);
+      return {
+        visibleRelatedTeams: relatedTeams.filter(keepTeam),
+        visibleRelatedTasks: relatedTasks.filter(keepTask),
+        visibleLiveTeams: liveTeams.filter(keepTeam),
+        visibleSupersededTeams: supersededTeams.filter(keepTeam),
+        visibleLiveTasks: liveTasks.filter(keepTask),
+        visibleSupersededTasks: supersededTasks.filter(keepTask),
+      };
+    }, [
+      template,
+      relatedTeams,
+      relatedTasks,
+      liveTeams,
+      supersededTeams,
+      liveTasks,
+      supersededTasks,
+    ]);
+
     const leadingUserQuote = useMemo(
       () =>
         msg.role === "user"
@@ -321,15 +361,15 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
       template.kind === "assistant_dispatch"
         ? template.dispatchScope === "mixed"
           ? t("masterChat.templates.dispatchMixedBadge", {
-              teams: relatedTeams.length,
-              tasks: relatedTasks.length,
+              teams: visibleRelatedTeams.length,
+              tasks: visibleRelatedTasks.length,
             })
           : template.dispatchScope === "team"
           ? t("masterChat.templates.dispatchTeamBadge", {
-              count: relatedTeams.length,
+              count: visibleRelatedTeams.length,
             })
           : t("masterChat.templates.dispatchTasksBadge", {
-              count: relatedTasks.length,
+              count: visibleRelatedTasks.length,
             })
         : null;
 
@@ -467,16 +507,17 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               />
             )}
 
-            {!template.hasTasksCard &&
-              (relatedTeams.length > 0 || relatedTasks.length > 0) && (
+            {!template.hasUnscopedTasksCard &&
+              (visibleRelatedTeams.length > 0 ||
+                visibleRelatedTasks.length > 0) && (
                 <MasterRelatedEntities
                   isSystem={isSystem}
-                  relatedTeams={relatedTeams}
-                  relatedTasks={relatedTasks}
-                  liveTeams={liveTeams}
-                  supersededTeams={supersededTeams}
-                  liveTasks={liveTasks}
-                  supersededTasks={supersededTasks}
+                  relatedTeams={visibleRelatedTeams}
+                  relatedTasks={visibleRelatedTasks}
+                  liveTeams={visibleLiveTeams}
+                  supersededTeams={visibleSupersededTeams}
+                  liveTasks={visibleLiveTasks}
+                  supersededTasks={visibleSupersededTasks}
                   onOpenTeam={handleOpenTeam}
                   onResumeTeam={widgetContext.onResumeTeam}
                   onDisbandTeam={widgetContext.onDisbandTeam}

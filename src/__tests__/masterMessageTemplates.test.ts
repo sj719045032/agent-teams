@@ -381,6 +381,62 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
     expect(legacyCardTpl.collapsedCardProse).toBeNull();
   });
 
+  it("preserves scoped tasks cards alongside related team/task cards while keeping unscoped tasks suppression", () => {
+    // 1. Related team + scoped tasks card (`<ui_cards type="tasks" ids="t1,t2" />`) -> BOTH preserved
+    const teamAndScopedTasks = resolveMasterMessageTemplate({
+      msg: {
+        role: "assistant",
+        content: "已创建小队并列出关联任务：",
+        relatedTaskIds: ["team:team-1"],
+        uiCards: [{ type: "tasks", taskIds: ["t1", "t2"] }],
+      },
+      relatedTeams: TEAMS,
+      relatedTasks: [],
+    });
+    expect(teamAndScopedTasks.kind).toBe("assistant_dispatch");
+    expect(teamAndScopedTasks.dispatchScope).toBe("team");
+    expect(teamAndScopedTasks.hasTasksCard).toBe(true);
+    expect(teamAndScopedTasks.hasUnscopedTasksCard).toBe(false);
+    expect(teamAndScopedTasks.renderableCards).toEqual([
+      { type: "tasks", taskIds: ["t1", "t2"] },
+    ]);
+    expect(Array.from(teamAndScopedTasks.scopedTasksCardIds)).toEqual([
+      "t1",
+      "t2",
+    ]);
+
+    // 2. Exact overlap between relatedTasks and scoped tasks card -> card renders cleanly, no dispatch duplication
+    const overlapTasks = resolveMasterMessageTemplate({
+      msg: {
+        role: "assistant",
+        content: "这是你要的两个任务：",
+        relatedTaskIds: ["t1", "t2"],
+        uiCards: [{ type: "tasks", taskIds: ["t1", "t2"] }],
+      },
+      relatedTeams: [],
+      relatedTasks: [TASKS[0], TASKS[1]],
+    });
+    expect(overlapTasks.kind).toBe("assistant_card");
+    expect(overlapTasks.renderableCards).toEqual([
+      { type: "tasks", taskIds: ["t1", "t2"] },
+    ]);
+
+    // 3. Unscoped global tasks card alongside related team continues to be suppressed
+    const teamAndUnscopedTasks = resolveMasterMessageTemplate({
+      msg: {
+        role: "assistant",
+        content: "已拉起小队处理此任务。",
+        relatedTaskIds: ["team:team-1"],
+        uiCards: [{ type: "tasks", filter: "active" }],
+      },
+      relatedTeams: TEAMS,
+      relatedTasks: [],
+    });
+    expect(teamAndUnscopedTasks.kind).toBe("assistant_dispatch");
+    expect(teamAndUnscopedTasks.renderableCards).toEqual([]);
+    expect(teamAndUnscopedTasks.hasTasksCard).toBe(false);
+  });
+
   it("preserves prior turn nextActions after cancelling a Master turn and respects compaction boundaries", () => {
     const runningTask = makeTask({
       id: "t-run",

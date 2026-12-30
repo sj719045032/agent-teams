@@ -232,8 +232,8 @@ export const MasterChat: React.FC<MasterChatProps> = React.memo(
     );
 
     const latestSingletonOwners = useMemo(
-      () => computeLatestSingletonOwners(messages),
-      [messages]
+      () => computeLatestSingletonOwners(messages, taskMap, teamMap),
+      [messages, taskMap, teamMap]
     );
 
     const latestEntityOwners = useMemo(

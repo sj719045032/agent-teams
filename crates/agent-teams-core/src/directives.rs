@@ -59,6 +59,13 @@ enum DirectiveTag {
 }
 
 impl DirectiveTag {
+    fn prefix(self) -> &'static str {
+        match self {
+            DirectiveTag::UiCards => "<ui_cards",
+            DirectiveTag::NextActions => "<next_actions",
+        }
+    }
+
     fn open(self) -> &'static str {
         match self {
             DirectiveTag::UiCards => "<ui_cards>",
@@ -91,11 +98,17 @@ struct DirectiveFenceSpan {
 }
 
 #[derive(Debug, Clone)]
+enum DirectivePayload {
+    Body(String),
+    InlineCard(Value),
+}
+
+#[derive(Debug, Clone)]
 struct DirectiveMatch {
     tag: DirectiveTag,
     start: usize,
     end: usize,
-    body: String,
+    payload: DirectivePayload,
 }
 
 #[derive(Debug, Default)]
@@ -135,6 +148,406 @@ fn is_widget_type_prefix(lower: &str) -> bool {
     REGISTERED_WIDGET_TYPES
         .iter()
         .any(|registered| registered.starts_with(lower))
+}
+
+fn is_xml_attr_name_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_'
+}
+
+fn is_xml_attr_name_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':')
+}
+
+fn unescape_xml_attr(raw: &str) -> String {
+    if !raw.contains('&') && !raw.contains('\\') {
+        return raw.to_string();
+    }
+    raw.replace("\\\"", "\"")
+        .replace("\\'", "'")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Parses XML-style attributes from inside an opening `<ui_cards ...>` / `<ui_cards ... />` tag.
+/// Returns `None` on any syntax error so prose fragments are never misclassified as directives.
+fn parse_xml_attributes(raw: &str) -> Option<Vec<(String, String)>> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut attrs = Vec::new();
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        if !is_xml_attr_name_start(bytes[i]) {
+            return None;
+        }
+        let key_start = i;
+        i += 1;
+        while i < len && is_xml_attr_name_char(bytes[i]) {
+            i += 1;
+        }
+        let key = raw[key_start..i].to_string();
+
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            return None;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return None;
+        }
+
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            let mut closed = None;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == quote {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    closed = Some(i);
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            let val_end = closed?;
+            unescape_xml_attr(&raw[val_start..val_end])
+        } else {
+            let val_start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'>' | b'/' | b'<' | b'=' | b'"' | b'\'')
+            {
+                i += 1;
+            }
+            if i == val_start {
+                return None;
+            }
+            unescape_xml_attr(&raw[val_start..i])
+        };
+
+        attrs.push((key, val));
+    }
+
+    Some(attrs)
+}
+
+fn parse_id_list_str(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return dedup_non_empty_strings(arr);
+        }
+    }
+    let parts = trimmed
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(str::to_string)
+        .collect();
+    dedup_non_empty_strings(parts)
+}
+
+fn dedup_non_empty_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for item in items {
+        let clean = item.trim().to_string();
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+fn parse_id_list_value(val: &Value) -> Vec<String> {
+    match val {
+        Value::Array(arr) => dedup_non_empty_strings(
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+        ),
+        Value::String(s) => parse_id_list_str(s),
+        _ => Vec::new(),
+    }
+}
+
+fn card_from_xml_attributes(attrs: &[(String, String)]) -> Option<Value> {
+    let raw_type = attrs
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("type"))
+        .map(|(_, v)| v.as_str())?;
+    let card_type = canonical_widget_type(raw_type)?;
+
+    let mut map = serde_json::Map::new();
+    map.insert("type".to_string(), Value::String(card_type.to_string()));
+
+    let mut collected_task_ids: Vec<String> = Vec::new();
+    for (key, val) in attrs {
+        let lower_key = key.to_ascii_lowercase();
+        if lower_key == "type" {
+            continue;
+        }
+        let trimmed_val = val.trim();
+        if card_type == "tasks"
+            && matches!(
+                lower_key.as_str(),
+                "ids" | "taskids" | "task_ids" | "id" | "taskid" | "task_id"
+            )
+        {
+            collected_task_ids.extend(parse_id_list_str(trimmed_val));
+            continue;
+        }
+        let canonical_key = match lower_key.as_str() {
+            "projectid" | "project_id" => "projectId".to_string(),
+            "workflowrunid" | "workflow_run_id" => "workflowRunId".to_string(),
+            "filter" => "filter".to_string(),
+            "project" => "project".to_string(),
+            "root" => "root".to_string(),
+            "query" => "query".to_string(),
+            _ => key.clone(),
+        };
+        if !trimmed_val.is_empty() {
+            map.insert(canonical_key, Value::String(trimmed_val.to_string()));
+        }
+    }
+
+    let task_ids = dedup_non_empty_strings(collected_task_ids);
+    if !task_ids.is_empty() {
+        map.insert(
+            "taskIds".to_string(),
+            Value::Array(task_ids.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    Some(Value::Object(map))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedUiCardsOpenTag {
+    open_end: usize,
+    self_closing: bool,
+    inline_card: Option<Value>,
+}
+
+/// Parses a `<ui_cards ...>` or `<ui_cards ... />` opening tag starting at `start`
+/// (where `text[start..]` begins with case-insensitive `<ui_cards`).
+fn parse_ui_cards_open_tag(
+    text: &str,
+    start: usize,
+    protected_spans: &[Span],
+) -> Option<ParsedUiCardsOpenTag> {
+    let prefix_len = DirectiveTag::UiCards.prefix().len();
+    let after_prefix = start + prefix_len;
+    let bytes = text.as_bytes();
+    if after_prefix >= bytes.len() {
+        return None;
+    }
+
+    let next = bytes[after_prefix];
+    if next == b'>' {
+        return Some(ParsedUiCardsOpenTag {
+            open_end: after_prefix + 1,
+            self_closing: false,
+            inline_card: None,
+        });
+    }
+    if !next.is_ascii_whitespace() && next != b'/' {
+        return None;
+    }
+
+    // Scan to matching closing `>` while respecting quoted attribute values.
+    let mut i = after_prefix;
+    let mut in_quote: Option<u8> = None;
+    let mut gt_idx = None;
+    while i < bytes.len() {
+        if is_inside_spans(i, protected_spans) {
+            return None;
+        }
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == q {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'<' {
+            return None;
+        }
+        if b == b'>' {
+            gt_idx = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let gt = gt_idx?;
+    let raw_inside = &text[after_prefix..gt];
+    let trimmed_end = raw_inside.trim_end();
+    let (self_closing, raw_attrs) = if let Some(before_slash) = trimmed_end.strip_suffix('/') {
+        (true, before_slash)
+    } else {
+        (false, trimmed_end)
+    };
+
+    let attrs = parse_xml_attributes(raw_attrs)?;
+    let inline_card = if attrs.is_empty() {
+        None
+    } else {
+        card_from_xml_attributes(&attrs)
+    };
+
+    Some(ParsedUiCardsOpenTag {
+        open_end: gt + 1,
+        self_closing,
+        inline_card,
+    })
+}
+
+/// Checks whether the text immediately after `<ui_cards` (starting with whitespace or `/`)
+/// looks like an in-progress streaming attribute list for `<ui_cards type="..." ... />`,
+/// rejecting prose like `<ui_cards 标签说明` or `<ui_cards type="unknown"`.
+fn looks_like_streaming_ui_cards_attr_tail(after_prefix: &str) -> bool {
+    let bytes = after_prefix.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return true;
+        }
+        if bytes[i] == b'/' {
+            let rest = after_prefix[i + 1..].trim();
+            return rest.is_empty();
+        }
+        if !is_xml_attr_name_start(bytes[i]) {
+            return false;
+        }
+        let key_start = i;
+        i += 1;
+        while i < len && is_xml_attr_name_char(bytes[i]) {
+            i += 1;
+        }
+        let key = &after_prefix[key_start..i];
+        let is_type_attr = key.eq_ignore_ascii_case("type");
+
+        let ws_start = i;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            // Still typing attribute name (or space right before `=`)
+            return ws_start == len || is_type_attr || key.len() <= 24;
+        }
+        if bytes[i] != b'=' {
+            // Two words separated by whitespace without `=` -> prose, not XML attributes
+            return false;
+        }
+        i += 1;
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            return true;
+        }
+
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            let mut closed = None;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == quote {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    closed = Some(i);
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(val_end) = closed {
+                let val = unescape_xml_attr(&after_prefix[val_start..val_end]);
+                if is_type_attr && canonical_widget_type(&val).is_none() {
+                    return false;
+                }
+                continue;
+            }
+            // Unclosed quoted value at EOF
+            let partial = after_prefix[val_start..].trim_start();
+            if is_type_attr {
+                if partial.is_empty() {
+                    return true;
+                }
+                if partial.ends_with(char::is_whitespace) {
+                    return canonical_widget_type(partial).is_some();
+                }
+                let lower = partial.to_ascii_lowercase();
+                return !lower.contains(char::is_whitespace) && is_widget_type_prefix(&lower);
+            }
+            return true;
+        }
+
+        // Unquoted value
+        let val_start = i;
+        while i < len
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(bytes[i], b'>' | b'/' | b'<' | b'=' | b'"' | b'\'')
+        {
+            i += 1;
+        }
+        if i == val_start {
+            return false;
+        }
+        let val = &after_prefix[val_start..i];
+        if is_type_attr {
+            if i < len {
+                if canonical_widget_type(val).is_none() {
+                    return false;
+                }
+            } else {
+                let lower = val.to_ascii_lowercase();
+                if !is_widget_type_prefix(&lower) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 fn parse_top_level_card_shorthand(trimmed: &str) -> Option<&'static str> {
@@ -227,6 +640,53 @@ fn looks_like_streaming_directive_prefix_inner(trimmed: &str, min_partial_open_l
             let rest = after_open.trim_start();
             return looks_like_streaming_directive_body(tag, rest);
         }
+
+        // Attribute / self-closing `<ui_cards ... />` or `<ui_cards ...></ui_cards>`
+        if matches!(tag, DirectiveTag::UiCards) {
+            let prefix = tag.prefix();
+            if lower.starts_with(prefix) {
+                let after_prefix = &trimmed[prefix.len()..];
+                if after_prefix
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/')
+                {
+                    if let Some(parsed) = parse_ui_cards_open_tag(trimmed, 0, &[]) {
+                        if parsed.self_closing {
+                            if parsed.inline_card.is_none() {
+                                return false;
+                            }
+                            let after_close = trimmed[parsed.open_end..].trim();
+                            return after_close.is_empty()
+                                || after_close.bytes().all(|b| b == b'`' || b == b'~')
+                                || looks_like_streaming_directive_prefix_inner(after_close, 1);
+                        }
+                        if parsed.inline_card.is_some() {
+                            let after_open = &trimmed[parsed.open_end..];
+                            let lower_after_open = after_open.to_ascii_lowercase();
+                            if let Some(close_rel) = lower_after_open.find(tag.close()) {
+                                let body = after_open[..close_rel].trim();
+                                if !body.is_empty() && !looks_like_directive_body(tag, body) {
+                                    return false;
+                                }
+                                let after_close =
+                                    after_open[close_rel + tag.close().len()..].trim();
+                                return after_close.is_empty()
+                                    || after_close.bytes().all(|b| b == b'`' || b == b'~')
+                                    || looks_like_streaming_directive_prefix_inner(after_close, 1);
+                            }
+                            let rest = after_open.trim_start();
+                            return rest.is_empty()
+                                || tag.close().starts_with(&rest.to_ascii_lowercase())
+                                || looks_like_streaming_directive_body(tag, rest);
+                        }
+                        return false;
+                    }
+                    return looks_like_streaming_ui_cards_attr_tail(after_prefix);
+                }
+            }
+        }
+
         if lower.len() < open.len() && open.starts_with(&lower) {
             return lower.len() >= min_partial_open_len;
         }
@@ -242,11 +702,12 @@ fn looks_like_streaming_directive_prefix(trimmed: &str) -> bool {
     looks_like_streaming_directive_prefix_inner(trimmed, 4)
 }
 
-/// Matches closed `<ui_cards>...</ui_cards>` and `<next_actions>...</next_actions>` blocks
-/// in `text`, skipping any byte offset covered by `protected_spans`.
+/// Matches closed `<ui_cards>...</ui_cards>`, self-closing/attribute `<ui_cards ... />` /
+/// `<ui_cards ...></ui_cards>`, and `<next_actions>...</next_actions>` blocks in `text`,
+/// skipping any byte offset covered by `protected_spans`.
 ///
-/// NOTE: ASCII `<ui_cards>` / `<next_actions>` tag matching works safely on ASCII-lowercased
-/// UTF-8 slices because `to_ascii_lowercase` preserves exact byte indices for all UTF-8 codepoints!
+/// NOTE: ASCII tag matching works safely on ASCII-lowercased UTF-8 slices because
+/// `to_ascii_lowercase` preserves exact byte indices for all UTF-8 codepoints!
 fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveMatch> {
     let mut matches = Vec::new();
     let lower = text.to_ascii_lowercase();
@@ -256,16 +717,29 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
         let mut best: Option<(DirectiveTag, usize)> = None;
 
         for tag in ALL_TAGS {
-            let open_tok = tag.open();
+            let search_tok = match tag {
+                DirectiveTag::UiCards => tag.prefix(),
+                DirectiveTag::NextActions => tag.open(),
+            };
             let mut search_from = cursor;
             while search_from < text.len() {
-                let Some(rel) = lower[search_from..].find(open_tok) else {
+                let Some(rel) = lower[search_from..].find(search_tok) else {
                     break;
                 };
                 let idx = search_from + rel;
                 if is_inside_spans(idx, protected_spans) {
-                    search_from = idx + open_tok.len();
+                    search_from = idx + search_tok.len();
                     continue;
+                }
+                if matches!(tag, DirectiveTag::UiCards) {
+                    let next_b = text.as_bytes().get(idx + search_tok.len()).copied();
+                    if !matches!(
+                        next_b,
+                        Some(b'>') | Some(b'/') | Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n')
+                    ) {
+                        search_from = idx + search_tok.len();
+                        continue;
+                    }
                 }
                 if best.is_none_or(|(_, best_start)| idx < best_start) {
                     best = Some((tag, idx));
@@ -278,9 +752,32 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
             break;
         };
 
-        let open_tok = tag.open();
         let close_tok = tag.close();
-        let open_end = best_start + open_tok.len();
+
+        // Handle `<ui_cards ... />` and `<ui_cards ...>...</ui_cards>` (with or without attributes)
+        let (open_end, inline_card_from_attrs) = if matches!(tag, DirectiveTag::UiCards) {
+            let Some(parsed) = parse_ui_cards_open_tag(text, best_start, protected_spans) else {
+                cursor = best_start + tag.prefix().len();
+                continue;
+            };
+            if parsed.self_closing {
+                if let Some(card) = parsed.inline_card {
+                    matches.push(DirectiveMatch {
+                        tag,
+                        start: best_start,
+                        end: parsed.open_end,
+                        payload: DirectivePayload::InlineCard(card),
+                    });
+                    cursor = parsed.open_end;
+                } else {
+                    cursor = parsed.open_end;
+                }
+                continue;
+            }
+            (parsed.open_end, parsed.inline_card)
+        } else {
+            (best_start + tag.open().len(), None)
+        };
 
         let mut close_start = None;
         let mut close_search = open_end;
@@ -304,6 +801,28 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
         let raw_body = &text[open_end..c_start];
         let trimmed_body = raw_body.trim();
 
+        // Attribute-based `<ui_cards type="tasks" ids="..."></ui_cards>` with empty body
+        if trimmed_body.is_empty() {
+            if let Some(card) = inline_card_from_attrs {
+                let close_end = c_start + close_tok.len();
+                matches.push(DirectiveMatch {
+                    tag,
+                    start: best_start,
+                    end: close_end,
+                    payload: DirectivePayload::InlineCard(card),
+                });
+                cursor = close_end;
+                continue;
+            }
+            // Reject empty `<ui_cards unknown="x"></ui_cards>` that failed attribute validation
+            if matches!(tag, DirectiveTag::UiCards)
+                && open_end > best_start + tag.open().len()
+            {
+                cursor = open_end;
+                continue;
+            }
+        }
+
         if !looks_like_directive_body(tag, trimmed_body) {
             cursor = open_end;
             continue;
@@ -312,12 +831,12 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
         // If the candidate fails JSON parsing AND contains another opening `<tag>` inside,
         // an unclosed prose example preceded a real directive — skip the outer tag.
         if !trimmed_body.is_empty() {
-            if let Some(nested_rel) = lower[open_end..c_start].find(open_tok) {
-                let _ = nested_rel;
-                if serde_json::from_str::<Value>(trimmed_body).is_err() {
-                    cursor = open_end;
-                    continue;
-                }
+            let open_tok = tag.open();
+            if lower[open_end..c_start].contains(open_tok)
+                && serde_json::from_str::<Value>(trimmed_body).is_err()
+            {
+                cursor = open_end;
+                continue;
             }
         }
 
@@ -326,7 +845,7 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
             tag,
             start: best_start,
             end: close_end,
-            body: trimmed_body.to_string(),
+            payload: DirectivePayload::Body(trimmed_body.to_string()),
         });
         cursor = close_end;
     }
@@ -521,6 +1040,35 @@ fn normalize_card_value(item: Value) -> Option<Value> {
     }
 }
 
+fn normalize_card_object_fields(card_type: &str, obj: &mut serde_json::Map<String, Value>) {
+    if card_type == "tasks" {
+        let mut ids: Vec<String> = Vec::new();
+        for key in ["taskIds", "ids", "task_ids", "id", "taskId", "task_id"] {
+            if let Some(val) = obj.remove(key) {
+                ids.extend(parse_id_list_value(&val));
+            }
+        }
+        let deduped = dedup_non_empty_strings(ids);
+        if !deduped.is_empty() {
+            obj.insert(
+                "taskIds".to_string(),
+                Value::Array(deduped.into_iter().map(Value::String).collect()),
+            );
+        }
+    }
+
+    if matches!(card_type, "tasks" | "workflows" | "backlog") && !obj.contains_key("projectId") {
+        if let Some(val) = obj.remove("project_id") {
+            obj.insert("projectId".to_string(), val);
+        }
+    }
+    if card_type == "workflows" && !obj.contains_key("workflowRunId") {
+        if let Some(val) = obj.remove("workflow_run_id") {
+            obj.insert("workflowRunId".to_string(), val);
+        }
+    }
+}
+
 fn push_card_dedup(cards: &mut Vec<Value>, mut card: Value) {
     let Some(card_type) = card
         .get("type")
@@ -531,6 +1079,7 @@ fn push_card_dedup(cards: &mut Vec<Value>, mut card: Value) {
     };
     if let Some(obj) = card.as_object_mut() {
         obj.insert("type".to_string(), Value::String(card_type.to_string()));
+        normalize_card_object_fields(card_type, obj);
     } else {
         return;
     }
@@ -541,6 +1090,27 @@ fn push_card_dedup(cards: &mut Vec<Value>, mut card: Value) {
                 .and_then(canonical_widget_type)
                 == Some(card_type)
         }) {
+            if card_type == "tasks" {
+                let existing_ids = cards[pos]
+                    .get("taskIds")
+                    .map(parse_id_list_value)
+                    .unwrap_or_default();
+                let incoming_ids = card
+                    .get("taskIds")
+                    .map(parse_id_list_value)
+                    .unwrap_or_default();
+                if !existing_ids.is_empty() && !incoming_ids.is_empty() {
+                    let mut merged = existing_ids;
+                    merged.extend(incoming_ids);
+                    let merged = dedup_non_empty_strings(merged);
+                    if let Some(obj) = card.as_object_mut() {
+                        obj.insert(
+                            "taskIds".to_string(),
+                            Value::Array(merged.into_iter().map(Value::String).collect()),
+                        );
+                    }
+                }
+            }
             cards[pos] = card;
             return;
         }
@@ -673,6 +1243,49 @@ fn truncate_trailing_unclosed_directive(text: &str, streaming: bool) -> String {
             break;
         }
 
+        // During live streaming, hide in-progress attribute / self-closing `<ui_cards ...` tails
+        // (e.g. `<ui_cards type="tasks" ids="t1` or `<ui_cards type="tasks">`) without truncating prose.
+        if streaming && matches!(tag, DirectiveTag::UiCards) {
+            let prefix = tag.prefix();
+            let mut attr_search_end = cut_at;
+            while attr_search_end > 0 {
+                let Some(idx) = lower[..attr_search_end].rfind(prefix) else {
+                    break;
+                };
+                if is_inside_spans(idx, &scan.protected_spans)
+                    || (idx > 0 && text.as_bytes()[idx - 1] == b'`')
+                {
+                    attr_search_end = idx;
+                    continue;
+                }
+                let after_prefix = &text[idx + prefix.len()..cut_at];
+                let starts_attr_or_slash = after_prefix
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b.is_ascii_whitespace() || b == b'/');
+                if starts_attr_or_slash {
+                    if let Some(parsed) =
+                        parse_ui_cards_open_tag(&text[..cut_at], idx, &scan.protected_spans)
+                    {
+                        if !parsed.self_closing && parsed.inline_card.is_some() {
+                            let after_open = text[parsed.open_end..cut_at].trim_start();
+                            if after_open.is_empty()
+                                || tag
+                                    .close()
+                                    .starts_with(&after_open.to_ascii_lowercase())
+                                || looks_like_streaming_directive_body(tag, after_open)
+                            {
+                                cut_at = cut_at.min(idx);
+                            }
+                        }
+                    } else if looks_like_streaming_ui_cards_attr_tail(after_prefix) {
+                        cut_at = cut_at.min(idx);
+                    }
+                }
+                break;
+            }
+        }
+
         // During live streaming, also hide partial open-tag prefixes right at EOF
         // (e.g. `<`, `<u`, `<ui_`, `<n`, `<next_ac`), while preserving inline backticked mentions.
         if streaming {
@@ -727,12 +1340,12 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
     top_protected.sort_by_key(|s| s.start);
 
     // Collect directive events in chronological source order so later blocks win naturally
-    let mut events: Vec<(usize, DirectiveTag, String)> = Vec::new();
+    let mut events: Vec<(usize, DirectiveTag, DirectivePayload)> = Vec::new();
 
     for f in &scan.directive_fences {
         let interior = &raw[f.inner_start..f.inner_end];
         for m in find_directive_blocks(interior, &[]) {
-            events.push((f.inner_start + m.start, m.tag, m.body));
+            events.push((f.inner_start + m.start, m.tag, m.payload));
         }
         removal_spans.push(Span {
             start: f.start,
@@ -743,7 +1356,7 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
     if let Some(unclosed_start) = scan.unclosed_directive_fence_start {
         let tail = &raw[unclosed_start..];
         for m in find_directive_blocks(tail, &[]) {
-            events.push((unclosed_start + m.start, m.tag, m.body));
+            events.push((unclosed_start + m.start, m.tag, m.payload));
         }
         removal_spans.push(Span {
             start: unclosed_start,
@@ -752,7 +1365,7 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
     }
 
     for m in find_directive_blocks(raw, &top_protected) {
-        events.push((m.start, m.tag, m.body));
+        events.push((m.start, m.tag, m.payload));
         removal_spans.push(Span {
             start: m.start,
             end: m.end,
@@ -760,10 +1373,18 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
     }
 
     events.sort_by_key(|(pos, _, _)| *pos);
-    for (_, tag, body) in events {
-        match tag {
-            DirectiveTag::UiCards => parse_cards_payload(&body, &mut ui_cards),
-            DirectiveTag::NextActions => parse_actions_payload(&body, &mut next_actions),
+    for (_, tag, payload) in events {
+        match (tag, payload) {
+            (DirectiveTag::UiCards, DirectivePayload::InlineCard(card)) => {
+                push_card_dedup(&mut ui_cards, card);
+            }
+            (DirectiveTag::UiCards, DirectivePayload::Body(body)) => {
+                parse_cards_payload(&body, &mut ui_cards);
+            }
+            (DirectiveTag::NextActions, DirectivePayload::Body(body)) => {
+                parse_actions_payload(&body, &mut next_actions);
+            }
+            (DirectiveTag::NextActions, DirectivePayload::InlineCard(_)) => {}
         }
     }
 
@@ -1113,5 +1734,141 @@ mod tests {
         // Prose after `<ui_cards>` in streaming mode is NOT truncated
         let prose_stream = "In <ui_cards> tag we render cards";
         assert_eq!(strip_streaming_directive_tail(prose_stream), prose_stream);
+    }
+
+    #[test]
+    fn test_extracts_self_closing_and_attribute_ui_cards_cleanly() {
+        // Exact reported format: self-closing `<ui_cards type="tasks" ids="..." />`
+        let raw = "已查到 2 个相关任务：\n<ui_cards type=\"tasks\" ids=\"task-1,task-2\" />\n<next_actions>[{\"label\":\"刷新\",\"prompt\":\"刷新状态\",\"send\":true}]</next_actions>";
+        let res = extract_master_directives(raw);
+        assert_eq!(res.clean_text, "已查到 2 个相关任务：");
+        assert_eq!(
+            res.ui_cards,
+            vec![json!({
+                "type": "tasks",
+                "taskIds": ["task-1", "task-2"]
+            })]
+        );
+        assert_eq!(res.next_actions.len(), 1);
+        assert_eq!(res.next_actions[0].label, "刷新");
+
+        // Single quotes, spaces around commas, extra filter/project attributes, case-insensitive tag
+        let single_quoted = "任务进展：\n<UI_CARDS type='tasks' ids='t-a, t-b , t-a' filter='all' project='agent-teams'/>";
+        let res_sq = extract_master_directives(single_quoted);
+        assert_eq!(res_sq.clean_text, "任务进展：");
+        assert_eq!(
+            res_sq.ui_cards,
+            vec![json!({
+                "type": "tasks",
+                "taskIds": ["t-a", "t-b"],
+                "filter": "all",
+                "project": "agent-teams"
+            })]
+        );
+
+        // Paired empty-body attribute tag + workflow alias + snake_case normalization
+        let paired = "流水线状态：\n<ui_cards type=\"workflow\" project_id=\"p-1\" workflow_run_id=\"w-9\"></ui_cards>";
+        let res_paired = extract_master_directives(paired);
+        assert_eq!(res_paired.clean_text, "流水线状态：");
+        assert_eq!(
+            res_paired.ui_cards,
+            vec![json!({
+                "type": "workflows",
+                "projectId": "p-1",
+                "workflowRunId": "w-9"
+            })]
+        );
+
+        // Multiple consecutive scoped self-closing `<ui_cards type="tasks" ids="..." />` merge taskIds
+        let multi = "相关任务：\n<ui_cards type=\"tasks\" ids=\"t-1\" />\n<ui_cards type=\"tasks\" taskIds=\"t-2,t-1\" />";
+        let res_multi = extract_master_directives(multi);
+        assert_eq!(res_multi.clean_text, "相关任务：");
+        assert_eq!(
+            res_multi.ui_cards,
+            vec![json!({
+                "type": "tasks",
+                "taskIds": ["t-1", "t-2"]
+            })]
+        );
+
+        // JSON payload with `ids` alias normalizes to canonical `taskIds`
+        let json_ids = "任务卡片：\n<ui_cards>[{\"type\":\"tasks\",\"ids\":[\"t-1\",\"t-2\"]}]</ui_cards>";
+        let res_json = extract_master_directives(json_ids);
+        assert_eq!(res_json.clean_text, "任务卡片：");
+        assert_eq!(
+            res_json.ui_cards,
+            vec![json!({
+                "type": "tasks",
+                "taskIds": ["t-1", "t-2"]
+            })]
+        );
+
+        // Directive-only code fence wrapping self-closing `<ui_cards ... />` unwraps cleanly
+        let fenced = "任务列表：\n```xml\n<ui_cards type=\"tasks\" ids=\"t-1,t-2\" />\n```";
+        let res_fenced = extract_master_directives(fenced);
+        assert_eq!(res_fenced.clean_text, "任务列表：");
+        assert_eq!(
+            res_fenced.ui_cards,
+            vec![json!({
+                "type": "tasks",
+                "taskIds": ["t-1", "t-2"]
+            })]
+        );
+
+        // Backticked mentions, unregistered types, empty `<ui_cards />`, and prose stay untouched
+        let protected = "请不要直接输出 `<ui_cards type=\"tasks\" ids=\"t-1\" />`，也不要误删 <ui_cards type=\"unknown\" ids=\"t-1\" /> 或 <ui_cards />。";
+        let res_protected = extract_master_directives(protected);
+        assert_eq!(res_protected.clean_text, protected);
+        assert!(res_protected.ui_cards.is_empty());
+    }
+
+    #[test]
+    fn test_streaming_tail_hides_self_closing_ui_cards_without_flicker_or_prose_loss() {
+        for sample in [
+            "已找到任务。\n<ui_cards type=\"tasks\" ids=\"task-1,task-2\" />",
+            "已找到任务。\n<ui_cards type='tasks' ids='task-1,task-2'></ui_cards>",
+            "已找到任务。\n<ui_cards type=\"tasks\" ids=\"task-1\" />\n<next_actions>[{\"label\":\"继续\",\"prompt\":\"继续\",\"send\":true}]</next_actions>",
+        ] {
+            for (idx, _) in sample.char_indices() {
+                let prefix = &sample[..idx];
+                if prefix.len() >= "已找到任务。".len() {
+                    assert_eq!(
+                        strip_streaming_directive_tail(prefix),
+                        "已找到任务。",
+                        "unexpected streaming flicker for prefix: {prefix:?}"
+                    );
+                }
+            }
+            assert_eq!(strip_streaming_directive_tail(sample), "已找到任务。");
+        }
+
+        // Fenced self-closing directive hides cleanly once `<ui_` arrives
+        let fenced = "已找到任务。\n```\n<ui_cards type=\"tasks\" ids=\"t1,t2\" />\n```";
+        let hide_from = fenced.find("<ui_").unwrap() + 4;
+        for (idx, _) in fenced.char_indices() {
+            if idx >= hide_from {
+                let prefix = &fenced[..idx];
+                assert_eq!(
+                    strip_streaming_directive_tail(prefix),
+                    "已找到任务。",
+                    "unexpected fenced streaming flicker for prefix: {prefix:?}"
+                );
+            }
+        }
+        assert_eq!(strip_streaming_directive_tail(fenced), "已找到任务。");
+
+        // Prose mentioning `<ui_cards` or invalid type must NOT be truncated while streaming
+        for prose in [
+            "请参考 <ui_cards 标签说明",
+            "In <ui_cards tag we render cards",
+            "示例：<ui_cards type=\"unknown\" ids=\"t1\"",
+            "示例：`<ui_cards type=\"tasks\" ids=\"t1\"",
+        ] {
+            assert_eq!(
+                strip_streaming_directive_tail(prose),
+                prose,
+                "prose was unexpectedly truncated: {prose:?}"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 18;
+pub const LATEST_SCHEMA_VERSION: u32 = 19;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -316,6 +316,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "task_ci_states",
         up: migrate_v18_task_ci_states,
+    },
+    Migration {
+        version: 19,
+        name: "backfill_self_closing_ui_cards",
+        up: migrate_v19_backfill_self_closing_ui_cards,
     },
 ];
 
@@ -1156,6 +1161,62 @@ fn migrate_v18_task_ci_states(conn: &Connection) -> Result<()> {
             ON task_ci_states(status, updated_at DESC);
         ",
     )?;
+    Ok(())
+}
+
+fn migrate_v19_backfill_self_closing_ui_cards(conn: &Connection) -> Result<()> {
+    // Lossless, idempotent backfill: extract any persisted self-closing / attribute-form
+    // `<ui_cards ... />` (or newly supported shorthand `<ui_cards>...</ui_cards>`) tags
+    // out of historical assistant/system_event `content` into structured `ui_cards_json`.
+    let mut rows_to_migrate: Vec<(String, String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, content, ui_cards_json, next_actions_json
+             FROM master_messages
+             WHERE role != 'user'
+               AND LOWER(content) LIKE '%<ui_cards%'",
+        )?;
+        let iter = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        for item in iter {
+            rows_to_migrate.push(item?);
+        }
+    }
+
+    for (id, raw_content, existing_cards_raw, existing_actions_raw) in rows_to_migrate {
+        let extracted = crate::directives::extract_master_directives(&raw_content);
+        if extracted.clean_text == raw_content && extracted.ui_cards.is_empty() {
+            continue;
+        }
+        let existing_cards: Vec<serde_json::Value> =
+            serde_json::from_str(&existing_cards_raw).unwrap_or_default();
+        let merged_cards =
+            crate::directives::merge_structured_ui_cards(extracted.ui_cards, existing_cards);
+        let cards_json = serde_json::to_string(&merged_cards)?;
+
+        let existing_actions: Vec<crate::directives::NextActionChip> =
+            serde_json::from_str(&existing_actions_raw).unwrap_or_default();
+        let final_actions = if existing_actions.is_empty() {
+            extracted.next_actions
+        } else {
+            existing_actions
+        };
+        let actions_json = serde_json::to_string(&final_actions)?;
+
+        conn.execute(
+            "UPDATE master_messages
+             SET content = ?1, ui_cards_json = ?2, next_actions_json = ?3
+             WHERE id = ?4",
+            params![extracted.clean_text, cards_json, actions_json, id],
+        )?;
+    }
+
     Ok(())
 }
 
@@ -2156,7 +2217,10 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 17);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![18]);
+        assert_eq!(
+            report.applied_versions,
+            (18..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
 
         assert!(table_exists(&conn, "task_ci_states").unwrap());
         for col in [
@@ -2182,6 +2246,93 @@ mod tests {
                 "expected task_ci_states.{col}"
             );
         }
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v19_backfill_self_closing_ui_cards_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v18: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 18)
+            .collect();
+        run_migration_list(&conn, &up_to_v18).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 18);
+
+        // Seed a persisted assistant message where `<ui_cards type="tasks" ids="..." />`
+        // leaked into `content`, plus a user message and a backticked mention that must stay intact.
+        conn.execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at)
+             VALUES (?1, 'assistant', ?2, '[\"team:tm-1\"]', '[]', '[{\"type\":\"projects\"}]', '[{\"label\":\"查看\",\"prompt\":\"查看\",\"send\":true}]', 100)",
+            params![
+                "msg-leaked",
+                "已为你整理相关任务。\n<ui_cards type=\"tasks\" ids=\"t-1,t-2\" />"
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at)
+             VALUES (?1, 'user', ?2, '[]', '[]', '[]', '[]', 101)",
+            params!["msg-user", "请修复 <ui_cards type=\"tasks\" ids=\"t-1\" /> 问题"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO master_messages (id, role, content, related_task_ids, attachments_json, ui_cards_json, next_actions_json, created_at)
+             VALUES (?1, 'assistant', ?2, '[]', '[]', '[]', '[]', 102)",
+            params![
+                "msg-backticked",
+                "已在解析器中兼容 `<ui_cards type=\"tasks\" ids=\"t-1\" />` 语法。"
+            ],
+        )
+        .unwrap();
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 18);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (19..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        let (clean_content, cards_raw, actions_raw): (String, String, String) = conn
+            .query_row(
+                "SELECT content, ui_cards_json, next_actions_json FROM master_messages WHERE id = 'msg-leaked'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(clean_content, "已为你整理相关任务。");
+        let cards: Vec<serde_json::Value> = serde_json::from_str(&cards_raw).unwrap();
+        assert_eq!(
+            cards,
+            vec![
+                serde_json::json!({ "type": "tasks", "taskIds": ["t-1", "t-2"] }),
+                serde_json::json!({ "type": "projects" }),
+            ]
+        );
+        let actions: Vec<serde_json::Value> = serde_json::from_str(&actions_raw).unwrap();
+        assert_eq!(actions.len(), 1);
+
+        let user_content: String = conn
+            .query_row(
+                "SELECT content FROM master_messages WHERE id = 'msg-user'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(user_content.contains("<ui_cards type=\"tasks\" ids=\"t-1\" />"));
+
+        let backticked_content: String = conn
+            .query_row(
+                "SELECT content FROM master_messages WHERE id = 'msg-backticked'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(backticked_content.contains("`<ui_cards type=\"tasks\" ids=\"t-1\" />`"));
 
         let second = run_migrations(&conn).unwrap();
         assert!(second.applied_versions.is_empty());

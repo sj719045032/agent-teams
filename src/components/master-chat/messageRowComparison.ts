@@ -46,7 +46,7 @@ export function areMasterMessageRowPropsEqual(
   }
   if (
     ((prev.msg.uiCards?.length ?? 0) > 0 ||
-      prev.msg.content.toLowerCase().includes("<ui_cards>")) &&
+      prev.msg.content.toLowerCase().includes("<ui_cards")) &&
     (prev.widgetContext !== next.widgetContext ||
       prev.latestSingletonOwners !== next.latestSingletonOwners)
   ) {

@@ -16,26 +16,34 @@ import {
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
+import { getScopedTasksCardIds } from "./widgetDirectives";
 import type { WidgetRenderer } from "./widgetTypes";
 
 export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   const { t, locale } = useI18n();
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
+
+  const taskIds = useMemo(() => {
+    const ids = getScopedTasksCardIds(card);
+    return ids.length > 0 ? ids : null;
+  }, [card]);
+
   const initialFilter =
     typeof card.filter === "string" && card.filter.trim()
       ? card.filter.trim().toLowerCase()
+      : taskIds
+      ? "all"
       : "active";
   const [filter, setFilter] = useState<string>(initialFilter);
 
-  const projectFilter =
+  const rawProject =
     typeof card.project === "string" && card.project.trim()
-      ? card.project.trim().toLowerCase()
+      ? card.project.trim()
+      : typeof card.projectId === "string" && card.projectId.trim()
+      ? card.projectId.trim()
       : null;
-
-  const taskIds = Array.isArray(card.taskIds)
-    ? card.taskIds.filter((x): x is string => typeof x === "string")
-    : null;
+  const projectFilter = rawProject ? rawProject.toLowerCase() : null;
 
   const filteredTasks = useMemo(() => {
     const baseTasks =
@@ -69,7 +77,11 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   }, [tasks, filter, projectFilter, taskIds]);
 
   const filteredTeams = useMemo(() => {
-    if (taskIds && taskIds.length > 0) return [];
+    if (taskIds && taskIds.length > 0) {
+      return teams.filter(
+        (d) => taskIds.includes(d.team.id) || taskIds.includes(`team:${d.team.id}`)
+      );
+    }
     return selectFilteredTeams(teams, filter, projectFilter);
   }, [teams, filter, projectFilter, taskIds]);
 
@@ -101,7 +113,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   return (
     <CollapsibleWidgetShell
       icon={<ListChecks className="w-3.5 h-3.5 text-indigo-400" />}
-      title={`${t("widgets.tasks.title")}${projectFilter ? ` · ${String(card.project)}` : ""}`}
+      title={`${t("widgets.tasks.title")}${rawProject ? ` · ${rawProject}` : ""}`}
       badge={countLabel}
       actions={
         <>
