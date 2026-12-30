@@ -29,6 +29,8 @@ import { MasterChat } from "./components/MasterChat";
 import type { ComposerPrefill } from "./components/composer/mentionHelpers";
 import { OnboardingQuickstart, useOnboarding } from "./components/onboarding";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
+import type { ActiveWorkDrawer, WorkDrawerTab } from "./components/WorkDrawer";
+import { resolveDefaultTeamMemberId } from "./components/work-drawer/types";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
 import {
   AUTO_SPLIT_MIN_WIDTH_PX,
@@ -65,19 +67,20 @@ function AppWorkspace({
   const providers = useAppStore((s) => s.providers);
   const previewFile = useAppStore((s) => s.previewFile);
 
-  const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
-    open: boolean;
-    teamId: string | null;
-  }>({ open: false, teamId: null });
   const [attentionDrawerOpen, setAttentionDrawerOpen] = useState(false);
   const [compact, setCompact] = useState(false);
-  const [inspectedTask, setInspectedTask] = useState<{
-    id: string;
-    tab?: ArtifactTab;
-    returnTeamId?: string | null;
-  } | null>(null);
+  const [activeWorkDrawer, setActiveWorkDrawer] =
+    useState<ActiveWorkDrawer>(null);
+  const workDrawerNavSeqRef = useRef(0);
+  const inspectedEventTaskId = useMemo(() => {
+    if (!activeWorkDrawer) return null;
+    if (activeWorkDrawer.kind === "task") return activeWorkDrawer.taskId;
+    if (activeWorkDrawer.memberId) return activeWorkDrawer.memberId;
+    const teamDetail = teams.find((x) => x.team.id === activeWorkDrawer.teamId);
+    return teamDetail ? resolveDefaultTeamMemberId(teamDetail.members) : null;
+  }, [activeWorkDrawer, teams]);
   const { inspectedTaskEvents, loadTaskEvents, handleBridgeTaskEvent } =
-    useInspectedTaskEvents(inspectedTask?.id ?? null);
+    useInspectedTaskEvents(inspectedEventTaskId);
   const [healthDismissed, setHealthDismissed] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
@@ -120,10 +123,12 @@ function AppWorkspace({
   compactRef.current = compact;
   const attentionDrawerOpenRef = useRef(attentionDrawerOpen);
   attentionDrawerOpenRef.current = attentionDrawerOpen;
-  const inspectedTaskRef = useRef(inspectedTask);
-  inspectedTaskRef.current = inspectedTask;
-  const teamBoardOpenRef = useRef(teamBoardDrawer.open);
-  teamBoardOpenRef.current = teamBoardDrawer.open;
+  const activeWorkDrawerRef = useRef(activeWorkDrawer);
+  activeWorkDrawerRef.current = activeWorkDrawer;
+  const tasksRef = useRef(tasks);
+  tasksRef.current = tasks;
+  const teamsRef = useRef(teams);
+  teamsRef.current = teams;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -183,6 +188,41 @@ function AppWorkspace({
     };
   }, [persistLocaleRef, showToast]);
 
+  const openTaskInUnifiedDrawer = useCallback(
+    (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
+      if (compactRef.current) {
+        setCompact(false);
+        void api.setCompactMode(false);
+      }
+      const foundTask = tasksRef.current.find((item) => item.id === taskId);
+      const resolvedTeamId =
+        returnTeamId ??
+        foundTask?.teamId ??
+        teamsRef.current.find((tm) => tm.members.some((m) => m.id === taskId))
+          ?.team.id ??
+        null;
+      if (resolvedTeamId) {
+        const navSeq = ++workDrawerNavSeqRef.current;
+        setActiveWorkDrawer({
+          kind: "team",
+          teamId: resolvedTeamId,
+          memberId: taskId,
+          tab,
+          navSeq,
+        });
+      } else {
+        const navSeq = ++workDrawerNavSeqRef.current;
+        setActiveWorkDrawer({
+          kind: "task",
+          taskId,
+          tab,
+          navSeq,
+        });
+      }
+    },
+    []
+  );
+
   const handleBridgeUiAction = useCallback(
     (evt: UiActionEvent) => {
       const p = evt.payload || {};
@@ -190,11 +230,7 @@ function AppWorkspace({
         case "open_diff": {
           const taskId = typeof p.taskId === "string" ? p.taskId : "";
           if (taskId) {
-            if (compactRef.current) {
-              setCompact(false);
-              void api.setCompactMode(false);
-            }
-            setInspectedTask({ id: taskId, tab: "diff" });
+            openTaskInUnifiedDrawer(taskId, "diff");
           }
           break;
         }
@@ -203,11 +239,7 @@ function AppWorkspace({
           const tab =
             typeof p.tab === "string" ? (p.tab as ArtifactTab) : undefined;
           if (taskId) {
-            if (compactRef.current) {
-              setCompact(false);
-              void api.setCompactMode(false);
-            }
-            setInspectedTask({ id: taskId, tab });
+            openTaskInUnifiedDrawer(taskId, tab);
           }
           break;
         }
@@ -284,13 +316,9 @@ function AppWorkspace({
 
   const handleInspectTask = useCallback(
     (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
-      if (compactRef.current) {
-        setCompact(false);
-        void api.setCompactMode(false);
-      }
-      setInspectedTask({ id: taskId, tab, returnTeamId: returnTeamId ?? null });
+      openTaskInUnifiedDrawer(taskId, tab, returnTeamId);
     },
-    []
+    [openTaskInUnifiedDrawer]
   );
 
   const handleOpenTeamBoard = useCallback((teamId?: string) => {
@@ -298,9 +326,30 @@ function AppWorkspace({
       setCompact(false);
       void api.setCompactMode(false);
     }
-    setInspectedTask(null);
-    setTeamBoardDrawer({ open: true, teamId: teamId ?? null });
+    const targetTeamId = teamId ?? teamsRef.current[0]?.team.id ?? "";
+    const navSeq = ++workDrawerNavSeqRef.current;
+    setActiveWorkDrawer({
+      kind: "team",
+      teamId: targetTeamId,
+      memberId: null,
+      navSeq,
+    });
     api.listTeams().then(appStoreActions.setTeams).catch(() => {});
+  }, []);
+
+  const handleSelectWorkDrawerTeamMember = useCallback(
+    (teamId: string, memberId: string | null) => {
+      setActiveWorkDrawer((prev) =>
+        prev && prev.kind === "team" && prev.teamId === teamId
+          ? { ...prev, memberId }
+          : { kind: "team", teamId, memberId }
+      );
+    },
+    []
+  );
+
+  const handleSelectWorkDrawerTab = useCallback((tab: WorkDrawerTab) => {
+    setActiveWorkDrawer((prev) => (prev ? { ...prev, tab } : prev));
   }, []);
 
   const handleOpenAttentionInbox = useCallback(() => {
@@ -308,15 +357,13 @@ function AppWorkspace({
       setCompact(false);
       void api.setCompactMode(false);
     }
-    setInspectedTask(null);
-    setTeamBoardDrawer({ open: false, teamId: null });
+    setActiveWorkDrawer(null);
     setAttentionDrawerOpen(true);
     void commands.handleRefreshAttentionInbox();
   }, [commands.handleRefreshAttentionInbox]);
 
   const handleToggleAttentionInbox = useCallback(() => {
-    const isCovered =
-      Boolean(inspectedTaskRef.current) || teamBoardOpenRef.current;
+    const isCovered = Boolean(activeWorkDrawerRef.current);
     if (!attentionDrawerOpenRef.current || isCovered) {
       handleOpenAttentionInbox();
     } else {
@@ -357,15 +404,16 @@ function AppWorkspace({
     [tasks]
   );
 
-  const activeArtifactTask = inspectedTask
-    ? tasks.find((item) => item.id === inspectedTask.id) ?? null
-    : null;
+  const hasActiveWorkDrawer = useMemo(() => {
+    if (!activeWorkDrawer) return false;
+    if (activeWorkDrawer.kind === "team") return true;
+    return tasks.some((item) => item.id === activeWorkDrawer.taskId);
+  }, [activeWorkDrawer, tasks]);
   const editingProject = editingProjectId
     ? projects.find((p) => p.id === editingProjectId) ?? null
     : null;
 
-  const anyDrawerOpen =
-    attentionDrawerOpen || teamBoardDrawer.open || Boolean(activeArtifactTask);
+  const anyDrawerOpen = attentionDrawerOpen || hasActiveWorkDrawer;
   const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
   const pinnedRightOffset =
     effectiveDrawerPinned && anyDrawerOpen
@@ -380,8 +428,7 @@ function AppWorkspace({
   }, []);
 
   const nativeDropEnabled =
-    (!activeArtifactTask &&
-      !teamBoardDrawer.open &&
+    (!hasActiveWorkDrawer &&
       !attentionDrawerOpen &&
       !previewFile &&
       !settingsOpen &&
@@ -423,7 +470,7 @@ function AppWorkspace({
       void api.setCompactMode(false);
     }
     setSettingsOpen(false);
-    setInspectedTask(null);
+    setActiveWorkDrawer(null);
     onboarding.reopenQuickstart();
   }, [onboarding.reopenQuickstart]);
 
@@ -582,12 +629,12 @@ function AppWorkspace({
         onRunTaskVerification={commands.handleRunTaskVerification}
         onDeliverTask={commands.handleDeliverTask}
         teams={teams}
-        teamBoardDrawer={teamBoardDrawer}
-        setTeamBoardDrawer={setTeamBoardDrawer}
-        activeArtifactTask={activeArtifactTask}
-        inspectedTask={inspectedTask}
+        activeWorkDrawer={activeWorkDrawer}
+        hasActiveWorkDrawer={hasActiveWorkDrawer}
         inspectedTaskEvents={inspectedTaskEvents}
-        onCloseInspectedTask={() => setInspectedTask(null)}
+        onCloseWorkDrawer={() => setActiveWorkDrawer(null)}
+        onSelectWorkDrawerTeamMember={handleSelectWorkDrawerTeamMember}
+        onSelectWorkDrawerTab={handleSelectWorkDrawerTab}
         onInspectTask={handleInspectTask}
         onOpenTeamBoard={handleOpenTeamBoard}
         onRefreshEvents={loadTaskEvents}
@@ -600,6 +647,7 @@ function AppWorkspace({
         onUnarchiveTask={commands.handleUnarchiveTask}
         onDeleteTask={commands.handleDeleteTask}
         onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
+        onQuoteTeamToMaster={commands.handleQuoteTeamToMaster}
         onPostTeamMessage={commands.handlePostTeamMessage}
         onResumeTeam={commands.handleResumeTeam}
         onRestoreTeam={commands.handleRestoreTeam}

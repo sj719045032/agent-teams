@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 21;
+pub const LATEST_SCHEMA_VERSION: u32 = 22;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -341,6 +341,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 21,
         name: "ui_action_stats",
         up: migrate_v21_ui_action_stats,
+    },
+    Migration {
+        version: 22,
+        name: "team_conclusion_and_workspace_access",
+        up: migrate_v22_team_conclusion_and_workspace_access,
     },
 ];
 
@@ -1265,6 +1270,47 @@ fn migrate_v21_ui_action_stats(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_ui_action_stats_clicks
             ON ui_action_stats (click_count DESC, last_clicked_at DESC);
         ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v22_team_conclusion_and_workspace_access(conn: &Connection) -> Result<()> {
+    ensure_column(
+        conn,
+        "teams",
+        "conclusion_markdown",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "teams",
+        "conclusion_source",
+        "TEXT NOT NULL DEFAULT 'none'",
+    )?;
+    ensure_column(
+        conn,
+        "teams",
+        "conclusion_author",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(conn, "teams", "conclusion_updated_at", "INTEGER")?;
+    ensure_column(
+        conn,
+        "team_messages",
+        "is_conclusion",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "tasks",
+        "access_mode",
+        "TEXT NOT NULL DEFAULT 'read_write'",
+    )?;
+    ensure_column(
+        conn,
+        "tasks",
+        "mounted_task_ids_json",
+        "TEXT NOT NULL DEFAULT '[]'",
     )?;
     Ok(())
 }
@@ -2445,6 +2491,51 @@ mod tests {
             assert!(
                 column_exists(&conn, "ui_action_stats", col).unwrap(),
                 "expected ui_action_stats.{col}"
+            );
+        }
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v22_team_conclusion_and_workspace_access_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v21: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 21)
+            .collect();
+        run_migration_list(&conn, &up_to_v21).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 21);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 21);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (22..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        for col in [
+            "conclusion_markdown",
+            "conclusion_source",
+            "conclusion_author",
+            "conclusion_updated_at",
+        ] {
+            assert!(
+                column_exists(&conn, "teams", col).unwrap(),
+                "expected teams.{col}"
+            );
+        }
+        assert!(
+            column_exists(&conn, "team_messages", "is_conclusion").unwrap(),
+            "expected team_messages.is_conclusion"
+        );
+        for col in ["access_mode", "mounted_task_ids_json"] {
+            assert!(
+                column_exists(&conn, "tasks", col).unwrap(),
+                "expected tasks.{col}"
             );
         }
 

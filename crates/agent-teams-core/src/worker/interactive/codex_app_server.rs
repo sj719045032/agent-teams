@@ -17,6 +17,7 @@ use crate::worker::provider::{
 use crate::worker::{kill_process_group_async, WorkerEvent, WorkerPool};
 use anyhow::anyhow;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -594,28 +595,45 @@ pub(crate) fn resolve_codex_subagent_name(
     }
 }
 
-pub(super) async fn run_codex_app_server_worker(
-    req: InteractiveWorkerRequest,
-    event_tx: mpsc::UnboundedSender<WorkerEvent>,
-    workers: Arc<WorkerPool>,
-    approvals: Arc<ApprovalBroker>,
-    mut cancel_rx: oneshot::Receiver<()>,
-) {
-    let mut cmd = Command::new(&req.binary_path);
-    cmd.current_dir(&req.workdir);
+/// Builds deterministic CLI arguments for `codex ... app-server --stdio`, forwarding
+/// deduplicated `--add-dir` paths for `req.extra_dirs` and image attachments while strictly
+/// keeping peer directories OUT of `sandbox_workspace_write.writable_roots`.
+pub(crate) fn build_codex_app_server_launch_args(
+    req: &InteractiveWorkerRequest,
+) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut args: Vec<String> = Vec::new();
+    let mut extra_env: BTreeMap<String, String> = BTreeMap::new();
+
     if req.native_team {
-        cmd.args(["-c", "features.multi_agent_v2=true"]);
+        args.push("-c".to_string());
+        args.push("features.multi_agent_v2=true".to_string());
     }
-    if let Some(cargo_target) = worktree_writable_cargo_target_dir(&req) {
+    if let Some(cargo_target) = worktree_writable_cargo_target_dir(req) {
         if let Ok(roots_toml) = serde_json::to_string(&[cargo_target]) {
-            cmd.arg("-c")
-                .arg(format!("sandbox_workspace_write.writable_roots={}", roots_toml));
+            args.push("-c".to_string());
+            args.push(format!("sandbox_workspace_write.writable_roots={}", roots_toml));
         }
     }
-    let mut extra_env = default_provider_env();
-    for (k, v) in &req.extra_env {
-        extra_env.insert(k.clone(), v.clone());
+
+    let mut added_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !req.attachment_paths.is_empty() {
+        let att_dir = crate::attachments::attachments_dir()
+            .to_string_lossy()
+            .to_string();
+        let _ = std::fs::create_dir_all(&att_dir);
+        if !att_dir.is_empty() && added_dirs.insert(att_dir.clone()) {
+            args.push("--add-dir".to_string());
+            args.push(att_dir);
+        }
     }
+    for dir in &req.extra_dirs {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() && added_dirs.insert(trimmed.to_string()) {
+            args.push("--add-dir".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+
     if let Some(url) = req
         .mcp_url
         .as_deref()
@@ -624,21 +642,72 @@ pub(super) async fn run_codex_app_server_worker(
     {
         if let Some((clean_url, token)) = crate::mcp::split_mcp_url_and_token(url) {
             if let Ok(toml_str) = serde_json::to_string(&clean_url) {
-                cmd.arg("-c")
-                    .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str))
-                    .arg("-c")
-                    .arg(format!(
-                        "mcp_servers.agent_teams_board.bearer_token_env_var=\"{}\"",
-                        crate::mcp::CODEX_MCP_TOKEN_ENV_VAR
-                    ));
+                args.push("-c".to_string());
+                args.push(format!("mcp_servers.agent_teams_board.url={}", toml_str));
+                args.push("-c".to_string());
+                args.push(format!(
+                    "mcp_servers.agent_teams_board.bearer_token_env_var=\"{}\"",
+                    crate::mcp::CODEX_MCP_TOKEN_ENV_VAR
+                ));
                 extra_env.insert(crate::mcp::CODEX_MCP_TOKEN_ENV_VAR.to_string(), token);
             }
         } else if let Ok(toml_str) = serde_json::to_string(url) {
-            cmd.arg("-c")
-                .arg(format!("mcp_servers.agent_teams_board.url={}", toml_str));
+            args.push("-c".to_string());
+            args.push(format!("mcp_servers.agent_teams_board.url={}", toml_str));
         }
     }
-    cmd.args(["app-server", "--stdio"])
+
+    args.push("app-server".to_string());
+    args.push("--stdio".to_string());
+    (args, extra_env)
+}
+
+/// Builds transient `developerInstructions` enumerating mounted read-only extra directories
+/// for Codex threads (never persisted to `tasks.prompt` or `task_events` per `AGENTS.md §1.3`).
+pub(crate) fn build_codex_extra_dirs_developer_instructions(
+    req: &InteractiveWorkerRequest,
+) -> Option<String> {
+    let mut dirs: Vec<&str> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for d in &req.extra_dirs {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed) {
+            dirs.push(trimmed);
+        }
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    let list = dirs
+        .into_iter()
+        .map(|d| format!("- {}", d))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "Additional read-only mounted reference directories (do not modify files inside these paths):\n{}",
+        list
+    ))
+}
+
+pub(super) async fn run_codex_app_server_worker(
+    req: InteractiveWorkerRequest,
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    workers: Arc<WorkerPool>,
+    approvals: Arc<ApprovalBroker>,
+    mut cancel_rx: oneshot::Receiver<()>,
+) {
+    let (launch_args, mcp_env) = build_codex_app_server_launch_args(&req);
+    let mut extra_env = default_provider_env();
+    for (k, v) in &req.extra_env {
+        extra_env.insert(k.clone(), v.clone());
+    }
+    for (k, v) in mcp_env {
+        extra_env.insert(k, v);
+    }
+
+    let mut cmd = Command::new(&req.binary_path);
+    cmd.current_dir(&req.workdir)
+        .args(&launch_args)
         .envs(extra_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -817,6 +886,7 @@ pub(super) async fn run_codex_app_server_worker(
     let (approval_policy, sandbox_mode, reviewer) =
         PermissionPolicy::codex_app_server_policy_for_policy(req.mode, &req.write_policy);
     let (base_model, reasoning_effort) = split_model_and_effort(&req.model);
+    let extra_dirs_instructions = build_codex_extra_dirs_developer_instructions(&req);
 
     // 2. thread/resume or thread/start
     let mut thread_id = String::new();
@@ -830,6 +900,9 @@ pub(super) async fn run_codex_app_server_worker(
         });
         if !base_model.is_empty() {
             resume_params["model"] = json!(base_model);
+        }
+        if let Some(ref dev_instr) = extra_dirs_instructions {
+            resume_params["developerInstructions"] = json!(dev_instr);
         }
         match codex_rpc(
             &mut stdin,
@@ -863,6 +936,9 @@ pub(super) async fn run_codex_app_server_worker(
         });
         if !base_model.is_empty() {
             start_params["model"] = json!(base_model);
+        }
+        if let Some(ref dev_instr) = extra_dirs_instructions {
+            start_params["developerInstructions"] = json!(dev_instr);
         }
         match codex_rpc(
             &mut stdin,
@@ -2666,6 +2742,47 @@ done
         assert!(saw_stopped);
         assert!(!saw_error);
         assert!(approvals_wait.list_pending().is_empty());
+    }
+
+    #[test]
+    fn test_codex_extra_dirs_forwarded_via_add_dir_and_developer_instructions_not_writable_roots() {
+        let dir = TempDirGuard::new("codex-extra-dirs");
+        let stub = dir.path().join("codex");
+        let mut req = make_req("t-codex-extra", 1, &stub, dir.path(), PermissionMode::Turbo);
+        req.extra_dirs = vec![
+            "/tmp/repo-fe-wt".to_string(),
+            "/tmp/repo-be-wt".to_string(),
+            " /tmp/repo-fe-wt ".to_string(), // duplicate must be deduplicated
+            "   ".to_string(),
+        ];
+        req.write_policy = crate::worker::permission::WorkspaceWritePolicy::read_only_locked(
+            dir.path(),
+            vec![],
+            "read-only reviewer",
+        );
+
+        let (args, _env) = build_codex_app_server_launch_args(&req);
+        // Must contain `--add-dir` for both distinct extra_dirs before `app-server --stdio`
+        let add_dir_vals: Vec<&str> = args
+            .windows(2)
+            .filter(|w| w[0] == "--add-dir")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(add_dir_vals, vec!["/tmp/repo-fe-wt", "/tmp/repo-be-wt"]);
+        assert_eq!(&args[args.len() - 2..], &["app-server", "--stdio"]);
+
+        // Peer extra_dirs must NEVER be placed into `sandbox_workspace_write.writable_roots`
+        assert!(
+            !args.iter().any(|a| a.contains("writable_roots")),
+            "read-only reviewer with extra_dirs must not populate writable_roots: {:?}",
+            args
+        );
+
+        let dev_instr = build_codex_extra_dirs_developer_instructions(&req)
+            .expect("expected developerInstructions listing mounted read-only dirs");
+        assert!(dev_instr.contains("/tmp/repo-fe-wt"));
+        assert!(dev_instr.contains("/tmp/repo-be-wt"));
+        assert!(dev_instr.contains("read-only"));
     }
 }
 

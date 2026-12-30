@@ -9,7 +9,7 @@ use agent_teams_core::models::{
     self, data_dir, AppSettings, Attachment, AttentionInboxSnapshot, AutonomyLevel, CreatePrResult,
     DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
     MasterMessage, MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task,
-    TaskCiState, TaskEvent, TaskGitContext, VerificationReceipt, WorkflowRun,
+    TaskCiState, TaskEvent, TaskGitContext, VerificationReceipt, WorkflowRun, WorkspaceDeliverable,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -264,6 +264,30 @@ fn get_team_detail(
     state
         .orch
         .get_team_detail(&team_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_team_workspaces(
+    state: State<'_, AppState>,
+    team_id: String,
+) -> Result<Vec<WorkspaceDeliverable>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_team_workspaces(&team_id))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_task_workspaces(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Vec<WorkspaceDeliverable>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_task_workspaces(&task_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
@@ -1691,6 +1715,8 @@ pub fn run() {
             unarchive_task,
             delete_task,
             get_task_diff,
+            get_team_workspaces,
+            get_task_workspaces,
             create_task_pr,
             update_task_pr,
             get_task_git_context,

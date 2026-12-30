@@ -1,7 +1,9 @@
 //! Master MCP handlers for Agent Team creation, inspection, messaging, and safe disbandment.
 
 use crate::mcp::result::ToolExecResult;
-use crate::models::{normalize_provider_id, CreateTeamInput, CreateTeamMemberInput};
+use crate::models::{
+    normalize_provider_id, CreateTeamInput, CreateTeamMemberInput, WorkspaceAccessMode,
+};
 use crate::orchestrator::Orchestrator;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -68,6 +70,20 @@ pub(super) fn execute(
                     .get("share_workdir_with")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
+                let access_mode = item
+                    .get("access_mode")
+                    .and_then(|v| v.as_str())
+                    .map(WorkspaceAccessMode::parse)
+                    .unwrap_or(WorkspaceAccessMode::ReadWrite);
+                let mount_members: Vec<String> = item
+                    .get("mount_members")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let native_team = item
                     .get("native_team")
                     .and_then(|v| v.as_bool())
@@ -95,6 +111,8 @@ pub(super) fn execute(
                     model,
                     isolation,
                     share_workdir_with,
+                    access_mode,
+                    mount_members,
                     native_team,
                     start_immediately,
                     depends_on_members,

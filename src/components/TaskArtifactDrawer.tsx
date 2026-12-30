@@ -335,6 +335,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               diff={ctrl.diff}
               loading={ctrl.diffLoading}
               workdir={task.workdir}
+              branchName={task.branchName}
               baseBranch={ctrl.effectiveBaseBranch}
               isolationType={task.isolationType}
               historicalStats={

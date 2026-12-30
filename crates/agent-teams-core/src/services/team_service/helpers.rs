@@ -192,18 +192,22 @@ pub(crate) fn build_team_peer_extra_dirs_for_db(
     let Ok(members) = db.list_tasks_for_team(team_id) else {
         return Vec::new();
     };
+    let self_task = members.iter().find(|m| m.id == self_task_id);
+    let mounted_ids: HashSet<String> = self_task
+        .map(|t| t.mounted_task_ids.iter().cloned().collect())
+        .unwrap_or_default();
+    let restrict_to_mounted = self_task
+        .is_some_and(|t| t.access_mode.is_read_only() && !t.mounted_task_ids.is_empty());
+
     let mut seen = HashSet::new();
     let self_trimmed = self_workdir.trim();
     if !self_trimmed.is_empty() {
         seen.insert(git::normalize_workdir_key(self_trimmed));
     }
-    let mut dirs = Vec::new();
-    for m in members {
-        if m.id == self_task_id {
-            continue;
-        }
+
+    let resolve_member_dir = |m: &crate::models::Task| -> Option<String> {
         let wd = m.workdir.trim();
-        let resolved = if !wd.is_empty() && Path::new(wd).exists() {
+        if !wd.is_empty() && Path::new(wd).exists() {
             Some(wd.to_string())
         } else {
             db.get_project(&m.project_id)
@@ -211,8 +215,34 @@ pub(crate) fn build_team_peer_extra_dirs_for_db(
                 .flatten()
                 .map(|p| p.path.trim().to_string())
                 .filter(|p| !p.is_empty() && Path::new(p).exists())
-        };
-        if let Some(dir) = resolved {
+        }
+    };
+
+    let mut dirs = Vec::new();
+    // 1. Always prioritize explicitly mounted member workdirs first.
+    if !mounted_ids.is_empty() {
+        for m in &members {
+            if m.id == self_task_id || !mounted_ids.contains(&m.id) {
+                continue;
+            }
+            if let Some(dir) = resolve_member_dir(m) {
+                let key = git::normalize_workdir_key(&dir);
+                if !key.is_empty() && seen.insert(key) {
+                    dirs.push(dir);
+                }
+            }
+        }
+    }
+    if restrict_to_mounted {
+        return dirs;
+    }
+
+    // 2. Include remaining peer directories in creation order.
+    for m in &members {
+        if m.id == self_task_id || mounted_ids.contains(&m.id) {
+            continue;
+        }
+        if let Some(dir) = resolve_member_dir(m) {
             let key = git::normalize_workdir_key(&dir);
             if !key.is_empty() && seen.insert(key) {
                 dirs.push(dir);
@@ -232,29 +262,54 @@ pub(crate) fn build_team_member_preamble_for_db(
         return String::new();
     };
     let members = db.list_tasks_for_team(team_id).unwrap_or_default();
+    let self_task = members.iter().find(|m| m.id == self_task_id);
     let mut roster_lines = Vec::new();
     for m in &members {
         let role_tag = if m.id == self_task_id { " (你)" } else { "" };
+        let access_tag = if m.access_mode.is_read_only() {
+            " [只读]"
+        } else {
+            ""
+        };
         let name = if m.member_name.is_empty() {
             m.id.chars().take(8).collect::<String>()
         } else {
             m.member_name.clone()
         };
         roster_lines.push(format!(
-            "- @{}{} | 引擎: {} | 权限: {} | 项目: {} | 目录: {} | 状态: {}",
-            name, role_tag, m.provider, m.mode, m.project_name, m.workdir, m.status
+            "- @{}{}{} | 引擎: {} | 权限: {} | 项目: {} | 目录: {} | 状态: {}",
+            name, role_tag, access_tag, m.provider, m.mode, m.project_name, m.workdir, m.status
         ));
     }
+
+    let mounted_section = if let Some(st) = self_task {
+        let extra = build_team_peer_extra_dirs_for_db(db, team_id, self_task_id, &st.workdir);
+        if st.access_mode.is_read_only() && !extra.is_empty() {
+            format!(
+                "\n已只读挂载的跨仓/队友工作目录（仅可阅读审查，严禁写入）：\n{}\n",
+                extra
+                    .iter()
+                    .map(|d| format!("- {}", d))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
 
     format!(
         "<TEAM_COLLABORATION_CONTEXT>\n\
 你正在 Baton 协作小队「{}」中工作（你的角色名：@{}）。\n\
 小队总目标：{}\n\
-当前小队花名册：\n{}\n\n\
+当前小队花名册：\n{}\n{}\n\
 协作协议（通过已挂载的 MCP Server `agent-teams-board` 调用）：\n\
 1. 需要查看队友进度/目录时调用 `team_roster`；需要读取最新留言时调用 `team_read`。\n\
 2. 完成关键节点、交接代码给审查者、或需要跨仓库队友配合时，调用 `team_post` 并在内容里用 `@角色名`（如 `@reviewer-claude`）明确点名对方——系统会自动唤醒休眠中的队友！提交代码审查时请传 `include_diff: true`。\n\
-3. 保持精炼、就事论事；若无待办事项无需反复互相回复，完成职责后汇报结论即可。\n\
+3. 当本轮目标已全部达成收尾时（通常由最终审查者或主导收尾成员执行），请调用 `team_post` 并传 `is_conclusion: true` 提交结构化结项结论（目标达成情况、关键改动与验证结果、风险/后续建议），该结论将直接展示在小队「产出结论」面板中。\n\
+4. 保持精炼、就事论事；若无待办事项无需反复互相回复，完成职责后汇报结论即可。\n\
 </TEAM_COLLABORATION_CONTEXT>",
         team.title,
         member_name,
@@ -263,8 +318,62 @@ pub(crate) fn build_team_member_preamble_for_db(
         } else {
             team.goal.as_str()
         },
-        roster_lines.join("\n")
+        roster_lines.join("\n"),
+        mounted_section,
     )
+}
+
+/// Refreshes the transient `<TEAM_COLLABORATION_CONTEXT>` block inside an in-flight worker CLI
+/// prompt after async mounted worktree materialization completes, ensuring all engines (`agy`,
+/// `claude`, `codex`) see the finalized worktree paths rather than pre-materialization main-repo
+/// paths (strictly transient at CLI launch, never persisted to SQLite per `AGENTS.md §1.3`).
+pub(crate) fn refresh_transient_team_context_in_prompt(
+    prompt: &str,
+    db: &Database,
+    team_id: &str,
+    self_task_id: &str,
+    member_name: &str,
+    extra_dirs: &[String],
+) -> String {
+    const START_TAG: &str = "<TEAM_COLLABORATION_CONTEXT>";
+    const END_TAG: &str = "</TEAM_COLLABORATION_CONTEXT>";
+
+    let fresh_preamble =
+        build_team_member_preamble_for_db(db, team_id, self_task_id, member_name);
+    if let (Some(start), Some(rel_end)) = (prompt.find(START_TAG), prompt.find(END_TAG)) {
+        if rel_end >= start && !fresh_preamble.is_empty() {
+            let end = rel_end + END_TAG.len();
+            let mut out = String::with_capacity(prompt.len() + fresh_preamble.len());
+            out.push_str(&prompt[..start]);
+            out.push_str(&fresh_preamble);
+            out.push_str(&prompt[end..]);
+            return out;
+        }
+    }
+
+    // For wake/follow-up turns that do not carry `<TEAM_COLLABORATION_CONTEXT>`, append a concise
+    // transient read-only mounted dirs note when the member is read-only and has mounted dirs.
+    let is_ro = db
+        .get_task(self_task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|t| t.access_mode.is_read_only());
+    if is_ro && !extra_dirs.is_empty() {
+        let dir_block = format!(
+            "[已只读挂载的跨仓/队友最新工作目录（仅可阅读审查，严禁写入）]\n{}",
+            extra_dirs
+                .iter()
+                .map(|d| format!("- {}", d))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        if prompt.trim_start().starts_with('/') {
+            return format!("{}\n\n{}", prompt, dir_block);
+        }
+        return format!("{}\n\n{}", dir_block, prompt);
+    }
+
+    prompt.to_string()
 }
 
 #[cfg(test)]
@@ -422,6 +531,10 @@ mod tests {
             status: "active".into(),
             max_handoff_rounds: 4,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         })
@@ -458,6 +571,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -543,6 +658,10 @@ mod tests {
                 status: status.as_str().to_string(),
                 max_handoff_rounds: 8,
                 handoff_rounds_used: 0,
+                conclusion_markdown: String::new(),
+                conclusion_source: crate::models::TeamConclusionSource::None,
+                conclusion_author: String::new(),
+                conclusion_updated_at: None,
                 created_at: 1_000 + i,
                 updated_at: 1_000 + i,
             })
@@ -559,6 +678,10 @@ mod tests {
                 status: TeamStatus::Disbanded.as_str().to_string(),
                 max_handoff_rounds: 8,
                 handoff_rounds_used: 1,
+                conclusion_markdown: String::new(),
+                conclusion_source: crate::models::TeamConclusionSource::None,
+                conclusion_author: String::new(),
+                conclusion_updated_at: None,
                 created_at: 10_000 + i,
                 updated_at: 10_000 + i,
             })
@@ -630,6 +753,10 @@ mod tests {
             status: TeamStatus::Active.as_str().to_string(),
             max_handoff_rounds: 8,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: 90_000,
             updated_at: 90_000,
         })
@@ -652,6 +779,10 @@ mod tests {
                 status: TeamStatus::Disbanded.as_str().to_string(),
                 max_handoff_rounds: 8,
                 handoff_rounds_used: 2,
+                conclusion_markdown: String::new(),
+                conclusion_source: crate::models::TeamConclusionSource::None,
+                conclusion_author: String::new(),
+                conclusion_updated_at: None,
                 created_at: 2_000 + i,
                 updated_at: 2_000 + i,
             })
@@ -690,6 +821,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 2_003,
             created_at: 2_003,
             updated_at: 2_003,

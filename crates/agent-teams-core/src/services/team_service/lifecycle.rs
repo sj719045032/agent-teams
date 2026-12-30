@@ -2,18 +2,180 @@
 //! consolidated phase reporting, and team resumption (`resume_team`).
 
 use super::TeamService;
+use crate::git;
 use crate::logging;
-use crate::models::{Task, TaskStatus, Team, TeamDetail, TeamStatus};
+use crate::models::{
+    Task, TaskStatus, Team, TeamConclusionSource, TeamDetail, TeamMessage, TeamStatus,
+    VerificationReceipt, ISOLATION_SHARED,
+};
 use crate::services::delivery_service::DeliveryRuntime;
 use crate::services::report_batch::{CallbackSignal, SystemCallbackEvent};
 use crate::services::send_native_notification_if_enabled;
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Pure deterministic synthesis of a team's structured Markdown conclusion when no explicit
+/// `team_post(is_conclusion: true)` was posted during the current collaboration round.
+///
+/// Priority:
+/// 1. Core narrative: latest non-system board message without pending `@mention` (if >= 80 chars),
+///    otherwise last `done` reviewer (`access_mode == ReadOnly` or `isolation_type == "shared"`)
+///    `final_summary`, otherwise aggregated `done` members' `final_summary`.
+/// 2. Workspace changes & verification summary table (deduplicated per concrete workspace).
+/// 3. Pause / blocker section when `!is_fully_completed`.
+pub fn synthesize_team_conclusion(
+    team: &Team,
+    members: &[Task],
+    messages: &[TeamMessage],
+    latest_verifications: &HashMap<String, VerificationReceipt>,
+    is_fully_completed: bool,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    // 1. Core conclusion body
+    let latest_settled_board = messages
+        .iter()
+        .rev()
+        .find(|m| m.sender_name != "system" && m.mentions.is_empty() && !m.content.trim().is_empty());
+
+    let core_body = if let Some(msg) = latest_settled_board.filter(|m| m.content.trim().chars().count() >= 80) {
+        format!("### 核心结论（@{}）\n\n{}", msg.sender_name, msg.content.trim())
+    } else if let Some(reviewer_summary) = members
+        .iter()
+        .rev()
+        .find(|m| {
+            m.has_status(TaskStatus::Done)
+                && (m.access_mode.is_read_only() || m.isolation_type == ISOLATION_SHARED)
+                && m.final_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+        })
+        .and_then(|m| {
+            let name = if m.member_name.trim().is_empty() {
+                m.title.as_str()
+            } else {
+                m.member_name.as_str()
+            };
+            m.final_summary
+                .as_deref()
+                .map(str::trim)
+                .map(|s| format!("### 审查与验收结论（@{}）\n\n{}", name, s))
+        })
+    {
+        reviewer_summary
+    } else {
+        let done_summaries: Vec<String> = members
+            .iter()
+            .filter(|m| m.has_status(TaskStatus::Done))
+            .filter_map(|m| {
+                let text = m.final_summary.as_deref()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let name = if m.member_name.trim().is_empty() {
+                    m.title.as_str()
+                } else {
+                    m.member_name.as_str()
+                };
+                Some(format!("#### @{}\n\n{}", name, text))
+            })
+            .collect();
+        if !done_summaries.is_empty() {
+            format!("### 成员产出汇总\n\n{}", done_summaries.join("\n\n"))
+        } else if let Some(msg) = latest_settled_board.or_else(|| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.sender_name != "system" && !m.content.trim().is_empty())
+        }) {
+            format!("### 最新协作记录（@{}）\n\n{}", msg.sender_name, msg.content.trim())
+        } else {
+            let goal_str = if team.goal.trim().is_empty() {
+                team.title.as_str()
+            } else {
+                team.goal.as_str()
+            };
+            format!("### 协作状态\n\n小队目标：{}", goal_str)
+        }
+    };
+    sections.push(core_body);
+
+    // 2. Deduplicated workspace summary table
+    let mut seen_ws: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ws_rows: Vec<String> = Vec::new();
+    for m in members {
+        if m.access_mode.is_read_only() || m.isolation_type == ISOLATION_SHARED {
+            continue;
+        }
+        let key = format!("{}::{}", m.project_id, git::normalize_workdir_key(&m.workdir));
+        if !seen_ws.insert(key) {
+            continue;
+        }
+        let branch = m.branch_name.as_deref().unwrap_or("-");
+        let diff_str = format!(
+            "{} 文件 (+{} -{})",
+            m.diff_files_count, m.diff_additions, m.diff_deletions
+        );
+        let verify_str = match latest_verifications.get(&m.id) {
+            Some(r) if r.passed => "已通过".to_string(),
+            Some(_) => "未通过".to_string(),
+            None => "未运行".to_string(),
+        };
+        let pr_str = m
+            .pr_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|u| format!("[PR]({})", u))
+            .unwrap_or_else(|| "-".to_string());
+        ws_rows.push(format!(
+            "| {} | `{}` | {} | {} | {} |",
+            m.project_name, branch, diff_str, verify_str, pr_str
+        ));
+    }
+    if !ws_rows.is_empty() {
+        sections.push(format!(
+            "### 工作区改动与验证摘要\n\n| 仓库 | 分支 | 代码改动 | 验证门禁 | PR |\n|---|---|---|---|---|\n{}",
+            ws_rows.join("\n")
+        ));
+    }
+
+    // 3. Pause / blocker details when not fully completed
+    if !is_fully_completed {
+        let mut issues: Vec<String> = Vec::new();
+        for m in members {
+            let name = if m.member_name.trim().is_empty() {
+                m.title.as_str()
+            } else {
+                m.member_name.as_str()
+            };
+            if m.has_status(TaskStatus::Error) {
+                let err = m
+                    .error_message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("执行失败");
+                issues.push(format!("- **@{}**（出错）：{}", name, err));
+            } else if m.has_status(TaskStatus::Stopped) {
+                issues.push(format!("- **@{}**（已中止）：{}", name, m.latest_step_text));
+            } else if m.has_status(TaskStatus::Standby) {
+                issues.push(format!("- **@{}**（待命未唤醒）：尚未收到交接 `@mention`", name));
+            }
+        }
+        if !issues.is_empty() {
+            sections.push(format!("### 暂停 / 阻塞原因\n\n{}", issues.join("\n")));
+        }
+    }
+
+    sections.join("\n\n")
+}
 
 enum TeamPostAction {
     WakeStandby(Vec<Task>),
     CompletedGovernance {
-        team: Team,
+        team: Box<Team>,
         members: Vec<Task>,
         base_detail: String,
     },
@@ -257,7 +419,7 @@ impl TeamService {
                 );
                 if let Some(base_detail) = maybe_completed_detail {
                     TeamPostAction::CompletedGovernance {
-                        team,
+                        team: Box::new(team),
                         members,
                         base_detail,
                     }
@@ -283,7 +445,7 @@ impl TeamService {
                 self.continuation_service
                     .spawn_team_post_completion_governance_and_notify(
                         delivery_runtime,
-                        team,
+                        *team,
                         members,
                         base_detail,
                     );
@@ -453,11 +615,49 @@ impl TeamService {
             })
             .collect();
 
-        let latest_board_msg = self
+        let recent_board_msgs = self
             .db
-            .list_team_messages(team_id, None, 20)
-            .ok()
-            .and_then(|msgs| msgs.into_iter().rev().find(|m| m.sender_name != "system"));
+            .list_team_messages(team_id, None, 60)
+            .unwrap_or_default();
+        let latest_board_msg = recent_board_msgs
+            .iter()
+            .rev()
+            .find(|m| m.sender_name != "system")
+            .cloned();
+
+        // Persist a deterministic conclusion unless a fresh explicit `is_conclusion` board
+        // post already covers the current round (i.e. posted after the latest user/master trigger).
+        let latest_round_trigger_ts = recent_board_msgs
+            .iter()
+            .rev()
+            .find(|m| matches!(m.sender_name.as_str(), "user" | "master") && !m.mentions.is_empty())
+            .map(|m| m.created_at)
+            .unwrap_or(0);
+        let has_fresh_explicit_conclusion = team.conclusion_source
+            == TeamConclusionSource::ExplicitBoard
+            && !team.conclusion_markdown.trim().is_empty()
+            && team.conclusion_updated_at.unwrap_or(0) >= latest_round_trigger_ts;
+        if !has_fresh_explicit_conclusion {
+            let mut verifications: HashMap<String, VerificationReceipt> = HashMap::new();
+            for m in members {
+                if let Ok(Some(r)) = self.db.get_latest_verification_receipt(&m.id) {
+                    verifications.insert(m.id.clone(), r);
+                }
+            }
+            let synthesized = synthesize_team_conclusion(
+                team,
+                members,
+                &recent_board_msgs,
+                &verifications,
+                is_fully_completed,
+            );
+            let _ = self.db.update_team_conclusion(
+                team_id,
+                &synthesized,
+                TeamConclusionSource::AutoSynthesized,
+                "system",
+            );
+        }
 
         let join_names = |list: &[&Task]| -> String {
             list.iter()
@@ -630,6 +830,10 @@ mod tests {
             status: "active".into(),
             max_handoff_rounds: 4,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         };
@@ -666,6 +870,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -795,6 +1001,10 @@ mod tests {
             status: "active".into(),
             max_handoff_rounds: 1,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: now,
             updated_at: now,
         })
@@ -831,6 +1041,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -866,6 +1078,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,
@@ -907,6 +1121,157 @@ mod tests {
         let team_after_fuse = db.get_team("team-ah-1").unwrap().unwrap();
         assert_eq!(team_after_fuse.status, "paused");
         assert_eq!(team_after_fuse.handoff_rounds_used, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_team_conclusion_explicit_board_precedence_and_auto_synthesis() {
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let tmp = std::env::temp_dir().join(format!("agent-teams-concl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db = Arc::new(Database::open(tmp.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&crate::models::Project {
+            id: "p-concl".into(),
+            name: "demo-repo".into(),
+            path: tmp.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // Case 1: Explicit `team_post(is_conclusion: true)` takes precedence over auto-synthesis
+        db.insert_team(&Team {
+            id: "team-concl-exp".into(),
+            title: "显式结项小队".into(),
+            goal: "完成审查".into(),
+            status: "active".into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let dev1 = Task {
+            id: "t-c1-dev".into(),
+            project_id: "p-concl".into(),
+            project_name: "demo-repo".into(),
+            title: "Dev".into(),
+            prompt: "code".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: tmp.to_string_lossy().to_string(),
+            branch_name: Some("feat/c1".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("Implemented feature".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 3,
+            diff_additions: 45,
+            diff_deletions: 10,
+            team_id: Some("team-concl-exp".into()),
+            member_name: "reviewer".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&dev1).unwrap();
+
+        let posted = orch
+            .post_team_message_with_conclusion(
+                "team-concl-exp",
+                Some("t-c1-dev"),
+                "reviewer",
+                &[],
+                "## 最终结项结论\n所有审查项通过，无阻断风险。",
+                false,
+                &[],
+                true,
+            )
+            .unwrap();
+        assert!(posted.is_conclusion);
+
+        orch.reconcile_team_lifecycle("team-concl-exp");
+        let settled_exp = db.get_team("team-concl-exp").unwrap().unwrap();
+        assert_eq!(settled_exp.status, "completed");
+        assert_eq!(
+            settled_exp.conclusion_source,
+            TeamConclusionSource::ExplicitBoard
+        );
+        assert_eq!(settled_exp.conclusion_author, "reviewer");
+        assert!(settled_exp.conclusion_markdown.contains("所有审查项通过"));
+
+        // Case 2: No explicit conclusion -> convergence deterministically auto-synthesizes
+        db.insert_team(&Team {
+            id: "team-concl-auto".into(),
+            title: "自动汇总小队".into(),
+            goal: "修复 Bug".into(),
+            status: "active".into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        let mut dev2 = dev1.clone();
+        dev2.id = "t-c2-dev".into();
+        dev2.team_id = Some("team-concl-auto".into());
+        dev2.member_name = "coder".into();
+        dev2.final_summary = Some("修复了共享工作区 Diff 解析逻辑".into());
+        db.insert_task(&dev2).unwrap();
+
+        orch.reconcile_team_lifecycle("team-concl-auto");
+        let settled_auto = db.get_team("team-concl-auto").unwrap().unwrap();
+        assert_eq!(settled_auto.status, "completed");
+        assert_eq!(
+            settled_auto.conclusion_source,
+            TeamConclusionSource::AutoSynthesized
+        );
+        assert!(settled_auto
+            .conclusion_markdown
+            .contains("修复了共享工作区 Diff 解析逻辑"));
+        assert!(settled_auto.conclusion_markdown.contains("demo-repo"));
+        assert!(settled_auto.conclusion_markdown.contains("feat/c1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

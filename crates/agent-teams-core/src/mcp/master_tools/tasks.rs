@@ -149,6 +149,7 @@ pub(super) fn execute(
                         .as_ref()
                         .map(|_| "backlog_item_id".to_string()),
                     transient_handoff_prefix: None,
+                    ..TaskDispatchOptions::default()
                 },
             )?;
             let task_id = task.id.clone();
@@ -698,6 +699,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1,
             created_at: 1,
             updated_at: 1,
@@ -865,6 +868,8 @@ mod tests {
                         model: None,
                         isolation: None,
                         share_workdir_with: None,
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -878,6 +883,8 @@ mod tests {
                         model: None,
                         isolation: None,
                         share_workdir_with: Some("researcher".to_string()),
+                        access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+                        mount_members: vec![],
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
@@ -1009,6 +1016,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: now,
             created_at: now,
             updated_at: now,

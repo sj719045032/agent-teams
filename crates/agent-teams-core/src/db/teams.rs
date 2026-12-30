@@ -1,7 +1,7 @@
 //! Team lifecycle and team collaboration board message persistence on `Database`.
 
 use super::Database;
-use crate::models::{Attachment, Team, TeamMessage, TeamStatus};
+use crate::models::{Attachment, Team, TeamConclusionSource, TeamMessage, TeamStatus};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
@@ -31,6 +31,7 @@ fn normalize_search_query(search: Option<&str>) -> Option<String> {
 
 impl Database {
     fn map_team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Team> {
+        let conclusion_source_raw: String = row.get(9).unwrap_or_default();
         Ok(Team {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -40,14 +41,21 @@ impl Database {
             handoff_rounds_used: row.get(5)?,
             created_at: row.get(6)?,
             updated_at: row.get(7)?,
+            conclusion_markdown: row.get(8).unwrap_or_default(),
+            conclusion_source: TeamConclusionSource::parse(&conclusion_source_raw),
+            conclusion_author: row.get(10).unwrap_or_default(),
+            conclusion_updated_at: row.get(11).unwrap_or(None),
         })
     }
 
     pub fn insert_team(&self, team: &Team) -> Result<()> {
         let conn = self.lock_conn();
         conn.execute(
-            "INSERT INTO teams (id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO teams (
+                id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 team.id,
                 team.title,
@@ -57,6 +65,38 @@ impl Database {
                 team.handoff_rounds_used,
                 team.created_at,
                 team.updated_at,
+                team.conclusion_markdown,
+                team.conclusion_source.as_str(),
+                team.conclusion_author,
+                team.conclusion_updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_team_conclusion(
+        &self,
+        team_id: &str,
+        conclusion_markdown: &str,
+        source: TeamConclusionSource,
+        author: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE teams
+             SET conclusion_markdown = ?1,
+                 conclusion_source = ?2,
+                 conclusion_author = ?3,
+                 conclusion_updated_at = ?4,
+                 updated_at = ?4
+             WHERE id = ?5",
+            params![
+                conclusion_markdown,
+                source.as_str(),
+                author,
+                now,
+                team_id,
             ],
         )?;
         Ok(())
@@ -65,7 +105,8 @@ impl Database {
     pub fn get_team(&self, team_id: &str) -> Result<Option<Team>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                    conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
              FROM teams WHERE id = ?1",
         )?;
         Ok(stmt
@@ -76,7 +117,8 @@ impl Database {
     pub fn list_teams(&self, limit: i64) -> Result<Vec<Team>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                    conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
              FROM teams ORDER BY updated_at DESC, id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.max(1)], Self::map_team_row)?;
@@ -85,7 +127,8 @@ impl Database {
 
     fn list_active_teams_on_conn(conn: &rusqlite::Connection) -> Result<Vec<Team>> {
         let mut stmt = conn.prepare(
-            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                    conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
              FROM teams
              WHERE status != ?1
              ORDER BY updated_at DESC, id ASC",
@@ -106,7 +149,8 @@ impl Database {
 
         if let Some(pattern) = normalize_search_query(search) {
             let mut stmt = conn.prepare(
-                "SELECT t.id, t.title, t.goal, t.status, t.max_handoff_rounds, t.handoff_rounds_used, t.created_at, t.updated_at
+                "SELECT t.id, t.title, t.goal, t.status, t.max_handoff_rounds, t.handoff_rounds_used, t.created_at, t.updated_at,
+                        t.conclusion_markdown, t.conclusion_source, t.conclusion_author, t.conclusion_updated_at
                  FROM teams t
                  WHERE t.status = ?1
                    AND (
@@ -125,7 +169,8 @@ impl Database {
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+                "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at,
+                        conclusion_markdown, conclusion_source, conclusion_author, conclusion_updated_at
                  FROM teams
                  WHERE status = ?1
                  ORDER BY updated_at DESC, id ASC
@@ -353,13 +398,37 @@ impl Database {
         artifact_summary: &str,
         attachments: &[Attachment],
     ) -> Result<TeamMessage> {
+        self.append_team_message_full(
+            team_id,
+            sender_task_id,
+            sender_name,
+            mentions,
+            content,
+            artifact_summary,
+            attachments,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_team_message_full(
+        &self,
+        team_id: &str,
+        sender_task_id: Option<&str>,
+        sender_name: &str,
+        mentions: &[String],
+        content: &str,
+        artifact_summary: &str,
+        attachments: &[Attachment],
+        is_conclusion: bool,
+    ) -> Result<TeamMessage> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();
         let mentions_json = serde_json::to_string(mentions).unwrap_or_else(|_| "[]".to_string());
         let attachments_json = serde_json::to_string(attachments)?;
         conn.execute(
-            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO team_messages (team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, is_conclusion, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 team_id,
                 sender_task_id,
@@ -368,6 +437,7 @@ impl Database {
                 content,
                 artifact_summary,
                 attachments_json,
+                if is_conclusion { 1_i64 } else { 0_i64 },
                 now,
             ],
         )?;
@@ -385,6 +455,7 @@ impl Database {
             content: content.to_string(),
             artifact_summary: artifact_summary.to_string(),
             attachments: attachments.to_vec(),
+            is_conclusion,
             created_at: now,
         })
     }
@@ -402,6 +473,7 @@ impl Database {
             let mentions: Vec<String> = serde_json::from_str(&m_raw).unwrap_or_default();
             let att_raw: String = row.get(7).unwrap_or_else(|_| "[]".to_string());
             let attachments: Vec<Attachment> = serde_json::from_str(&att_raw).unwrap_or_default();
+            let is_conclusion_int: i64 = row.get(9).unwrap_or(0);
             Ok(TeamMessage {
                 seq: row.get(0)?,
                 team_id: row.get(1)?,
@@ -411,13 +483,14 @@ impl Database {
                 content: row.get(5)?,
                 artifact_summary: row.get(6)?,
                 attachments,
+                is_conclusion: is_conclusion_int != 0,
                 created_at: row.get(8)?,
             })
         };
 
         if let Some(after) = since_seq {
             let mut stmt = conn.prepare(
-                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at, is_conclusion
                  FROM team_messages
                  WHERE team_id = ?1 AND seq > ?2
                  ORDER BY seq ASC
@@ -427,9 +500,9 @@ impl Database {
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         } else {
             let mut stmt = conn.prepare(
-                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                "SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at, is_conclusion
                  FROM (
-                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at
+                     SELECT seq, team_id, sender_task_id, sender_name, mentions_json, content, artifact_summary, attachments_json, created_at, is_conclusion
                      FROM team_messages
                      WHERE team_id = ?1
                      ORDER BY seq DESC
@@ -476,6 +549,10 @@ mod tests {
             status: "active".to_string(),
             max_handoff_rounds: 2,
             handoff_rounds_used: 0,
+            conclusion_markdown: String::new(),
+            conclusion_source: crate::models::TeamConclusionSource::None,
+            conclusion_author: String::new(),
+            conclusion_updated_at: None,
             created_at: 1000,
             updated_at: 1000,
         };
@@ -527,6 +604,8 @@ mod tests {
             inherit_workdir_from: None,
             workflow_run_id: None,
             workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
             last_activity_at: 1000,
             created_at: 1000,
             updated_at: 1000,

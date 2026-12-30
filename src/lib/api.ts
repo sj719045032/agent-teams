@@ -70,6 +70,7 @@ import type {
   VerificationReceipt,
   WorkflowRun,
   WorkflowRunUpdatedEvent,
+  WorkspaceDeliverable,
   WorktreeGcReport,
 } from "../types";
 
@@ -197,6 +198,10 @@ export const api = {
     }),
   getTeamDetail: (teamId: string) =>
     invoke<TeamDetail>("get_team_detail", { teamId }),
+  getTeamWorkspaces: (teamId: string) =>
+    invoke<WorkspaceDeliverable[]>("get_team_workspaces", { teamId }),
+  getTaskWorkspaces: (taskId: string) =>
+    invoke<WorkspaceDeliverable[]>("get_task_workspaces", { taskId }),
   postTeamMessage: (
     teamId: string,
     content: string,

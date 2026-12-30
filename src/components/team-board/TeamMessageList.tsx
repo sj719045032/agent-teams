@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import {
   ArrowDown,
+  Award,
   ChevronDown,
   ChevronRight,
   MessageSquare,
@@ -62,7 +63,9 @@ export const TeamMessageList: React.FC<TeamMessageListProps> = ({
                 <div
                   key={msg.seq}
                   className={`rounded-xl px-3 py-2 border ${
-                    isSystem
+                    msg.isConclusion
+                      ? "bg-emerald-500/10 border-emerald-400/35"
+                      : isSystem
                       ? "bg-tint-subtle border-line-subtle text-slate-400"
                       : isUser
                       ? "bg-indigo-500/12 border-indigo-400/30"
@@ -89,6 +92,15 @@ export const TeamMessageList: React.FC<TeamMessageListProps> = ({
                           ? msg.senderName
                           : `@${msg.senderName}`}
                       </span>
+                      {msg.isConclusion && (
+                        <span
+                          data-testid="team-message-conclusion-badge"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded-full bg-emerald-500/20 border border-emerald-400/35 text-emerald-200 text-[10px] font-medium"
+                        >
+                          <Award className="w-2.5 h-2.5" />
+                          {t("team.conclusion.badgeExplicit")}
+                        </span>
+                      )}
                       {msg.mentions.length > 0 && (
                         <span className="text-[10.5px] text-slate-500">
                           → {msg.mentions.map((m) => `@${m}`).join(" ")}

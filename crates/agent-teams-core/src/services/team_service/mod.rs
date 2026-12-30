@@ -9,6 +9,7 @@ mod helpers;
 mod lifecycle;
 
 pub use disband_guard::{evaluate_team_disband_preflight, format_team_risk_reason_label};
+pub use lifecycle::synthesize_team_conclusion;
 
 pub use helpers::{
     derive_team_mcp_url, extract_mentions, sanitize_member_name, DEFAULT_DISBANDED_TEAMS_LIMIT,
@@ -17,6 +18,7 @@ pub use helpers::{
 pub(crate) use helpers::{
     build_team_member_preamble_for_db, build_team_peer_extra_dirs_for_db,
     emit_teams_changed_for_db, list_disbanded_team_details_for_db, list_team_details_for_db,
+    refresh_transient_team_context_in_prompt,
 };
 
 use crate::db::Database;
