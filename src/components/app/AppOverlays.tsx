@@ -16,6 +16,7 @@ import {
   type PreviewFileTarget,
 } from "../../store/appStore";
 import { useI18n } from "../../i18n";
+import { ErrorBoundary } from "../ErrorBoundary";
 import { SettingsModal } from "../SettingsModal";
 import { ProjectSettingsModal } from "../settings/ProjectSettingsModal";
 import { OnboardingTour } from "../onboarding";
@@ -173,120 +174,167 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
       )}
 
       {teamBoardDrawer.open && (
-        <Suspense fallback={null}>
-          <LazyTeamBoardDrawer
-            teams={teams}
-            activeTeamId={teamBoardDrawer.teamId}
-            isTopLayer={!activeArtifactTask && !previewFile}
-            pinned={effectiveDrawerPinned}
-            nativeDropEnabled={drawerNativeDropEnabled}
-            onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
-            onSelectTeam={(tid) =>
-              setTeamBoardDrawer({ open: true, teamId: tid })
-            }
-            onClose={() =>
-              setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
-            }
-            onInspectTask={(taskId, tab) => {
-              const sourceTeamId =
-                teamBoardDrawer.teamId ??
-                teams.find((x) => x.members.some((m) => m.id === taskId))?.team
-                  .id ??
-                null;
-              onInspectTask(taskId, tab, sourceTeamId);
-            }}
-            onPostMessage={onPostTeamMessage}
-            onResumeTeam={onResumeTeam}
-            onDisbandTeam={onDisbandTeam}
-          />
-        </Suspense>
+        <ErrorBoundary
+          boundaryName="TeamBoardDrawer"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={() =>
+            setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
+          }
+        >
+          <Suspense fallback={null}>
+            <LazyTeamBoardDrawer
+              teams={teams}
+              activeTeamId={teamBoardDrawer.teamId}
+              isTopLayer={!activeArtifactTask && !previewFile}
+              pinned={effectiveDrawerPinned}
+              nativeDropEnabled={drawerNativeDropEnabled}
+              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+              onSelectTeam={(tid) =>
+                setTeamBoardDrawer({ open: true, teamId: tid })
+              }
+              onClose={() =>
+                setTeamBoardDrawer((prev) => ({ ...prev, open: false }))
+              }
+              onInspectTask={(taskId, tab) => {
+                const sourceTeamId =
+                  teamBoardDrawer.teamId ??
+                  teams.find((x) => x.members.some((m) => m.id === taskId))
+                    ?.team.id ??
+                  null;
+                onInspectTask(taskId, tab, sourceTeamId);
+              }}
+              onPostMessage={onPostTeamMessage}
+              onResumeTeam={onResumeTeam}
+              onDisbandTeam={onDisbandTeam}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {activeArtifactTask && (
-        <Suspense fallback={null}>
-          <LazyTaskArtifactDrawer
-            key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
-            task={activeArtifactTask}
-            events={inspectedTaskEvents}
-            initialTab={inspectedTask?.tab}
-            stacked={teamBoardDrawer.open}
-            pinned={effectiveDrawerPinned}
-            nativeDropEnabled={drawerNativeDropEnabled}
-            onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
-            providers={providers}
-            onClose={onCloseInspectedTask}
-            onBackToTeam={
-              teamBoardDrawer.open
-                ? onCloseInspectedTask
-                : inspectedTask?.returnTeamId
-                ? () => onOpenTeamBoard(inspectedTask.returnTeamId!)
-                : undefined
-            }
-            onSwitchToTask={(nextId, tab) =>
-              onInspectTask(nextId, tab, inspectedTask?.returnTeamId)
-            }
-            onRefreshEvents={onRefreshEvents}
-            onStopTask={onStopTask}
-            onResumeTask={onResumeTask}
-            onChangeTaskProvider={onChangeTaskProvider}
-            onOpenTeamBoard={onOpenTeamBoard}
-            onQuickApprove={onQuickApprove}
-            onQuickMerge={onQuickMerge}
-            onArchiveTask={onArchiveTask}
-            onUnarchiveTask={onUnarchiveTask}
-            onDeleteTask={onDeleteTask}
-            onQuoteToMaster={onQuoteTaskToMaster}
-          />
-        </Suspense>
+        <ErrorBoundary
+          boundaryName="TaskArtifactDrawer"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={onCloseInspectedTask}
+        >
+          <Suspense fallback={null}>
+            <LazyTaskArtifactDrawer
+              key={`${activeArtifactTask.id}-${inspectedTask?.tab ?? "auto"}`}
+              task={activeArtifactTask}
+              events={inspectedTaskEvents}
+              initialTab={inspectedTask?.tab}
+              stacked={teamBoardDrawer.open}
+              pinned={effectiveDrawerPinned}
+              nativeDropEnabled={drawerNativeDropEnabled}
+              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+              providers={providers}
+              onClose={onCloseInspectedTask}
+              onBackToTeam={
+                teamBoardDrawer.open
+                  ? onCloseInspectedTask
+                  : inspectedTask?.returnTeamId
+                  ? () => onOpenTeamBoard(inspectedTask.returnTeamId!)
+                  : undefined
+              }
+              onSwitchToTask={(nextId, tab) =>
+                onInspectTask(nextId, tab, inspectedTask?.returnTeamId)
+              }
+              onRefreshEvents={onRefreshEvents}
+              onStopTask={onStopTask}
+              onResumeTask={onResumeTask}
+              onChangeTaskProvider={onChangeTaskProvider}
+              onOpenTeamBoard={onOpenTeamBoard}
+              onQuickApprove={onQuickApprove}
+              onQuickMerge={onQuickMerge}
+              onArchiveTask={onArchiveTask}
+              onUnarchiveTask={onUnarchiveTask}
+              onDeleteTask={onDeleteTask}
+              onQuoteToMaster={onQuoteTaskToMaster}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {previewFile && (
-        <Suspense fallback={null}>
-          <LazyFilePreviewDrawer
-            key={`${previewFile.path}::${previewFile.baseDir ?? ""}`}
-            target={previewFile}
-            onClose={() => appStoreActions.setPreviewFile(null)}
-          />
-        </Suspense>
+        <ErrorBoundary
+          boundaryName="FilePreviewDrawer"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={() => appStoreActions.setPreviewFile(null)}
+        >
+          <Suspense fallback={null}>
+            <LazyFilePreviewDrawer
+              key={`${previewFile.path}::${previewFile.baseDir ?? ""}`}
+              target={previewFile}
+              onClose={() => appStoreActions.setPreviewFile(null)}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {editingProject && (
-        <ProjectSettingsModal
-          project={editingProject}
-          globalAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
-          onClose={onCloseEditingProject}
-        />
+        <ErrorBoundary
+          boundaryName="ProjectSettingsModal"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={onCloseEditingProject}
+        >
+          <ProjectSettingsModal
+            project={editingProject}
+            globalAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
+            onClose={onCloseEditingProject}
+          />
+        </ErrorBoundary>
       )}
 
       {settingsOpen && (
-        <SettingsModal
-          settings={settings}
-          models={models}
-          providers={providers}
-          logFile={health?.logFile}
-          onRefreshModels={async () => {
-            const refreshed = await api.listAvailableModels(true);
-            appStoreActions.setAvailableModels(refreshed);
-            showToast(
-              "success",
-              t("common.toast.modelsRefreshed", { count: refreshed.length })
-            );
-          }}
-          onRefreshProviders={onRefreshProviders}
-          onClose={onCloseSettings}
-          onSaved={(s) => {
-            appStoreActions.setSettings(s);
-            if (s.language) onSyncBackendLocale(s.language);
-            api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
-            api
-              .detectProviders()
-              .then(appStoreActions.setProviders)
-              .catch(() => {});
-            showToast("success", t("common.toast.settingsSaved"));
-          }}
-          onResetMaster={onResetMaster}
-          onToast={showToast}
-        />
+        <ErrorBoundary
+          boundaryName="SettingsModal"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={onCloseSettings}
+        >
+          <SettingsModal
+            settings={settings}
+            models={models}
+            providers={providers}
+            logFile={health?.logFile}
+            onRefreshModels={async () => {
+              const refreshed = await api.listAvailableModels(true);
+              appStoreActions.setAvailableModels(refreshed);
+              showToast(
+                "success",
+                t("common.toast.modelsRefreshed", { count: refreshed.length })
+              );
+            }}
+            onRefreshProviders={onRefreshProviders}
+            onClose={onCloseSettings}
+            onSaved={(s) => {
+              appStoreActions.setSettings(s);
+              if (s.language) onSyncBackendLocale(s.language);
+              api.checkHealth().then(appStoreActions.setHealth).catch(() => {});
+              api
+                .detectProviders()
+                .then(appStoreActions.setProviders)
+                .catch(() => {});
+              showToast("success", t("common.toast.settingsSaved"));
+            }}
+            onResetMaster={onResetMaster}
+            onToast={showToast}
+          />
+        </ErrorBoundary>
       )}
 
       <OnboardingTour

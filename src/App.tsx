@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  Profiler,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { api } from "./lib/api";
 import { appUpdater } from "./lib/appUpdater";
 import type { AppSettings, UiActionEvent } from "./types";
@@ -11,8 +18,10 @@ import { useBackendBridge } from "./hooks/useBackendBridge";
 import { useStartupRecovery } from "./hooks/useStartupRecovery";
 import { useAppCommands } from "./hooks/useAppCommands";
 import { useInspectedTaskEvents } from "./hooks/useInspectedTaskEvents";
+import { useFrontendObservability } from "./hooks/useFrontendObservability";
 import { I18nProvider, useI18n, type Locale } from "./i18n";
 import { TopBar } from "./components/TopBar";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { AppStatusBanners } from "./components/app/AppStatusBanners";
 import { AppOverlays } from "./components/app/AppOverlays";
 import { MasterChat } from "./components/MasterChat";
@@ -234,6 +243,8 @@ function AppWorkspace({
     appUpdater.init();
     return () => appUpdater.dispose();
   }, []);
+
+  const handleWorkspaceRender = useFrontendObservability(showToast, t);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -460,44 +471,52 @@ function AppWorkspace({
           transition: "padding-right 250ms cubic-bezier(0.22, 1, 0.36, 1)",
         }}
       >
-        <MasterChat
-          messages={messages}
-          tasks={tasks}
-          projects={projects}
-          models={models}
-          providers={providers}
-          defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
-          workerModel={settings.workerModel}
-          defaultWorkerMode={settings.defaultWorkerMode}
-          defaultAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
-          widgetContext={widgetContext}
-          nativeDropEnabled={nativeDropEnabled}
-          canEscCancelMaster={canEscCancelMaster}
-          onChangeDefaultWorkerProvider={
-            commands.handleChangeDefaultWorkerProvider
-          }
-          onChangeWorkerModel={commands.handleChangeWorkerModel}
-          onChangeWorkerMode={commands.handleChangeWorkerMode}
-          onChangeAutonomyLevel={commands.handleChangeAutonomyLevel}
-          onSend={commands.handleSendMaster}
-          onCancelMaster={commands.handleCancelMaster}
-          onReset={commands.handleResetMaster}
-          onInspectTask={handleInspectTask}
-          onOpenTeamBoard={handleOpenTeamBoard}
-          onStopTask={commands.handleStopTask}
-          onResumeTask={commands.handleResumeTask}
-          onQuickApprove={commands.handleQuickApprove}
-          pendingApprovals={pendingApprovals}
-          onResolveApproval={commands.handleResolveApproval}
-          onQuickMerge={commands.handleQuickMerge}
-          onArchiveTask={commands.handleArchiveTask}
-          onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
-          prefillInput={chatPrefill}
-          onClearPrefill={handleClearPrefill}
-          onboardingSlot={showOnboardingInline ? renderOnboardingCard(false) : null}
-          onOpenOnboarding={handleOpenOnboardingGuide}
-          onOpenSettings={handleOpenSettings}
-        />
+        <ErrorBoundary
+          boundaryName="MasterChat"
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+        >
+          <Profiler id="MasterWorkspace" onRender={handleWorkspaceRender}>
+            <MasterChat
+              messages={messages}
+              tasks={tasks}
+              projects={projects}
+              models={models}
+              providers={providers}
+              defaultWorkerProvider={settings.defaultWorkerProvider || "agy"}
+              workerModel={settings.workerModel}
+              defaultWorkerMode={settings.defaultWorkerMode}
+              defaultAutonomyLevel={settings.defaultAutonomyLevel ?? "milestone"}
+              widgetContext={widgetContext}
+              nativeDropEnabled={nativeDropEnabled}
+              canEscCancelMaster={canEscCancelMaster}
+              onChangeDefaultWorkerProvider={
+                commands.handleChangeDefaultWorkerProvider
+              }
+              onChangeWorkerModel={commands.handleChangeWorkerModel}
+              onChangeWorkerMode={commands.handleChangeWorkerMode}
+              onChangeAutonomyLevel={commands.handleChangeAutonomyLevel}
+              onSend={commands.handleSendMaster}
+              onCancelMaster={commands.handleCancelMaster}
+              onReset={commands.handleResetMaster}
+              onInspectTask={handleInspectTask}
+              onOpenTeamBoard={handleOpenTeamBoard}
+              onStopTask={commands.handleStopTask}
+              onResumeTask={commands.handleResumeTask}
+              onQuickApprove={commands.handleQuickApprove}
+              pendingApprovals={pendingApprovals}
+              onResolveApproval={commands.handleResolveApproval}
+              onQuickMerge={commands.handleQuickMerge}
+              onArchiveTask={commands.handleArchiveTask}
+              onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
+              prefillInput={chatPrefill}
+              onClearPrefill={handleClearPrefill}
+              onboardingSlot={showOnboardingInline ? renderOnboardingCard(false) : null}
+              onOpenOnboarding={handleOpenOnboardingGuide}
+              onOpenSettings={handleOpenSettings}
+            />
+          </Profiler>
+        </ErrorBoundary>
       </main>
 
       <AppOverlays
