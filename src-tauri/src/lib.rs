@@ -4,7 +4,7 @@ use agent_teams_core::host::HostBridge;
 use agent_teams_core::logging;
 use agent_teams_core::master;
 use agent_teams_core::mcp;
-use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
+use agent_teams_core::migrations::{MasterSession, TelemetrySummary, UiActionStat};
 use agent_teams_core::models::{
     self, data_dir, AppSettings, Attachment, AttentionInboxSnapshot, AutonomyLevel, CreatePrResult,
     DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
@@ -1512,6 +1512,37 @@ fn log_updater_event(level: String, stage: String, message: String) {
     }
 }
 
+#[tauri::command]
+async fn record_ui_action_click(
+    state: State<'_, AppState>,
+    action_id: String,
+    surface: String,
+) -> Result<(), String> {
+    let svc = Arc::clone(&state.orch.diagnostics_service);
+    tokio::task::spawn_blocking(move || svc.record_ui_action_click(&action_id, &surface))
+        .await
+        .map_err(|e| format!("记录 UI 点击统计线程失败: {}", e))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn list_ui_action_stats(state: State<'_, AppState>) -> Result<Vec<UiActionStat>, String> {
+    let svc = Arc::clone(&state.orch.diagnostics_service);
+    tokio::task::spawn_blocking(move || svc.list_ui_action_stats())
+        .await
+        .map_err(|e| format!("查询 UI 点击统计线程失败: {}", e))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_ui_action_stats(state: State<'_, AppState>) -> Result<usize, String> {
+    let svc = Arc::clone(&state.orch.diagnostics_service);
+    tokio::task::spawn_blocking(move || svc.clear_ui_action_stats())
+        .await
+        .map_err(|e| format!("清空 UI 点击统计线程失败: {}", e))?
+        .map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if !agent_teams_core::models::has_custom_data_dir_env() {
@@ -1707,6 +1738,9 @@ pub fn run() {
             clear_continuation_goal,
             run_worktree_gc,
             log_updater_event,
+            record_ui_action_click,
+            list_ui_action_stats,
+            clear_ui_action_stats,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

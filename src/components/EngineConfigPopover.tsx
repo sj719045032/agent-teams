@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { ChevronDown, Cpu, Gauge, Sparkles, Terminal, Zap } from "lucide-react";
 import type { AutonomyLevel, ModelInfo, ProviderBinaryStatus } from "../types";
 import { useI18n } from "../i18n";
+import { trackUiAction } from "../lib/uiActionTracker";
 import {
   KNOWN_PROVIDERS,
   REASONING_EFFORT_LABELS,
@@ -159,6 +160,7 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
       const toggleOpen = () => {
         if (disabled) return;
         if (!open) {
+          trackUiAction("composer.engine_config", "composer");
           computePos();
           setOpen(true);
         } else {
@@ -214,6 +216,29 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
         shortModelDisplay || null,
         shortEffortDisplay || null,
       ].filter(Boolean);
+      const autonomyBadgeMeta = useMemo(() => {
+        if (isMaster || !autonomyValue) return null;
+        switch (autonomyValue) {
+          case "supervised":
+            return {
+              dot: "bg-emerald-400",
+              cls: "bg-emerald-500/15 text-emerald-200 border border-emerald-400/25",
+              label: t("autonomy.levelSupervised"),
+            };
+          case "hands_free":
+            return {
+              dot: "bg-amber-400",
+              cls: "bg-amber-500/15 text-amber-200 border border-amber-400/25",
+              label: t("autonomy.levelHandsFree"),
+            };
+          default:
+            return {
+              dot: "bg-indigo-400",
+              cls: "bg-indigo-500/15 text-indigo-200 border border-indigo-400/25",
+              label: t("autonomy.levelMilestone"),
+            };
+        }
+      }, [isMaster, autonomyValue, t]);
 
       return (
         <>
@@ -222,12 +247,17 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
             type="button"
             disabled={disabled}
             onClick={toggleOpen}
+            data-testid={
+              isMaster ? "master-engine-config-btn" : "worker-engine-config-btn"
+            }
             title={
               isMaster
                 ? t("composer.masterCliTooltip")
+                : autonomyBadgeMeta
+                ? `${t("composer.workerCliTooltip")} · ${t("autonomy.levelLabel")}: ${autonomyBadgeMeta.label}`
                 : t("composer.workerCliTooltip")
             }
-            className={`inline-flex items-center gap-1.5 h-7 pl-1.5 pr-2 rounded-lg text-[11.5px] border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed max-w-[220px] ${
+            className={`inline-flex items-center gap-1.5 h-7 pl-1.5 pr-2 rounded-lg text-[11.5px] border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed max-w-[300px] ${
               open
                 ? isMaster
                   ? "bg-indigo-500/15 border-indigo-400/50 text-slate-100"
@@ -252,6 +282,19 @@ export const EngineConfigPopover: React.FC<EngineConfigPopoverProps> =
             <span className="truncate font-mono text-[11.5px] text-slate-100">
               {summaryParts.join(" · ")}
             </span>
+            {autonomyBadgeMeta && (
+              <span
+                data-testid="engine-config-autonomy-badge"
+                className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[10px] font-medium shrink-0 ${autonomyBadgeMeta.cls}`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${autonomyBadgeMeta.dot}`}
+                />
+                <span className="hidden sm:inline">
+                  {autonomyBadgeMeta.label}
+                </span>
+              </span>
+            )}
             <ChevronDown
               className={`w-3 h-3 text-slate-400 shrink-0 transition-transform ${
                 open ? "rotate-180 text-slate-100" : ""

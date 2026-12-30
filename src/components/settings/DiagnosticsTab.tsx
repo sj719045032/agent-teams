@@ -27,6 +27,7 @@ import {
 import { BackendObservabilitySection } from "./diagnostics/BackendObservabilitySection";
 import { DiagnosticBundlePreview } from "./diagnostics/DiagnosticBundlePreview";
 import { FrontendPerfSection } from "./diagnostics/FrontendPerfSection";
+import { UiActionStatsSection } from "./diagnostics/UiActionStatsSection";
 import { TelemetryTimeWindow } from "./diagnostics/telemetryFormatters";
 
 interface DiagnosticsTabProps {
@@ -250,6 +251,9 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
 
       {/* Client-side Performance & Error Boundary Telemetry */}
       <FrontendPerfSection />
+
+      {/* Local UI Button Click Telemetry */}
+      <UiActionStatsSection />
 
       {/* Reset Master Session (Isolated Maintenance Card) */}
       <div className="p-4 rounded-xl bg-amber-500/[0.04] border border-amber-400/20 flex items-center justify-between gap-4 flex-wrap">

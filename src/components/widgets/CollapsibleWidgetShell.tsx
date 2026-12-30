@@ -194,18 +194,9 @@ export const CollapsibleWidgetShell: React.FC<CollapsibleWidgetShellProps> = ({
           )}
         </button>
 
-        <div className="flex items-center gap-1.5 shrink-0">
-          {!collapsed && actions}
-          <button
-            type="button"
-            onClick={handleToggle}
-            aria-label={toggleLabel}
-            title={toggleLabel}
-            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[10.5px] text-slate-500 hover:text-slate-200 hover:bg-tint transition-colors cursor-pointer shrink-0"
-          >
-            <span>{toggleLabel}</span>
-          </button>
-        </div>
+        {!collapsed && actions && (
+          <div className="flex items-center gap-1.5 shrink-0">{actions}</div>
+        )}
       </div>
 
       {!collapsed && children}

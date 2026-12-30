@@ -9,6 +9,7 @@ import {
 } from "../components/VerificationReceiptBadge";
 import { TaskChangesPanel } from "../components/TaskChangesPanel";
 import { TaskArtifactDrawer } from "../components/TaskArtifactDrawer";
+import { TaskDrawerActionBar } from "../components/task-drawer/TaskDrawerActionBar";
 import type { DiffResult, Task, VerificationReceipt } from "../types";
 
 const SAMPLE_DIFF: DiffResult = {
@@ -131,14 +132,15 @@ describe("VerificationReceiptBadge & TaskChangesPanel", () => {
     expect(html).toContain("Re-verify");
   });
 
-  it("renders atomic Merge & Cleanup delivery control and verification badge in TaskArtifactDrawer", () => {
+  it("renders converged action bar (quote + overflow + verification badge) in TaskArtifactDrawer and upgrades Merge & Cleanup as primary CTA when no remote exists", () => {
     appStoreActions.upsertVerificationReceipt(makeReceipt());
+    const task = makeTask();
 
-    const htmlZh = renderToStaticMarkup(
+    const drawerHtmlZh = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
         children: React.createElement(TaskArtifactDrawer, {
-          task: makeTask(),
+          task,
           events: [],
           onClose: () => {},
           onRefreshEvents: () => {},
@@ -154,31 +156,69 @@ describe("VerificationReceiptBadge & TaskChangesPanel", () => {
       })
     );
 
-    expect(htmlZh).toContain('data-testid="atomic-merge-cleanup-btn"');
-    expect(htmlZh).toContain("合并并清理");
-    expect(htmlZh).toContain("验证通过");
+    expect(drawerHtmlZh).toContain('data-testid="drawer-quote-to-master-btn"');
+    expect(drawerHtmlZh).toContain('data-testid="drawer-more-actions-btn"');
+    expect(drawerHtmlZh).toContain("验证通过");
 
-    const htmlEn = renderToStaticMarkup(
+    const noRemoteActionBarProps = {
+      task,
+      tab: "summary" as const,
+      providers: [],
+      switchingProvider: false,
+      onStopTask: () => {},
+      onQuickApprove: () => {},
+      onResumeTask: () => {},
+      hasRemote: false,
+      activePrUrl: null,
+      isPrMerged: false,
+      canCreatePr: false,
+      canMerge: true,
+      canDirectPush: false,
+      effectiveBaseBranch: "main",
+      pushTargetBranch: "agent/task-1",
+      gitCtx: null,
+      creatingPr: false,
+      updatingPr: false,
+      merging: false,
+      delivering: false,
+      pushing: false,
+      cleaning: false,
+      onCreatePr: async () => {},
+      onUpdatePr: async () => {},
+      onMerge: async () => {},
+      onAtomicMergeAndCleanup: async () => {},
+      onDirectPush: async () => {},
+      onCleanupWorktree: async () => {},
+      onArchiveTask: () => {},
+      onUnarchiveTask: () => {},
+      onDeleteTask: () => {},
+      onQuoteToMaster: () => {},
+      onClose: () => {},
+    };
+
+    const actionBarZh = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(
+          TaskDrawerActionBar,
+          noRemoteActionBarProps
+        ),
+      })
+    );
+    expect(actionBarZh).toContain('data-testid="atomic-merge-cleanup-btn"');
+    expect(actionBarZh).toContain("合并并清理");
+
+    const actionBarEn = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "en-US",
-        children: React.createElement(TaskArtifactDrawer, {
-          task: makeTask(),
-          events: [],
-          onClose: () => {},
-          onRefreshEvents: () => {},
-          onStopTask: () => {},
-          onResumeTask: () => {},
-          onQuickApprove: () => {},
-          onQuickMerge: () => {},
-          onArchiveTask: () => {},
-          onUnarchiveTask: () => {},
-          onDeleteTask: () => {},
-          onQuoteToMaster: () => {},
-        }),
+        children: React.createElement(
+          TaskDrawerActionBar,
+          noRemoteActionBarProps
+        ),
       })
     );
-
-    expect(htmlEn).toContain("Merge &amp; Cleanup");
-    expect(htmlEn).toContain("Verified");
+    expect(actionBarEn).toContain('data-testid="atomic-merge-cleanup-btn"');
+    expect(actionBarEn).toContain("Merge &amp; Cleanup");
+    expect(actionBarEn).toContain("Verified");
   });
 });

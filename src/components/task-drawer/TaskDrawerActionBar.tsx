@@ -1,31 +1,41 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   Archive,
+  ArchiveRestore,
   CheckCircle2,
   Code2,
+  CornerDownLeft,
   ExternalLink,
   FolderOpen,
   GitMerge,
   GitPullRequest,
   Loader2,
-  MoreHorizontal,
   Play,
   ShieldCheck,
   Square,
   Terminal,
+  Trash2,
   Upload,
   Users,
 } from "lucide-react";
 import type { ProviderBinaryStatus, Task, TaskGitContext } from "../../types";
 import { api } from "../../lib/api";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import { getTaskStatusFlags } from "../../utils/status";
-import { appStoreActions } from "../../store/appStore";
+import { assessTaskArchiveSafety } from "../../utils/closureSafety";
+import { appStoreActions, useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { CopyButton } from "../CopyButton";
 import { VerificationReceiptBadge } from "../VerificationReceiptBadge";
 import { CiStatusBadge } from "../CiStatusBadge";
 import { CreatePrPopover, UpdatePrPopover } from "../CreatePrPopover";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { formatTaskArchiveButtonTitle } from "../ClosureSafetyBadge";
+import { TaskArchiveAction } from "../SafeArchiveAction";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "../RowOverflowMenu";
 import {
   KNOWN_PROVIDERS,
   ProviderBadge,
@@ -33,14 +43,15 @@ import {
   normalizeProviderId,
 } from "../ProviderBadge";
 import { RunLocationBadge, formatCompactWorkdir } from "../RunLocationBadge";
+import type { ArtifactTab } from "./taskDrawerUtils";
 
 interface TaskDrawerActionBarProps {
   task: Task;
+  tab: ArtifactTab;
   teamPeerTasks?: Task[];
   providers: ProviderBinaryStatus[];
   switchingProvider: boolean;
   onChangeProvider?: (providerId: string) => Promise<void>;
-  onOpenTeamBoard?: (teamId: string) => void;
   onStopTask: (taskId: string) => void;
   onQuickApprove: (taskId: string) => void;
   onResumeTask: (task: Task) => void;
@@ -57,12 +68,9 @@ interface TaskDrawerActionBarProps {
   creatingPr: boolean;
   updatingPr: boolean;
   merging: boolean;
+  delivering: boolean;
   pushing: boolean;
   cleaning: boolean;
-  moreMenuOpen: boolean;
-  moreMenuRef: React.RefObject<HTMLDivElement | null>;
-  onToggleMoreMenu: () => void;
-  onCloseMoreMenu: () => void;
   onCreatePr: (options: {
     title: string;
     draft: boolean;
@@ -70,17 +78,26 @@ interface TaskDrawerActionBarProps {
   }) => Promise<void>;
   onUpdatePr: (commitMessage?: string) => Promise<void>;
   onMerge: () => Promise<void>;
+  onAtomicMergeAndCleanup: () => Promise<void>;
   onDirectPush: () => Promise<void>;
   onCleanupWorktree: () => Promise<void>;
+  onArchiveTask: (
+    taskId: string,
+    force?: boolean
+  ) => void | boolean | Promise<boolean | void>;
+  onUnarchiveTask: (taskId: string) => void;
+  onDeleteTask: (taskId: string) => void;
+  onQuoteToMaster: (task: Task, hint?: string) => void;
+  onClose: () => void;
 }
 
 export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
   task,
+  tab,
   teamPeerTasks,
   providers,
   switchingProvider,
   onChangeProvider,
-  onOpenTeamBoard,
   onStopTask,
   onQuickApprove,
   onResumeTask,
@@ -97,21 +114,251 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
   creatingPr,
   updatingPr,
   merging,
+  delivering,
   pushing,
   cleaning,
-  moreMenuOpen,
-  moreMenuRef,
-  onToggleMoreMenu,
-  onCloseMoreMenu,
   onCreatePr,
   onUpdatePr,
   onMerge,
+  onAtomicMergeAndCleanup,
   onDirectPush,
   onCleanupWorktree,
+  onArchiveTask,
+  onUnarchiveTask,
+  onDeleteTask,
+  onQuoteToMaster,
+  onClose,
 }) => {
   const { t } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
+  const preflight = useMemo(
+    () =>
+      assessTaskArchiveSafety(task, {
+        workflowRuns,
+        pendingContinuations,
+        pendingApprovals,
+        livePreflights,
+      }),
+    [task, workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
+  );
   const { isRunning, isStandby, isWaiting, isError, isStopped, isArchived } =
     getTaskStatusFlags(task);
+
+  const overflowItems: RowOverflowMenuItem[] = [];
+
+  if (hasRemote && canMerge && !isPrMerged && !isArchived) {
+    overflowItems.push({
+      id: "drawer.merge_and_cleanup",
+      render: ({ closeMenu, itemClassName, trackClick }) => (
+        <ConfirmPopover
+          title={t("delivery.mergeAndCleanupTitle")}
+          description={t("delivery.mergeAndCleanupDesc")}
+          okText={t("delivery.mergeAndCleanupBtn")}
+          cancelText={t("common.actions.cancel")}
+          disabled={delivering}
+          onConfirm={async () => {
+            trackClick("drawer.merge_and_cleanup");
+            closeMenu();
+            await onAtomicMergeAndCleanup();
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="atomic-merge-cleanup-btn"
+            disabled={delivering}
+            className={itemClassName}
+          >
+            {delivering ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
+            ) : (
+              <GitMerge className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+            )}
+            <span className="truncate">
+              {delivering
+                ? t("delivery.deliveringBtn")
+                : t("delivery.mergeAndCleanupBtn")}
+            </span>
+          </button>
+        </ConfirmPopover>
+      ),
+    });
+  }
+
+  if (canMerge && !isPrMerged && !isArchived) {
+    overflowItems.push({
+      id: "drawer.local_merge",
+      render: ({ closeMenu, itemClassName, trackClick }) => (
+        <ConfirmPopover
+          title={t("artifactDrawer.git.localMergeLabel", {
+            branch: effectiveBaseBranch,
+          })}
+          description={t("artifactDrawer.git.localMergeWarn", {
+            branch: effectiveBaseBranch,
+          })}
+          okText={t("common.actions.confirm")}
+          cancelText={t("common.actions.cancel")}
+          disabled={merging}
+          onConfirm={async () => {
+            trackClick("drawer.local_merge");
+            closeMenu();
+            await onMerge();
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={merging}
+            className={itemClassName}
+          >
+            {merging ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
+            ) : (
+              <GitMerge className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+            )}
+            <span className="truncate">
+              {t("artifactDrawer.git.localMergeLabel", {
+                branch: effectiveBaseBranch,
+              })}
+            </span>
+          </button>
+        </ConfirmPopover>
+      ),
+    });
+  }
+
+  if (task.workdir && task.isolationType !== "worktree_cleaned") {
+    overflowItems.push({
+      id: "drawer.open_terminal",
+      dividerBefore: overflowItems.length > 0,
+      label: t("artifactDrawer.openTerminalTitle"),
+      icon: <Terminal className="w-3.5 h-3.5 text-slate-400" />,
+      onSelect: () => {
+        void api.openInTerminal(task.workdir).catch((err) => {
+          appStoreActions.pushToast({
+            type: "error",
+            text: String(err),
+          });
+        });
+      },
+    });
+  }
+
+  if (task.isolationType === "worktree" && !isRunning) {
+    overflowItems.push({
+      id: "drawer.cleanup_worktree",
+      render: ({ closeMenu, itemClassName, trackClick }) => (
+        <ConfirmPopover
+          title={t("common.confirm.cleanupWorktreeTitle")}
+          description={t("common.confirm.cleanupWorktreeDesc")}
+          okText={t("common.confirm.cleanupWorktreeOk")}
+          cancelText={t("common.actions.cancel")}
+          danger
+          disabled={cleaning}
+          onConfirm={async () => {
+            trackClick("drawer.cleanup_worktree");
+            closeMenu();
+            await onCleanupWorktree();
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            disabled={cleaning}
+            className={itemClassName}
+          >
+            {cleaning ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-amber-400" />
+            ) : (
+              <Archive className="w-3.5 h-3.5 shrink-0 text-amber-400" />
+            )}
+            <span className="truncate">
+              {t("common.actions.cleanupWorktree")}
+            </span>
+          </button>
+        </ConfirmPopover>
+      ),
+    });
+  }
+
+  if (isArchived) {
+    overflowItems.push({
+      id: "drawer.unarchive",
+      dividerBefore: overflowItems.length > 0,
+      label: t("common.actions.unarchive"),
+      icon: <ArchiveRestore className="w-3.5 h-3.5 text-slate-400" />,
+      onSelect: () => onUnarchiveTask(task.id),
+    });
+  } else if (!isRunning) {
+    overflowItems.push({
+      id: "drawer.archive",
+      dividerBefore: overflowItems.length > 0,
+      render: ({ closeMenu, itemClassName, trackClick }) => (
+        <TaskArchiveAction
+          preflight={preflight}
+          onConfirmArchive={async (force) => {
+            trackClick("drawer.archive");
+            closeMenu();
+            const archived = await onArchiveTask(task.id, force);
+            if (archived !== false) {
+              onClose();
+            }
+            return archived;
+          }}
+        >
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="drawer-archive-task-btn"
+            title={formatTaskArchiveButtonTitle(preflight, t)}
+            className={itemClassName}
+          >
+            <Archive
+              className={`w-3.5 h-3.5 shrink-0 ${
+                preflight.requiresConfirmation
+                  ? "text-amber-400"
+                  : "text-slate-400"
+              }`}
+            />
+            <span className="truncate">{t("common.actions.archive")}</span>
+          </button>
+        </TaskArchiveAction>
+      ),
+    });
+  }
+
+  overflowItems.push({
+    id: "drawer.delete_task",
+    dividerBefore: !isArchived && isRunning && overflowItems.length > 0,
+    render: ({ closeMenu, dangerItemClassName, trackClick }) => (
+      <ConfirmPopover
+        title={t("common.confirm.deleteTaskTitle")}
+        description={t("common.confirm.deleteTaskDesc")}
+        okText={t("common.actions.delete")}
+        cancelText={t("common.actions.cancel")}
+        danger
+        onConfirm={() => {
+          trackClick("drawer.delete_task");
+          closeMenu();
+          onDeleteTask(task.id);
+          onClose();
+        }}
+      >
+        <button
+          type="button"
+          role="menuitem"
+          title={t("artifactDrawer.deleteTaskTitle")}
+          className={dangerItemClassName}
+        >
+          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{t("common.actions.delete")}</span>
+        </button>
+      </ConfirmPopover>
+    ),
+  });
 
   return (
     <div className="px-4 py-2 border-b border-line-subtle bg-panel space-y-1.5 shrink-0">
@@ -142,7 +389,10 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                         : `${pid} CLI`
                     }
                     onClick={() => {
-                      if (!active) void onChangeProvider(pid);
+                      if (!active) {
+                        trackUiAction("drawer.switch_provider", "task_drawer");
+                        void onChangeProvider(pid);
+                      }
                     }}
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-mono font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
                       active
@@ -166,19 +416,11 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
             <ProviderBadge provider={task.provider} />
           )}
 
-          {task.teamId && onOpenTeamBoard && (
-            <button
-              type="button"
-              onClick={() => onOpenTeamBoard(task.teamId!)}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/18 hover:bg-indigo-500/28 border border-indigo-400/30 text-indigo-200 text-[10.5px] font-medium cursor-pointer shrink-0"
-            >
+          {task.teamId && task.memberName && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-500/15 border border-indigo-400/25 text-indigo-200 text-[10.5px] font-mono shrink-0 select-none">
               <Users className="w-3 h-3" />
-              <span>
-                {task.memberName
-                  ? `@${task.memberName} · ${t("team.openBoard")}`
-                  : t("team.openBoard")}
-              </span>
-            </button>
+              <span>@{task.memberName}</span>
+            </span>
           )}
 
           <RunLocationBadge
@@ -200,7 +442,11 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
         <div className="flex items-center gap-1.5 flex-wrap shrink-0">
           {isRunning && (
             <button
-              onClick={() => onStopTask(task.id)}
+              type="button"
+              onClick={() => {
+                trackUiAction("drawer.stop_task", "task_drawer");
+                onStopTask(task.id);
+              }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/25 border border-rose-500/25 cursor-pointer"
             >
               <Square className="w-3 h-3 fill-current" />
@@ -210,7 +456,11 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
 
           {isWaiting && (
             <button
-              onClick={() => onQuickApprove(task.id)}
+              type="button"
+              onClick={() => {
+                trackUiAction("drawer.quick_approve", "task_drawer");
+                onQuickApprove(task.id);
+              }}
               className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-amber-100 bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/35 cursor-pointer"
             >
               <ShieldCheck className="w-3.5 h-3.5" />
@@ -220,12 +470,16 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
 
           {isStandby ? (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-violet-200 bg-violet-500/15 border border-violet-400/30 select-none">
-              待命中
+              {t("masterChat.inlineCard.standbyLabel")}
             </span>
           ) : (
             (isStopped || isError) && (
               <button
-                onClick={() => onResumeTask(task)}
+                type="button"
+                onClick={() => {
+                  trackUiAction("drawer.resume_task", "task_drawer");
+                  onResumeTask(task);
+                }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
               >
                 <Play className="w-3 h-3 fill-current" />
@@ -238,7 +492,10 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
             <>
               <button
                 type="button"
-                onClick={() => void api.openExternalUrl(activePrUrl)}
+                onClick={() => {
+                  trackUiAction("drawer.open_pr", "task_drawer");
+                  void api.openExternalUrl(activePrUrl);
+                }}
                 title={t("artifactDrawer.pr.openInBrowser")}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 shadow-[0_2px_10px_rgba(99,102,241,0.3)] transition-colors cursor-pointer"
               >
@@ -263,7 +520,13 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                         cancelText={t("common.actions.cancel")}
                         danger
                         disabled={cleaning}
-                        onConfirm={onCleanupWorktree}
+                        onConfirm={async () => {
+                          trackUiAction(
+                            "drawer.clean_and_archive",
+                            "task_drawer"
+                          );
+                          await onCleanupWorktree();
+                        }}
                       >
                         <button
                           type="button"
@@ -286,7 +549,10 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                   <UpdatePrPopover
                     branchName={task.branchName}
                     submitting={updatingPr}
-                    onConfirm={onUpdatePr}
+                    onConfirm={async (commitMessage) => {
+                      trackUiAction("drawer.update_pr", "task_drawer");
+                      await onUpdatePr(commitMessage);
+                    }}
                   >
                     <button
                       type="button"
@@ -322,7 +588,10 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                     cancelText={t("common.actions.cancel")}
                     danger
                     disabled={cleaning}
-                    onConfirm={onCleanupWorktree}
+                    onConfirm={async () => {
+                      trackUiAction("drawer.clean_and_archive", "task_drawer");
+                      await onCleanupWorktree();
+                    }}
                   >
                     <button
                       type="button"
@@ -346,9 +615,13 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
               targetBranches={gitCtx?.targetBranches}
               defaultTitle={task.title}
               submitting={creatingPr}
-              onConfirm={onCreatePr}
+              onConfirm={async (opts) => {
+                trackUiAction("drawer.create_pr", "task_drawer");
+                await onCreatePr(opts);
+              }}
             >
               <button
+                type="button"
                 disabled={creatingPr}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 shadow-[0_2px_10px_rgba(99,102,241,0.3)] transition-colors cursor-pointer"
               >
@@ -360,28 +633,34 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                 {t("artifactDrawer.pr.createBtn")}
               </button>
             </CreatePrPopover>
-          ) : !hasRemote && canMerge ? (
+          ) : !hasRemote && canMerge && !isArchived ? (
             <ConfirmPopover
-              title={t("artifactDrawer.git.mergeIntoBranch", {
-                branch: effectiveBaseBranch,
-              })}
-              okText={t("common.actions.confirm")}
+              title={t("delivery.mergeAndCleanupTitle")}
+              description={t("delivery.mergeAndCleanupDesc")}
+              okText={t("delivery.mergeAndCleanupBtn")}
               cancelText={t("common.actions.cancel")}
-              disabled={merging}
-              onConfirm={onMerge}
+              disabled={delivering}
+              onConfirm={async () => {
+                trackUiAction("drawer.merge_and_cleanup", "task_drawer");
+                await onAtomicMergeAndCleanup();
+              }}
             >
               <button
-                disabled={merging}
+                type="button"
+                data-testid="atomic-merge-cleanup-btn"
+                disabled={delivering}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 shadow-[0_2px_10px_rgba(16,185,129,0.28)] transition-colors cursor-pointer"
               >
-                {merging ? (
+                {delivering ? (
                   <Loader2 className="w-3 h-3 animate-spin" />
                 ) : (
                   <GitMerge className="w-3.5 h-3.5" />
                 )}
-                {t("artifactDrawer.git.mergeIntoBranch", {
-                  branch: effectiveBaseBranch,
-                })}
+                <span>
+                  {delivering
+                    ? t("delivery.deliveringBtn")
+                    : t("delivery.mergeAndCleanupBtn")}
+                </span>
               </button>
             </ConfirmPopover>
           ) : null}
@@ -394,10 +673,14 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
               })}
               okText={t("artifactDrawer.push.confirmOk")}
               cancelText={t("common.actions.cancel")}
-              onConfirm={onDirectPush}
+              onConfirm={async () => {
+                trackUiAction("drawer.direct_push", "task_drawer");
+                await onDirectPush();
+              }}
               disabled={pushing}
             >
               <button
+                type="button"
                 disabled={pushing}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-sky-200 bg-tint hover:bg-sky-500/20 border border-sky-400/25 disabled:opacity-40 transition-colors cursor-pointer"
               >
@@ -412,86 +695,49 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
           )}
 
           <button
-            onClick={() =>
+            type="button"
+            onClick={() => {
+              trackUiAction("drawer.open_ide", "task_drawer");
               void api.openInIde(task.workdir).catch((err) => {
                 appStoreActions.pushToast({
                   type: "error",
                   text: String(err),
                 });
-              })
-            }
+              });
+            }}
             title={t("artifactDrawer.openIdeTitle")}
+            aria-label={t("artifactDrawer.openIdeTitle")}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
           >
             <Code2 className="w-3.5 h-3.5" />
           </button>
+
           <button
-            onClick={() =>
-              void api.openInTerminal(task.workdir).catch((err) => {
-                appStoreActions.pushToast({
-                  type: "error",
-                  text: String(err),
-                });
-              })
-            }
-            title={t("artifactDrawer.openTerminalTitle")}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
+            type="button"
+            data-testid="drawer-quote-to-master-btn"
+            onClick={() => {
+              trackUiAction("drawer.quote_to_master", "task_drawer");
+              onQuoteToMaster(
+                task,
+                tab === "diff" ? t("artifactDrawer.quoteDiffHint") : undefined
+              );
+              onClose();
+            }}
+            title={t("artifactDrawer.quoteToMaster")}
+            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium text-indigo-200 bg-indigo-500/14 hover:bg-indigo-500/24 border border-indigo-400/25 transition-colors cursor-pointer"
           >
-            <Terminal className="w-3.5 h-3.5" />
+            <CornerDownLeft className="w-3.5 h-3.5" />
+            <span>{t("artifactDrawer.quoteToMaster")}</span>
           </button>
-          {hasRemote && canMerge && !isPrMerged && (
-            <div ref={moreMenuRef} className="relative">
-              <button
-                type="button"
-                onClick={onToggleMoreMenu}
-                title={t("artifactDrawer.git.moreActions")}
-                aria-label={t("artifactDrawer.git.moreActions")}
-                className={`p-1.5 rounded-lg transition-colors cursor-pointer ${
-                  moreMenuOpen
-                    ? "text-slate-100 bg-tint-strong"
-                    : "text-slate-400 hover:text-slate-100 hover:bg-tint-strong"
-                }`}
-              >
-                <MoreHorizontal className="w-3.5 h-3.5" />
-              </button>
-              {moreMenuOpen && (
-                <div className="absolute right-0 top-full mt-1.5 z-50 min-w-[196px] rounded-xl bg-elevated border border-line-strong shadow-[0_14px_38px_rgba(0,0,0,0.75)] p-1">
-                  <ConfirmPopover
-                    title={t("artifactDrawer.git.localMergeLabel", {
-                      branch: effectiveBaseBranch,
-                    })}
-                    description={t("artifactDrawer.git.localMergeWarn", {
-                      branch: effectiveBaseBranch,
-                    })}
-                    okText={t("common.actions.confirm")}
-                    cancelText={t("common.actions.cancel")}
-                    disabled={merging}
-                    onConfirm={async () => {
-                      onCloseMoreMenu();
-                      await onMerge();
-                    }}
-                  >
-                    <button
-                      type="button"
-                      disabled={merging}
-                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[11.5px] text-slate-200 hover:text-emerald-200 hover:bg-tint-strong disabled:opacity-40 transition-colors cursor-pointer text-left"
-                    >
-                      {merging ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-emerald-400" />
-                      ) : (
-                        <GitMerge className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
-                      )}
-                      <span className="truncate">
-                        {t("artifactDrawer.git.localMergeLabel", {
-                          branch: effectiveBaseBranch,
-                        })}
-                      </span>
-                    </button>
-                  </ConfirmPopover>
-                </div>
-              )}
-            </div>
-          )}
+
+          <RowOverflowMenu
+            items={overflowItems}
+            size="sm"
+            minWidth={196}
+            testId="drawer-more-actions-btn"
+            title={t("artifactDrawer.git.moreActions")}
+            telemetrySurface="task_drawer"
+          />
         </div>
       </div>
 

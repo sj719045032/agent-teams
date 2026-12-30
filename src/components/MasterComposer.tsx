@@ -233,11 +233,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
             />
 
             <ComposerToolbar
-              projects={projects}
-              skills={ctrl.skills}
-              currentMentions={ctrl.liveMentions}
-              currentDraftText={ctrl.draftText}
-              currentSkillId={ctrl.selectedSkill?.id ?? null}
               defaultWorkerProvider={defaultWorkerProvider}
               workerModel={workerModel}
               defaultWorkerMode={defaultWorkerMode}
@@ -254,7 +249,6 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               onChangeWorkerMode={onChangeWorkerMode}
               onChangeAutonomyLevel={onChangeAutonomyLevel}
               onInsertTrigger={ctrl.insertTrigger}
-              onApplyTemplate={ctrl.handleApplyTemplate}
               onPickImages={ctrl.handlePickImages}
               onResetSession={ctrl.handleResetSession}
               onCancelMaster={ctrl.handleCancelMaster}

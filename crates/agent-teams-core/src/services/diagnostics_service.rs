@@ -4,7 +4,7 @@ use crate::guardrails::{self, AuditEntry, GuardrailDecision, GuardrailMode, Guar
 use crate::host::{emit_serialized, HostBridge};
 use crate::logging;
 use crate::master;
-use crate::migrations::{MasterSession, TelemetrySummary};
+use crate::migrations::{MasterSession, TelemetrySummary, UiActionStat};
 use crate::models::data_dir;
 use crate::orchestrator::Orchestrator;
 use crate::scheduler::{SchedulerSnapshot, TaskScheduler};
@@ -62,6 +62,18 @@ impl DiagnosticsService {
 
     pub fn get_telemetry_summary(&self, since_ms: Option<i64>) -> Result<TelemetrySummary> {
         self.db.summarize_telemetry(since_ms)
+    }
+
+    pub fn record_ui_action_click(&self, action_id: &str, surface: &str) -> Result<()> {
+        self.db.record_ui_action_click(action_id, surface)
+    }
+
+    pub fn list_ui_action_stats(&self) -> Result<Vec<UiActionStat>> {
+        self.db.list_ui_action_stats()
+    }
+
+    pub fn clear_ui_action_stats(&self) -> Result<usize> {
+        self.db.clear_ui_action_stats()
     }
 
     pub fn get_scheduler_snapshot(&self) -> SchedulerSnapshot {

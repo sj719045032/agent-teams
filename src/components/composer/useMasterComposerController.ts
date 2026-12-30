@@ -52,7 +52,6 @@ import {
   serializeQuotedUserMessage,
   type ComposerQuote,
 } from "./messageQuote";
-import type { AppliedTemplatePlan } from "../../utils/promptTemplates";
 
 interface UseMasterComposerControllerParams {
   projects: Project[];
@@ -781,26 +780,6 @@ export function useMasterComposerController({
     [commitDocument, focusComposer, setPaletteDismissedKey]
   );
 
-  const handleApplyTemplate = useCallback(
-    (plan: AppliedTemplatePlan) => {
-      setPaletteDismissedKey(null);
-      if (plan.mode === "send") {
-        void handleSubmit(plan.text, plan.skillId, plan.mentions);
-        return;
-      }
-      const nextSegments = segmentsFromLegacyDraft(plan.mentions, plan.text);
-      const endOffset = getDocumentLength(nextSegments);
-      commitDocument(
-        nextSegments,
-        { start: endOffset, end: endOffset },
-        { syncDom: true }
-      );
-      setSelectedSkillId(plan.skillId);
-      focusComposer(endOffset);
-    },
-    [commitDocument, focusComposer, handleSubmit, setPaletteDismissedKey]
-  );
-
   const canSend = Boolean(
     hasVisibleDocumentText(liveSegments) ||
       attachments.length > 0 ||
@@ -848,6 +827,5 @@ export function useMasterComposerController({
     handleSelectionChange,
     handleKeyDownIntercept,
     insertTrigger,
-    handleApplyTemplate,
   };
 }

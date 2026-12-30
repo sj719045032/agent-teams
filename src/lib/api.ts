@@ -66,6 +66,7 @@ import type {
   TeamPage,
   TelemetrySummary,
   UiActionEvent,
+  UiActionStat,
   VerificationReceipt,
   WorkflowRun,
   WorkflowRunUpdatedEvent,
@@ -511,6 +512,10 @@ export const api = {
     invoke<WorktreeGcReport>("run_worktree_gc", { dryRun, minAgeSecs }),
   logUpdaterEvent: (level: string, stage: string, message: string) =>
     invoke<void>("log_updater_event", { level, stage, message }),
+  recordUiActionClick: (actionId: string, surface: string) =>
+    invoke<void>("record_ui_action_click", { actionId, surface }),
+  listUiActionStats: () => invoke<UiActionStat[]>("list_ui_action_stats"),
+  clearUiActionStats: () => invoke<number>("clear_ui_action_stats"),
 
   saveAttachmentBytes: (bytes: number[], fileName?: string) =>
     invoke<Attachment>("save_attachment_bytes", {

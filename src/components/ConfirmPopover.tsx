@@ -39,6 +39,21 @@ function computePopoverPosition(rect: ConfirmPopoverAnchorRect): {
   return { top: Math.max(10, top), left };
 }
 
+export function handleConfirmPopoverEscapeKey(
+  e: Pick<
+    KeyboardEvent,
+    "key" | "preventDefault" | "stopPropagation" | "stopImmediatePropagation"
+  >,
+  onClose: () => void
+): boolean {
+  if (e.key !== "Escape") return false;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+  onClose();
+  return true;
+}
+
 export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
   title,
   description,
@@ -85,20 +100,19 @@ export const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
+      handleConfirmPopoverEscapeKey(e, () => {
         if (isControlled) {
           onOpenChange?.(false);
         } else {
           setUncontrolledOpen(false);
         }
-      }
+      });
     };
     window.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [open, isControlled, onOpenChange]);
 

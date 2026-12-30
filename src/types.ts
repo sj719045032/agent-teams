@@ -863,6 +863,13 @@ export interface TelemetrySummary {
   mcpTools: McpTelemetryStats;
 }
 
+export interface UiActionStat {
+  actionId: string;
+  surface: string;
+  clickCount: number;
+  lastClickedAt: number;
+}
+
 export interface SystemInfo {
   os: string;
   arch: string;

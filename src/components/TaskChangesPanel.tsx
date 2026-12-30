@@ -273,17 +273,6 @@ export const TaskChangesPanel: React.FC<TaskChangesPanelProps> = ({
             </span>
           )}
         </div>
-
-        {workdir && (
-          <button
-            type="button"
-            onClick={() => void api.openInIde(workdir)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium text-slate-200 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer shrink-0"
-          >
-            <Code2 className="w-3.5 h-3.5 text-indigo-300" />
-            {t("artifactDrawer.changes.openInIde")}
-          </button>
-        )}
       </div>
 
       {/* Scrollable Changed-Files List + Optional Collapsed Raw Patch */}

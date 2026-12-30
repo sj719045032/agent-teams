@@ -11,7 +11,7 @@ import {
 import { ProjectAutonomySection } from "../components/settings/ProjectAutonomySection";
 import { ProjectSettingsModal } from "../components/settings/ProjectSettingsModal";
 import { PreferencesTab } from "../components/settings/PreferencesTab";
-import { AutonomyLevelPopover } from "../components/AutonomyLevelPopover";
+import { EngineConfigPopover } from "../components/EngineConfigPopover";
 import { TopBar } from "../components/TopBar";
 import { appStoreActions, DEFAULT_SETTINGS } from "../store/appStore";
 import type { Project, ProjectRunbook } from "../types";
@@ -258,33 +258,49 @@ describe("ProjectAutonomySection & PreferencesTab reuse", () => {
     expect(html).toContain('value="pnpm test &amp;&amp; cargo test"');
   });
 
-  it("renders AutonomyLevelPopover in composer with prefix and tooltip, and omits autonomy capsule from TopBar", () => {
+  it("renders autonomy badge inside EngineConfigPopover in composer and omits autonomy capsule from TopBar", () => {
     const popoverZh = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
-        children: React.createElement(AutonomyLevelPopover, {
-          value: "milestone",
-          onChange: () => {},
+        children: React.createElement(EngineConfigPopover, {
+          role: "worker",
+          providerId: "agy",
+          modelValue: "",
+          modeValue: "auto",
+          autonomyValue: "milestone",
+          providers: [],
+          agyModels: [],
+          onChangeProvider: () => {},
+          onChangeModel: () => {},
+          onChangeMode: () => {},
+          onChangeAutonomyLevel: () => {},
         }),
       })
     );
-    expect(popoverZh).toContain('data-testid="composer-autonomy-toggle"');
-    expect(popoverZh).toContain("自治");
+    expect(popoverZh).toContain('data-testid="worker-engine-config-btn"');
+    expect(popoverZh).toContain('data-testid="engine-config-autonomy-badge"');
     expect(popoverZh).toContain("里程碑");
-    expect(popoverZh).toContain("权限模式管沙箱内工具放行");
 
     const popoverEn = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "en-US",
-        children: React.createElement(AutonomyLevelPopover, {
-          value: "hands_free",
-          onChange: () => {},
+        children: React.createElement(EngineConfigPopover, {
+          role: "worker",
+          providerId: "agy",
+          modelValue: "",
+          modeValue: "auto",
+          autonomyValue: "hands_free",
+          providers: [],
+          agyModels: [],
+          onChangeProvider: () => {},
+          onChangeModel: () => {},
+          onChangeMode: () => {},
+          onChangeAutonomyLevel: () => {},
         }),
       })
     );
-    expect(popoverEn).toContain("Autonomy");
+    expect(popoverEn).toContain('data-testid="engine-config-autonomy-badge"');
     expect(popoverEn).toContain("Hands-Free");
-    expect(popoverEn).toContain("Permission governs inside sandbox");
 
     const topBarHtml = renderToStaticMarkup(
       React.createElement(ThemeProvider, {

@@ -373,7 +373,7 @@ describe("tiered team list & disbanded pagination/search", () => {
         }),
       })
     );
-    expect(drawerHtml).toContain("team-drawer-restore-btn");
+    expect(drawerHtml).not.toContain("team-drawer-restore-btn");
     expect(drawerHtml).toContain("team-drawer-footer-restore-btn");
     expect(drawerHtml).toContain("该协作小队已解散");
   });

@@ -65,8 +65,6 @@ function AppWorkspace({
   const providers = useAppStore((s) => s.providers);
   const previewFile = useAppStore((s) => s.previewFile);
 
-  const [quickActionsOpen, setQuickActionsOpen] = useState(false);
-
   const [teamBoardDrawer, setTeamBoardDrawer] = useState<{
     open: boolean;
     teamId: string | null;
@@ -137,8 +135,6 @@ function AppWorkspace({
     messages,
     settings,
   });
-  const tourOpenRef = useRef(onboarding.tourOpen);
-  tourOpenRef.current = onboarding.tourOpen;
 
   const showToast = useCallback(
     (type: "info" | "success" | "error", text: string) => {
@@ -270,10 +266,6 @@ function AppWorkspace({
           void api.setCompactMode(next);
           return next;
         });
-      } else if (key === "k") {
-        if (tourOpenRef.current) return;
-        e.preventDefault();
-        setQuickActionsOpen((cur) => !cur);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -289,9 +281,6 @@ function AppWorkspace({
   }, []);
 
   const handleOpenSettings = useCallback(() => setSettingsOpen(true), []);
-  const handleOpenQuickActions = useCallback(() => {
-    setQuickActionsOpen(true);
-  }, []);
 
   const handleInspectTask = useCallback(
     (taskId: string, tab?: ArtifactTab, returnTeamId?: string | null) => {
@@ -391,19 +380,19 @@ function AppWorkspace({
   }, []);
 
   const nativeDropEnabled =
-    (!quickActionsOpen &&
-      !activeArtifactTask &&
+    (!activeArtifactTask &&
       !teamBoardDrawer.open &&
       !attentionDrawerOpen &&
       !previewFile &&
       !settingsOpen &&
       !editingProject) ||
     (effectiveDrawerPinned &&
-      !quickActionsOpen &&
       !previewFile &&
       !settingsOpen &&
       !editingProject);
 
+  const showOnboardingTrigger =
+    !onboarding.progress.allCompleted && !onboarding.state.dismissed;
   const showOnboardingInline =
     onboarding.shouldShowQuickstart && messages.length === 0;
   const showOnboardingModal =
@@ -412,7 +401,6 @@ function AppWorkspace({
     !onboarding.tourOpen;
 
   const canEscCancelMaster =
-    !quickActionsOpen &&
     !settingsOpen &&
     !editingProject &&
     !previewFile &&
@@ -488,10 +476,10 @@ function AppWorkspace({
         attentionCounts={attentionInbox.counts}
         attentionDrawerOpen={attentionDrawerOpen}
         onToggleAttentionInbox={handleToggleAttentionInbox}
-        onOpenQuickActions={handleOpenQuickActions}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
+        showOnboardingTrigger={showOnboardingTrigger}
         onOpenOnboarding={handleOpenOnboardingGuide}
         onOpenTeamBoard={handleOpenTeamBoard}
         onResumeTeam={commands.handleResumeTeam}
@@ -511,7 +499,6 @@ function AppWorkspace({
         onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
         onQuoteTeamToMaster={commands.handleQuoteTeamToMaster}
         onQuoteProjectToMaster={commands.handleQuoteProjectToMaster}
-        onApplyComposerPrefill={commands.handleApplyComposerPrefill}
         onConfigureProject={setEditingProjectId}
         onDeleteProject={commands.handleDeleteProject}
         onPromptMaster={commands.handlePromptMaster}
@@ -584,23 +571,6 @@ function AppWorkspace({
       </main>
 
       <AppOverlays
-        quickActionsOpen={quickActionsOpen}
-        onCloseQuickActions={() => setQuickActionsOpen(false)}
-        projects={projects}
-        hasMessages={messages.length > 0}
-        compact={compact}
-        onOpenAttentionInbox={handleOpenAttentionInbox}
-        onArchiveAllDone={commands.handleArchiveAllDone}
-        onDisbandCompletedTeams={commands.handleDisbandCompletedTeams}
-        onQuoteTeamToMaster={commands.handleQuoteTeamToMaster}
-        onQuoteProjectToMaster={commands.handleQuoteProjectToMaster}
-        onConfigureProject={setEditingProjectId}
-        onApplyComposerPrefill={commands.handleApplyComposerPrefill}
-        onSendMaster={commands.handleSendMaster}
-        onPromptMaster={commands.handlePromptMaster}
-        onPickFolder={commands.handlePickFolderForOnboarding}
-        onToggleCompact={handleToggleCompact}
-        onOpenSettings={handleOpenSettings}
         onOpenOnboarding={handleOpenOnboardingGuide}
         attentionDrawerOpen={attentionDrawerOpen}
         onCloseAttentionDrawer={() => setAttentionDrawerOpen(false)}

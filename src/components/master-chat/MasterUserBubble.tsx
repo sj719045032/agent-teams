@@ -84,7 +84,7 @@ export const MasterUserBubble: React.FC<MasterUserBubbleProps> = ({
     <div
       data-msg-id={msg.id}
       data-msg-template="user"
-      className="cv-auto flex items-start justify-end gap-2.5"
+      className="group/msg cv-auto flex items-start justify-end gap-2.5"
     >
       <div className="flex flex-col items-end max-w-[82%] min-w-0">
         <div
@@ -180,28 +180,30 @@ export const MasterUserBubble: React.FC<MasterUserBubbleProps> = ({
           <span className="text-[10.5px] text-slate-500">
             {formatRelativeTime(msg.createdAt)}
           </span>
-          {onQuoteMessage && (
-            <button
-              type="button"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onQuoteMessage();
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+          <div className="inline-flex items-center gap-1 opacity-0 group-hover/msg:opacity-100 focus-within:opacity-100 transition-opacity">
+            {onQuoteMessage && (
+              <button
+                type="button"
+                onMouseDown={(e) => {
                   e.preventDefault();
+                  e.stopPropagation();
                   onQuoteMessage();
-                }
-              }}
-              title={t("masterChat.quoteReplyTitle")}
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
-            >
-              <CornerUpLeft className="w-3 h-3 shrink-0" />
-              <span>{t("masterChat.quoteReply")}</span>
-            </button>
-          )}
-          <CopyButton text={leadingUserQuote.rest} />
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onQuoteMessage();
+                  }
+                }}
+                title={t("masterChat.quoteReplyTitle")}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
+              >
+                <CornerUpLeft className="w-3 h-3 shrink-0" />
+                <span>{t("masterChat.quoteReply")}</span>
+              </button>
+            )}
+            <CopyButton text={leadingUserQuote.rest} />
+          </div>
         </div>
       </div>
       <div className="w-7 h-7 rounded-full bg-indigo-500/25 border border-indigo-400/35 flex items-center justify-center shrink-0 mt-0.5">

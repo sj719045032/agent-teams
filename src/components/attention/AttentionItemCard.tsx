@@ -7,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   CornerDownLeft,
-  ExternalLink,
   FileDiff,
   GitBranch,
   GitMerge,
@@ -37,9 +36,14 @@ import {
   isAttentionWorkflowGate,
 } from "../../store/attentionSelectors";
 import { useI18n } from "../../i18n";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import { ProviderBadge } from "../ProviderBadge";
 import { WorkflowGateCard } from "../WorkflowGateCard";
 import { ApprovalQuestionBody } from "../approval/ApprovalQuestionBody";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "../RowOverflowMenu";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 
 export interface AttentionItemCardProps {
@@ -202,6 +206,32 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
     item.diffFilesCount > 0 || item.diffAdditions > 0 || item.diffDeletions > 0;
   const isBusy = busyAction !== null;
 
+  const inspectDefaultTab: ArtifactTab = isVerifyExhausted
+    ? "diff"
+    : isApproval
+    ? "timeline"
+    : "summary";
+
+  const overflowItems: RowOverflowMenuItem[] = [];
+  if (linkedTask) {
+    overflowItems.push({
+      id: "attention.quote_to_master",
+      label: t("attentionInbox.actionQuoteToMaster"),
+      icon: <CornerDownLeft className="w-3.5 h-3.5 text-indigo-300" />,
+      onSelect: () => onQuoteTaskToMaster(linkedTask),
+    });
+  }
+  if (isDelivery && item.taskId) {
+    overflowItems.push({
+      id: "attention.archive",
+      dividerBefore: overflowItems.length > 0,
+      label: t("attentionInbox.actionArchive"),
+      icon: <Archive className="w-3.5 h-3.5 text-slate-400" />,
+      disabled: isBusy,
+      onSelect: () => onArchiveTask(item.taskId!),
+    });
+  }
+
   return (
     <article
       data-testid={`attention-item-${item.category}`}
@@ -228,14 +258,23 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
             {item.provider && <ProviderBadge provider={item.provider} />}
 
             {item.teamId && item.teamTitle && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/12 border border-violet-400/25 text-[10.5px] text-violet-200">
+              <button
+                type="button"
+                data-testid={`attention-open-team-${item.id}`}
+                onClick={() => {
+                  trackUiAction("attention.open_team", "attention_card");
+                  onOpenTeamBoard(item.teamId!);
+                }}
+                title={t("attentionInbox.actionOpenTeam")}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/12 hover:bg-violet-500/24 border border-violet-400/25 text-[10.5px] text-violet-200 transition-colors cursor-pointer"
+              >
                 <Users className="w-2.5 h-2.5 shrink-0" />
-                <span className="truncate max-w-[120px]">
+                <span className="truncate max-w-[140px]">
                   {item.memberName
                     ? `@${item.memberName} · ${item.teamTitle}`
                     : item.teamTitle}
                 </span>
-              </span>
+              </button>
             )}
 
             {item.branchName && (
@@ -254,9 +293,24 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
         {/* Title & Summary */}
         <div className="space-y-1">
           <div className="flex items-start justify-between gap-2">
-            <h4 className="text-[13px] font-semibold text-slate-100 leading-snug break-words">
-              {item.title}
-            </h4>
+            {item.taskId ? (
+              <button
+                type="button"
+                data-testid={`attention-inspect-task-${item.id}`}
+                onClick={() => {
+                  trackUiAction("attention.inspect_task", "attention_card");
+                  onInspectTask(item.taskId!, inspectDefaultTab);
+                }}
+                title={t("attentionInbox.actionInspectTask")}
+                className="text-left text-[13px] font-semibold text-slate-100 hover:text-indigo-200 leading-snug break-words transition-colors cursor-pointer"
+              >
+                {item.title}
+              </button>
+            ) : (
+              <h4 className="text-[13px] font-semibold text-slate-100 leading-snug break-words">
+                {item.title}
+              </h4>
+            )}
 
             {isDelivery && item.hasVerifyCommand && (
               <span
@@ -334,11 +388,12 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    trackUiAction("attention.allow_once", "attention_card");
                     void runAction("allow_once", () =>
                       onResolveApproval(item.approvalId!, "allow_once")
-                    )
-                  }
+                    );
+                  }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border border-emerald-400/35 transition-colors cursor-pointer disabled:opacity-45"
                 >
                   {busyAction === "allow_once" ? (
@@ -351,11 +406,12 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    trackUiAction("attention.allow_task", "attention_card");
                     void runAction("allow_task", () =>
                       onResolveApproval(item.approvalId!, "allow_task")
-                    )
-                  }
+                    );
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium bg-indigo-500/18 hover:bg-indigo-500/28 text-indigo-100 border border-indigo-400/30 transition-colors cursor-pointer disabled:opacity-45"
                 >
                   <ShieldCheck className="w-3 h-3" />
@@ -364,11 +420,12 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    trackUiAction("attention.deny", "attention_card");
                     void runAction("deny", () =>
                       onResolveApproval(item.approvalId!, "deny")
-                    )
-                  }
+                    );
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 border border-rose-400/30 transition-colors cursor-pointer disabled:opacity-45"
                 >
                   <X className="w-3 h-3" />
@@ -401,11 +458,12 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                 <button
                   type="button"
                   disabled={isBusy}
-                  onClick={() =>
+                  onClick={() => {
+                    trackUiAction("attention.reverify", "attention_card");
                     void runAction("reverify", () =>
                       onRunVerification(item.taskId!)
-                    )
-                  }
+                    );
+                  }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-amber-500/20 hover:bg-amber-500/30 text-amber-100 border border-amber-400/35 transition-colors cursor-pointer disabled:opacity-45"
                 >
                   <RefreshCw
@@ -419,21 +477,14 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() => onResumeTask(linkedTask)}
+                    onClick={() => {
+                      trackUiAction("attention.resume_fix", "attention_card");
+                      onResumeTask(linkedTask);
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-sky-500/18 hover:bg-sky-500/28 text-sky-100 border border-sky-400/30 transition-colors cursor-pointer disabled:opacity-45"
                   >
                     <Play className="w-3 h-3 fill-current" />
                     <span>{t("attentionInbox.actionResumeFix")}</span>
-                  </button>
-                )}
-                {linkedTask && (
-                  <button
-                    type="button"
-                    onClick={() => onQuoteTaskToMaster(linkedTask)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium text-slate-300 bg-tint hover:bg-tint-strong border border-line transition-colors cursor-pointer"
-                  >
-                    <CornerDownLeft className="w-3 h-3" />
-                    <span>{t("attentionInbox.actionQuoteToMaster")}</span>
                   </button>
                 )}
               </>
@@ -443,7 +494,10 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
               <>
                 <button
                   type="button"
-                  onClick={() => onInspectTask(item.taskId!, "diff")}
+                  onClick={() => {
+                    trackUiAction("attention.inspect_diff", "attention_card");
+                    onInspectTask(item.taskId!, "diff");
+                  }}
                   className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-100 border border-indigo-400/35 transition-colors cursor-pointer"
                 >
                   <FileDiff className="w-3 h-3" />
@@ -453,11 +507,15 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      trackUiAction(
+                        "attention.merge_and_cleanup",
+                        "attention_card"
+                      );
                       void runAction("deliver", () =>
                         onDeliverTask(item.taskId!, "merge_and_cleanup")
-                      )
-                    }
+                      );
+                    }}
                     className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-100 border border-emerald-400/35 transition-colors cursor-pointer disabled:opacity-45"
                   >
                     {busyAction === "deliver" ? (
@@ -472,11 +530,12 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                   <button
                     type="button"
                     disabled={isBusy}
-                    onClick={() =>
+                    onClick={() => {
+                      trackUiAction("attention.verify_now", "attention_card");
                       void runAction("verify", () =>
                         onRunVerification(item.taskId!)
-                      )
-                    }
+                      );
+                    }}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium bg-tint hover:bg-tint-strong text-slate-200 border border-line transition-colors cursor-pointer disabled:opacity-45"
                   >
                     <RefreshCw
@@ -487,47 +546,21 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
                     <span>{t("attentionInbox.actionVerifyNow")}</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => onArchiveTask(item.taskId!)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium text-slate-400 hover:text-slate-100 bg-tint hover:bg-tint-strong border border-line-subtle transition-colors cursor-pointer disabled:opacity-45"
-                >
-                  <Archive className="w-3 h-3" />
-                  <span>{t("attentionInbox.actionArchive")}</span>
-                </button>
               </>
             )}
           </div>
 
-          {/* Jump / Navigation Actions */}
-          <div className="flex items-center gap-1 shrink-0">
-            {item.teamId && (
-              <button
-                type="button"
-                onClick={() => onOpenTeamBoard(item.teamId!)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-violet-200 hover:bg-violet-500/15 border border-transparent hover:border-violet-400/25 transition-colors cursor-pointer"
-              >
-                <Users className="w-3 h-3" />
-                <span>{t("attentionInbox.actionOpenTeam")}</span>
-              </button>
-            )}
-            {item.taskId && (
-              <button
-                type="button"
-                onClick={() =>
-                  onInspectTask(
-                    item.taskId!,
-                    isVerifyExhausted ? "diff" : isApproval ? "timeline" : "summary"
-                  )
-                }
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-slate-300 hover:text-indigo-200 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
-              >
-                <ExternalLink className="w-3 h-3" />
-                <span>{t("attentionInbox.actionInspectTask")}</span>
-              </button>
-            )}
-          </div>
+          {/* Overflow Actions */}
+          {overflowItems.length > 0 && (
+            <div className="flex items-center gap-1 shrink-0">
+              <RowOverflowMenu
+                items={overflowItems}
+                testId={`attention-overflow-${item.id}`}
+                title={t("artifactDrawer.git.moreActions")}
+                telemetrySurface="attention_card"
+              />
+            </div>
+          )}
         </div>
       </div>
 

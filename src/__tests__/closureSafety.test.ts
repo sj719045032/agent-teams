@@ -797,7 +797,12 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
       })
     );
     expect(liveInlineDirtyHtml).toContain("Unmerged changes");
-    expect(liveInlineDirtyHtml).toContain("Confirmation required before archiving");
+    expect(liveInlineDirtyHtml).toContain(
+      'data-testid="closure-badge-unmergedWorktree"'
+    );
+    expect(liveInlineDirtyHtml).toContain(
+      'data-testid="inline-task-overflow-task-disk-dirty"'
+    );
 
     const liveInlineCleanHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
@@ -815,7 +820,7 @@ describe("Orthogonal closure model & task/team safe archive/disband preflight", 
     );
     expect(liveInlineCleanHtml).toContain("Safe to archive");
     expect(liveInlineCleanHtml).toContain(
-      "No unmerged changes or active planning links"
+      'data-testid="inline-task-overflow-task-disk-clean"'
     );
   });
 
