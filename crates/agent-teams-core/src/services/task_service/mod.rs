@@ -27,6 +27,7 @@ use crate::services::approval_service::ApprovalService;
 use crate::services::callback_service::CallbackDispatchService;
 use crate::services::continuation_service::MasterContinuationEngine;
 use crate::services::diagnostics_service::DiagnosticsService;
+use crate::services::git_service::GitService;
 use crate::services::settings_service::SettingsService;
 use crate::services::team_service::{derive_team_mcp_url, emit_teams_changed_for_db};
 use crate::services::verification_service::VerificationService;
@@ -79,6 +80,7 @@ pub struct TaskServiceDeps {
     pub settings_service: Arc<SettingsService>,
     pub verification_service: Arc<VerificationService>,
     pub diagnostics_service: Arc<DiagnosticsService>,
+    pub git_service: Arc<GitService>,
 }
 
 /// Core task lifecycle, DAG promotion, queued follow-up, and async worktree materialization
@@ -104,6 +106,7 @@ pub struct TaskService {
     settings_service: Arc<SettingsService>,
     verification_service: Arc<VerificationService>,
     diagnostics_service: Arc<DiagnosticsService>,
+    git_service: Arc<GitService>,
     worktree_prep: Arc<WorktreePrepTracker>,
     task_run_metrics: Mutex<HashMap<String, TaskRunMetrics>>,
     queued_launches: Mutex<HashMap<String, QueuedLaunchSpec>>,
@@ -133,6 +136,7 @@ impl TaskService {
             settings_service: deps.settings_service,
             verification_service: deps.verification_service,
             diagnostics_service: deps.diagnostics_service,
+            git_service: deps.git_service,
             worktree_prep: Arc::new(WorktreePrepTracker::default()),
             task_run_metrics: Mutex::new(HashMap::new()),
             queued_launches: Mutex::new(HashMap::new()),

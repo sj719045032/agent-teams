@@ -431,49 +431,25 @@ impl GitService {
         Ok(res)
     }
 
-    pub fn cleanup_task_worktree<F>(
+    /// Shared locked core for removing a task's worktree directory/branch, updating task & peer DB
+    /// state to `worktree_cleaned` + `archived`, releasing `project_git_lock` BEFORE scheduler
+    /// promotion callbacks, and emitting `tasks-updated`.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_cleanup_and_archive_with_lock<F>(
         &self,
-        task_id: &str,
+        git_guard: std::sync::MutexGuard<'_, ()>,
+        task: &Task,
+        project: &Project,
+        peer_same_workdir: &[Task],
         delete_branch: bool,
+        archived_step_text: &str,
         on_promoted: F,
     ) -> Result<String>
     where
         F: Fn(&str),
     {
-        let task = self
-            .db
-            .get_task(task_id)?
-            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
-        if task.isolation_type != "worktree" {
-            return Err(anyhow!("该任务不是 worktree 隔离任务"));
-        }
-        let project = self
-            .db
-            .get_project(&task.project_id)?
-            .ok_or_else(|| anyhow!("找不到所属项目"))?;
-
-        let git_lock = self.project_git_locks.get(&task.project_id);
-        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-
-        let target_key = git::normalize_workdir_key(&task.workdir);
-        let project_tasks = self
-            .db
-            .list_tasks_for_project(&task.project_id)
-            .unwrap_or_default();
-        let peer_same_workdir: Vec<_> = project_tasks
-            .into_iter()
-            .filter(|other| {
-                other.id != task_id && git::normalize_workdir_key(&other.workdir) == target_key
-            })
-            .collect();
-        if peer_same_workdir.iter().any(Task::is_live) {
-            return Err(anyhow!(
-                "仍有其他活跃任务正在共享该 Worktree，请先停止相关任务后再清理。"
-            ));
-        }
-
-        self.approval_service.cancel_for_task(task_id);
-        self.detach_and_stop_task_worker(task_id);
+        self.approval_service.cancel_for_task(&task.id);
+        self.detach_and_stop_task_worker(&task.id);
         let msg = git::cleanup_worktree(
             &project.path,
             &task.workdir,
@@ -481,14 +457,14 @@ impl GitService {
             delete_branch,
         )?;
         let _ = self.db.update_task_workdir_and_isolation(
-            task_id,
+            &task.id,
             ISOLATION_WORKTREE_CLEANED,
             &project.path,
             task.base_branch.as_deref(),
         );
-        let _ = self.db.clear_task_conversation_id(task_id);
-        let _ = self.db.update_task_diff_stats(task_id, 0, 0, 0);
-        for peer in &peer_same_workdir {
+        let _ = self.db.clear_task_conversation_id(&task.id);
+        let _ = self.db.update_task_diff_stats(&task.id, 0, 0, 0);
+        for peer in peer_same_workdir {
             let next_iso = if peer.isolation_type == ISOLATION_WORKTREE {
                 ISOLATION_WORKTREE_CLEANED
             } else {
@@ -503,23 +479,229 @@ impl GitService {
             let _ = self.db.clear_task_conversation_id(&peer.id);
         }
         let _ = self.db.update_task_status_if(
-            task_id,
+            &task.id,
             TaskStatus::NON_ARCHIVED_STATUS_STRS,
             TaskStatus::Archived.as_str(),
-            Some("已清理 Worktree 并归档"),
+            Some(archived_step_text),
             None,
             None,
             None,
         );
         let _ = self
             .db
-            .append_task_event(task_id, "cleanup", None, None, &msg);
-        let cancel_res = self.scheduler.cancel(task_id);
+            .append_task_event(&task.id, "cleanup", None, None, &msg);
+        // Release per-project Git lock BEFORE scheduler promotion callbacks so `on_promoted`
+        // can never deadlock if it synchronously acquires `project_git_locks`.
+        drop(git_guard);
+        let cancel_res = self.scheduler.cancel(&task.id);
         for promoted in cancel_res.promoted {
             on_promoted(&promoted.task_id);
         }
         self.emit_tasks_changed();
         Ok(msg)
+    }
+
+    pub fn cleanup_task_worktree<F>(
+        &self,
+        task_id: &str,
+        delete_branch: bool,
+        on_promoted: F,
+    ) -> Result<String>
+    where
+        F: Fn(&str),
+    {
+        let task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if task.isolation_type != ISOLATION_WORKTREE {
+            return Err(anyhow!("该任务不是 worktree 隔离任务"));
+        }
+        let project = self
+            .db
+            .get_project(&task.project_id)?
+            .ok_or_else(|| anyhow!("找不到所属项目"))?;
+
+        let git_lock = self.project_git_locks.get(&task.project_id);
+        let guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let locked_task = self
+            .db
+            .get_task(task_id)?
+            .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
+        if locked_task.isolation_type != ISOLATION_WORKTREE {
+            return Err(anyhow!("该任务不是 worktree 隔离任务"));
+        }
+
+        let target_key = git::normalize_workdir_key(&locked_task.workdir);
+        let project_tasks = self
+            .db
+            .list_tasks_for_project(&locked_task.project_id)
+            .unwrap_or_default();
+        let peer_same_workdir: Vec<_> = project_tasks
+            .into_iter()
+            .filter(|other| {
+                other.id != task_id
+                    && !target_key.is_empty()
+                    && git::normalize_workdir_key(&other.workdir) == target_key
+            })
+            .collect();
+        if peer_same_workdir.iter().any(Task::is_live) {
+            return Err(anyhow!(
+                "仍有其他活跃任务正在共享该 Worktree，请先停止相关任务后再清理。"
+            ));
+        }
+
+        self.execute_cleanup_and_archive_with_lock(
+            guard,
+            &locked_task,
+            &project,
+            &peer_same_workdir,
+            delete_branch,
+            "已清理 Worktree 并归档",
+            on_promoted,
+        )
+    }
+
+    /// Best-effort Fail-Closed auto-cleanup of an empty, unshared `worktree` during safe archival.
+    ///
+    /// Re-verifies all safety invariants under `project_git_locks` (preventing TOCTOU races):
+    /// - Task must still be `ISOLATION_WORKTREE`, terminal, non-archived, with zero tracked diff
+    ///   and no open PR URL.
+    /// - No other non-archived task (including team members or directly/transitively inherited
+    ///   `inherit_workdir_from` DAG descendants) may share or depend on this worktree.
+    /// - If the worktree directory exists on disk, it must pass Fail-Closed local safety checks
+    ///   (valid git worktree, clean working tree, valid `base_branch` merge-base,
+    ///   `!worktree_has_unmerged_changes`, checked-out branch matches `task.branch_name`, and
+    ///   branch/HEAD is proven to be an ancestor of `base_branch` with zero unmerged commits).
+    /// - If the worktree directory is already missing on disk:
+    ///   - branch absent / already deleted -> prunes metadata & marks `worktree_cleaned`;
+    ///   - branch exists and is proven ancestor of `base_branch` -> prunes metadata, deletes empty
+    ///     branch, & marks `worktree_cleaned`;
+    ///   - branch still exists and cannot be proven merged into `base_branch` -> Fail-Closed
+    ///     `Ok(false)`, preserving `isolation_type = worktree` and original `branch_name`.
+    ///
+    /// Returns `Ok(true)` when worktree cleanup + archival completed, or `Ok(false)` when
+    /// cleanup is skipped or fails safely (caller should fall back to standard `archive_task`).
+    pub(crate) fn try_cleanup_empty_worktree_for_archive<F>(
+        &self,
+        task_id: &str,
+        on_promoted: F,
+    ) -> Result<bool>
+    where
+        F: Fn(&str),
+    {
+        let Some(task) = self.db.get_task(task_id)? else {
+            return Ok(false);
+        };
+        if task.isolation_type != ISOLATION_WORKTREE {
+            return Ok(false);
+        }
+        let Some(project) = self.db.get_project(&task.project_id)? else {
+            return Ok(false);
+        };
+
+        let git_lock = self.project_git_locks.get(&task.project_id);
+        let guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let Some(locked_task) = self.db.get_task(task_id)? else {
+            return Ok(false);
+        };
+        if locked_task.isolation_type != ISOLATION_WORKTREE
+            || !locked_task.is_terminal()
+            || locked_task.has_status(TaskStatus::Archived)
+        {
+            return Ok(false);
+        }
+        if locked_task
+            .pr_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        if locked_task.tracks_code_diff()
+            && (locked_task.diff_files_count > 0
+                || locked_task.diff_additions > 0
+                || locked_task.diff_deletions > 0)
+        {
+            return Ok(false);
+        }
+
+        let target_key = git::normalize_workdir_key(&locked_task.workdir);
+        let proj_key = git::normalize_workdir_key(&project.path);
+        if target_key.is_empty() || target_key == proj_key {
+            return Ok(false);
+        }
+
+        let project_tasks = self
+            .db
+            .list_tasks_for_project(&locked_task.project_id)
+            .unwrap_or_default();
+        let worktree_family_ids =
+            collect_worktree_family_ids(&project_tasks, &locked_task.id, &target_key);
+        let has_unarchived_peer_sharing = project_tasks.iter().any(|other| {
+            other.id != locked_task.id
+                && !other.has_status(TaskStatus::Archived)
+                && worktree_family_ids.contains(other.id.as_str())
+        });
+        if has_unarchived_peer_sharing {
+            return Ok(false);
+        }
+
+        let archived_peers_same_workdir: Vec<Task> = project_tasks
+            .into_iter()
+            .filter(|other| {
+                other.id != locked_task.id
+                    && other.has_status(TaskStatus::Archived)
+                    && git::normalize_workdir_key(&other.workdir) == target_key
+            })
+            .collect();
+
+        let wt_path = Path::new(&locked_task.workdir);
+        let delete_branch = if wt_path.exists() {
+            let Some(should_del_br) = verify_existing_worktree_empty_and_branch_safe(
+                &project.path,
+                &locked_task.workdir,
+                locked_task.branch_name.as_deref(),
+                locked_task.base_branch.as_deref(),
+            ) else {
+                return Ok(false);
+            };
+            should_del_br
+        } else {
+            match classify_missing_worktree_branch(
+                &project.path,
+                locked_task.branch_name.as_deref(),
+                locked_task.base_branch.as_deref(),
+            ) {
+                MissingWorktreeBranchDisposition::NoBranchToDelete => false,
+                MissingWorktreeBranchDisposition::DeleteMergedOrEmptyBranch => true,
+                MissingWorktreeBranchDisposition::PreserveUnmergedBranch => return Ok(false),
+            }
+        };
+
+        match self.execute_cleanup_and_archive_with_lock(
+            guard,
+            &locked_task,
+            &project,
+            &archived_peers_same_workdir,
+            delete_branch,
+            "已清理 Worktree 并归档",
+            on_promoted,
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) => {
+                crate::logging::warn(
+                    "archive-cleanup",
+                    &format!(
+                        "归档任务 {} 时自动清理空 Worktree 失败（已降级为普通归档）: {}",
+                        locked_task.id, e
+                    ),
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Scans non-live worktree-isolated tasks (optionally filtered by project ID or name),
@@ -1001,6 +1183,125 @@ impl GitService {
             dry_run,
             min_age_secs,
         )
+    }
+}
+
+/// Collects all task IDs belonging to the same worktree family as `root_task_id` at `target_key`,
+/// including transitive `inherit_workdir_from` chains (e.g. `A(worktree) -> B(shared, archived) ->
+/// C(shared, queued, inherit_workdir_from=B)`).
+fn collect_worktree_family_ids<'a>(
+    project_tasks: &'a [Task],
+    root_task_id: &'a str,
+    target_key: &str,
+) -> std::collections::HashSet<&'a str> {
+    let mut family = std::collections::HashSet::new();
+    family.insert(root_task_id);
+    for other in project_tasks {
+        if git::normalize_workdir_key(&other.workdir) == target_key {
+            family.insert(other.id.as_str());
+        }
+    }
+    loop {
+        let mut grew = false;
+        for other in project_tasks {
+            if !family.contains(other.id.as_str())
+                && other
+                    .inherit_workdir_from
+                    .as_deref()
+                    .is_some_and(|parent_id| family.contains(parent_id))
+            {
+                family.insert(other.id.as_str());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    family
+}
+
+/// Fail-Closed verification for an existing on-disk worktree before auto-cleaning on archive.
+///
+/// Returns `Some(delete_branch)` ONLY when:
+/// - `evaluate_worktree_cleanup_safety_with_pr(..., None)` reports safe AND
+///   `!worktree_has_unmerged_changes`;
+/// - If `branch_name` is set, the worktree's checked-out branch equals `branch_name` (blocks
+///   detached HEAD or branch switched to `base_branch`) and, when the branch ref exists in
+///   `project_path`, `base_branch` is valid and `branch_name` is an ancestor of `base_branch`
+///   (blocks unmerged commits even with net-zero diff);
+/// - If `branch_name` is unset, `HEAD` is verified to be an ancestor of a valid `base_branch`.
+fn verify_existing_worktree_empty_and_branch_safe(
+    project_path: &str,
+    workdir: &str,
+    branch_name: Option<&str>,
+    base_branch: Option<&str>,
+) -> Option<bool> {
+    let local_safety =
+        git::evaluate_worktree_cleanup_safety_with_pr(workdir, base_branch, false, None);
+    if !local_safety.safe || git::worktree_has_unmerged_changes(workdir, base_branch) {
+        return None;
+    }
+
+    let valid_base = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && git::branch_exists(project_path, s))?;
+
+    if let Some(br) = branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if git::current_branch(workdir).as_deref() != Some(br) {
+            return None;
+        }
+        if git::branch_exists(project_path, br) {
+            if !git::is_commit_ancestor(project_path, br, valid_base) {
+                return None;
+            }
+            return Some(true);
+        }
+        return Some(false);
+    }
+
+    let head_sha = git::head_commit_sha(Path::new(workdir)).ok()?;
+    if !git::is_commit_ancestor(workdir, &head_sha, valid_base) {
+        return None;
+    }
+    Some(false)
+}
+
+/// Explicit Fail-Closed disposition when a worktree directory is already missing on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MissingWorktreeBranchDisposition {
+    /// Branch metadata is absent or the branch ref no longer exists -> prune & mark `worktree_cleaned`.
+    NoBranchToDelete,
+    /// Branch ref exists and is proven merged/empty relative to `base_branch` -> prune, delete branch, & mark `worktree_cleaned`.
+    DeleteMergedOrEmptyBranch,
+    /// Branch ref still exists and cannot be proven merged into `base_branch` -> abort auto-cleanup so `isolation_type = worktree` and `branch_name` remain intact.
+    PreserveUnmergedBranch,
+}
+
+fn classify_missing_worktree_branch(
+    project_path: &str,
+    branch_name: Option<&str>,
+    base_branch: Option<&str>,
+) -> MissingWorktreeBranchDisposition {
+    let Some(br) = branch_name.map(str::trim).filter(|s| !s.is_empty()) else {
+        return MissingWorktreeBranchDisposition::NoBranchToDelete;
+    };
+    if !Path::new(project_path).exists() || !git::is_git_repo(project_path) {
+        return MissingWorktreeBranchDisposition::NoBranchToDelete;
+    }
+    if !git::branch_exists(project_path, br) {
+        return MissingWorktreeBranchDisposition::NoBranchToDelete;
+    }
+    let Some(base) = base_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && git::branch_exists(project_path, s))
+    else {
+        return MissingWorktreeBranchDisposition::PreserveUnmergedBranch;
+    };
+    if git::is_commit_ancestor(project_path, br, base) {
+        MissingWorktreeBranchDisposition::DeleteMergedOrEmptyBranch
+    } else {
+        MissingWorktreeBranchDisposition::PreserveUnmergedBranch
     }
 }
 

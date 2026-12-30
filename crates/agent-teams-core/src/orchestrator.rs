@@ -253,6 +253,7 @@ impl Orchestrator {
             settings_service: Arc::clone(&settings_service),
             verification_service: Arc::clone(&verification_service),
             diagnostics_service: Arc::clone(&diagnostics_service),
+            git_service: Arc::clone(&git_service),
         }));
         let project_service = Arc::new(ProjectService::new(
             Arc::clone(&db),
