@@ -260,6 +260,34 @@ pub(super) fn execute(
                 "preflight": outcome.preflight
             }))?))
         }
+        "restore_team" => {
+            super::reject_protected_control_plane_fields(
+                args,
+                super::PROTECTED_TASK_EXEC_CONTROL_PLANE_FIELDS,
+                "任务/小队设置界面",
+            )?;
+            let team_id = args
+                .get("team_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("缺少 team_id"))?;
+            let detail = orch.restore_team(team_id)?;
+            let team_entity_id = format!("team:{}", detail.team.id);
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+                "restored": true,
+                "team_id": detail.team.id,
+                "title": detail.team.title,
+                "status": detail.team.status,
+                "members": detail.members.iter().map(|m| json!({
+                    "task_id": m.id,
+                    "member_name": m.member_name,
+                    "status": m.status,
+                    "isolation_type": m.isolation_type,
+                    "workdir": m.workdir,
+                    "branch_name": m.branch_name
+                })).collect::<Vec<_>>()
+            }))?)
+            .with_touched_task(team_entity_id))
+        }
         other => Err(anyhow::anyhow!("未知小队工具: {}", other)),
     }
 }

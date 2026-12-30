@@ -209,6 +209,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
                     onInspectTask={ctx.onInspectTask}
                     onQuoteTeamToMaster={ctx.onQuoteTeamToMaster}
                     onResumeTeam={ctx.onResumeTeam}
+                    onRestoreTeam={ctx.onRestoreTeam}
                     onDisbandTeam={ctx.onDisbandTeam}
                   />
                 ))}

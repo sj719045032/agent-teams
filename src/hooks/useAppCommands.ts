@@ -336,6 +336,24 @@ export function useAppCommands({
     [showToast]
   );
 
+  const handleRestoreTeam = useCallback(
+    async (teamId: string) => {
+      try {
+        await api.restoreTeam(teamId);
+        const [refreshedTeams, refreshedTasks] = await Promise.all([
+          api.listTeams(),
+          api.listTasks(true),
+        ]);
+        appStoreActions.setTeams(refreshedTeams);
+        appStoreActions.setTasks(refreshedTasks);
+        showToast("success", tRef.current("team.restoredToast"));
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [showToast]
+  );
+
   const handleResumeTask = useCallback(
     async (task: Task) => {
       try {
@@ -730,6 +748,7 @@ export function useAppCommands({
       handleDisbandTeam,
       handleDisbandCompletedTeams,
       handleResumeTeam,
+      handleRestoreTeam,
       handleResumeTask,
       handleArchiveAllDone,
       handleArchiveTask,
@@ -766,6 +785,7 @@ export function useAppCommands({
       handleDisbandTeam,
       handleDisbandCompletedTeams,
       handleResumeTeam,
+      handleRestoreTeam,
       handleResumeTask,
       handleArchiveAllDone,
       handleArchiveTask,

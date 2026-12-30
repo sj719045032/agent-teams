@@ -342,6 +342,7 @@ function AppWorkspace({
       onInspectTask: handleInspectTask,
       onOpenTeamBoard: handleOpenTeamBoard,
       onResumeTeam: commands.handleResumeTeam,
+      onRestoreTeam: commands.handleRestoreTeam,
       onDisbandTeam: commands.handleDisbandTeam,
       onStopTask: commands.handleStopTask,
       onResumeTask: commands.handleResumeTask,
@@ -494,6 +495,7 @@ function AppWorkspace({
         onOpenOnboarding={handleOpenOnboardingGuide}
         onOpenTeamBoard={handleOpenTeamBoard}
         onResumeTeam={commands.handleResumeTeam}
+        onRestoreTeam={commands.handleRestoreTeam}
         onDisbandTeam={commands.handleDisbandTeam}
         onDisbandCompletedTeams={commands.handleDisbandCompletedTeams}
         onInspectTask={handleInspectTask}
@@ -630,6 +632,7 @@ function AppWorkspace({
         onQuoteTaskToMaster={commands.handleQuoteTaskToMaster}
         onPostTeamMessage={commands.handlePostTeamMessage}
         onResumeTeam={commands.handleResumeTeam}
+        onRestoreTeam={commands.handleRestoreTeam}
         onDisbandTeam={commands.handleDisbandTeam}
         previewFile={previewFile}
         editingProject={editingProject}

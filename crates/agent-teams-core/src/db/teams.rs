@@ -307,6 +307,21 @@ impl Database {
         Ok(())
     }
 
+    /// Atomically restores a `disbanded` team to `next_status` (`completed` or `paused`)
+    /// while resetting `handoff_rounds_used` to `0` for any subsequent collaboration round.
+    /// Returns `true` only if the row was in `disbanded` state.
+    pub fn restore_disbanded_team_status(&self, team_id: &str, next_status: &str) -> Result<bool> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let changed = conn.execute(
+            "UPDATE teams
+             SET status = ?1, handoff_rounds_used = 0, updated_at = ?2
+             WHERE id = ?3 AND status = ?4",
+            params![next_status, now, team_id, TeamStatus::Disbanded.as_str()],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn append_team_message(
         &self,
         team_id: &str,

@@ -82,6 +82,17 @@ fn team_master_tool_definitions() -> Vec<Value> {
                 "required": ["team_id"]
             }
         }),
+        json!({
+            "name": "restore_team",
+            "description": "撤销已解散协作小队的解散状态：将已归档成员恢复为已完成/已暂停，并按成员状态把小队恢复为 completed 或 paused（不自动启动成员，不绕过验证门禁；保留的 Worktree 可继续验收，已清理的 Worktree 会在下次唤醒时自动重建）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "team_id": { "type": "string", "description": "已解散小队的 ID" }
+                },
+                "required": ["team_id"]
+            }
+        }),
     ]
 }
 

@@ -2146,3 +2146,156 @@ async fn invariant_workspace_write_lock_and_cross_directory_protection_block_mai
         .check_shell_command(&format!("echo hacked > {}/base.txt", main_repo_str))
         .is_err());
 }
+
+#[tokio::test]
+async fn test_restore_team_preserves_verification_receipt_and_mcp_plane_isolation() {
+    let mut fx = WorktreeDeliveryFixture::new(
+        "restore-team-inv",
+        Some("test -f restored_ok.txt"),
+        DeliveryPolicy::LocalMergeAndCleanup,
+    )
+    .await;
+
+    let now = Utc::now().timestamp_millis();
+    fx.harness
+        .db
+        .insert_team(&agent_teams_core::models::Team {
+            id: "team-inv-restore".into(),
+            title: "Restore Invariant Team".into(),
+            goal: "Verify restore safety".into(),
+            status: "completed".into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 2,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let mut coder = fx.create_committed_worktree_task("Team coder", "restored_ok.txt", "ok\n");
+    coder.team_id = Some("team-inv-restore".into());
+    coder.member_name = "coder".into();
+    fx.harness.db.delete_task(&coder.id).unwrap();
+    fx.harness.db.insert_task(&coder).unwrap();
+
+    // Disband team (dirty/unmerged worktree is strictly preserved on disk)
+    fx.harness.orch.disband_team("team-inv-restore").unwrap();
+    assert_eq!(
+        fx.harness
+            .db
+            .get_team("team-inv-restore")
+            .unwrap()
+            .unwrap()
+            .status,
+        "disbanded"
+    );
+
+    // 1. Worker Team MCP MUST NOT expose or permit `restore_team` (plane isolation)
+    let team_url = fx
+        .harness
+        .orch
+        .team_mcp_url_for_task("team-inv-restore", &coder.id)
+        .expect("derive team MCP URL");
+    let team_path = team_url
+        .split_once(&format!("http://127.0.0.1:{}", fx.harness.port))
+        .map(|(_, path)| path)
+        .expect("extract team MCP path");
+    let (worker_list_status, worker_list_resp) = fx
+        .harness
+        .post_json(
+            team_path,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+    assert_eq!(worker_list_status, 200);
+    let worker_tool_names: Vec<&str> = worker_list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!worker_tool_names.contains(&"restore_team"));
+
+    let (worker_call_status, worker_call_resp) = fx
+        .harness
+        .post_json(
+            team_path,
+            None,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "restore_team",
+                    "arguments": { "team_id": "team-inv-restore" }
+                }
+            }),
+        )
+        .await;
+    assert_eq!(worker_call_status, 200);
+    assert!(worker_call_resp["result"]["isError"].as_bool().unwrap_or(false));
+
+    // 2. Master MCP rejects control-plane fields on `restore_team` atomically
+    let (is_err_cp, _) = fx
+        .harness
+        .master_call_tool(
+            "restore_team",
+            json!({ "team_id": "team-inv-restore", "mode": "turbo" }),
+        )
+        .await;
+    assert!(
+        is_err_cp,
+        "restore_team carrying forbidden control-plane field must be rejected atomically"
+    );
+    assert_eq!(
+        fx.harness
+            .db
+            .get_team("team-inv-restore")
+            .unwrap()
+            .unwrap()
+            .status,
+        "disbanded"
+    );
+
+    // 3. Clean Master MCP `restore_team` restores the team & member, while VerificationReceipt
+    //    invariant STILL refuses delivery until deterministic verification passes!
+    let (is_err_ok, body) = fx
+        .harness
+        .master_call_tool("restore_team", json!({ "team_id": "team-inv-restore" }))
+        .await;
+    assert!(!is_err_ok, "clean Master MCP restore_team must succeed: {}", body);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["restored"], json!(true));
+    assert_eq!(parsed["status"], json!("completed"));
+
+    // Delivery without fresh receipt MUST STILL BE REJECTED after restore
+    assert!(
+        fx.harness
+            .orch
+            .deliver_task(&coder.id, DeliveryAction::MergeAndCleanup, true)
+            .await
+            .is_err(),
+        "restoring a team must NEVER bypass VerificationReceipt gate"
+    );
+
+    // Running verification + deliver succeeds cleanly
+    let receipt = fx
+        .harness
+        .orch
+        .run_task_verification(&coder.id)
+        .await
+        .unwrap();
+    assert!(receipt.passed);
+    let delivered = fx
+        .harness
+        .orch
+        .deliver_task(&coder.id, DeliveryAction::MergeAndCleanup, true)
+        .await
+        .unwrap();
+    assert!(delivered.merged && delivered.cleaned_up && delivered.team_disbanded);
+}

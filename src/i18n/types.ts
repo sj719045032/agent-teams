@@ -1076,6 +1076,10 @@ export interface TranslationDict {
     openBoard: string;
     resume: string;
     resumedToast: string;
+    restore: string;
+    restoreTitle: string;
+    restoredToast: string;
+    disbandedFooterHint: string;
     tabActive: string;
     tabDisbanded: string;
     emptyActive: string;

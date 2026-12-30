@@ -211,6 +211,10 @@ pub fn master_tool_title(raw: &str, locale: Locale) -> String {
         Some(("回忆历史归档会话", "Recall archived sessions"))
     } else if lower.contains("restore_past_session") {
         Some(("恢复历史归档会话", "Restore archived session"))
+    } else if lower.contains("restore_team") {
+        Some(("恢复已解散协作小队", "Restore disbanded team"))
+    } else if lower.contains("disband_team") {
+        Some(("解散协作小队", "Disband team"))
     } else if lower.contains("list_backlog_items") {
         Some(("读取项目待办账本", "List project backlog"))
     } else if lower.contains("create_backlog_item") {

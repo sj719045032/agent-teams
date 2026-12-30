@@ -268,6 +268,7 @@ impl TaskService {
         if prev.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档成员任务已封存，无法唤醒交接"));
         }
+        let prev = self.ensure_worktree_for_cleaned_task(&prev)?;
         let _ = self.prepare_workspace_baseline_for_followup(&prev, true);
 
         self.cancel_task_approvals(task_id);

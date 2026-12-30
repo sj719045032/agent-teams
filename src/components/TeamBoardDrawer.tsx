@@ -7,6 +7,7 @@ import {
   Paperclip,
   Play,
   Power,
+  RotateCcw,
   Send,
   Users,
   X,
@@ -22,6 +23,7 @@ import { isTeamRunning, useAppStore } from "../store/appStore";
 import {
   TeamStatus,
   isTaskStoppedOrError,
+  isTeamDisbanded,
   isTeamNotDisbanded,
   isTeamPaused,
 } from "../utils/status";
@@ -49,6 +51,7 @@ interface TeamBoardDrawerProps {
     attachmentIds?: string[]
   ) => Promise<void>;
   onResumeTeam?: (teamId: string) => Promise<void> | void;
+  onRestoreTeam?: (teamId: string) => Promise<void> | void;
   onDisbandTeam: (
     teamId: string,
     force?: boolean
@@ -67,6 +70,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   onInspectTask,
   onPostMessage,
   onResumeTeam,
+  onRestoreTeam,
   onDisbandTeam,
 }) => {
   const { t } = useI18n();
@@ -307,6 +311,20 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   </button>
                 )}
               {current &&
+                onRestoreTeam &&
+                isTeamDisbanded(current) && (
+                  <button
+                    type="button"
+                    data-testid="team-drawer-restore-btn"
+                    onClick={() => void onRestoreTeam(current.team.id)}
+                    title={t("team.restoreTitle")}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>{t("team.restore")}</span>
+                  </button>
+                )}
+              {current &&
                 currentDisbandPreflight &&
                 isTeamNotDisbanded(current) && (
                   <TeamDisbandAction
@@ -410,6 +428,24 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                 showScrollToBottom={showScrollToBottom}
                 onScrollToBottom={() => scrollToBottom({ smooth: true })}
               />
+
+              {isTeamDisbanded(current) && onRestoreTeam && (
+                <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 flex items-center justify-between gap-3">
+                  <p className="text-[12px] text-slate-400 leading-snug">
+                    {t("team.disbandedFooterHint")}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="team-drawer-footer-restore-btn"
+                    onClick={() => void onRestoreTeam(current.team.id)}
+                    title={t("team.restoreTitle")}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-sky-100 bg-sky-500/22 hover:bg-sky-500/35 border border-sky-400/35 transition-colors cursor-pointer shrink-0"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>{t("team.restore")}</span>
+                  </button>
+                </div>
+              )}
 
               {isTeamNotDisbanded(current) && (
                 <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0">

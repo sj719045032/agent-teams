@@ -250,9 +250,8 @@ pub(crate) fn execute_tool_structured(
         | "open_in_ide"
         | "open_in_terminal" => tasks::execute(orch, name, args),
 
-        "create_team" | "get_team_detail" | "post_team_message" | "disband_team" => {
-            teams::execute(orch, name, args)
-        }
+        "create_team" | "get_team_detail" | "post_team_message" | "disband_team"
+        | "restore_team" => teams::execute(orch, name, args),
 
         "start_workflow_run" | "list_workflow_runs" | "advance_workflow_step" => {
             workflows::execute(orch, name, args)

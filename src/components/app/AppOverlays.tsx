@@ -128,6 +128,7 @@ interface AppOverlaysProps {
     attachmentIds?: string[]
   ) => Promise<void>;
   onResumeTeam: (teamId: string) => Promise<void> | void;
+  onRestoreTeam: (teamId: string) => Promise<void> | void;
   onDisbandTeam: (
     teamId: string,
     force?: boolean
@@ -208,6 +209,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
   onQuoteTaskToMaster,
   onPostTeamMessage,
   onResumeTeam,
+  onRestoreTeam,
   onDisbandTeam,
   previewFile,
   editingProject,
@@ -328,6 +330,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
               }}
               onPostMessage={onPostTeamMessage}
               onResumeTeam={onResumeTeam}
+              onRestoreTeam={onRestoreTeam}
               onDisbandTeam={onDisbandTeam}
             />
           </Suspense>
