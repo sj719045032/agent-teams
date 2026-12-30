@@ -11,10 +11,10 @@ import {
 } from "lucide-react";
 import { api } from "../../lib/api";
 import { useI18n } from "../../i18n";
-import { useAppStore } from "../../store/appStore";
+import { selectProjectActiveWorkMap, useAppStore } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
-import { isTaskActiveExecution } from "../../utils/status";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { ProjectActiveBadge } from "../ProjectActiveBadge";
 import { ProjectAutonomySection } from "../settings/ProjectAutonomySection";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
 import type { WidgetRenderer } from "./widgetTypes";
@@ -22,6 +22,7 @@ import type { WidgetRenderer } from "./widgetTypes";
 export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
   const { t } = useI18n();
   const tasks = useAppStore((s) => s.tasks);
+  const teams = useAppStore((s) => s.teams);
   const projects = useAppStore((s) => s.projects);
   const defaultAutonomyLevel = useAppStore(
     (s) => s.settings.defaultAutonomyLevel ?? "milestone"
@@ -41,15 +42,10 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
     () => filterProjects(projects, projectSearch),
     [projects, projectSearch]
   );
-  const activeCountMap = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const t of tasks) {
-      if (isTaskActiveExecution(t)) {
-        m.set(t.projectId, (m.get(t.projectId) ?? 0) + 1);
-      }
-    }
-    return m;
-  }, [tasks]);
+  const activeWorkByProject = useMemo(
+    () => selectProjectActiveWorkMap(tasks, teams),
+    [tasks, teams]
+  );
 
   return (
     <CollapsibleWidgetShell
@@ -106,7 +102,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
           </div>
         ) : (
           visibleProjects.map((p) => {
-            const active = activeCountMap.get(p.id) ?? 0;
+            const activeWork = activeWorkByProject.get(p.id);
             const isAutonomyOpen = expandedProjectId === p.id;
             return (
               <div
@@ -119,11 +115,7 @@ export const ProjectsWidget: WidgetRenderer = ({ ctx }) => {
                       <span className="text-[12.5px] font-medium text-slate-100 truncate">
                         {p.name}
                       </span>
-                      {active > 0 && (
-                        <span className="text-[10px] px-1.5 py-0.2 rounded bg-sky-500/18 text-sky-300 shrink-0">
-                          {t("topBar.projects.activeCount", { count: active })}
-                        </span>
-                      )}
+                      <ProjectActiveBadge summary={activeWork} />
                       {p.description && (
                         <span className="text-[11px] text-slate-400 truncate hidden sm:inline">
                           {p.description}

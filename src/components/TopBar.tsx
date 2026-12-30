@@ -181,7 +181,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           {!compact && (
             <TopBarProjectsPopover
               projects={projects}
-              standaloneTasks={standaloneTasks}
+              tasks={tasks}
+              teams={teams}
               isOpen={openMenu === "projects"}
               onToggle={() =>
                 setOpenMenu((cur) => (cur === "projects" ? null : "projects"))

@@ -186,6 +186,9 @@ export const enUS = {
       emptyDesc:
         "Drag a folder into the console, or ask Master to scan local Git repositories.",
       activeCount: "{count} active",
+      activeBreakdownBoth: "{tasks} standalone · {teams} teams",
+      activeBreakdownTasks: "{count} active standalone tasks",
+      activeBreakdownTeams: "{count} active teams",
       scanRepos: "Scan Local Repos",
       pickFolder: "Pick Folder",
       openIde: "Open in IDE",

@@ -195,6 +195,9 @@ export interface TranslationDict {
       emptyTitle: string;
       emptyDesc: string;
       activeCount: string;
+      activeBreakdownBoth: string;
+      activeBreakdownTasks: string;
+      activeBreakdownTeams: string;
       scanRepos: string;
       pickFolder: string;
       openIde: string;
