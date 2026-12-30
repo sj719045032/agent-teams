@@ -23,10 +23,8 @@ import { useI18n } from "../../i18n";
 import { ErrorBoundary } from "../ErrorBoundary";
 import { SettingsModal } from "../SettingsModal";
 import { ProjectSettingsModal } from "../settings/ProjectSettingsModal";
-import { QuickActionsPalette } from "../QuickActionsPalette";
 import { OnboardingTour } from "../onboarding";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
-import type { ComposerPrefill } from "../composer/mentionHelpers";
 
 const LazyTaskArtifactDrawer = lazy(() =>
   import("../TaskArtifactDrawer").then((m) => ({
@@ -53,27 +51,6 @@ const LazyAttentionInboxDrawer = lazy(() =>
 );
 
 interface AppOverlaysProps {
-  quickActionsOpen: boolean;
-  onCloseQuickActions: () => void;
-  projects: Project[];
-  hasMessages: boolean;
-  compact: boolean;
-  onOpenAttentionInbox: () => void;
-  onArchiveAllDone: (doneTasks: Task[]) => void;
-  onDisbandCompletedTeams: (completedTeams: TeamDetail[]) => void;
-  onQuoteTeamToMaster: (detail: TeamDetail) => void;
-  onQuoteProjectToMaster: (project: Project) => void;
-  onConfigureProject: (projectId: string) => void;
-  onApplyComposerPrefill: (prefill: ComposerPrefill) => void;
-  onSendMaster: (
-    text: string,
-    attachmentIds: string[],
-    skillId?: string | null
-  ) => Promise<void>;
-  onPromptMaster: (text: string, autoSend?: boolean) => void;
-  onPickFolder: () => Promise<void>;
-  onToggleCompact: () => void;
-  onOpenSettings: () => void;
   onOpenOnboarding: () => void;
   attentionDrawerOpen: boolean;
   onCloseAttentionDrawer: () => void;
@@ -161,23 +138,6 @@ interface AppOverlaysProps {
 }
 
 export const AppOverlays: React.FC<AppOverlaysProps> = ({
-  quickActionsOpen,
-  onCloseQuickActions,
-  projects,
-  hasMessages,
-  compact,
-  onOpenAttentionInbox,
-  onArchiveAllDone,
-  onDisbandCompletedTeams,
-  onQuoteTeamToMaster,
-  onQuoteProjectToMaster,
-  onConfigureProject,
-  onApplyComposerPrefill,
-  onSendMaster,
-  onPromptMaster,
-  onPickFolder,
-  onToggleCompact,
-  onOpenSettings,
   onOpenOnboarding,
   attentionDrawerOpen,
   onCloseAttentionDrawer,
@@ -239,7 +199,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
 }) => {
   const { t } = useI18n();
   const drawerNativeDropEnabled =
-    !previewFile && !settingsOpen && !editingProject && !quickActionsOpen;
+    !previewFile && !settingsOpen && !editingProject;
 
   return (
     <>
@@ -455,6 +415,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
               showToast("success", t("common.toast.settingsSaved"));
             }}
             onResetMaster={onResetMaster}
+            onOpenOnboarding={onOpenOnboarding}
             onToast={showToast}
           />
         </ErrorBoundary>
@@ -467,52 +428,6 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         onClose={onCloseTour}
         onComplete={onCompleteTour}
       />
-
-      {quickActionsOpen && (
-        <ErrorBoundary
-          boundaryName="QuickActionsPalette"
-          overlay
-          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
-          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
-          dismissLabel={t("common.actions.close")}
-          onDismiss={onCloseQuickActions}
-        >
-          <QuickActionsPalette
-            open={quickActionsOpen}
-            onClose={onCloseQuickActions}
-            attentionInbox={attentionInbox}
-            tasks={tasks}
-            teams={teams}
-            projects={projects}
-            pendingApprovals={pendingApprovals}
-            hasMessages={hasMessages}
-            compact={compact}
-            onOpenAttentionInbox={onOpenAttentionInbox}
-            onInspectTask={(taskId, tab) => onInspectTask(taskId, tab)}
-            onOpenTeamBoard={(teamId) => onOpenTeamBoard(teamId)}
-            onResolveApproval={onResolveApproval}
-            onRunTaskVerification={onRunTaskVerification}
-            onStopTask={onStopTask}
-            onResumeTask={onResumeTask}
-            onQuickApprove={onQuickApprove}
-            onArchiveAllDone={onArchiveAllDone}
-            onResumeTeam={onResumeTeam}
-            onDisbandCompletedTeams={onDisbandCompletedTeams}
-            onQuoteTaskToMaster={(task) => onQuoteTaskToMaster(task)}
-            onQuoteTeamToMaster={onQuoteTeamToMaster}
-            onQuoteProjectToMaster={onQuoteProjectToMaster}
-            onConfigureProject={onConfigureProject}
-            onApplyComposerPrefill={onApplyComposerPrefill}
-            onSendMaster={onSendMaster}
-            onPromptMaster={onPromptMaster}
-            onPickFolder={onPickFolder}
-            onResetMaster={onResetMaster}
-            onToggleCompact={onToggleCompact}
-            onOpenSettings={onOpenSettings}
-            onOpenOnboarding={onOpenOnboarding}
-          />
-        </ErrorBoundary>
-      )}
 
       {toast && (
         <button

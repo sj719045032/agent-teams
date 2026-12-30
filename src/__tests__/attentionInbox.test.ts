@@ -900,7 +900,7 @@ describe("TopBar attention badge & AttentionInboxDrawer rendering", () => {
     );
 
     expect(html).toContain("审改动");
-    expect(html).toContain("归档");
+    expect(html).toContain('data-testid="attention-overflow-');
     expect(html).not.toContain("运行验证");
     expect(html).not.toContain("尚未验证");
     expect(html).not.toContain("验证并合入");

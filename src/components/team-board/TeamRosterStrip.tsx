@@ -1,6 +1,7 @@
 import React from "react";
-import { AtSign, Eye, FileDiff } from "lucide-react";
+import { AtSign, FileDiff } from "lucide-react";
 import type { TeamDetail } from "../../types";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge, formatCompactWorkdir } from "../RunLocationBadge";
@@ -49,7 +50,12 @@ export const TeamRosterStrip: React.FC<TeamRosterStripProps> = ({
             <div
               key={m.id}
               data-testid="team-member-row"
-              className="rounded-lg bg-tint-subtle border border-line px-2.5 py-1.5 text-[11.5px]"
+              onClick={() => {
+                trackUiAction("team_roster.inspect_member", "team_drawer");
+                onInspectTask(m.id, isRunning ? "timeline" : "summary");
+              }}
+              title={m.title}
+              className="rounded-lg bg-tint-subtle hover:bg-tint border border-line hover:border-indigo-400/35 px-2.5 py-1.5 text-[11.5px] transition-colors cursor-pointer"
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
@@ -87,11 +93,20 @@ export const TeamRosterStrip: React.FC<TeamRosterStripProps> = ({
                   />
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0">
+                <div
+                  className="flex items-center gap-1 shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
                   {hasDiff && (
                     <button
                       type="button"
-                      onClick={() => onInspectTask(m.id, "diff")}
+                      onClick={() => {
+                        trackUiAction(
+                          "team_roster.member_diff",
+                          "team_drawer"
+                        );
+                        onInspectTask(m.id, "diff");
+                      }}
                       className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded bg-indigo-500/18 hover:bg-indigo-500/30 text-[10px] font-mono text-indigo-200 cursor-pointer"
                     >
                       <FileDiff className="w-2.5 h-2.5" />+{m.diffAdditions}
@@ -99,21 +114,17 @@ export const TeamRosterStrip: React.FC<TeamRosterStripProps> = ({
                   )}
                   <button
                     type="button"
-                    onClick={() => onInsertMention(roleName)}
+                    onClick={() => {
+                      trackUiAction(
+                        "team_roster.mention_member",
+                        "team_drawer"
+                      );
+                      onInsertMention(roleName);
+                    }}
                     title={`@${roleName}`}
                     className="p-0.5 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
                   >
                     <AtSign className="w-3 h-3" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onInspectTask(m.id, isRunning ? "timeline" : "summary")
-                    }
-                    title={m.title}
-                    className="p-0.5 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-                  >
-                    <Eye className="w-3 h-3" />
                   </button>
                 </div>
               </div>

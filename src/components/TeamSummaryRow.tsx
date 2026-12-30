@@ -1,7 +1,16 @@
 import React, { useMemo } from "react";
-import { Code2, CornerDownLeft, FileDiff, Play, RotateCcw, Users } from "lucide-react";
+import {
+  Code2,
+  CornerDownLeft,
+  FileDiff,
+  Play,
+  Power,
+  RotateCcw,
+  Users,
+} from "lucide-react";
 import type { TeamDetail } from "../types";
 import { api } from "../lib/api";
+import { trackUiAction } from "../lib/uiActionTracker";
 import { useI18n } from "../i18n";
 import { appStoreActions, useAppStore } from "../store/appStore";
 import {
@@ -24,6 +33,10 @@ import {
 import { TeamClosureBadge } from "./ClosureSafetyBadge";
 import { TeamDisbandAction } from "./SafeArchiveAction";
 import { StepActivityText } from "./StepActivityText";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "./RowOverflowMenu";
 
 interface TeamSummaryRowProps {
   detail: TeamDetail;
@@ -126,6 +139,7 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
     };
 
     const handleOpenDiff = () => {
+      trackUiAction("team.view_diff", "team_summary_row");
       if (caps.primaryDiffTaskId && onInspectTask) {
         onInspectTask(caps.primaryDiffTaskId, "diff");
       } else {
@@ -133,10 +147,60 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
       }
     };
 
+    const overflowItems: RowOverflowMenuItem[] = [];
+    if (caps.primaryWorkdir && !isTeamDisbanded(team)) {
+      overflowItems.push({
+        id: "team.open_ide",
+        label: t("common.actions.openInIde"),
+        icon: <Code2 className="w-3.5 h-3.5 text-slate-400" />,
+        testId: `team-ide-btn-${team.id}`,
+        onSelect: handleOpenIde,
+      });
+    }
+    if (onQuoteTeamToMaster) {
+      overflowItems.push({
+        id: "team.quote_to_master",
+        label: t("masterChat.inlineCard.quoteTeamTitle"),
+        icon: <CornerDownLeft className="w-3.5 h-3.5 text-indigo-300" />,
+        testId: `team-quote-btn-${team.id}`,
+        onSelect: () => onQuoteTeamToMaster(detail),
+      });
+    }
+    if (isTeamNotDisbanded(team) && onDisbandTeam) {
+      overflowItems.push({
+        id: "team.disband",
+        dividerBefore: overflowItems.length > 0,
+        render: ({ closeMenu, dangerItemClassName, trackClick }) => (
+          <TeamDisbandAction
+            preflight={disbandPreflight}
+            onConfirmDisband={(force) => {
+              trackClick("team.disband");
+              closeMenu();
+              onDisbandTeam(team.id, force);
+            }}
+          >
+            <button
+              type="button"
+              role="menuitem"
+              data-testid={`team-disband-btn-${team.id}`}
+              title={t("team.disband")}
+              className={dangerItemClassName}
+            >
+              <Power className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">{t("team.disband")}</span>
+            </button>
+          </TeamDisbandAction>
+        ),
+      });
+    }
+
     if (density === "inline") {
       return (
         <div
-          onClick={() => onOpenTeamBoard(team.id)}
+          onClick={() => {
+            trackUiAction("team.open_board_row", "team_summary_row");
+            onOpenTeamBoard(team.id);
+          }}
           className={`group rounded-xl border px-3 py-2 transition-colors cursor-pointer ${
             isTeamPaused(team)
               ? "border-amber-400/30 bg-amber-500/[0.05] hover:border-amber-400/50"
@@ -201,7 +265,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               {canResume && onResumeTeam && (
                 <button
                   type="button"
-                  onClick={() => onResumeTeam(team.id)}
+                  onClick={() => {
+                    trackUiAction("team.resume", "team_summary_row");
+                    onResumeTeam(team.id);
+                  }}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 transition-colors cursor-pointer"
                 >
                   <Play className="w-2.5 h-2.5 fill-current" />
@@ -212,7 +279,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 <button
                   type="button"
                   data-testid={`team-restore-btn-${team.id}`}
-                  onClick={() => onRestoreTeam(team.id)}
+                  onClick={() => {
+                    trackUiAction("team.restore", "team_summary_row");
+                    onRestoreTeam(team.id);
+                  }}
                   title={t("team.restoreTitle")}
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
                 >
@@ -220,56 +290,12 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                   <span>{t("team.restore")}</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => onOpenTeamBoard(team.id)}
-                className="px-2 py-0.5 rounded-md text-[11px] font-medium text-violet-200 bg-violet-500/15 hover:bg-violet-500/25 border border-violet-400/25 transition-colors cursor-pointer"
-              >
-                {t("team.openBoard")}
-              </button>
-              {caps.primaryWorkdir && !isTeamDisbanded(team) && (
-                <button
-                  type="button"
-                  data-testid={`team-ide-btn-${team.id}`}
-                  onClick={handleOpenIde}
-                  title={t("common.actions.openInIde")}
-                  aria-label={t("common.actions.openInIde")}
-                  className="p-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-tint-strong transition-colors cursor-pointer"
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                </button>
-              )}
-              {onQuoteTeamToMaster && (
-                <button
-                  type="button"
-                  data-testid={`team-quote-btn-${team.id}`}
-                  onClick={() => onQuoteTeamToMaster(detail)}
-                  title={t("masterChat.inlineCard.quoteTeamTitle")}
-                  aria-label={t("masterChat.inlineCard.quoteTeamTitle")}
-                  className="p-1 rounded-md text-slate-400 hover:text-indigo-200 hover:bg-tint-strong transition-colors cursor-pointer"
-                >
-                  <CornerDownLeft className="w-3.5 h-3.5" />
-                </button>
-              )}
-              {isTeamNotDisbanded(team) && onDisbandTeam && (
-                <TeamDisbandAction
-                  preflight={disbandPreflight}
-                  onConfirmDisband={(force) => onDisbandTeam(team.id, force)}
-                >
-                  <button
-                    type="button"
-                    data-testid={`team-disband-btn-${team.id}`}
-                    title={t("team.disband")}
-                    className={`px-1.5 py-0.5 rounded-md text-[11px] transition-colors cursor-pointer ${
-                      disbandPreflight.requiresHighRiskConfirmation
-                        ? "text-amber-300/90 hover:text-rose-200 hover:bg-rose-500/15"
-                        : "text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
-                    }`}
-                  >
-                    {t("team.disband")}
-                  </button>
-                </TeamDisbandAction>
-              )}
+              <RowOverflowMenu
+                items={overflowItems}
+                testId={`team-overflow-${team.id}`}
+                title={t("artifactDrawer.git.moreActions")}
+                telemetrySurface="team_summary_row"
+              />
             </div>
           </div>
 
@@ -295,7 +321,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
 
     return (
       <div
-        onClick={() => onOpenTeamBoard(team.id)}
+        onClick={() => {
+          trackUiAction("team.open_board_row", "team_summary_row");
+          onOpenTeamBoard(team.id);
+        }}
         className="group rounded-xl border border-line-subtle hover:border-violet-400/40 bg-tint-subtle hover:bg-tint px-3 py-2.5 transition-colors cursor-pointer"
       >
         <div className="flex items-center justify-between gap-2">
@@ -358,7 +387,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
             {canResume && onResumeTeam && (
               <button
                 type="button"
-                onClick={() => onResumeTeam(team.id)}
+                onClick={() => {
+                  trackUiAction("team.resume", "team_summary_row");
+                  onResumeTeam(team.id);
+                }}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 cursor-pointer"
               >
                 <Play className="w-2.5 h-2.5 fill-current" />
@@ -369,7 +401,10 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
               <button
                 type="button"
                 data-testid={`team-restore-btn-${team.id}`}
-                onClick={() => onRestoreTeam(team.id)}
+                onClick={() => {
+                  trackUiAction("team.restore", "team_summary_row");
+                  onRestoreTeam(team.id);
+                }}
                 title={t("team.restoreTitle")}
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 cursor-pointer"
               >
@@ -377,49 +412,12 @@ export const TeamSummaryRow: React.FC<TeamSummaryRowProps> = React.memo(
                 <span>{t("team.restore")}</span>
               </button>
             )}
-            {caps.primaryWorkdir && !isTeamDisbanded(team) && (
-              <button
-                type="button"
-                data-testid={`team-ide-btn-${team.id}`}
-                onClick={handleOpenIde}
-                title={t("common.actions.openInIde")}
-                aria-label={t("common.actions.openInIde")}
-                className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-              >
-                <Code2 className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {onQuoteTeamToMaster && (
-              <button
-                type="button"
-                data-testid={`team-quote-btn-${team.id}`}
-                onClick={() => onQuoteTeamToMaster(detail)}
-                title={t("masterChat.inlineCard.quoteTeamTitle")}
-                aria-label={t("masterChat.inlineCard.quoteTeamTitle")}
-                className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
-              >
-                <CornerDownLeft className="w-3.5 h-3.5" />
-              </button>
-            )}
-            {isTeamNotDisbanded(team) && onDisbandTeam && (
-              <TeamDisbandAction
-                preflight={disbandPreflight}
-                onConfirmDisband={(force) => onDisbandTeam(team.id, force)}
-              >
-                <button
-                  type="button"
-                  data-testid={`team-disband-btn-${team.id}`}
-                  title={t("team.disband")}
-                  className={`px-1.5 py-0.5 rounded text-[10.5px] cursor-pointer ${
-                    disbandPreflight.requiresHighRiskConfirmation
-                      ? "text-amber-300/90 hover:text-rose-200 hover:bg-rose-500/15"
-                      : "text-slate-400 hover:text-rose-300 hover:bg-rose-500/15"
-                  }`}
-                >
-                  {t("team.disband")}
-                </button>
-              </TeamDisbandAction>
-            )}
+            <RowOverflowMenu
+              items={overflowItems}
+              testId={`team-overflow-${team.id}`}
+              title={t("artifactDrawer.git.moreActions")}
+              telemetrySurface="team_summary_row"
+            />
           </div>
         </div>
       </div>

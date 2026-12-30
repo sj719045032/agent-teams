@@ -3,6 +3,7 @@ import {
   Clock,
   Gauge,
   Globe,
+  HelpCircle,
   Layers,
   Monitor,
   Moon,
@@ -17,6 +18,7 @@ import type {
   SystemProfile,
 } from "../../types";
 import { useI18n } from "../../i18n";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import { useTheme, type ThemePreference } from "../../theme";
 import {
   clampOrchestratorHops,
@@ -29,6 +31,7 @@ interface PreferencesTabProps {
   providers?: ProviderBinaryStatus[];
   systemProfile?: SystemProfile | null;
   onPatchForm: (updater: (prev: AppSettings) => AppSettings) => void;
+  onOpenOnboarding?: () => void;
 }
 
 export const PreferencesTab: React.FC<PreferencesTabProps> = ({
@@ -36,6 +39,7 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
   providers = [],
   systemProfile = null,
   onPatchForm,
+  onOpenOnboarding,
 }) => {
   const { t, locale, setLocale, locales } = useI18n();
   const { theme, setTheme } = useTheme();
@@ -360,6 +364,37 @@ export const PreferencesTab: React.FC<PreferencesTabProps> = ({
         onPatchForm={onPatchForm}
         renderGroupHeader={renderGroupHeader}
       />
+
+      {/* Quickstart Guide Replay */}
+      {onOpenOnboarding && (
+        <section className="space-y-3">
+          <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle flex items-center justify-between gap-4 flex-wrap">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <HelpCircle className="w-4 h-4 text-indigo-400 shrink-0" />
+              <div>
+                <p className="text-[13px] font-medium text-slate-100">
+                  {t("settings.onboarding.replayLabel")}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {t("settings.onboarding.replayDesc")}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="preferences-replay-onboarding-btn"
+              onClick={() => {
+                trackUiAction("settings.replay_onboarding", "settings");
+                onOpenOnboarding();
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 cursor-pointer shrink-0 transition-colors"
+            >
+              <HelpCircle className="w-3.5 h-3.5" />
+              <span>{t("settings.onboarding.replayBtn")}</span>
+            </button>
+          </div>
+        </section>
+      )}
     </>
   );
 };

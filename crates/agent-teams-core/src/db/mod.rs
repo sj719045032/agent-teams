@@ -11,6 +11,7 @@ mod settings;
 mod task_events;
 mod tasks;
 mod teams;
+mod ui_stats;
 mod workflows;
 
 pub use master_messages::MasterUserMessageInsertOutcome;

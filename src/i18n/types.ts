@@ -179,7 +179,6 @@ export interface TranslationDict {
       stopTitle: string;
       viewDiffTitle: string;
       mergeTitle: string;
-      quoteTitle: string;
       unarchiveTitle: string;
       archiveTitle: string;
       deletePermanentTitle: string;
@@ -202,8 +201,6 @@ export interface TranslationDict {
       pickFolder: string;
       openIde: string;
       openTerminal: string;
-      quickDispatch: string;
-      quickDispatchTitle: string;
       configureProject: string;
       removeProject: string;
     };
@@ -218,17 +215,7 @@ export interface TranslationDict {
       tooltipEmpty: string;
       tooltipBreakdown: string;
     };
-    theme: {
-      toggleTitle: string;
-      dark: string;
-      light: string;
-      system: string;
-    };
     settings: {
-      title: string;
-    };
-    quickActions: {
-      label: string;
       title: string;
     };
   };
@@ -268,10 +255,6 @@ export interface TranslationDict {
     dropUnsupported: string;
     copyCode: string;
     inlineCard: {
-      viewProgress: string;
-      viewProgressTitle: string;
-      viewSummary: string;
-      viewDiff: string;
       merge: string;
       mergeConfirmDesc: string;
       verifyNow: string;
@@ -281,7 +264,6 @@ export interface TranslationDict {
       openTeamBoardTitle: string;
       quoteTeamTitle: string;
       archived: string;
-      archiveTaskTitle: string;
     };
     templates: {
       compactionTitle: string;
@@ -318,14 +300,9 @@ export interface TranslationDict {
     panelModelLabel: string;
     panelEffortLabel: string;
     panelModeLabel: string;
-    mentionProject: string;
     mentionProjectTitle: string;
-    slashMenu: string;
     slashMenuTitle: string;
-    templatesMenu: string;
-    templatesMenuTitle: string;
     attachImageTitle: string;
-    newSession: string;
     newSessionTitle: string;
     shortcutHint: string;
     stopTurnTitle: string;
@@ -354,47 +331,6 @@ export interface TranslationDict {
       lightboxHint: string;
     };
     scanReposTemplate: string;
-    templates: {
-      header: string;
-      searchPlaceholder: string;
-      newBtn: string;
-      saveDraftBtn: string;
-      saveDraftTitle: string;
-      filterAll: string;
-      filterPinned: string;
-      filterBuild: string;
-      filterInspect: string;
-      filterOps: string;
-      filterCustom: string;
-      targetProjectLabel: string;
-      targetProjectNone: string;
-      autoSendBadge: string;
-      fillBadge: string;
-      customBadge: string;
-      pinTitle: string;
-      unpinTitle: string;
-      editTitle: string;
-      deleteTitle: string;
-      emptySearch: string;
-      emptyPinned: string;
-      emptyCustom: string;
-      hintSendOrEdit: string;
-      hintFill: string;
-      footerKeyHint: string;
-      formCreateTitle: string;
-      formEditTitle: string;
-      formNameLabel: string;
-      formNamePlaceholder: string;
-      formDescLabel: string;
-      formDescPlaceholder: string;
-      formCategoryLabel: string;
-      formPromptLabel: string;
-      formPromptPlaceholder: string;
-      formNeedsProject: string;
-      formAutoSend: string;
-      savedToast: string;
-      deletedToast: string;
-    };
   };
 
   artifactDrawer: {
@@ -879,6 +815,24 @@ export interface TranslationDict {
       exportSuccess: string;
       exportFailed: string;
       noRuns: string;
+      uiClicksTitle: string;
+      uiClicksDesc: string;
+      uiClicksTotalBadge: string;
+      uiClicksSortDesc: string;
+      uiClicksSortAsc: string;
+      uiClicksClearBtn: string;
+      uiClicksClearConfirmTitle: string;
+      uiClicksClearConfirmDesc: string;
+      uiClicksEmpty: string;
+      uiClicksColAction: string;
+      uiClicksColSurface: string;
+      uiClicksColCount: string;
+      uiClicksColLastClicked: string;
+    };
+    onboarding: {
+      replayLabel: string;
+      replayDesc: string;
+      replayBtn: string;
     };
     resetMaster: string;
     resetMasterDesc: string;
@@ -979,7 +933,6 @@ export interface TranslationDict {
       tplStatusPrompt: string;
       cheatMention: string;
       cheatSkills: string;
-      cheatFocus: string;
       cheatCompact: string;
       reopenHint: string;
     };
@@ -1341,41 +1294,6 @@ export interface TranslationDict {
     batchTeamAllSkippedToast: string;
     batchTeamBtnWithSkipped: string;
     batchTeamProtectedHint: string;
-  };
-
-  quickActions: {
-    dialogLabel: string;
-    searchPlaceholder: string;
-    tabAll: string;
-    tabAttention: string;
-    tabTemplates: string;
-    tabWorkspace: string;
-    tabTasks: string;
-    tabTeams: string;
-    tabProjects: string;
-    sectionAttention: string;
-    sectionTemplates: string;
-    sectionWorkspace: string;
-    sectionTasks: string;
-    sectionTeams: string;
-    sectionProjects: string;
-    moreCount: string;
-    emptyTitle: string;
-    emptyDesc: string;
-    footerHint: string;
-    actionSendNow: string;
-    actionFillEdit: string;
-    actionApprove: string;
-    actionInspect: string;
-    actionDiff: string;
-    actionVerify: string;
-    actionStop: string;
-    actionResume: string;
-    actionRetry: string;
-    actionOpenIde: string;
-    actionOpenTerminal: string;
-    actionProjectSettings: string;
-    actionOpenTeam: string;
   };
 }
 

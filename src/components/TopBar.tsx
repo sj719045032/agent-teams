@@ -4,18 +4,13 @@ import {
   Inbox,
   Maximize2,
   Minimize2,
-  Monitor,
-  Moon,
   Settings,
-  Sun,
-  Zap,
 } from "lucide-react";
 import type { AttentionCounts, Project, Task, TeamDetail } from "../types";
 import { useI18n } from "../i18n";
-import { useTheme } from "../theme";
+import { trackUiAction } from "../lib/uiActionTracker";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
-import type { ComposerPrefill } from "./composer/mentionHelpers";
 import { BatonLogo } from "./BatonLogo";
 import {
   EMPTY_ATTENTION_COUNTS,
@@ -35,10 +30,10 @@ interface TopBarProps {
   attentionCounts?: AttentionCounts;
   attentionDrawerOpen?: boolean;
   onToggleAttentionInbox?: () => void;
-  onOpenQuickActions?: () => void;
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
+  showOnboardingTrigger?: boolean;
   onOpenOnboarding?: () => void;
   onOpenTeamBoard?: (teamId?: string) => void;
   onResumeTeam?: (teamId: string) => void;
@@ -58,7 +53,6 @@ interface TopBarProps {
   onQuoteTaskToMaster: (task: Task) => void;
   onQuoteTeamToMaster?: (detail: TeamDetail) => void;
   onQuoteProjectToMaster: (project: Project) => void;
-  onApplyComposerPrefill?: (prefill: ComposerPrefill) => void;
   onConfigureProject?: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
@@ -74,10 +68,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     attentionCounts = EMPTY_ATTENTION_COUNTS,
     attentionDrawerOpen = false,
     onToggleAttentionInbox,
-    onOpenQuickActions,
     compact,
     onToggleCompact,
     onOpenSettings,
+    showOnboardingTrigger = false,
     onOpenOnboarding,
     onOpenTeamBoard,
     onResumeTeam,
@@ -97,19 +91,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onQuoteTaskToMaster,
     onQuoteTeamToMaster,
     onQuoteProjectToMaster,
-    onApplyComposerPrefill,
     onConfigureProject,
     onDeleteProject,
     onPromptMaster,
   }) => {
     const { t, locale } = useI18n();
-    const { theme, cycleTheme } = useTheme();
-    const themeModeLabel =
-      theme === "light"
-        ? t("topBar.theme.light")
-        : theme === "system"
-        ? t("topBar.theme.system")
-        : t("topBar.theme.dark");
     const [openMenu, setOpenMenu] = useState<
       "tasks" | "teams" | "projects" | null
     >(null);
@@ -183,9 +169,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             attentionCount={attentionCount}
             compact={compact}
             isOpen={openMenu === "tasks"}
-            onToggle={() =>
-              setOpenMenu((cur) => (cur === "tasks" ? null : "tasks"))
-            }
+            onToggle={() => {
+              trackUiAction("topbar.tasks_popover", "top_bar");
+              setOpenMenu((cur) => (cur === "tasks" ? null : "tasks"));
+            }}
             onClose={() => setOpenMenu(null)}
             onInspectTask={onInspectTask}
             onStopTask={onStopTask}
@@ -204,9 +191,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             <TopBarTeamsPopover
               teams={teams}
               isOpen={openMenu === "teams"}
-              onToggle={() =>
-                setOpenMenu((cur) => (cur === "teams" ? null : "teams"))
-              }
+              onToggle={() => {
+                trackUiAction("topbar.teams_popover", "top_bar");
+                setOpenMenu((cur) => (cur === "teams" ? null : "teams"));
+              }}
               onClose={() => setOpenMenu(null)}
               onOpenTeamBoard={onOpenTeamBoard}
               onInspectTask={onInspectTask}
@@ -223,6 +211,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               type="button"
               data-testid="topbar-attention-trigger"
               onClick={() => {
+                trackUiAction("topbar.attention_inbox", "top_bar");
                 setOpenMenu(null);
                 onToggleAttentionInbox();
               }}
@@ -278,12 +267,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               tasks={tasks}
               teams={teams}
               isOpen={openMenu === "projects"}
-              onToggle={() =>
-                setOpenMenu((cur) => (cur === "projects" ? null : "projects"))
-              }
+              onToggle={() => {
+                trackUiAction("topbar.projects_popover", "top_bar");
+                setOpenMenu((cur) => (cur === "projects" ? null : "projects"));
+              }}
               onClose={() => setOpenMenu(null)}
               onQuoteProjectToMaster={onQuoteProjectToMaster}
-              onApplyComposerPrefill={onApplyComposerPrefill}
               onConfigureProject={onConfigureProject}
               onDeleteProject={onDeleteProject}
               onPromptMaster={onPromptMaster}
@@ -296,51 +285,16 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           data-tauri-drag-region="false"
           className="flex items-center gap-1.5 shrink-0"
         >
-          {onOpenQuickActions && (
-            <button
-              type="button"
-              data-testid="topbar-quick-actions-trigger"
-              onClick={() => {
-                setOpenMenu(null);
-                onOpenQuickActions();
-              }}
-              title={t("topBar.quickActions.title")}
-              aria-label={t("topBar.quickActions.title")}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium text-indigo-200 bg-indigo-500/14 hover:bg-indigo-500/24 border border-indigo-400/30 transition-colors cursor-pointer shrink-0"
-            >
-              <Zap className="w-3 h-3 text-indigo-300 shrink-0" />
-              {!compact && <span>{t("topBar.quickActions.label")}</span>}
-              {!compact && (
-                <kbd className="hidden md:inline-flex items-center px-1 py-0.2 rounded bg-canvas/70 border border-indigo-400/25 font-mono text-[9.5px] leading-none text-indigo-200/80">
-                  ⌘K
-                </kbd>
-              )}
-            </button>
-          )}
-
           <UpdateBadge />
 
-          <button
-            type="button"
-            onClick={cycleTheme}
-            data-testid="topbar-theme-toggle"
-            title={t("topBar.theme.toggleTitle", { mode: themeModeLabel })}
-            aria-label={t("topBar.theme.toggleTitle", { mode: themeModeLabel })}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-indigo-200 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
-          >
-            {theme === "light" ? (
-              <Sun className="w-4 h-4 text-amber-400" />
-            ) : theme === "system" ? (
-              <Monitor className="w-4 h-4" />
-            ) : (
-              <Moon className="w-4 h-4" />
-            )}
-          </button>
-
-          {onOpenOnboarding && (
+          {showOnboardingTrigger && onOpenOnboarding && (
             <button
               type="button"
-              onClick={onOpenOnboarding}
+              data-testid="topbar-onboarding-trigger"
+              onClick={() => {
+                trackUiAction("topbar.onboarding", "top_bar");
+                onOpenOnboarding();
+              }}
               title={
                 locale === "en-US"
                   ? "Quickstart Guide & Tour"
@@ -353,7 +307,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           )}
 
           <button
-            onClick={onToggleCompact}
+            type="button"
+            onClick={() => {
+              trackUiAction("topbar.toggle_compact", "top_bar");
+              onToggleCompact();
+            }}
             title={
               compact
                 ? t("topBar.compact.expandTitle")
@@ -376,7 +334,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           </button>
 
           <button
-            onClick={onOpenSettings}
+            type="button"
+            onClick={() => {
+              trackUiAction("topbar.open_settings", "top_bar");
+              onOpenSettings();
+            }}
             title={t("topBar.settings.title")}
             className="p-1.5 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-tint-strong border border-transparent hover:border-line-subtle transition-colors cursor-pointer"
           >

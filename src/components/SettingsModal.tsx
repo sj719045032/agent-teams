@@ -17,6 +17,7 @@ import {
 } from "../lib/appUpdater";
 import { frontendTelemetry } from "../lib/frontendTelemetry";
 import { useFrontendTelemetrySelector } from "../hooks/useFrontendObservability";
+import { trackUiAction } from "../lib/uiActionTracker";
 import { useI18n } from "../i18n";
 import { normalizeProviderId, useProviderModels } from "../providers";
 import { EnginesModelsTab } from "./settings/EnginesModelsTab";
@@ -38,6 +39,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: (s: AppSettings) => void;
   onResetMaster: () => Promise<void>;
+  onOpenOnboarding?: () => void;
   onToast?: (type: "info" | "success" | "error", text: string) => void;
 }
 
@@ -58,6 +60,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onResetMaster,
+  onOpenOnboarding,
   onToast,
 }) => {
   const { t } = useI18n();
@@ -295,7 +298,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <button
                   key={tab.id}
                   type="button"
-                  onClick={() => setActiveTab(tab.id)}
+                  onClick={() => {
+                    trackUiAction(`settings.tab.${tab.id}`, "settings");
+                    setActiveTab(tab.id);
+                  }}
                   className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-[12px] font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-indigo-500/20 text-indigo-100 border border-indigo-400/30 shadow-sm"
@@ -346,6 +352,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               providers={providers}
               systemProfile={systemProfile}
               onPatchForm={setForm}
+              onOpenOnboarding={onOpenOnboarding}
             />
           )}
 

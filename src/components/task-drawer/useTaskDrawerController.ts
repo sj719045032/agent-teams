@@ -62,7 +62,6 @@ export function useTaskDrawerController({
   const [nativeSwarm, setNativeSwarm] =
     useState<NativeMultiAgentSnapshot | null>(null);
   const [swarmLoading, setSwarmLoading] = useState(false);
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [followupInput, setFollowupInput] = useState("");
   const [sendingFollowup, setSendingFollowup] = useState(false);
   const [steerKeyHeld, setSteerKeyHeld] = useState(false);
@@ -98,7 +97,6 @@ export function useTaskDrawerController({
     if (tab !== "summary") return;
     resetScrollContainerToTop(summaryScrollContainerRef.current);
   }, [tab, task.id]);
-  const moreMenuRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleCommitGuardRef = useRef(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -194,7 +192,6 @@ export function useTaskDrawerController({
       setEditingTitle(false);
       setTitleDraft(task.title);
       setNativeSwarm(null);
-      setMoreMenuOpen(false);
       setFeedback(null);
       setFollowupInput("");
     }
@@ -248,28 +245,6 @@ export function useTaskDrawerController({
       window.removeEventListener("blur", onBlur);
     };
   }, [isRunning, isArchived]);
-
-  useEffect(() => {
-    if (!moreMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (moreMenuRef.current?.contains(target)) return;
-      if (target?.closest?.('[data-confirm-popover="true"]')) return;
-      setMoreMenuOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setMoreMenuOpen(false);
-      }
-    };
-    window.addEventListener("mousedown", onDown, true);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("mousedown", onDown, true);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [moreMenuOpen]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -387,9 +362,6 @@ export function useTaskDrawerController({
     toggleExpanded: () => setExpanded((v) => !v),
     nativeSwarm,
     swarmLoading,
-    moreMenuOpen,
-    toggleMoreMenu: () => setMoreMenuOpen((v) => !v),
-    closeMoreMenu: () => setMoreMenuOpen(false),
     followupInput,
     setFollowupInput,
     sendingFollowup,
@@ -408,7 +380,6 @@ export function useTaskDrawerController({
     handleContentScroll,
     showScrollToBottom,
     scrollToBottom,
-    moreMenuRef,
     titleInputRef,
     editingTitle,
     titleDraft,

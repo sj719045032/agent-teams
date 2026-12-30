@@ -8,29 +8,37 @@ import {
   AttentionApprovalKind,
   AttentionCategory,
   AttentionPrimaryAction,
-  EMPTY_ATTENTION_INBOX,
 } from "../store/appStore";
 import {
-  buildProjectQuickDispatches,
   resolveTaskCardCapabilities,
   resolveTeamCardCapabilities,
 } from "../utils/cardQuickActions";
 import {
-  buildQuickActionGroups,
-  flattenQuickActionGroups,
-  shouldQuickActionsHandleEnterKey,
-} from "../utils/quickActions";
-import { QuickActionRow } from "../components/quick-actions/QuickActionRow";
+  setUiActionTrackerSink,
+  trackUiAction,
+} from "../lib/uiActionTracker";
+import { handleConfirmPopoverEscapeKey } from "../components/ConfirmPopover";
+import {
+  RowOverflowMenu,
+  handleRowOverflowEscapeKey,
+  shouldRowOverflowCloseOnScroll,
+} from "../components/RowOverflowMenu";
 import { InlineTaskCard } from "../components/InlineTaskCard";
 import { TeamSummaryRow } from "../components/TeamSummaryRow";
 import { ProjectsWidget } from "../components/widgets/ProjectsWidget";
 import { TopBar } from "../components/TopBar";
-import { QuickActionsPalette } from "../components/QuickActionsPalette";
+import { ComposerToolbar } from "../components/composer/ComposerToolbar";
+import { AttentionItemCard } from "../components/attention/AttentionItemCard";
+import {
+  UiActionStatsSection,
+  sortUiActionStats,
+} from "../components/settings/diagnostics/UiActionStatsSection";
 import type {
-  AttentionInboxSnapshot,
+  AttentionItem,
   Project,
   Task,
   TeamDetail,
+  UiActionStat,
   VerificationReceipt,
 } from "../types";
 
@@ -51,7 +59,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     id: "task-1",
     projectId: "proj-1",
     projectName: "agent-teams",
-    title: "Implement quick actions",
+    title: "Implement UI simplification",
     prompt: "do work",
     status: "done",
     mode: "auto",
@@ -59,7 +67,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
     provider: "agy",
     isolationType: "worktree",
     workdir: "/tmp/wt-task-1",
-    branchName: "feat/quick-actions",
+    branchName: "feat/ui-simplification",
     baseBranch: "main",
     prUrl: null,
     agyConversationId: null,
@@ -199,186 +207,185 @@ describe("cardQuickActions capability resolvers", () => {
     expect(caps.primaryDiffTaskId).toBe("m-coder");
     expect(caps.primaryWorkdir).toBe("/tmp/wt-team-1");
   });
+});
 
-  it("builds structured bilingual project quick dispatches without MCP tool leaks", () => {
-    for (const locale of ["zh-CN", "en-US"] as const) {
-      const presets = buildProjectQuickDispatches(SAMPLE_PROJECT, locale);
-      expect(presets.map((p) => p.id)).toEqual(["team", "audit", "ship"]);
-      for (const preset of presets) {
-        expect(preset.prefill.skillId).toBeTruthy();
-        expect(preset.prefill.mentions?.[0]?.id).toBe(SAMPLE_PROJECT.id);
-        expect(preset.prefill.replaceInput).toBe(true);
-        expect(preset.prefill.replaceProjectMentions).toBe(true);
-        expect(preset.prefill.text).not.toContain("create_team");
-        expect(preset.prefill.text).not.toContain("dispatch_task");
+describe("Simplified UI surfaces & RowOverflowMenu", () => {
+  afterEach(() => {
+    appStoreActions.resetStore();
+    setUiActionTrackerSink(null);
+  });
+
+  it("renders RowOverflowMenu trigger when items are present and returns empty when items are empty", () => {
+    const emptyHtml = renderToStaticMarkup(
+      React.createElement(RowOverflowMenu, {
+        items: [],
+        testId: "empty-overflow",
+      })
+    );
+    expect(emptyHtml).toBe("");
+
+    const menuHtml = renderToStaticMarkup(
+      React.createElement(RowOverflowMenu, {
+        items: [
+          {
+            id: "demo.action",
+            label: "Open in IDE",
+            onSelect: () => {},
+          },
+        ],
+        testId: "demo-overflow",
+        title: "More actions",
+      })
+    );
+    expect(menuHtml).toContain('data-testid="demo-overflow"');
+    expect(menuHtml).toContain('aria-haspopup="menu"');
+    expect(menuHtml).toContain('aria-expanded="false"');
+  });
+
+  it("layers Escape handling (ConfirmPopover -> RowOverflowMenu -> outer shell) and closes overflow menu on external scroll", () => {
+    const makeEscapeEvent = () => {
+      const state = {
+        key: "Escape",
+        prevented: false,
+        stopped: false,
+        stoppedImmediate: false,
+        preventDefault() {
+          this.prevented = true;
+        },
+        stopPropagation() {
+          this.stopped = true;
+        },
+        stopImmediatePropagation() {
+          this.stoppedImmediate = true;
+        },
+      };
+      return state;
+    };
+
+    // Layer 1: When nested ConfirmPopover is mounted, RowOverflowMenu yields Esc,
+    // and ConfirmPopover consumes Esc with stopPropagation + stopImmediatePropagation.
+    let overflowClosed = false;
+    let confirmClosed = false;
+    const esc1 = makeEscapeEvent();
+    expect(
+      handleRowOverflowEscapeKey(esc1, true, () => {
+        overflowClosed = true;
+      })
+    ).toBe(false);
+    expect(overflowClosed).toBe(false);
+    expect(esc1.stopped).toBe(false);
+
+    expect(
+      handleConfirmPopoverEscapeKey(esc1, () => {
+        confirmClosed = true;
+      })
+    ).toBe(true);
+    expect(confirmClosed).toBe(true);
+    expect(esc1.prevented).toBe(true);
+    expect(esc1.stopped).toBe(true);
+    expect(esc1.stoppedImmediate).toBe(true);
+
+    // Layer 2: With ConfirmPopover closed, next Esc closes RowOverflowMenu and
+    // blocks outer TopBar / SlideDrawer / SettingsModal from closing.
+    const esc2 = makeEscapeEvent();
+    expect(
+      handleRowOverflowEscapeKey(esc2, false, () => {
+        overflowClosed = true;
+      })
+    ).toBe(true);
+    expect(overflowClosed).toBe(true);
+    expect(esc2.prevented).toBe(true);
+    expect(esc2.stopped).toBe(true);
+    expect(esc2.stoppedImmediate).toBe(true);
+
+    // Non-Escape keys are ignored
+    const enterEvt = { ...makeEscapeEvent(), key: "Enter" };
+    expect(handleConfirmPopoverEscapeKey(enterEvt, () => {})).toBe(false);
+    expect(handleRowOverflowEscapeKey(enterEvt, false, () => {})).toBe(false);
+
+    // Scroll handling: external scroll closes overflow menu; internal menu scroll does not
+    const fakeMenuChild = {} as unknown as Node;
+    const fakeMenuEl = {
+      contains: (node: Node | null) => node === fakeMenuChild,
+    } as unknown as Element;
+
+    const origNode = globalThis.Node;
+    const origElement = globalThis.Element;
+    try {
+      class FakeNode {}
+      class FakeElement extends FakeNode {
+        constructor(private readonly attrs: Record<string, string>) {
+          super();
+        }
+        hasAttribute(name: string) {
+          return name in this.attrs;
+        }
+        closest(selector: string) {
+          if (
+            selector === "[data-confirm-popover='true']" &&
+            this.attrs["data-confirm-popover"] === "true"
+          ) {
+            return this;
+          }
+          return null;
+        }
+      }
+      // @ts-expect-error minimal DOM shims in Node test runtime
+      globalThis.Node = FakeNode;
+      // @ts-expect-error minimal DOM shims in Node test runtime
+      globalThis.Element = FakeElement;
+
+      const insideMenu = new FakeElement({});
+      const menuContainer = {
+        contains: (n: Node | null) => n === (insideMenu as unknown as Node),
+      } as unknown as Element;
+      const confirmPortal = new FakeElement({ "data-confirm-popover": "true" });
+      const outerList = new FakeElement({});
+
+      expect(
+        shouldRowOverflowCloseOnScroll(
+          insideMenu as unknown as EventTarget,
+          menuContainer
+        )
+      ).toBe(false);
+      expect(
+        shouldRowOverflowCloseOnScroll(
+          confirmPortal as unknown as EventTarget,
+          menuContainer
+        )
+      ).toBe(false);
+      expect(
+        shouldRowOverflowCloseOnScroll(
+          outerList as unknown as EventTarget,
+          menuContainer
+        )
+      ).toBe(true);
+      expect(shouldRowOverflowCloseOnScroll(null, fakeMenuEl)).toBe(true);
+    } finally {
+      if (origNode === undefined) {
+        // @ts-expect-error restore Node test global
+        delete globalThis.Node;
+      } else {
+        globalThis.Node = origNode;
+      }
+      if (origElement === undefined) {
+        // @ts-expect-error restore Node test global
+        delete globalThis.Element;
+      } else {
+        globalThis.Element = origElement;
       }
     }
   });
-});
 
-describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
-  afterEach(() => {
-    appStoreActions.resetStore();
-  });
-
-  const sampleAttentionInbox: AttentionInboxSnapshot = {
-    counts: {
-      pendingApprovals: 1,
-      verificationExhausted: 0,
-      readyForDelivery: 0,
-      total: 1,
-    },
-    items: [
-      {
-        id: "approval:apr-1",
-        category: AttentionCategory.PendingApproval,
-        priority: 0,
-        primaryAction: AttentionPrimaryAction.ResolveApproval,
-        approvalId: "apr-1",
-        approvalKind: AttentionApprovalKind.Approval,
-        taskId: "task-wait",
-        projectId: "proj-1",
-        projectName: "agent-teams",
-        title: "Run cargo test",
-        summary: "cargo test --workspace",
-        diffFilesCount: 0,
-        diffAdditions: 0,
-        diffDeletions: 0,
-        verifyRetriesUsed: 0,
-        maxAutoVerifyRetries: 2,
-        hasVerifyCommand: true,
-        canMergeLocally: false,
-        canCreatePr: false,
-        createdAt: 1_700_000_000_000,
-        updatedAt: 1_700_000_000_000,
-      },
-    ],
-  };
-
-  it("groups attention, templates, workspace, standalone tasks, active teams, and projects accurately", () => {
-    const standaloneDone = makeTask({
-      id: "task-done",
-      title: "Fix sidebar badge",
-      status: "done",
-      isolationType: "direct",
-      diffFilesCount: 0,
-      diffAdditions: 0,
-      diffDeletions: 0,
-    });
-    const standaloneArchived = makeTask({
-      id: "task-arch",
-      title: "Old archived task",
-      status: "archived",
-    });
-    const teamMember = makeTask({
-      id: "task-member",
-      teamId: "team-active",
-      memberName: "coder",
-      status: "running",
-    });
-    const activeTeam = makeTeam("team-active", "active", [teamMember]);
-    const disbandedTeam = makeTeam("team-old", "disbanded", []);
-
-    const groups = buildQuickActionGroups({
-      locale: "zh-CN",
-      query: "",
-      categoryFilter: "all",
-      attentionInbox: sampleAttentionInbox,
-      tasks: [standaloneDone, standaloneArchived, teamMember],
-      teams: [activeTeam, disbandedTeam],
-      projects: [SAMPLE_PROJECT],
-      workflowRuns: [],
-      pendingContinuations: [],
-      pendingApprovals: [],
-      verificationsByTask: {},
-      hasMessages: true,
-      isMasterWorking: true,
-      compact: false,
-      themeLabel: "深色",
-    });
-
-    expect(groups.map((g) => g.category)).toEqual([
-      "attention",
-      "templates",
-      "workspace",
-      "tasks",
-      "teams",
-      "projects",
-    ]);
-
-    // Excludes archived & team-member tasks from standalone tasks group
-    const taskGroup = groups.find((g) => g.category === "tasks")!;
-    expect(taskGroup.items.map((i) => i.id)).toEqual(["task:task-done"]);
-
-    // Excludes disbanded teams from teams group
-    const teamGroup = groups.find((g) => g.category === "teams")!;
-    expect(teamGroup.items.map((i) => i.id)).toEqual(["team:team-active"]);
-
-    // Marks Master-dependent workspace actions disabled while Master is working
-    const wsFiltered = buildQuickActionGroups({
-      locale: "zh-CN",
-      query: "",
-      categoryFilter: "workspace",
-      attentionInbox: EMPTY_ATTENTION_INBOX,
-      tasks: [standaloneDone],
-      teams: [],
-      projects: [SAMPLE_PROJECT],
-      workflowRuns: [],
-      pendingContinuations: [],
-      pendingApprovals: [],
-      verificationsByTask: {},
-      hasMessages: true,
-      isMasterWorking: true,
-      compact: false,
-      themeLabel: "深色",
-    });
-    const wsItems = flattenQuickActionGroups(wsFiltered);
-    const statusAction = wsItems.find(
-      (i) => i.kind === "workspace" && i.actionId === "run_status_check"
-    );
-    expect(statusAction?.kind === "workspace" && statusAction.disabled).toBe(
-      true
-    );
-    const archiveAction = wsItems.find(
-      (i) => i.kind === "workspace" && i.actionId === "archive_done_tasks"
-    );
-    expect(archiveAction).toBeTruthy();
-
-    // Multi-token search filters across categories cleanly
-    const searchGroups = buildQuickActionGroups({
-      locale: "en-US",
-      query: "sidebar",
-      categoryFilter: "all",
-      attentionInbox: EMPTY_ATTENTION_INBOX,
-      tasks: [standaloneDone],
-      teams: [],
-      projects: [SAMPLE_PROJECT],
-      workflowRuns: [],
-      pendingContinuations: [],
-      pendingApprovals: [],
-      verificationsByTask: {},
-      hasMessages: false,
-      isMasterWorking: false,
-      compact: false,
-      themeLabel: "Dark",
-    });
-    expect(flattenQuickActionGroups(searchGroups).map((i) => i.id)).toEqual([
-      "task:task-done",
-    ]);
-  });
-
-  it("renders inline 1-click actions on InlineTaskCard, TeamSummaryRow, ProjectsWidget, TopBar, and QuickActionsPalette", () => {
+  it("converges InlineTaskCard, TeamSummaryRow, ProjectsWidget, TopBar, ComposerToolbar, and AttentionItemCard to primary actions + overflow menu", () => {
     appStoreActions.setProjects([SAMPLE_PROJECT]);
     const doneTask = makeTask({ id: "t-done" });
-    const archivedTask = makeTask({
-      id: "t-arch",
-      status: "archived",
-      isolationType: "worktree_cleaned",
-    });
+    const runningTask = makeTask({ id: "t-run", status: "running" });
 
-    const inlineEnHtml = renderToStaticMarkup(
+    // InlineTaskCard: keeps View Diff / Stop + overflow menu; removes redundant View Summary / View Progress
+    const inlineHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
-        initialLocale: "en-US",
+        initialLocale: "zh-CN",
         children: React.createElement(
           React.Fragment,
           null,
@@ -395,25 +402,25 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
             onQuoteTaskToMaster: () => {},
           }),
           React.createElement(InlineTaskCard, {
-            task: archivedTask,
+            task: runningTask,
             onInspectTask: () => {},
             onStopTask: () => {},
             onResumeTask: () => {},
             onQuickApprove: () => {},
             onArchiveTask: () => {},
-            onUnarchiveTask: () => {},
             onQuoteTaskToMaster: () => {},
           })
         ),
       })
     );
-    expect(inlineEnHtml).toContain("inline-verify-task-t-done");
-    expect(inlineEnHtml).toContain("inline-merge-task-t-done");
-    expect(inlineEnHtml).toContain("inline-ide-task-t-done");
-    expect(inlineEnHtml).toContain("inline-unarchive-task-t-arch");
-    expect(inlineEnHtml).not.toContain("看结论");
-    expect(inlineEnHtml).not.toContain("已归档");
+    expect(inlineHtml).toContain("看改动");
+    expect(inlineHtml).toContain("停止");
+    expect(inlineHtml).toContain('data-testid="inline-task-overflow-t-done"');
+    expect(inlineHtml).toContain('data-testid="inline-task-overflow-t-run"');
+    expect(inlineHtml).not.toContain("看结论");
+    expect(inlineHtml).not.toContain("看进展");
 
+    // TeamSummaryRow: keeps diff badge + overflow menu; removes redundant 留言板 button
     const team = makeTeam("team-ui", "active", [
       makeTask({
         id: "m-1",
@@ -432,13 +439,15 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
           onOpenTeamBoard: () => {},
           onInspectTask: () => {},
           onQuoteTeamToMaster: () => {},
+          onDisbandTeam: () => {},
         }),
       })
     );
     expect(teamHtml).toContain("team-diff-btn-team-ui");
-    expect(teamHtml).toContain("team-ide-btn-team-ui");
-    expect(teamHtml).toContain("team-quote-btn-team-ui");
+    expect(teamHtml).toContain('data-testid="team-overflow-team-ui"');
+    expect(teamHtml).not.toContain("留言板");
 
+    // ProjectsWidget: keeps Open in IDE + overflow menu; removes quick dispatch menu & explicit @ dispatch button
     const projectsHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
@@ -456,7 +465,6 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
             onArchiveAllDone: () => {},
             onQuoteTaskToMaster: () => {},
             onQuoteProjectToMaster: () => {},
-            onApplyComposerPrefill: () => {},
             onDeleteProject: () => {},
             onPromptMaster: () => {},
             onRegisterRepo: async () => {},
@@ -464,9 +472,11 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
         }),
       })
     );
-    expect(projectsHtml).toContain("project-quick-dispatch-proj-1");
-    expect(projectsHtml).toContain("project-terminal-btn-proj-1");
+    expect(projectsHtml).toContain("IDE");
+    expect(projectsHtml).toContain('data-testid="project-overflow-proj-1"');
+    expect(projectsHtml).not.toContain("project-quick-dispatch-proj-1");
 
+    // TopBar: omits QuickActions ⌘K, theme toggle, and hides onboarding `?` unless showOnboardingTrigger=true
     const topBarHtml = renderToStaticMarkup(
       React.createElement(ThemeProvider, {
         children: React.createElement(I18nProvider, {
@@ -477,8 +487,9 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
             teams: [team],
             runningCount: 0,
             attentionCount: 0,
-            onOpenQuickActions: () => {},
             compact: false,
+            showOnboardingTrigger: false,
+            onOpenOnboarding: () => {},
             onToggleCompact: () => {},
             onOpenSettings: () => {},
             onInspectTask: () => {},
@@ -498,206 +509,156 @@ describe("buildQuickActionGroups and Global Quick Actions Palette", () => {
         }),
       })
     );
-    expect(topBarHtml).toContain("topbar-quick-actions-trigger");
-    expect(topBarHtml).toContain("⌘K");
+    expect(topBarHtml).not.toContain("topbar-quick-actions-trigger");
+    expect(topBarHtml).not.toContain("⌘K");
+    expect(topBarHtml).not.toContain("topbar-theme-toggle");
+    expect(topBarHtml).not.toContain("topbar-onboarding-trigger");
 
-    const paletteClosedHtml = renderToStaticMarkup(
-      React.createElement(ThemeProvider, {
-        children: React.createElement(I18nProvider, {
-          initialLocale: "zh-CN",
-          children: React.createElement(QuickActionsPalette, {
-            open: false,
-            onClose: () => {},
-            attentionInbox: sampleAttentionInbox,
-            tasks: [doneTask],
-            teams: [team],
-            projects: [SAMPLE_PROJECT],
-            pendingApprovals: [],
-            hasMessages: true,
-            compact: false,
-            onOpenAttentionInbox: () => {},
-            onInspectTask: () => {},
-            onOpenTeamBoard: () => {},
-            onResolveApproval: async () => {},
-            onRunTaskVerification: async () => {},
-            onStopTask: () => {},
-            onResumeTask: () => {},
-            onQuickApprove: () => {},
-            onArchiveAllDone: () => {},
-            onResumeTeam: () => {},
-            onDisbandCompletedTeams: () => {},
-            onQuoteTaskToMaster: () => {},
-            onQuoteTeamToMaster: () => {},
-            onQuoteProjectToMaster: () => {},
-            onConfigureProject: () => {},
-            onApplyComposerPrefill: () => {},
-            onSendMaster: async () => {},
-            onPromptMaster: () => {},
-            onPickFolder: async () => {},
-            onResetMaster: async () => {},
-            onToggleCompact: () => {},
-            onOpenSettings: () => {},
-            onOpenOnboarding: () => {},
-          }),
+    // ComposerToolbar: compact icon-only new session button, no templates button, no separate autonomy pill
+    const composerHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(ComposerToolbar, {
+          defaultWorkerProvider: "agy",
+          workerModel: "",
+          defaultWorkerMode: "auto",
+          defaultAutonomyLevel: "milestone",
+          providers: [],
+          models: [],
+          hasMessages: true,
+          isWorking: false,
+          uploadingImage: false,
+          hasMentionTargets: true,
+          canSend: true,
+          onChangeDefaultWorkerProvider: () => {},
+          onChangeWorkerModel: () => {},
+          onChangeWorkerMode: () => {},
+          onChangeAutonomyLevel: () => {},
+          onInsertTrigger: () => {},
+          onPickImages: () => {},
+          onResetSession: async () => {},
+          onCancelMaster: () => {},
+          onSubmit: () => {},
         }),
       })
     );
-    expect(paletteClosedHtml).toBe("");
+    expect(composerHtml).toContain('data-testid="worker-engine-config-btn"');
+    expect(composerHtml).toContain('data-testid="engine-config-autonomy-badge"');
+    expect(composerHtml).toContain('data-testid="composer-new-session-btn"');
+    expect(composerHtml).not.toContain("composer-autonomy-toggle");
+    expect(composerHtml).not.toContain(">新会话<");
 
-    const paletteOpenHtml = renderToStaticMarkup(
-      React.createElement(ThemeProvider, {
-        children: React.createElement(I18nProvider, {
-          initialLocale: "zh-CN",
-          children: React.createElement(QuickActionsPalette, {
-            open: true,
-            onClose: () => {},
-            attentionInbox: sampleAttentionInbox,
-            tasks: [doneTask],
-            teams: [team],
-            projects: [SAMPLE_PROJECT],
-            pendingApprovals: [],
-            hasMessages: true,
-            compact: false,
-            onOpenAttentionInbox: () => {},
-            onInspectTask: () => {},
-            onOpenTeamBoard: () => {},
-            onResolveApproval: async () => {},
-            onRunTaskVerification: async () => {},
-            onStopTask: () => {},
-            onResumeTask: () => {},
-            onQuickApprove: () => {},
-            onArchiveAllDone: () => {},
-            onResumeTeam: () => {},
-            onDisbandCompletedTeams: () => {},
-            onQuoteTaskToMaster: () => {},
-            onQuoteTeamToMaster: () => {},
-            onQuoteProjectToMaster: () => {},
-            onConfigureProject: () => {},
-            onApplyComposerPrefill: () => {},
-            onSendMaster: async () => {},
-            onPromptMaster: () => {},
-            onPickFolder: async () => {},
-            onResetMaster: async () => {},
-            onToggleCompact: () => {},
-            onOpenSettings: () => {},
-            onOpenOnboarding: () => {},
-          }),
+    // AttentionItemCard: clickable title & team badge, overflow menu instead of duplicate inspect buttons
+    const attentionItem: AttentionItem = {
+      id: "delivery:task-1",
+      category: AttentionCategory.ReadyForDelivery,
+      priority: 1,
+      primaryAction: AttentionPrimaryAction.ReviewAndDeliver,
+      approvalKind: AttentionApprovalKind.Approval,
+      taskId: "task-1",
+      teamId: "team-ui",
+      teamTitle: "Team ui",
+      memberName: "coder",
+      projectId: "proj-1",
+      projectName: "agent-teams",
+      title: "Ready to ship",
+      summary: "All tests passed",
+      diffFilesCount: 2,
+      diffAdditions: 20,
+      diffDeletions: 4,
+      verifyRetriesUsed: 0,
+      maxAutoVerifyRetries: 2,
+      hasVerifyCommand: true,
+      latestReceiptPassed: true,
+      canMergeLocally: true,
+      canCreatePr: false,
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_000_000,
+    };
+    const attentionHtml = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(AttentionItemCard, {
+          item: attentionItem,
+          linkedTask: doneTask,
+          onResolveApproval: async () => {},
+          onInspectTask: () => {},
+          onOpenTeamBoard: () => {},
+          onRunVerification: async () => {},
+          onDeliverTask: async () => {},
+          onResumeTask: () => {},
+          onArchiveTask: () => {},
+          onQuoteTaskToMaster: () => {},
         }),
       })
     );
-    expect(paletteOpenHtml).toContain("quick-actions-palette");
-    expect(paletteOpenHtml).toContain("z-[80]");
-    expect(paletteOpenHtml).toContain("quick-actions-search-input");
-    expect(paletteOpenHtml).toContain("quick-actions-tab-templates");
-    expect(paletteOpenHtml).toContain("quick-action-row-attention:approval:apr-1");
-    expect(paletteOpenHtml).toContain("quick-action-row-task:t-done");
-    expect(paletteOpenHtml).toContain("quick-action-row-team:team-ui");
-    expect(paletteOpenHtml).toContain("quick-action-row-project:proj-1");
+    expect(attentionHtml).toContain(
+      'data-testid="attention-inspect-task-delivery:task-1"'
+    );
+    expect(attentionHtml).toContain(
+      'data-testid="attention-open-team-delivery:task-1"'
+    );
+    expect(attentionHtml).toContain(
+      'data-testid="attention-overflow-delivery:task-1"'
+    );
   });
 
-  it("guards Enter key handling against IME composition and focused buttons/links, and renders 2-step reset confirmation", () => {
-    // IME composition must never be intercepted
-    expect(
-      shouldQuickActionsHandleEnterKey({
-        isComposing: true,
-        activeElementTagName: "INPUT",
-        activeElementIsSearchInput: true,
-      })
-    ).toBe(false);
-    expect(
-      shouldQuickActionsHandleEnterKey({
-        isComposing: false,
-        keyCode: 229,
-        activeElementTagName: "INPUT",
-        activeElementIsSearchInput: true,
-      })
-    ).toBe(false);
+  it("records local UI action telemetry safely and renders sorted UiActionStatsSection", () => {
+    const recorded: Array<{ actionId: string; surface: string }> = [];
+    setUiActionTrackerSink((actionId, surface) => {
+      recorded.push({ actionId, surface });
+    });
 
-    // Search input Enter runs the active row
-    expect(
-      shouldQuickActionsHandleEnterKey({
-        isComposing: false,
-        activeElementTagName: "INPUT",
-        activeElementIsSearchInput: true,
-      })
-    ).toBe(true);
+    trackUiAction("topbar.open_settings", "top_bar");
+    trackUiAction("   ", "top_bar");
+    expect(recorded).toEqual([
+      { actionId: "topbar.open_settings", surface: "top_bar" },
+    ]);
 
-    // Focused BUTTON / A must pass through to native activation
-    expect(
-      shouldQuickActionsHandleEnterKey({
-        isComposing: false,
-        activeElementTagName: "BUTTON",
-        activeElementIsSearchInput: false,
-      })
-    ).toBe(false);
-    expect(
-      shouldQuickActionsHandleEnterKey({
-        isComposing: false,
-        activeElementTagName: "A",
-        activeElementIsSearchInput: false,
-      })
-    ).toBe(false);
+    const sampleStats: UiActionStat[] = [
+      {
+        actionId: "drawer.open_ide",
+        surface: "task_drawer",
+        clickCount: 2,
+        lastClickedAt: 1_700_000_002_000,
+      },
+      {
+        actionId: "composer.send",
+        surface: "composer",
+        clickCount: 15,
+        lastClickedAt: 1_700_000_005_000,
+      },
+      {
+        actionId: "topbar.open_settings",
+        surface: "top_bar",
+        clickCount: 5,
+        lastClickedAt: 1_700_000_003_000,
+      },
+    ];
 
-    // Inline 2-step confirmation UI for new_master_session
-    const resetEntry = {
-      kind: "workspace" as const,
-      id: "ws:new_master_session",
-      category: "workspace" as const,
-      actionId: "new_master_session" as const,
-      title: "归档当前对话并开启新会话",
-      subtitle: "当前对话自动归档沉淀",
-      keywords: ["reset"],
-    };
-    const rowCallbacks = {
-      runAndClose: () => {},
-      applyTemplateAction: () => {},
-      onOpenAttentionInbox: () => {},
-      onInspectTask: () => {},
-      onOpenTeamBoard: () => {},
-      onResolveApproval: async () => {},
-      onRunTaskVerification: async () => {},
-      onStopTask: () => {},
-      onResumeTask: () => {},
-      onQuickApprove: () => {},
-      onResumeTeam: () => {},
-      onQuoteTaskToMaster: () => {},
-      onQuoteTeamToMaster: () => {},
-      onConfigureProject: () => {},
-    };
+    expect(sortUiActionStats(sampleStats, "desc").map((s) => s.actionId)).toEqual(
+      ["composer.send", "topbar.open_settings", "drawer.open_ide"]
+    );
+    expect(sortUiActionStats(sampleStats, "asc").map((s) => s.actionId)).toEqual(
+      ["drawer.open_ide", "topbar.open_settings", "composer.send"]
+    );
 
-    const idleRowHtml = renderToStaticMarkup(
+    const htmlZh = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
-        children: React.createElement(QuickActionRow, {
-          entry: resetEntry,
-          active: true,
-          compact: false,
-          confirmingReset: false,
-          onHover: () => {},
-          onExecute: () => {},
-          callbacks: rowCallbacks,
+        children: React.createElement(UiActionStatsSection, {
+          statsOverride: sampleStats,
         }),
       })
     );
-    expect(idleRowHtml).not.toContain("quick-action-confirm-reset");
-
-    const confirmRowHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "zh-CN",
-        children: React.createElement(QuickActionRow, {
-          entry: resetEntry,
-          active: true,
-          compact: false,
-          confirmingReset: true,
-          onConfirmReset: () => {},
-          onCancelConfirmReset: () => {},
-          onHover: () => {},
-          onExecute: () => {},
-          callbacks: rowCallbacks,
-        }),
-      })
+    expect(htmlZh).toContain('data-testid="ui-action-stats-section"');
+    expect(htmlZh).toContain("本地 UI 按钮点击统计");
+    expect(htmlZh).toContain("composer.send");
+    expect(htmlZh).toContain("drawer.open_ide");
+    expect(htmlZh).toContain('data-testid="ui-action-stats-sort-btn"');
+    expect(htmlZh).toContain('data-testid="ui-action-stats-clear-btn"');
+    expect(htmlZh.indexOf("composer.send")).toBeLessThan(
+      htmlZh.indexOf("drawer.open_ide")
     );
-    expect(confirmRowHtml).toContain("quick-action-confirm-reset");
-    expect(confirmRowHtml).toContain("quick-action-cancel-reset");
   });
 });

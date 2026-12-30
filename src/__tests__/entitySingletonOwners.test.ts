@@ -166,12 +166,13 @@ describe("computeLatestEntityOwners & MasterMessageRow live-singleton deduplicat
     expect(olderHtml).toContain("cbdc-chain");
     expect(olderHtml).toContain("核查镜像并生成测试部署包");
     expect(olderHtml).not.toContain("执行命令: cat cbdc-deployment/charts/rb.yaml");
-    expect(olderHtml).not.toContain("看进展");
+    expect(olderHtml).not.toContain("inline-task-overflow-");
 
     // Newest owner message: renders full live InlineTaskCard with live step & actions
     expect(newerHtml).not.toContain('data-entity-superseded="true"');
     expect(newerHtml).toContain("执行命令: cat cbdc-deployment/charts/rb.yaml");
-    expect(newerHtml).toContain("看进展");
+    expect(newerHtml).toContain("停止");
+    expect(newerHtml).toContain("inline-task-overflow-");
   });
 
   it("renders both related team card and scoped TasksWidget in the same message without singleton collapse or entity duplication", () => {

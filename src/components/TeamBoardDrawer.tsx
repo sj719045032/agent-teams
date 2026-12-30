@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import type { TeamDetail } from "../types";
 import { api } from "../lib/api";
+import { trackUiAction } from "../lib/uiActionTracker";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
@@ -32,6 +33,10 @@ import { assessTeamDisbandSafety } from "../utils/closureSafety";
 import { useI18n } from "../i18n";
 import { TeamClosureBadge } from "./ClosureSafetyBadge";
 import { TeamDisbandAction } from "./SafeArchiveAction";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "./RowOverflowMenu";
 import { TeamRosterStrip } from "./team-board/TeamRosterStrip";
 import { TeamMessageList } from "./team-board/TeamMessageList";
 
@@ -305,7 +310,10 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   current.members.some(isTaskStoppedOrError)) && (
                   <button
                     type="button"
-                    onClick={() => void onResumeTeam(current.team.id)}
+                    onClick={() => {
+                      trackUiAction("team_drawer.resume", "team_drawer");
+                      void onResumeTeam(current.team.id);
+                    }}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-emerald-200 bg-emerald-500/18 hover:bg-emerald-500/30 border border-emerald-400/30 transition-colors cursor-pointer"
                   >
                     <Play className="w-3 h-3 fill-current" />
@@ -313,37 +321,47 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   </button>
                 )}
               {current &&
-                onRestoreTeam &&
-                isTeamDisbanded(current) && (
-                  <button
-                    type="button"
-                    data-testid="team-drawer-restore-btn"
-                    onClick={() => void onRestoreTeam(current.team.id)}
-                    title={t("team.restoreTitle")}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-sky-200 bg-sky-500/18 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
-                  >
-                    <RotateCcw className="w-3 h-3" />
-                    <span>{t("team.restore")}</span>
-                  </button>
-                )}
-              {current &&
                 currentDisbandPreflight &&
                 isTeamNotDisbanded(current) && (
-                  <TeamDisbandAction
-                    preflight={currentDisbandPreflight}
-                    onConfirmDisband={(force) =>
-                      onDisbandTeam(current.team.id, force)
+                  <RowOverflowMenu
+                    size="sm"
+                    testId="team-drawer-more-btn"
+                    title={t("artifactDrawer.git.moreActions")}
+                    telemetrySurface="team_drawer"
+                    items={
+                      [
+                        {
+                          id: "team_drawer.disband",
+                          render: ({
+                            closeMenu,
+                            dangerItemClassName,
+                            trackClick,
+                          }) => (
+                            <TeamDisbandAction
+                              preflight={currentDisbandPreflight}
+                              onConfirmDisband={(force) => {
+                                trackClick("team_drawer.disband");
+                                closeMenu();
+                                return onDisbandTeam(current.team.id, force);
+                              }}
+                            >
+                              <button
+                                type="button"
+                                role="menuitem"
+                                data-testid="team-drawer-disband-btn"
+                                className={dangerItemClassName}
+                              >
+                                <Power className="w-3.5 h-3.5 shrink-0" />
+                                <span className="truncate">
+                                  {t("team.disband")}
+                                </span>
+                              </button>
+                            </TeamDisbandAction>
+                          ),
+                        },
+                      ] satisfies RowOverflowMenuItem[]
                     }
-                  >
-                    <button
-                      type="button"
-                      data-testid="team-drawer-disband-btn"
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 transition-colors cursor-pointer"
-                    >
-                      <Power className="w-3 h-3" />
-                      <span>{t("team.disband")}</span>
-                    </button>
-                  </TeamDisbandAction>
+                  />
                 )}
               {onTogglePin && (
                 <button

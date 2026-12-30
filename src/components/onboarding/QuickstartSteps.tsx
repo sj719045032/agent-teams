@@ -442,12 +442,6 @@ export const QuickstartSteps: React.FC<QuickstartStepsProps> = ({
           </span>
           <span className="inline-flex items-center gap-1">
             <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-slate-300">
-              ⌘K
-            </kbd>
-            <span>{t("onboarding.quickstart.cheatFocus")}</span>
-          </span>
-          <span className="inline-flex items-center gap-1">
-            <kbd className="px-1.5 py-0.5 rounded bg-tint border border-line font-mono text-[10px] text-slate-300">
               ⌘M
             </kbd>
             <span>{t("onboarding.quickstart.cheatCompact")}</span>

@@ -29,7 +29,6 @@ import { TaskDrawerHeader } from "./task-drawer/TaskDrawerHeader";
 import { TaskDrawerActionBar } from "./task-drawer/TaskDrawerActionBar";
 import { TaskDrawerFeedbackBanner } from "./task-drawer/TaskDrawerFeedbackBanner";
 import { TaskFollowupComposer } from "./task-drawer/TaskFollowupComposer";
-import { TaskDrawerFooter } from "./task-drawer/TaskDrawerFooter";
 import { useTaskDrawerController } from "./task-drawer/useTaskDrawerController";
 
 export type { ArtifactTab };
@@ -166,11 +165,11 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
 
           <TaskDrawerActionBar
             task={task}
+            tab={ctrl.tab}
             teamPeerTasks={ctrl.teamPeerTasks}
             providers={providers}
             switchingProvider={ctrl.switchingProvider}
             onChangeProvider={ctrl.handleChangeProvider}
-            onOpenTeamBoard={onOpenTeamBoard}
             onStopTask={onStopTask}
             onQuickApprove={onQuickApprove}
             onResumeTask={onResumeTask}
@@ -187,17 +186,20 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             creatingPr={ctrl.creatingPr}
             updatingPr={ctrl.updatingPr}
             merging={ctrl.merging}
+            delivering={ctrl.delivering}
             pushing={ctrl.pushing}
             cleaning={ctrl.cleaning}
-            moreMenuOpen={ctrl.moreMenuOpen}
-            moreMenuRef={ctrl.moreMenuRef}
-            onToggleMoreMenu={ctrl.toggleMoreMenu}
-            onCloseMoreMenu={ctrl.closeMoreMenu}
             onCreatePr={ctrl.handleCreatePr}
             onUpdatePr={ctrl.handleUpdatePr}
             onMerge={ctrl.handleMerge}
+            onAtomicMergeAndCleanup={ctrl.handleAtomicMergeAndCleanup}
             onDirectPush={ctrl.handleDirectPush}
             onCleanupWorktree={ctrl.handleCleanupWorktree}
+            onArchiveTask={onArchiveTask}
+            onUnarchiveTask={onUnarchiveTask}
+            onDeleteTask={onDeleteTask}
+            onQuoteToMaster={onQuoteToMaster}
+            onClose={onClose}
           />
 
           {ciState &&
@@ -417,23 +419,6 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               onCancelQueuedFollowup={ctrl.handleCancelQueuedFollowup}
             />
           )}
-
-          <TaskDrawerFooter
-            task={task}
-            tab={ctrl.tab}
-            isRunning={ctrl.isRunning}
-            isArchived={ctrl.isArchived}
-            canMerge={ctrl.canMerge}
-            delivering={ctrl.delivering}
-            cleaning={ctrl.cleaning}
-            onAtomicMergeAndCleanup={ctrl.handleAtomicMergeAndCleanup}
-            onCleanupWorktree={ctrl.handleCleanupWorktree}
-            onArchiveTask={onArchiveTask}
-            onUnarchiveTask={onUnarchiveTask}
-            onDeleteTask={onDeleteTask}
-            onQuoteToMaster={onQuoteToMaster}
-            onClose={onClose}
-          />
         </div>
       )}
     </SlideDrawer>

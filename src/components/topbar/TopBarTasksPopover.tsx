@@ -7,8 +7,10 @@ import {
   ChevronDown,
   Code2,
   CornerDownLeft,
+  ExternalLink,
   FileDiff,
   GitMerge,
+  GitPullRequest,
   PauseCircle,
   Play,
   Radar,
@@ -22,6 +24,7 @@ import {
 } from "lucide-react";
 import type { Task } from "../../types";
 import { api } from "../../lib/api";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import { formatDuration } from "../../lib/format";
 import {
   getTaskSortRank,
@@ -43,6 +46,10 @@ import {
   formatTaskArchiveButtonTitle,
 } from "../ClosureSafetyBadge";
 import { TaskArchiveAction } from "../SafeArchiveAction";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "../RowOverflowMenu";
 import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
@@ -331,10 +338,165 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                 const hasDiff = caps.hasDiff;
                 const preflight = assessTaskArchiveSafety(task, safetyCtx);
 
+                const overflowItems: RowOverflowMenuItem[] = [];
+                if (caps.canRunVerify && onRunTaskVerification) {
+                  overflowItems.push({
+                    id: "task.verify",
+                    label: t("masterChat.inlineCard.verifyNow"),
+                    title: t("masterChat.inlineCard.verifyNowTitle"),
+                    icon: <RefreshCw className="w-3.5 h-3.5 text-amber-300" />,
+                    loading: verifyingTaskId === task.id,
+                    testId: `topbar-verify-task-${task.id}`,
+                    onSelect: async () => {
+                      setVerifyingTaskId(task.id);
+                      try {
+                        await onRunTaskVerification(task.id);
+                      } finally {
+                        setVerifyingTaskId((cur) =>
+                          cur === task.id ? null : cur
+                        );
+                      }
+                    },
+                  });
+                }
+                if (caps.canQuickMerge) {
+                  overflowItems.push({
+                    id: "task.merge",
+                    render: ({ closeMenu, itemClassName, trackClick }) => (
+                      <ConfirmPopover
+                        title={t("topBar.tasks.mergeTitle")}
+                        description={t(
+                          "masterChat.inlineCard.mergeConfirmDesc"
+                        )}
+                        okText={t("common.actions.confirm")}
+                        cancelText={t("common.actions.cancel")}
+                        onConfirm={() => {
+                          trackClick("task.merge");
+                          closeMenu();
+                          void onQuickMerge(task.id);
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className={itemClassName}
+                        >
+                          <GitMerge className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+                          <span className="truncate">
+                            {t("masterChat.inlineCard.merge")}
+                          </span>
+                        </button>
+                      </ConfirmPopover>
+                    ),
+                  });
+                }
+                if (caps.canOpenIde) {
+                  overflowItems.push({
+                    id: "task.open_ide",
+                    label: t("common.actions.openInIde"),
+                    icon: <Code2 className="w-3.5 h-3.5 text-slate-400" />,
+                    testId: `topbar-ide-task-${task.id}`,
+                    onSelect: () => {
+                      void api.openInIde(task.workdir).catch((err) => {
+                        appStoreActions.pushToast({
+                          type: "error",
+                          text: String(err),
+                        });
+                      });
+                    },
+                  });
+                }
+                overflowItems.push({
+                  id: "task.quote_to_master",
+                  label: t("common.actions.quoteToMaster"),
+                  icon: (
+                    <CornerDownLeft className="w-3.5 h-3.5 text-indigo-300" />
+                  ),
+                  onSelect: () => {
+                    onClose();
+                    onQuoteTaskToMaster(task);
+                  },
+                });
+                if (isArch) {
+                  overflowItems.push({
+                    id: "task.unarchive",
+                    dividerBefore: true,
+                    label: t("common.actions.unarchive"),
+                    title: t("topBar.tasks.unarchiveTitle"),
+                    icon: (
+                      <ArchiveRestore className="w-3.5 h-3.5 text-slate-400" />
+                    ),
+                    onSelect: () => onUnarchiveTask(task.id),
+                  });
+                  overflowItems.push({
+                    id: "task.delete_permanent",
+                    render: ({ closeMenu, dangerItemClassName, trackClick }) => (
+                      <ConfirmPopover
+                        title={t("common.confirm.deleteTaskPermanent")}
+                        okText={t("common.actions.delete")}
+                        cancelText={t("common.actions.cancel")}
+                        danger
+                        onConfirm={() => {
+                          trackClick("task.delete_permanent");
+                          closeMenu();
+                          onDeleteTask(task.id);
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          title={t("topBar.tasks.deletePermanentTitle")}
+                          className={dangerItemClassName}
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="truncate">
+                            {t("common.actions.delete")}
+                          </span>
+                        </button>
+                      </ConfirmPopover>
+                    ),
+                  });
+                } else if (!isRun) {
+                  overflowItems.push({
+                    id: "task.archive",
+                    dividerBefore: true,
+                    render: ({ closeMenu, itemClassName, trackClick }) => (
+                      <TaskArchiveAction
+                        preflight={preflight}
+                        onConfirmArchive={(force) => {
+                          trackClick("task.archive");
+                          closeMenu();
+                          onArchiveTask(task.id, force);
+                        }}
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid={`topbar-archive-task-${task.id}`}
+                          title={formatTaskArchiveButtonTitle(preflight, t)}
+                          className={itemClassName}
+                        >
+                          <Archive
+                            className={`w-3.5 h-3.5 shrink-0 ${
+                              preflight.requiresConfirmation
+                                ? "text-amber-400"
+                                : "text-slate-400"
+                            }`}
+                          />
+                          <span className="truncate">
+                            {t("common.actions.archive")}
+                          </span>
+                        </button>
+                      </TaskArchiveAction>
+                    ),
+                  });
+                }
+
                 return (
                   <div
                     key={task.id}
                     onClick={() => {
+                      trackUiAction("task.inspect_row", "topbar_tasks_popover");
                       onClose();
                       onInspectTask(task.id);
                     }}
@@ -413,14 +575,21 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         )}
                       </div>
 
-                      {/* Compact 1-click actions */}
+                      {/* Primary Action + Overflow Menu */}
                       <div
                         className="flex items-center gap-1 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {isWait && (
                           <button
-                            onClick={() => onQuickApprove(task.id)}
+                            type="button"
+                            onClick={() => {
+                              trackUiAction(
+                                "task.quick_approve",
+                                "topbar_tasks_popover"
+                              );
+                              onQuickApprove(task.id);
+                            }}
                             className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-100 hover:bg-amber-500/35 text-[10.5px] font-medium cursor-pointer"
                           >
                             <ShieldCheck className="w-3 h-3" />
@@ -429,7 +598,11 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         )}
                         {isRun && (
                           <button
-                            onClick={() => onStopTask(task.id)}
+                            type="button"
+                            onClick={() => {
+                              trackUiAction("task.stop", "topbar_tasks_popover");
+                              onStopTask(task.id);
+                            }}
                             title={t("topBar.tasks.stopTitle")}
                             className="p-1 rounded text-rose-300 hover:bg-rose-500/20 cursor-pointer"
                           >
@@ -438,7 +611,14 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         )}
                         {(isStop || isErr) && (
                           <button
-                            onClick={() => onResumeTask(task)}
+                            type="button"
+                            onClick={() => {
+                              trackUiAction(
+                                "task.resume",
+                                "topbar_tasks_popover"
+                              );
+                              onResumeTask(task);
+                            }}
                             title={
                               isErr
                                 ? t("common.actions.retry")
@@ -449,9 +629,32 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                             <Play className="w-3 h-3 fill-current" />
                           </button>
                         )}
+                        {caps.canOpenPr && task.prUrl && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              trackUiAction(
+                                "task.open_pr",
+                                "topbar_tasks_popover"
+                              );
+                              void api.openExternalUrl(task.prUrl!);
+                            }}
+                            title={t("artifactDrawer.pr.openInBrowser")}
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 cursor-pointer"
+                          >
+                            <GitPullRequest className="w-3 h-3" />
+                            <span>PR</span>
+                            <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+                          </button>
+                        )}
                         {isDone && hasDiff && (
                           <button
+                            type="button"
                             onClick={() => {
+                              trackUiAction(
+                                "task.view_diff",
+                                "topbar_tasks_popover"
+                              );
                               onClose();
                               onInspectTask(task.id, "diff");
                             }}
@@ -461,128 +664,12 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                             <FileDiff className="w-3.5 h-3.5" />
                           </button>
                         )}
-                        {caps.canRunVerify && onRunTaskVerification && (
-                          <button
-                            type="button"
-                            data-testid={`topbar-verify-task-${task.id}`}
-                            disabled={verifyingTaskId === task.id}
-                            onClick={async () => {
-                              setVerifyingTaskId(task.id);
-                              try {
-                                await onRunTaskVerification(task.id);
-                              } finally {
-                                setVerifyingTaskId((cur) =>
-                                  cur === task.id ? null : cur
-                                );
-                              }
-                            }}
-                            title={t("masterChat.inlineCard.verifyNowTitle")}
-                            className="p-1 rounded text-amber-300 hover:bg-amber-500/20 cursor-pointer disabled:opacity-45"
-                          >
-                            <RefreshCw
-                              className={`w-3.5 h-3.5 ${
-                                verifyingTaskId === task.id
-                                  ? "animate-spin"
-                                  : ""
-                              }`}
-                            />
-                          </button>
-                        )}
-                        {caps.canQuickMerge && (
-                          <ConfirmPopover
-                            title={t("topBar.tasks.mergeTitle")}
-                            description={t(
-                              "masterChat.inlineCard.mergeConfirmDesc"
-                            )}
-                            okText={t("common.actions.confirm")}
-                            cancelText={t("common.actions.cancel")}
-                            onConfirm={() => onQuickMerge(task.id)}
-                          >
-                            <button
-                              type="button"
-                              title={t("topBar.tasks.mergeTitle")}
-                              className="p-1 rounded text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
-                            >
-                              <GitMerge className="w-3.5 h-3.5" />
-                            </button>
-                          </ConfirmPopover>
-                        )}
-                        {caps.canOpenIde && (
-                          <button
-                            type="button"
-                            data-testid={`topbar-ide-task-${task.id}`}
-                            onClick={() =>
-                              void api.openInIde(task.workdir).catch((err) => {
-                                appStoreActions.pushToast({
-                                  type: "error",
-                                  text: String(err),
-                                });
-                              })
-                            }
-                            title={t("common.actions.openInIde")}
-                            aria-label={t("common.actions.openInIde")}
-                            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-                          >
-                            <Code2 className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <button
-                          onClick={() => {
-                            onClose();
-                            onQuoteTaskToMaster(task);
-                          }}
-                          title={t("topBar.tasks.quoteTitle")}
-                          className="p-1 rounded text-slate-400 hover:text-indigo-200 hover:bg-tint-strong cursor-pointer"
-                        >
-                          <CornerDownLeft className="w-3.5 h-3.5" />
-                        </button>
-                        {isArch ? (
-                          <button
-                            onClick={() => onUnarchiveTask(task.id)}
-                            title={t("topBar.tasks.unarchiveTitle")}
-                            className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-                          >
-                            <ArchiveRestore className="w-3.5 h-3.5" />
-                          </button>
-                        ) : !isRun ? (
-                          <TaskArchiveAction
-                            preflight={preflight}
-                            onConfirmArchive={(force) =>
-                              onArchiveTask(task.id, force)
-                            }
-                          >
-                            <button
-                              type="button"
-                              data-testid={`topbar-archive-task-${task.id}`}
-                              title={formatTaskArchiveButtonTitle(preflight, t)}
-                              className={`p-1 rounded cursor-pointer ${
-                                preflight.requiresConfirmation
-                                  ? "text-amber-400/90 hover:text-amber-200 hover:bg-amber-500/15"
-                                  : preflight.safeForBatchArchive
-                                  ? "text-emerald-400/80 hover:text-emerald-200 hover:bg-emerald-500/15"
-                                  : "text-slate-500 hover:text-slate-200 hover:bg-tint-strong"
-                              }`}
-                            >
-                              <Archive className="w-3.5 h-3.5" />
-                            </button>
-                          </TaskArchiveAction>
-                        ) : null}
-                        {isArch && (
-                          <ConfirmPopover
-                            title={t("common.confirm.deleteTaskPermanent")}
-                            okText={t("common.actions.delete")}
-                            cancelText={t("common.actions.cancel")}
-                            danger
-                            onConfirm={() => onDeleteTask(task.id)}
-                          >
-                            <button
-                              title={t("topBar.tasks.deletePermanentTitle")}
-                              className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </ConfirmPopover>
-                        )}
+                        <RowOverflowMenu
+                          items={overflowItems}
+                          testId={`topbar-task-overflow-${task.id}`}
+                          title={t("artifactDrawer.git.moreActions")}
+                          telemetrySurface="topbar_tasks_popover"
+                        />
                       </div>
                     </div>
 

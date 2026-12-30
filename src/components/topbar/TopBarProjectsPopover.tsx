@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
-  AtSign,
   ChevronDown,
   Code2,
   FolderGit2,
@@ -14,6 +13,7 @@ import {
 } from "lucide-react";
 import type { Project, Task, TeamDetail } from "../../types";
 import { api } from "../../lib/api";
+import { trackUiAction } from "../../lib/uiActionTracker";
 import {
   appStoreActions,
   selectProjectActiveWorkMap,
@@ -23,8 +23,10 @@ import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectActiveBadge } from "../ProjectActiveBadge";
-import { ProjectQuickDispatchMenu } from "../ProjectQuickDispatchMenu";
-import type { ComposerPrefill } from "../composer/mentionHelpers";
+import {
+  RowOverflowMenu,
+  type RowOverflowMenuItem,
+} from "../RowOverflowMenu";
 
 interface TopBarProjectsPopoverProps {
   projects: Project[];
@@ -34,7 +36,6 @@ interface TopBarProjectsPopoverProps {
   onToggle: () => void;
   onClose: () => void;
   onQuoteProjectToMaster: (project: Project) => void;
-  onApplyComposerPrefill?: (prefill: ComposerPrefill) => void;
   onConfigureProject?: (projectId: string) => void;
   onDeleteProject: (projectId: string) => void;
   onPromptMaster: (text: string, autoSend?: boolean) => void;
@@ -48,7 +49,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
   onToggle,
   onClose,
   onQuoteProjectToMaster,
-  onApplyComposerPrefill,
   onConfigureProject,
   onDeleteProject,
   onPromptMaster,
@@ -167,10 +167,83 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                     (p.deliveryPolicy &&
                       p.deliveryPolicy !== "keep_worktree_for_review")
                 );
+                const overflowItems: RowOverflowMenuItem[] = [
+                  {
+                    id: "project.open_terminal",
+                    label: t("topBar.projects.openTerminal"),
+                    icon: <Terminal className="w-3.5 h-3.5 text-slate-400" />,
+                    testId: `topbar-project-terminal-${p.id}`,
+                    onSelect: () => {
+                      void api.openInTerminal(p.path).catch((err) => {
+                        appStoreActions.pushToast({
+                          type: "error",
+                          text: String(err),
+                        });
+                      });
+                    },
+                  },
+                ];
+                if (onConfigureProject) {
+                  overflowItems.push({
+                    id: "project.configure",
+                    label: t("topBar.projects.configureProject"),
+                    icon: (
+                      <SlidersHorizontal
+                        className={`w-3.5 h-3.5 ${
+                          hasCustomPolicy
+                            ? "text-indigo-300"
+                            : "text-slate-400"
+                        }`}
+                      />
+                    ),
+                    testId: `topbar-project-settings-${p.id}`,
+                    onSelect: () => {
+                      onClose();
+                      onConfigureProject(p.id);
+                    },
+                  });
+                }
+                overflowItems.push({
+                  id: "project.remove",
+                  dividerBefore: true,
+                  render: ({ closeMenu, dangerItemClassName, trackClick }) => (
+                    <ConfirmPopover
+                      title={t("common.confirm.removeProjectTitle", {
+                        name: p.name,
+                      })}
+                      description={t("common.confirm.removeProjectDesc")}
+                      okText={t("common.actions.remove")}
+                      cancelText={t("common.actions.cancel")}
+                      danger
+                      onConfirm={() => {
+                        trackClick("project.remove");
+                        closeMenu();
+                        onDeleteProject(p.id);
+                      }}
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        title={t("topBar.projects.removeProject")}
+                        className={dangerItemClassName}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span className="truncate">
+                          {t("topBar.projects.removeProject")}
+                        </span>
+                      </button>
+                    </ConfirmPopover>
+                  ),
+                });
+
                 return (
                   <div
                     key={p.id}
                     onClick={() => {
+                      trackUiAction(
+                        "project.quote_to_master",
+                        "topbar_projects_popover"
+                      );
                       onClose();
                       onQuoteProjectToMaster(p);
                     }}
@@ -188,93 +261,32 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                         className="flex items-center gap-0.5 opacity-85 group-hover:opacity-100 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {onApplyComposerPrefill && (
-                          <ProjectQuickDispatchMenu
-                            project={p}
-                            compact
-                            onDispatch={onApplyComposerPrefill}
-                            onAfterSelect={onClose}
-                          />
-                        )}
                         <button
+                          type="button"
                           onClick={() => {
-                            onClose();
-                            onQuoteProjectToMaster(p);
-                          }}
-                          title={t("widgets.projects.dispatch")}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] font-medium text-emerald-300 hover:text-emerald-100 hover:bg-emerald-500/20 cursor-pointer"
-                        >
-                          <AtSign className="w-3 h-3" />
-                          <span>{t("widgets.projects.dispatch")}</span>
-                        </button>
-                        <button
-                          onClick={() =>
+                            trackUiAction(
+                              "project.open_ide",
+                              "topbar_projects_popover"
+                            );
                             void api.openInIde(p.path).catch((err) => {
                               appStoreActions.pushToast({
                                 type: "error",
                                 text: String(err),
                               });
-                            })
-                          }
+                            });
+                          }}
                           title={t("topBar.projects.openIde")}
                           className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[11px] text-slate-300 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
                         >
                           <Code2 className="w-3.5 h-3.5" />
                           <span>{t("widgets.projects.openIde")}</span>
                         </button>
-                        <button
-                          type="button"
-                          data-testid={`topbar-project-terminal-${p.id}`}
-                          onClick={() =>
-                            void api.openInTerminal(p.path).catch((err) => {
-                              appStoreActions.pushToast({
-                                type: "error",
-                                text: String(err),
-                              });
-                            })
-                          }
-                          title={t("topBar.projects.openTerminal")}
-                          aria-label={t("topBar.projects.openTerminal")}
-                          className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-tint-strong cursor-pointer"
-                        >
-                          <Terminal className="w-3.5 h-3.5" />
-                        </button>
-                        {onConfigureProject && (
-                          <button
-                            type="button"
-                            data-testid={`topbar-project-settings-${p.id}`}
-                            onClick={() => {
-                              onClose();
-                              onConfigureProject(p.id);
-                            }}
-                            aria-label={t("topBar.projects.configureProject")}
-                            title={t("topBar.projects.configureProject")}
-                            className={`p-1 rounded transition-colors cursor-pointer ${
-                              hasCustomPolicy
-                                ? "text-indigo-300 hover:text-indigo-100 hover:bg-indigo-500/20"
-                                : "text-slate-400 hover:text-indigo-200 hover:bg-tint-strong"
-                            }`}
-                          >
-                            <SlidersHorizontal className="w-3.5 h-3.5" />
-                          </button>
-                        )}
-                        <ConfirmPopover
-                          title={t("common.confirm.removeProjectTitle", {
-                            name: p.name,
-                          })}
-                          description={t("common.confirm.removeProjectDesc")}
-                          okText={t("common.actions.remove")}
-                          cancelText={t("common.actions.cancel")}
-                          danger
-                          onConfirm={() => onDeleteProject(p.id)}
-                        >
-                          <button
-                            title={t("topBar.projects.removeProject")}
-                            className="p-1 rounded text-slate-500 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </ConfirmPopover>
+                        <RowOverflowMenu
+                          items={overflowItems}
+                          testId={`topbar-project-overflow-${p.id}`}
+                          title={t("artifactDrawer.git.moreActions")}
+                          telemetrySurface="topbar_projects_popover"
+                        />
                       </div>
                     </div>
 

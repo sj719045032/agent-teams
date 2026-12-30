@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 20;
+pub const LATEST_SCHEMA_VERSION: u32 = 21;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +226,16 @@ pub struct TelemetrySummary {
     pub mcp_tools: McpTelemetryStats,
 }
 
+/// Local UI button click telemetry counter (schema v21).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiActionStat {
+    pub action_id: String,
+    pub surface: String,
+    pub click_count: i64,
+    pub last_clicked_at: i64,
+}
+
 static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -326,6 +336,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 20,
         name: "task_workspace_baseline",
         up: migrate_v20_task_workspace_baseline,
+    },
+    Migration {
+        version: 21,
+        name: "ui_action_stats",
+        up: migrate_v21_ui_action_stats,
     },
 ];
 
@@ -1233,6 +1248,23 @@ fn migrate_v20_task_workspace_baseline(conn: &Connection) -> Result<()> {
         "tasks",
         "workspace_mutated",
         "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    Ok(())
+}
+
+fn migrate_v21_ui_action_stats(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS ui_action_stats (
+            action_id TEXT NOT NULL,
+            surface TEXT NOT NULL,
+            click_count INTEGER NOT NULL DEFAULT 0,
+            last_clicked_at INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (action_id, surface)
+        );
+        CREATE INDEX IF NOT EXISTS idx_ui_action_stats_clicks
+            ON ui_action_stats (click_count DESC, last_clicked_at DESC);
+        ",
     )?;
     Ok(())
 }
@@ -2382,6 +2414,37 @@ mod tests {
             assert!(
                 column_exists(&conn, "tasks", col).unwrap(),
                 "expected tasks.{col}"
+            );
+        }
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v21_ui_action_stats_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v20: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 20)
+            .collect();
+        run_migration_list(&conn, &up_to_v20).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 20);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 20);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (21..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        assert!(table_exists(&conn, "ui_action_stats").unwrap());
+        for col in ["action_id", "surface", "click_count", "last_clicked_at"] {
+            assert!(
+                column_exists(&conn, "ui_action_stats", col).unwrap(),
+                "expected ui_action_stats.{col}"
             );
         }
 
