@@ -11,6 +11,7 @@
 
 mod attach;
 mod batch_plan;
+mod ci_heal;
 mod engine;
 mod governance;
 mod policy;
@@ -19,10 +20,12 @@ mod prompt;
 pub use crate::models::PendingContinuation;
 pub use attach::resolve_continuation_trigger;
 pub use batch_plan::CallbackBatchPlan;
+pub use ci_heal::CiSelfHealOutcome;
 pub use engine::{MasterContinuationEngine, SettlementInFlightGuard};
 pub use policy::{
-    decide_callback_mode, decide_post_task_action, effective_autonomy_level,
-    effective_batch_autonomy_level, CallbackContinuationContext, CallbackDirective,
+    decide_callback_mode, decide_ci_failure_action, decide_post_task_action,
+    effective_autonomy_level, effective_batch_autonomy_level, CallbackContinuationContext,
+    CallbackDirective, CiFailureContext, CiFailureDirective, CiSelfHealBlockReason,
     PassiveCallbackReason, PostTaskContext, PostTaskDirective, PostTaskReceiptSnapshot,
 };
 pub use prompt::{build_callback_prompt, build_callback_prompt_with_context, CallbackPromptContext};

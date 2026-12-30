@@ -1658,3 +1658,90 @@ fn invariant_no_bare_task_or_team_status_strings_in_core_production_code() {
         violations.join("\n")
     );
 }
+
+#[tokio::test]
+async fn invariant_ci_self_heal_never_heals_dirty_or_shared_worktree_and_never_bypasses_receipt_gate()
+{
+    use agent_teams_core::models::{CiStatus, TaskCiState};
+    use agent_teams_core::services::continuation_service::{
+        CiSelfHealBlockReason, CiSelfHealOutcome,
+    };
+
+    let mut fixture = WorktreeDeliveryFixture::new(
+        "ci-heal-inv",
+        Some("true"),
+        DeliveryPolicy::CreateReadyPr,
+    )
+    .await;
+    let task = fixture.create_committed_worktree_task("CI invariant task", "ci.txt", "v1\n");
+    let wt_path = Path::new(&task.workdir);
+    let head_sha = git::head_commit_sha(wt_path).expect("head sha");
+    let project = fixture
+        .harness
+        .db
+        .get_project(&fixture.project_id)
+        .unwrap()
+        .unwrap();
+
+    // Even in HandsFree mode, dirty and shared worktrees MUST NEVER trigger CI self-heal.
+    let mut settings = fixture.harness.db.load_settings().unwrap();
+    settings.default_autonomy_level = AutonomyLevel::HandsFree;
+    settings.max_auto_verify_retries = 2;
+    fixture.harness.db.save_settings(&settings).unwrap();
+
+    let now = Utc::now().timestamp_millis();
+    let mut ci_state = TaskCiState {
+        task_id: task.id.clone(),
+        pr_url: Some("https://github.com/acme/repo/pull/999".into()),
+        head_sha: head_sha.clone(),
+        status: CiStatus::Failing,
+        total_checks: 1,
+        passed_checks: 0,
+        failed_checks: 1,
+        pending_checks: 0,
+        failed_check_names: vec!["CI / test".into()],
+        failure_summary: "assertion failed".into(),
+        run_id: Some("12345".into()),
+        heal_blocked_reason: None,
+        heal_attempts_for_sha: 0,
+        last_healed_sha: None,
+        checked_at: now,
+        updated_at: now,
+    };
+
+    // 1. Shared worktree -> strictly blocked
+    assert_eq!(
+        fixture
+            .harness
+            .orch
+            .continuation_service
+            .handle_ci_failure_for_task(&task, &project, &mut ci_state, false, true, true),
+        CiSelfHealOutcome::Blocked(CiSelfHealBlockReason::SharedWorktree)
+    );
+
+    // 2. Dirty worktree -> strictly blocked
+    std::fs::write(wt_path.join("uncommitted.txt"), "wip\n").unwrap();
+    assert_eq!(
+        fixture
+            .harness
+            .orch
+            .continuation_service
+            .handle_ci_failure_for_task(&task, &project, &mut ci_state, false, false, true),
+        CiSelfHealOutcome::Blocked(CiSelfHealBlockReason::WorktreeDirty)
+    );
+    std::fs::remove_file(wt_path.join("uncommitted.txt")).unwrap();
+
+    // 3. Even when CI state exists on an unverified worktree, delivery MUST still fail closed
+    //    until a fresh tree-hash-bound VerificationReceipt is produced.
+    let err = fixture
+        .harness
+        .orch
+        .deliver_task(&task.id, DeliveryAction::MergeAndCleanup, false)
+        .await
+        .expect_err("CI state must never bypass VerificationReceipt tree-hash gate");
+    assert!(
+        err.contains("验证") || err.contains("Verification"),
+        "expected verification gate error, got: {}",
+        err
+    );
+}

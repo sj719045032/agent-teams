@@ -45,6 +45,32 @@ export interface TaskVerificationUpdatedEvent {
   receipt: VerificationReceipt;
 }
 
+export type CiStatus = "pending" | "passing" | "failing" | "unknown";
+
+export interface TaskCiState {
+  taskId: string;
+  prUrl: string | null;
+  headSha: string;
+  status: CiStatus;
+  totalChecks: number;
+  passedChecks: number;
+  failedChecks: number;
+  pendingChecks: number;
+  failedCheckNames: string[];
+  failureSummary: string;
+  runId: string | null;
+  healBlockedReason: string | null;
+  healAttemptsForSha: number;
+  lastHealedSha: string | null;
+  checkedAt: number;
+  updatedAt: number;
+}
+
+export interface TaskCiUpdatedEvent {
+  taskId: string;
+  ciState: TaskCiState | null;
+}
+
 export interface WorkflowRunUpdatedEvent {
   workflowRun: WorkflowRun;
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { api } from "../lib/api";
 import { appStore } from "../store/appStore";
-import type { Task, WorkflowRun } from "../types";
+import type { Task, TaskCiState, WorkflowRun } from "../types";
 import {
   createInitialSliceVersions,
   type ApprovalDelta,
@@ -57,6 +57,7 @@ export function createBackendBridge(
   const activeTaskTrackers = new Set<Map<string, Task>>();
   const activeApprovalTrackers = new Set<ApprovalDelta[]>();
   const activeWorkflowTrackers = new Set<Map<string, WorkflowRun>>();
+  const activeCiStateTrackers = new Set<Map<string, TaskCiState | null>>();
 
   const reloadAll = async () => {
     if (cancelled) return;
@@ -72,6 +73,7 @@ export function createBackendBridge(
       activeTaskTrackers,
       activeApprovalTrackers,
       activeWorkflowTrackers,
+      activeCiStateTrackers,
     });
   };
 
@@ -242,6 +244,30 @@ export function createBackendBridge(
               ),
             ]
           : []),
+        ...(bridgeApi.onTaskCiUpdated
+          ? [
+              attach(
+                bridgeApi.onTaskCiUpdated((evt) => {
+                  if (cancelled || !evt?.taskId) return;
+                  if (evt.ciState === null) {
+                    for (const tracker of activeCiStateTrackers) {
+                      tracker.set(evt.taskId, null);
+                    }
+                    store.removeTaskCiState(evt.taskId);
+                    return;
+                  }
+                  const normalized: TaskCiState = {
+                    ...evt.ciState,
+                    taskId: evt.ciState.taskId || evt.taskId,
+                  };
+                  for (const tracker of activeCiStateTrackers) {
+                    tracker.set(normalized.taskId, normalized);
+                  }
+                  store.upsertTaskCiState(normalized);
+                })
+              ),
+            ]
+          : []),
         ...(bridgeApi.onWorkflowRunUpdated
           ? [
               attach(
@@ -306,6 +332,7 @@ export function createBackendBridge(
     activeTaskTrackers.clear();
     activeApprovalTrackers.clear();
     activeWorkflowTrackers.clear();
+    activeCiStateTrackers.clear();
     const toUnsub = unsubs.splice(0, unsubs.length);
     for (const u of toUnsub) u();
   };

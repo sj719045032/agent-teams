@@ -1155,6 +1155,26 @@ export interface TranslationDict {
     runFailedToast: string;
   };
 
+  ci: {
+    passingBadge: string;
+    pendingBadge: string;
+    failingBadge: string;
+    unknownBadge: string;
+    checksSummary: string;
+    failedChecksLabel: string;
+    autoHealTriggered: string;
+    blockedDirty: string;
+    blockedShared: string;
+    blockedExhausted: string;
+    blockedSupervised: string;
+    blockedHeadMismatch: string;
+    blockedTeamNotResumable: string;
+    blockedLogDegraded: string;
+    blockedReadOnlyGeneric: string;
+    showFailureLog: string;
+    hideFailureLog: string;
+  };
+
   delivery: {
     mergeAndCleanupBtn: string;
     mergeAndCleanupTitle: string;

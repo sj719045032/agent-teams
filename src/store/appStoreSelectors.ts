@@ -2,6 +2,7 @@ import type {
   BacklogItem,
   PendingContinuation,
   Task,
+  TaskCiState,
   TeamDetail,
   VerificationReceipt,
   WorkflowRun,
@@ -212,6 +213,13 @@ export function selectLatestVerification(
   const list = verificationsByTask[taskId];
   if (!list || list.length === 0) return null;
   return list[0];
+}
+
+export function selectTaskCiState(
+  ciStatesByTask: Record<string, TaskCiState>,
+  taskId: string
+): TaskCiState | null {
+  return ciStatesByTask[taskId] ?? null;
 }
 
 export function selectActiveTeams(teams: TeamDetail[]): TeamDetail[] {

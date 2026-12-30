@@ -3,10 +3,12 @@ import type {
   BacklogItem,
   PendingContinuation,
   Task,
+  TaskCiState,
   WorkflowRun,
 } from "../../types";
 import {
   mergeApprovalsWithDeltas,
+  mergeTaskCiStatesWithDeltas,
   mergeTasksWithDeltas,
   mergeWorkflowRunsWithDeltas,
   type ApprovalDelta,
@@ -26,6 +28,7 @@ export interface HydrateBackendParams {
   activeTaskTrackers: Set<Map<string, Task>>;
   activeApprovalTrackers: Set<ApprovalDelta[]>;
   activeWorkflowTrackers: Set<Map<string, WorkflowRun>>;
+  activeCiStateTrackers: Set<Map<string, TaskCiState | null>>;
 }
 
 export async function hydrateBackendState({
@@ -39,14 +42,17 @@ export async function hydrateBackendState({
   activeTaskTrackers,
   activeApprovalTrackers,
   activeWorkflowTrackers,
+  activeCiStateTrackers,
 }: HydrateBackendParams): Promise<void> {
   const captured = { ...sliceVersions };
   const taskDeltas = new Map<string, Task>();
   const approvalDeltas: ApprovalDelta[] = [];
   const workflowDeltas = new Map<string, WorkflowRun>();
+  const ciStateDeltas = new Map<string, TaskCiState | null>();
   activeTaskTrackers.add(taskDeltas);
   activeApprovalTrackers.add(approvalDeltas);
   activeWorkflowTrackers.add(workflowDeltas);
+  activeCiStateTrackers.add(ciStateDeltas);
 
   bridgeApi
     .listAvailableModels(false)
@@ -113,6 +119,24 @@ export async function hydrateBackendState({
       });
   } else {
     activeWorkflowTrackers.delete(workflowDeltas);
+  }
+
+  if (bridgeApi.listTaskCiStates) {
+    bridgeApi
+      .listTaskCiStates()
+      .then((states) => {
+        if (isCurrentEpoch()) {
+          store.setTaskCiStates(
+            mergeTaskCiStatesWithDeltas(states, ciStateDeltas)
+          );
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        activeCiStateTrackers.delete(ciStateDeltas);
+      });
+  } else {
+    activeCiStateTrackers.delete(ciStateDeltas);
   }
 
   if (bridgeApi.listBacklogItems) {

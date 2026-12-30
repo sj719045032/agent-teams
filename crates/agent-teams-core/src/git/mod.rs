@@ -14,9 +14,11 @@ pub use pr::{
     PreparedPrPush, PreparedWorktreeUpdate,
 };
 pub use remote::{
-    build_web_pr_url, execute_current_branch_push, inspect_git_context, inspect_github_pr_info,
-    prepare_current_branch_push, probe_github_pr_info, push_current_branch, PreparedBranchPush,
-    RemotePrLookupError,
+    build_web_pr_url, execute_current_branch_push, extract_github_actions_run_id,
+    fetch_github_run_failed_log, format_ci_failure_summary, inspect_git_context,
+    inspect_github_pr_info, parse_gh_pr_checks_json, prepare_current_branch_push,
+    probe_github_pr_checks, probe_github_pr_info, push_current_branch, strip_ansi_escape_codes,
+    PreparedBranchPush, RemotePrLookupError,
 };
 pub use worktree::{
     cleanup_worktree, create_worktree_dir, evaluate_worktree_cleanup_safety,

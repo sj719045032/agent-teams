@@ -23,6 +23,7 @@ import { appStoreActions } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { CopyButton } from "../CopyButton";
 import { VerificationReceiptBadge } from "../VerificationReceiptBadge";
+import { CiStatusBadge } from "../CiStatusBadge";
 import { CreatePrPopover, UpdatePrPopover } from "../CreatePrPopover";
 import { ConfirmPopover } from "../ConfirmPopover";
 import {
@@ -185,6 +186,13 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
           />
 
           <VerificationReceiptBadge taskId={task.id} compact />
+
+          {activePrUrl &&
+            !isPrMerged &&
+            !isArchived &&
+            task.isolationType !== "worktree_cleaned" && (
+              <CiStatusBadge taskId={task.id} compact />
+            )}
         </div>
 
         <div className="flex items-center gap-1.5 flex-wrap shrink-0">

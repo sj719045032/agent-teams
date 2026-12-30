@@ -1207,6 +1207,26 @@ export const zhCN = {
     runFailedToast: "验证门禁未通过（退出码 {code}）",
   },
 
+  ci: {
+    passingBadge: "CI 通过",
+    pendingBadge: "CI 运行中",
+    failingBadge: "CI 失败",
+    unknownBadge: "CI 未知",
+    checksSummary: "{passed}/{total} 通过",
+    failedChecksLabel: "失败项：{checks}",
+    autoHealTriggered: "已自动触发自愈修复（本提交第 {attempts} 次）",
+    blockedDirty: "工作区有未提交改动 · 仅只读展示，已阻断自动自愈",
+    blockedShared: "共享工作区 · 仅只读展示，已阻断自动自愈",
+    blockedExhausted: "自动自愈重试已达上限 · 待人工处理",
+    blockedSupervised: "监督模式 · 仅只读展示，未触发自动自愈",
+    blockedHeadMismatch: "本地提交与远端 PR 不一致 · 已阻断自动自愈",
+    blockedTeamNotResumable: "所属小队已暂停或解散 · 已阻断自动自愈",
+    blockedLogDegraded: "CI 失败日志拉取降级 · 仅只读展示",
+    blockedReadOnlyGeneric: "仅只读展示 · 已阻断自动自愈",
+    showFailureLog: "展开 CI 失败摘要",
+    hideFailureLog: "收起 CI 失败摘要",
+  },
+
   delivery: {
     mergeAndCleanupBtn: "合并并清理",
     mergeAndCleanupTitle: "验证并合并回基准分支，随后自动清理？",

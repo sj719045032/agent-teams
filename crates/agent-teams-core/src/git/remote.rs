@@ -4,7 +4,9 @@ use super::{
     current_branch, detect_default_base_branch, git_cmd, is_dirty, is_git_repo,
     run_cmd_with_timeout, GH_AUTH_TIMEOUT, GH_CLI_TIMEOUT, GIT_PUSH_TIMEOUT,
 };
-use crate::models::{PushBranchResult, RemotePrInfo, TaskGitContext};
+use crate::models::{
+    CiStatus, PushBranchResult, RemotePrCheckItem, RemotePrChecks, RemotePrInfo, TaskGitContext,
+};
 use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::process::Command;
@@ -516,17 +518,7 @@ pub(crate) fn parse_gh_pr_info_json(stdout: &[u8]) -> Option<RemotePrInfo> {
     })
 }
 
-/// Read-only lookup of GitHub PR state, `mergedAt`, and `headRefOid` via `gh pr view`
-/// (using per-subprocess matching `GH_TOKEN`, never mutating global `gh` active account state).
-///
-/// Prefers explicit `pr_url` over `branch_name` so deleted or reused branch names never
-/// mis-resolve to an unrelated historical PR. Returns structured [`RemotePrLookupError`] on
-/// offline, unauthenticated, rate-limited, or missing-CLI conditions so callers fail closed.
-pub fn probe_github_pr_info(
-    repo_dir: &str,
-    branch_name: Option<&str>,
-    pr_url: Option<&str>,
-) -> std::result::Result<RemotePrInfo, RemotePrLookupError> {
+fn resolve_github_remote_url(repo_dir: &str) -> std::result::Result<String, RemotePrLookupError> {
     if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
         return Err(RemotePrLookupError::UnsupportedRemote);
     }
@@ -542,7 +534,13 @@ pub fn probe_github_pr_info(
     if !is_github {
         return Err(RemotePrLookupError::UnsupportedRemote);
     }
+    Ok(remote_url)
+}
 
+fn validate_pr_target<'a>(
+    branch_name: Option<&'a str>,
+    pr_url: Option<&'a str>,
+) -> std::result::Result<&'a str, RemotePrLookupError> {
     let pr_ref = pr_url.filter(|s| !s.trim().is_empty());
     let br_ref = branch_name.filter(|s| !s.trim().is_empty());
     let raw_target = pr_ref
@@ -555,6 +553,22 @@ pub fn probe_github_pr_info(
     if target.is_empty() || target.starts_with('-') || target.chars().any(char::is_whitespace) {
         return Err(RemotePrLookupError::UnsupportedRemote);
     }
+    Ok(target)
+}
+
+/// Read-only lookup of GitHub PR state, `mergedAt`, and `headRefOid` via `gh pr view`
+/// (using per-subprocess matching `GH_TOKEN`, never mutating global `gh` active account state).
+///
+/// Prefers explicit `pr_url` over `branch_name` so deleted or reused branch names never
+/// mis-resolve to an unrelated historical PR. Returns structured [`RemotePrLookupError`] on
+/// offline, unauthenticated, rate-limited, or missing-CLI conditions so callers fail closed.
+pub fn probe_github_pr_info(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    pr_url: Option<&str>,
+) -> std::result::Result<RemotePrInfo, RemotePrLookupError> {
+    let remote_url = resolve_github_remote_url(repo_dir)?;
+    let target = validate_pr_target(branch_name, pr_url)?;
     let token = resolve_github_token_for_remote(repo_dir, &remote_url);
 
     let out = match run_gh_cmd(
@@ -588,6 +602,394 @@ pub fn probe_github_pr_info(
 
     parse_gh_pr_info_json(&out.stdout)
         .ok_or_else(|| RemotePrLookupError::Other("invalid gh pr view json".to_string()))
+}
+
+/// Extracts a strictly numeric GitHub Actions workflow `run_id` from a check details URL
+/// (e.g. `https://github.com/org/repo/actions/runs/123456789/job/987654321`).
+pub fn extract_github_actions_run_id(link: &str) -> Option<String> {
+    let trimmed = link.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    let marker = "/actions/runs/";
+    let idx = trimmed.find(marker)?;
+    let rest = &trimmed[idx + marker.len()..];
+    let candidate = rest
+        .split(['/', '?', '#'])
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    if candidate.is_empty() || !candidate.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(candidate.to_string())
+}
+
+/// Strips ANSI CSI/OSC escape sequences and bare CR (`\r`) characters so failed CI logs stay
+/// clean in SQLite, UI, and transient prompts.
+pub fn strip_ansi_escape_codes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... final byte in 0x40..=0x7E
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // OSC sequence: ESC ] ... (BEL `\x07` or ST `ESC \`)
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && matches!(chars.peek(), Some('\\')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if c == '\r' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Truncates `input` from the end (tail) to at most `max_bytes` on a valid UTF-8 boundary.
+pub(crate) fn truncate_tail_utf8_bytes(input: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || input.is_empty() {
+        return String::new();
+    }
+    if input.len() <= max_bytes {
+        return input.to_string();
+    }
+    let mut start = input.len() - max_bytes;
+    while start < input.len() && !input.is_char_boundary(start) {
+        start += 1;
+    }
+    input[start..].to_string()
+}
+
+/// Parses `gh pr checks --json name,state,bucket,link,workflow,description` JSON array into
+/// an aggregated [`RemotePrChecks`] summary.
+pub fn parse_gh_pr_checks_json(stdout: &[u8]) -> Option<RemotePrChecks> {
+    let val = serde_json::from_slice::<serde_json::Value>(stdout).ok()?;
+    let arr = val.as_array()?;
+
+    let mut checks = Vec::with_capacity(arr.len());
+    let mut passed_checks = 0usize;
+    let mut failed_checks = 0usize;
+    let mut pending_checks = 0usize;
+    let mut cancelled_checks = 0usize;
+    let mut failed_check_names: Vec<String> = Vec::new();
+    let mut primary_failed_run_id: Option<String> = None;
+
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unnamed-check")
+            .to_string();
+        let workflow = item
+            .get("workflow")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let bucket = item
+            .get("bucket")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let state = item
+            .get("state")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string();
+        let link = item
+            .get("link")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+            .map(str::to_string);
+
+        let is_fail = bucket == "fail"
+            || (bucket.is_empty()
+                && matches!(
+                    state.as_str(),
+                    "FAILURE" | "ERROR" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+                ));
+        let is_pending = !is_fail
+            && (bucket == "pending"
+                || (bucket.is_empty()
+                    && matches!(
+                        state.as_str(),
+                        "PENDING" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED"
+                    )));
+        let is_cancel = !is_fail
+            && !is_pending
+            && (bucket == "cancel" || (bucket.is_empty() && state == "CANCELLED"));
+        let is_pass = !is_fail
+            && !is_pending
+            && !is_cancel
+            && (matches!(bucket.as_str(), "pass" | "skipping")
+                || (bucket.is_empty()
+                    && matches!(state.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED")));
+
+        if is_fail {
+            failed_checks += 1;
+            let display_name = if workflow.is_empty() || workflow == name {
+                name.clone()
+            } else {
+                format!("{} / {}", workflow, name)
+            };
+            if !failed_check_names.iter().any(|existing| existing == &display_name) {
+                failed_check_names.push(display_name);
+            }
+            if primary_failed_run_id.is_none() {
+                if let Some(ref url) = link {
+                    primary_failed_run_id = extract_github_actions_run_id(url);
+                }
+            }
+        } else if is_pending {
+            pending_checks += 1;
+        } else if is_cancel {
+            cancelled_checks += 1;
+        } else if is_pass {
+            passed_checks += 1;
+        }
+
+        checks.push(RemotePrCheckItem {
+            name,
+            workflow,
+            bucket,
+            state,
+            description,
+            link,
+        });
+    }
+
+    // Canonicalize order so GitHub API ordering jitter never invalidates Stage-2 log caches.
+    failed_check_names.sort();
+
+    let status = if checks.is_empty() {
+        CiStatus::Unknown
+    } else if failed_checks > 0 {
+        CiStatus::Failing
+    } else if pending_checks > 0 {
+        CiStatus::Pending
+    } else if cancelled_checks > 0 {
+        // Never report green `Passing` when any check was cancelled.
+        CiStatus::Unknown
+    } else if passed_checks > 0 {
+        CiStatus::Passing
+    } else {
+        CiStatus::Unknown
+    };
+
+    Some(RemotePrChecks {
+        status,
+        total_checks: checks.len(),
+        passed_checks,
+        failed_checks,
+        pending_checks,
+        failed_check_names,
+        primary_failed_run_id,
+        checks,
+    })
+}
+
+/// Builds a bounded, human- and worker-readable failure summary combining failed check names
+/// and the tail of `gh run view --log-failed` (when available).
+pub fn format_ci_failure_summary(
+    checks: &RemotePrChecks,
+    failed_log: Option<&str>,
+    max_bytes: usize,
+) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    let mut header = String::new();
+    if !checks.failed_check_names.is_empty() {
+        header.push_str("Failed checks: ");
+        header.push_str(&checks.failed_check_names.join(", "));
+    }
+
+    let cleaned_log = failed_log
+        .map(strip_ansi_escape_codes)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    match cleaned_log {
+        Some(log_text) => {
+            if header.is_empty() {
+                truncate_tail_utf8_bytes(&log_text, max_bytes)
+            } else {
+                let prefix = format!("{}\n\n", header);
+                if prefix.len() >= max_bytes {
+                    return truncate_tail_utf8_bytes(&header, max_bytes);
+                }
+                let budget = max_bytes - prefix.len();
+                let tail = truncate_tail_utf8_bytes(&log_text, budget);
+                format!("{}{}", prefix, tail)
+            }
+        }
+        None => {
+            let mut details: Vec<String> = Vec::new();
+            for c in &checks.checks {
+                let is_fail = c.bucket == "fail"
+                    || (c.bucket.is_empty()
+                        && matches!(
+                            c.state.as_str(),
+                            "FAILURE"
+                                | "ERROR"
+                                | "TIMED_OUT"
+                                | "ACTION_REQUIRED"
+                                | "STARTUP_FAILURE"
+                        ));
+                if !is_fail {
+                    continue;
+                }
+                let mut line = if c.workflow.is_empty() || c.workflow == c.name {
+                    c.name.clone()
+                } else {
+                    format!("{} / {}", c.workflow, c.name)
+                };
+                if !c.description.is_empty() {
+                    line.push_str(&format!(": {}", c.description));
+                }
+                if let Some(ref link) = c.link {
+                    line.push_str(&format!(" ({})", link));
+                }
+                details.push(line);
+            }
+            let combined = if details.is_empty() {
+                header
+            } else {
+                details.join("\n")
+            };
+            truncate_tail_utf8_bytes(&combined, max_bytes)
+        }
+    }
+}
+
+/// Stage-1 read-only remote CI check lookup via `gh pr checks --json`.
+///
+/// Handles `gh pr checks` exit code `8` (checks pending) and `1` (checks failed) gracefully
+/// whenever valid JSON is emitted on stdout, and treats `"no checks reported"` as `CiStatus::Unknown`.
+pub fn probe_github_pr_checks(
+    repo_dir: &str,
+    branch_name: Option<&str>,
+    pr_url: Option<&str>,
+) -> std::result::Result<RemotePrChecks, RemotePrLookupError> {
+    let remote_url = resolve_github_remote_url(repo_dir)?;
+    let target = validate_pr_target(branch_name, pr_url)?;
+    let token = resolve_github_token_for_remote(repo_dir, &remote_url);
+
+    let out = match run_gh_cmd(
+        repo_dir,
+        &[
+            "pr",
+            "checks",
+            "--json",
+            "name,state,bucket,link,workflow,description",
+            "--",
+            target,
+        ],
+        token.as_deref(),
+    ) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RemotePrLookupError::CliUnavailable);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(RemotePrLookupError::NetworkOrTimeout);
+        }
+        Err(err) => {
+            return Err(RemotePrLookupError::Other(err.to_string()));
+        }
+    };
+
+    if let Some(parsed) = parse_gh_pr_checks_json(&out.stdout) {
+        return Ok(parsed);
+    }
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("no checks reported") {
+            return Ok(RemotePrChecks::default());
+        }
+        return Err(classify_gh_pr_view_stderr(&stderr));
+    }
+
+    Err(RemotePrLookupError::Other(
+        "invalid gh pr checks json".to_string(),
+    ))
+}
+
+/// Stage-2 lazy failed-step log fetcher via `gh run view <run_id> --log-failed`.
+///
+/// MUST ONLY be invoked when Stage-1 (`probe_github_pr_checks`) reports `CiStatus::Failing`.
+/// Strictly validates `run_id` is ASCII digits before spawning `gh`.
+pub fn fetch_github_run_failed_log(
+    repo_dir: &str,
+    run_id: &str,
+) -> std::result::Result<String, RemotePrLookupError> {
+    let clean_run_id = run_id.trim();
+    if clean_run_id.is_empty() || !clean_run_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RemotePrLookupError::UnsupportedRemote);
+    }
+    let remote_url = resolve_github_remote_url(repo_dir)?;
+    let token = resolve_github_token_for_remote(repo_dir, &remote_url);
+
+    let out = match run_gh_cmd(
+        repo_dir,
+        &["run", "view", clean_run_id, "--log-failed"],
+        token.as_deref(),
+    ) {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(RemotePrLookupError::CliUnavailable);
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+            return Err(RemotePrLookupError::NetworkOrTimeout);
+        }
+        Err(err) => {
+            return Err(RemotePrLookupError::Other(err.to_string()));
+        }
+    };
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(classify_gh_pr_view_stderr(&stderr));
+    }
+
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let cleaned = strip_ansi_escape_codes(&raw);
+    Ok(truncate_tail_utf8_bytes(cleaned.trim(), 4096))
 }
 
 /// Convenience wrapper around [`probe_github_pr_info`] returning `Option<RemotePrInfo>`
@@ -1057,7 +1459,111 @@ mod tests {
                 "target {:?} must be rejected before spawning gh",
                 malicious
             );
+            assert_eq!(
+                probe_github_pr_checks(&repo_str, None, Some(malicious)),
+                Err(RemotePrLookupError::UnsupportedRemote),
+                "checks target {:?} must be rejected before spawning gh",
+                malicious
+            );
         }
+        for bad_run_id in ["", "abc", "123 --web", "-1", "../99"] {
+            assert_eq!(
+                fetch_github_run_failed_log(&repo_str, bad_run_id),
+                Err(RemotePrLookupError::UnsupportedRemote),
+                "run_id {:?} must be rejected before spawning gh",
+                bad_run_id
+            );
+        }
+
+        // Two-stage CI checks JSON parsing, run ID extraction, ANSI stripping & summary formatting
+        let failing_json = br#"[
+            {"name":"lint","workflow":"CI","bucket":"pass","state":"SUCCESS","description":"","link":"https://github.com/acme/demo/actions/runs/111/job/1"},
+            {"name":"cargo-test","workflow":"CI","bucket":"fail","state":"FAILURE","description":"tests failed","link":"https://github.com/acme/demo/actions/runs/222333/job/999"},
+            {"name":"e2e","workflow":"CI","bucket":"pending","state":"IN_PROGRESS","description":"","link":"https://github.com/acme/demo/actions/runs/222333/job/1000"}
+        ]"#;
+        let failing = parse_gh_pr_checks_json(failing_json).expect("failing checks should parse");
+        assert_eq!(failing.status, CiStatus::Failing);
+        assert_eq!(failing.total_checks, 3);
+        assert_eq!(failing.passed_checks, 1);
+        assert_eq!(failing.failed_checks, 1);
+        assert_eq!(failing.pending_checks, 1);
+        assert_eq!(failing.failed_check_names, vec!["CI / cargo-test"]);
+        assert_eq!(failing.primary_failed_run_id.as_deref(), Some("222333"));
+
+        let pending_json = br#"[
+            {"name":"lint","workflow":"CI","bucket":"pass","state":"SUCCESS"},
+            {"name":"build","workflow":"CI","bucket":"pending","state":"IN_PROGRESS"}
+        ]"#;
+        let pending = parse_gh_pr_checks_json(pending_json).expect("pending checks should parse");
+        assert_eq!(pending.status, CiStatus::Pending);
+        assert!(pending.failed_check_names.is_empty());
+        assert_eq!(pending.primary_failed_run_id, None);
+
+        let passing_json = br#"[
+            {"name":"lint","workflow":"CI","bucket":"pass","state":"SUCCESS"},
+            {"name":"optional","workflow":"CI","bucket":"skipping","state":"SKIPPED"}
+        ]"#;
+        let passing = parse_gh_pr_checks_json(passing_json).expect("passing checks should parse");
+        assert_eq!(passing.status, CiStatus::Passing);
+        assert_eq!(passing.passed_checks, 2);
+
+        let empty_checks = parse_gh_pr_checks_json(b"[]").expect("empty checks array should parse");
+        assert_eq!(empty_checks.status, CiStatus::Unknown);
+
+        // Pass + cancel MUST NOT be falsely reported as Passing
+        let pass_plus_cancel_json = br#"[
+            {"name":"lint","workflow":"CI","bucket":"pass","state":"SUCCESS"},
+            {"name":"deploy-check","workflow":"CI","bucket":"cancel","state":"CANCELLED"}
+        ]"#;
+        let pass_plus_cancel =
+            parse_gh_pr_checks_json(pass_plus_cancel_json).expect("cancel checks should parse");
+        assert_eq!(pass_plus_cancel.status, CiStatus::Unknown);
+        assert_eq!(pass_plus_cancel.passed_checks, 1);
+        assert_eq!(pass_plus_cancel.total_checks, 2);
+
+        // Failed check names are canonically sorted regardless of API return order
+        let multi_fail_json = br#"[
+            {"name":"z-test","workflow":"CI","bucket":"fail","state":"FAILURE"},
+            {"name":"a-lint","workflow":"CI","bucket":"fail","state":"FAILURE"}
+        ]"#;
+        let multi_fail = parse_gh_pr_checks_json(multi_fail_json).unwrap();
+        assert_eq!(
+            multi_fail.failed_check_names,
+            vec!["CI / a-lint", "CI / z-test"]
+        );
+
+        // ANSI CSI, OSC (BEL & ST), and bare `\r` are stripped cleanly
+        assert_eq!(
+            strip_ansi_escape_codes(
+                "\x1b]0;title\x07\x1b[31mFAIL\x1b[0m\r\n\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"
+            ),
+            "FAIL\nlink"
+        );
+
+        assert_eq!(
+            extract_github_actions_run_id(
+                "https://github.corp.example/org/repo/actions/runs/4567890/job/123?pr=1"
+            )
+            .as_deref(),
+            Some("4567890")
+        );
+        assert_eq!(
+            extract_github_actions_run_id("https://circleci.com/gh/org/repo/123"),
+            None
+        );
+
+        let summary_with_log = format_ci_failure_summary(
+            &failing,
+            Some("\x1b[31merror[E0308]\x1b[0m: mismatched types"),
+            2048,
+        );
+        assert!(summary_with_log.contains("CI / cargo-test"));
+        assert!(summary_with_log.contains("error[E0308]: mismatched types"));
+        assert!(!summary_with_log.contains("\x1b["));
+
+        let summary_without_log = format_ci_failure_summary(&failing, None, 2048);
+        assert!(summary_without_log.contains("CI / cargo-test"));
+        assert!(summary_without_log.contains("tests failed"));
 
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);

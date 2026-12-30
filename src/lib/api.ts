@@ -46,6 +46,8 @@ import type {
   StartupRecoveryState,
   SystemProfile,
   Task,
+  TaskCiState,
+  TaskCiUpdatedEvent,
   TaskEvent,
   TaskGitContext,
   TaskQueuedFollowupsEvent,
@@ -236,6 +238,9 @@ export const api = {
     invoke<VerificationReceipt>("run_task_verification", { taskId }),
   listTaskVerifications: (taskId: string) =>
     invoke<VerificationReceipt[]>("list_task_verifications", { taskId }),
+  getTaskCiState: (taskId: string) =>
+    invoke<TaskCiState | null>("get_task_ci_state", { taskId }),
+  listTaskCiStates: () => invoke<TaskCiState[]>("list_task_ci_states"),
   deliverTask: (
     taskId: string,
     action: DeliveryAction,
@@ -577,6 +582,10 @@ export const api = {
     listen<TaskVerificationUpdatedEvent>("task-verification-updated", (e) =>
       cb(e.payload)
     ),
+  onTaskCiUpdated: (
+    cb: (evt: TaskCiUpdatedEvent) => void
+  ): Promise<UnlistenFn> =>
+    listen<TaskCiUpdatedEvent>("task-ci-updated", (e) => cb(e.payload)),
   onWorkflowRunUpdated: (
     cb: (evt: WorkflowRunUpdatedEvent) => void
   ): Promise<UnlistenFn> =>

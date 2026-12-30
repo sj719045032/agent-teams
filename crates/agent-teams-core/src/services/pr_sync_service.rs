@@ -1,14 +1,17 @@
-//! Background remote PR merge sensing & safe local worktree cleanup service (`PrSyncService`).
+//! Background remote PR merge & CI sensing service (`PrSyncService`).
 //!
 //! Periodically inspects non-live, PR-linked worktree tasks (excluding projects configured with
-//! `DeliveryPolicy::LocalMergeAndCleanup`) via `gh pr view --json url,state,mergedAt,headRefOid`.
-//! - Fail-Closed on offline, unauthenticated `gh`, missing CLI, rate limits, dirty worktrees,
-//!   active shared peers, or post-merge local commits (silently skipping with backoff on transient
-//!   environmental errors).
-//! - When `state == "MERGED"`, reuses `git::evaluate_worktree_cleanup_safety_with_pr` and
-//!   `GitService::cleanup_verified_safe_worktree_under_lock` to safely remove the local worktree
-//!   and feature branch, mark `ISOLATION_WORKTREE_CLEANED`, archive the task, complete linked
-//!   backlog items, and emit fresh UI state.
+//! `DeliveryPolicy::LocalMergeAndCleanup`) via `gh pr view --json url,state,mergedAt,headRefOid`:
+//! - Only `NotAGitRepo` short-circuits before remote probing (`WorktreeDirty` and shared worktrees
+//!   are decoupled so open PRs still receive read-only CI sensing).
+//! - When `state == "merged"`, reuses `git::evaluate_worktree_cleanup_safety_with_pr` (which still
+//!   blocks dirty worktrees, active shared peers, or post-merge local commits) and
+//!   `GitService::cleanup_verified_safe_worktree_under_lock` to safely clean up and archive.
+//! - When `state == "open"`, runs two-stage lazy CI sensing (`gh pr checks` -> only on failure
+//!   `gh run view --log-failed`), persists `task_ci_states`, emits `task-ci-updated`, and
+//!   delegates CI failures to `ContinuationService` (strictly blocking auto-heal on dirty or
+//!   shared worktrees, and triggering bounded self-heal within `max_auto_verify_retries` for
+//!   clean isolated worktrees without ever bypassing `VerificationReceipt` gating).
 
 use crate::db::Database;
 use crate::git::{self, RemotePrLookupError};
@@ -16,14 +19,19 @@ use crate::host::HostBridge;
 use crate::i18n;
 use crate::logging;
 use crate::models::{
-    CleanedWorktreeItem, DeliveryPolicy, Project, RemotePrInfo, SkippedWorktreeCleanupItem, Task,
-    WorktreeCleanupBlockReason, ISOLATION_WORKTREE,
+    CiStatus, CleanedWorktreeItem, DeliveryPolicy, Project, RemotePrChecks, RemotePrInfo,
+    SkippedWorktreeCleanupItem, Task, TaskCiState, TaskStatus, WorktreeCleanupBlockReason,
+    ISOLATION_SHARED, ISOLATION_WORKTREE,
+};
+use crate::services::continuation_service::{
+    CiSelfHealBlockReason, CiSelfHealOutcome, ContinuationService,
 };
 use crate::services::git_service::{GitService, VerifiedWorktreeCleanupOutcome};
 use crate::services::send_native_notification_if_enabled;
 use crate::services::task_service::TaskService;
 use crate::services::team_service::TeamService;
 use anyhow::Result;
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,12 +51,16 @@ pub(crate) const PR_SYNC_NETWORK_BACKOFF: Duration = Duration::from_secs(5 * 60)
 /// Per-host cooldown applied when `gh` is not authenticated for a GitHub host.
 pub(crate) const PR_SYNC_AUTH_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
-/// Structured summary of a single PR-merge sensing & safe cleanup pass.
+/// Structured summary of a single PR-merge & CI sensing pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrMergeSyncReport {
     pub scanned_count: usize,
     pub cleaned: Vec<CleanedWorktreeItem>,
     pub skipped: Vec<SkippedWorktreeCleanupItem>,
+    pub ci_checked_count: usize,
+    pub ci_failing_count: usize,
+    pub ci_heal_triggered: Vec<String>,
+    pub ci_heal_blocked: Vec<(String, String)>,
     pub probe_errors: usize,
     pub rate_limited: bool,
     pub cli_unavailable: bool,
@@ -64,6 +76,7 @@ pub struct PrSyncServiceDeps {
     pub git_service: Arc<GitService>,
     pub task_service: Arc<TaskService>,
     pub team_service: Arc<TeamService>,
+    pub continuation_service: Arc<ContinuationService>,
     pub shutting_down: Arc<AtomicBool>,
 }
 
@@ -121,6 +134,7 @@ pub struct PrSyncService {
     git_service: Arc<GitService>,
     task_service: Arc<TaskService>,
     team_service: Arc<TeamService>,
+    continuation_service: Arc<ContinuationService>,
     shutting_down: Arc<AtomicBool>,
     backoff_until: Mutex<Option<Instant>>,
     auth_backoff_by_host: Mutex<HashMap<String, Instant>>,
@@ -135,6 +149,7 @@ impl PrSyncService {
             git_service: deps.git_service,
             task_service: deps.task_service,
             team_service: deps.team_service,
+            continuation_service: deps.continuation_service,
             shutting_down: deps.shutting_down,
             backoff_until: Mutex::new(None),
             auth_backoff_by_host: Mutex::new(HashMap::new()),
@@ -142,14 +157,21 @@ impl PrSyncService {
         }
     }
 
-    /// Runs one synchronous PR merge sensing & safe worktree cleanup pass using live `gh pr view`.
+    /// Runs one synchronous PR merge & CI sensing pass using live `gh` commands.
     /// Must be invoked on a blocking thread (never directly on a Tokio async worker thread).
     pub fn sync_merged_prs_once(&self) -> Result<PrMergeSyncReport> {
-        self.sync_merged_prs_with_prober(
+        self.sync_prs_with_probers(
             Instant::now(),
             false,
             git::probe_github_pr_info,
+            git::probe_github_pr_checks,
+            git::fetch_github_run_failed_log,
             |promoted_id| self.task_service.launch_promoted_task(promoted_id),
+            |task, project, ci_state, is_dirty, is_shared, head_match| {
+                self.continuation_service.handle_ci_failure_for_task(
+                    task, project, ci_state, is_dirty, is_shared, head_match,
+                )
+            },
         )
     }
 
@@ -186,21 +208,302 @@ impl PrSyncService {
         }
     }
 
-    /// Evaluates a single candidate task against local fast-fail checks, remote PR status probe,
-    /// `evaluate_worktree_cleanup_safety_with_pr`, and locked TOCTOU-safe cleanup.
-    ///
-    /// Returns `true` if the sweep should short-circuit remaining tasks (e.g. rate-limited,
-    /// `gh` unavailable, or offline).
+    fn handle_remote_lookup_error(
+        &self,
+        err: RemotePrLookupError,
+        task: &Task,
+        project: &Project,
+        pr_host: &str,
+        now: Instant,
+        report: &mut PrMergeSyncReport,
+    ) -> bool {
+        match err {
+            RemotePrLookupError::RateLimited => {
+                self.set_backoff(now + PR_SYNC_RATE_LIMIT_BACKOFF);
+                report.rate_limited = true;
+                report.probe_errors += 1;
+                logging::warn_fields(
+                    "pr-sync",
+                    "gh_rate_limited_backoff",
+                    &[("task_id", &task.id), ("project_id", &project.id)],
+                );
+                true
+            }
+            RemotePrLookupError::CliUnavailable => {
+                self.set_backoff(now + PR_SYNC_CLI_UNAVAILABLE_BACKOFF);
+                report.cli_unavailable = true;
+                report.probe_errors += 1;
+                logging::debug_fields(
+                    "pr-sync",
+                    "gh_cli_unavailable_skip",
+                    &[("task_id", &task.id)],
+                );
+                true
+            }
+            RemotePrLookupError::NetworkOrTimeout => {
+                self.set_backoff(now + PR_SYNC_NETWORK_BACKOFF);
+                report.network_unavailable = true;
+                report.probe_errors += 1;
+                logging::debug_fields(
+                    "pr-sync",
+                    "gh_network_unavailable_skip",
+                    &[("task_id", &task.id)],
+                );
+                true
+            }
+            RemotePrLookupError::NotAuthenticated => {
+                self.set_host_auth_backoff(pr_host.to_string(), now + PR_SYNC_AUTH_BACKOFF);
+                report.probe_errors += 1;
+                logging::debug_fields(
+                    "pr-sync",
+                    "gh_not_authenticated_skip",
+                    &[
+                        ("task_id", &task.id),
+                        ("project_id", &project.id),
+                        ("host", pr_host),
+                    ],
+                );
+                false
+            }
+            RemotePrLookupError::UnsupportedRemote | RemotePrLookupError::Other(_) => {
+                report.probe_errors += 1;
+                logging::debug_fields(
+                    "pr-sync",
+                    "gh_probe_skipped",
+                    &[("task_id", &task.id), ("project_id", &project.id)],
+                );
+                false
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn process_candidate<P, F>(
+    fn sense_open_pr_ci<C, L, H>(
+        &self,
+        task: &Task,
+        project: &Project,
+        repo_dir: &str,
+        pr_host: &str,
+        remote_pr: &RemotePrInfo,
+        effective_pr_url: Option<String>,
+        workdir_exists: bool,
+        has_shared_worktree_peer: bool,
+        now: Instant,
+        checks_prober: &C,
+        log_prober: &L,
+        on_ci_failure: &H,
+        report: &mut PrMergeSyncReport,
+    ) -> Result<(bool, bool)>
+    where
+        C: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<RemotePrChecks, RemotePrLookupError>,
+        L: Fn(&str, &str) -> std::result::Result<String, RemotePrLookupError>,
+        H: Fn(&Task, &Project, &mut TaskCiState, bool, bool, bool) -> CiSelfHealOutcome,
+    {
+        // Stage 1: read-only `gh pr checks` lookup.
+        let checks = match checks_prober(
+            repo_dir,
+            task.branch_name.as_deref(),
+            effective_pr_url.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                let should_abort =
+                    self.handle_remote_lookup_error(err, task, project, pr_host, now, report);
+                return Ok((false, should_abort));
+            }
+        };
+        report.ci_checked_count += 1;
+
+        let existing = self.db.get_task_ci_state(&task.id).ok().flatten();
+        let local_head_sha = if workdir_exists {
+            git::head_commit_sha(Path::new(&task.workdir)).ok()
+        } else {
+            None
+        };
+        let remote_head_sha = remote_pr
+            .head_ref_oid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let head_sha = remote_head_sha
+            .map(str::to_string)
+            .or_else(|| local_head_sha.clone())
+            .unwrap_or_default();
+        let head_sha_matches_local = match (remote_head_sha, local_head_sha.as_deref()) {
+            (Some(remote_sha), Some(local_sha)) => remote_sha.eq_ignore_ascii_case(local_sha),
+            _ => false,
+        };
+
+        // Stage 2 (lazy): fetch `gh run view --log-failed` ONLY when Stage-1 reports `Failing`
+        // AND we have not already persisted a non-degraded failure summary for this exact
+        // `(head_sha, failed_check_names)` snapshot.
+        let mut sorted_failed_names = checks.failed_check_names.clone();
+        sorted_failed_names.sort();
+        sorted_failed_names.dedup();
+
+        let mut stage2_degraded_reason: Option<CiSelfHealBlockReason> = None;
+        let mut stage2_should_abort = false;
+        let failure_summary = if checks.status == CiStatus::Failing {
+            let can_reuse_cached_summary = existing.as_ref().is_some_and(|prev| {
+                let mut prev_names = prev.failed_check_names.clone();
+                prev_names.sort();
+                prev_names.dedup();
+                !head_sha.is_empty()
+                    && prev.head_sha.eq_ignore_ascii_case(&head_sha)
+                    && prev.status == CiStatus::Failing
+                    && prev_names == sorted_failed_names
+                    && prev.heal_blocked_reason.as_deref()
+                        != Some(CiSelfHealBlockReason::LogFetchDegraded.as_str())
+                    && !prev.failure_summary.trim().is_empty()
+            });
+            if can_reuse_cached_summary {
+                existing
+                    .as_ref()
+                    .map(|p| p.failure_summary.clone())
+                    .unwrap_or_default()
+            } else if let Some(ref run_id) = checks.primary_failed_run_id {
+                match log_prober(repo_dir, run_id) {
+                    Ok(raw_log) => git::format_ci_failure_summary(&checks, Some(&raw_log), 4096),
+                    Err(
+                        err @ (RemotePrLookupError::RateLimited
+                        | RemotePrLookupError::CliUnavailable
+                        | RemotePrLookupError::NotAuthenticated),
+                    ) => {
+                        // Persist confirmed Stage-1 `Failing` state before applying backoff/abort
+                        // so UI never loses visibility of the failure.
+                        stage2_should_abort = self.handle_remote_lookup_error(
+                            err, task, project, pr_host, now, report,
+                        );
+                        stage2_degraded_reason = Some(CiSelfHealBlockReason::LogFetchDegraded);
+                        git::format_ci_failure_summary(&checks, None, 4096)
+                    }
+                    Err(RemotePrLookupError::NetworkOrTimeout) => {
+                        // A single huge run log timing out must NOT trigger global network backoff
+                        // or head-of-line block subsequent PRs: degrade only this task to Stage-1
+                        // read-only summary and continue the sweep.
+                        report.probe_errors += 1;
+                        logging::debug_fields(
+                            "pr-sync",
+                            "gh_run_log_timeout_degraded",
+                            &[
+                                ("task_id", &task.id),
+                                ("project_id", &project.id),
+                                ("run_id", run_id),
+                            ],
+                        );
+                        stage2_degraded_reason = Some(CiSelfHealBlockReason::LogFetchDegraded);
+                        git::format_ci_failure_summary(&checks, None, 4096)
+                    }
+                    Err(RemotePrLookupError::UnsupportedRemote | RemotePrLookupError::Other(_)) => {
+                        git::format_ci_failure_summary(&checks, None, 4096)
+                    }
+                }
+            } else {
+                git::format_ci_failure_summary(&checks, None, 4096)
+            }
+        } else {
+            String::new()
+        };
+
+        let same_sha_as_prev = existing
+            .as_ref()
+            .is_some_and(|prev| !head_sha.is_empty() && prev.head_sha.eq_ignore_ascii_case(&head_sha));
+        let now_ms = Utc::now().timestamp_millis();
+        let mut ci_state = TaskCiState {
+            task_id: task.id.clone(),
+            pr_url: effective_pr_url,
+            head_sha,
+            status: checks.status,
+            total_checks: checks.total_checks as i64,
+            passed_checks: checks.passed_checks as i64,
+            failed_checks: checks.failed_checks as i64,
+            pending_checks: checks.pending_checks as i64,
+            failed_check_names: sorted_failed_names,
+            failure_summary,
+            run_id: checks.primary_failed_run_id,
+            heal_blocked_reason: stage2_degraded_reason.map(|r| r.as_str().to_string()),
+            heal_attempts_for_sha: if same_sha_as_prev {
+                existing.as_ref().map(|p| p.heal_attempts_for_sha).unwrap_or(0)
+            } else {
+                0
+            },
+            last_healed_sha: existing.as_ref().and_then(|p| p.last_healed_sha.clone()),
+            checked_at: now_ms,
+            updated_at: now_ms,
+        };
+
+        if checks.status == CiStatus::Failing {
+            report.ci_failing_count += 1;
+            if let Some(degraded) = stage2_degraded_reason {
+                // Stage-2 log fetch degraded: persist confirmed Stage-1 `Failing` summary
+                // conservatively as read-only without launching blind self-heal.
+                self.continuation_service
+                    .persist_ci_state_if_changed(existing.as_ref(), &ci_state);
+                report
+                    .ci_heal_blocked
+                    .push((task.id.clone(), degraded.as_str().to_string()));
+                return Ok((false, stage2_should_abort));
+            }
+            let is_worktree_dirty = workdir_exists && git::is_dirty(&task.workdir);
+            let is_shared_worktree = has_shared_worktree_peer
+                || task.isolation_type == ISOLATION_SHARED
+                || task.inherit_workdir_from.is_some();
+
+            match on_ci_failure(
+                task,
+                project,
+                &mut ci_state,
+                is_worktree_dirty,
+                is_shared_worktree,
+                head_sha_matches_local,
+            ) {
+                CiSelfHealOutcome::Triggered { .. } => {
+                    report.ci_heal_triggered.push(task.id.clone());
+                    return Ok((true, false));
+                }
+                CiSelfHealOutcome::Blocked(reason) => {
+                    report
+                        .ci_heal_blocked
+                        .push((task.id.clone(), reason.as_str().to_string()));
+                    return Ok((false, false));
+                }
+            }
+        }
+
+        // Passing / Pending / Unknown: persist state and emit UI update only on material change.
+        self.continuation_service
+            .persist_ci_state_if_changed(existing.as_ref(), &ci_state);
+        Ok((false, false))
+    }
+
+    /// Evaluates a single candidate task:
+    /// 1. Only `NotAGitRepo` skips before remote read-only lookup (`WorktreeDirty` and shared
+    ///    worktrees are decoupled so open PRs still receive read-only CI sensing).
+    /// 2. Probes `gh pr view --json url,state,mergedAt,headRefOid -- <target>`.
+    /// 3. `state == "merged"` -> 5-step safety evaluator (`WorktreeDirty` / active shared peers
+    ///    still fail-closed) + locked TOCTOU-safe cleanup.
+    /// 4. `state == "open"` -> two-stage lazy CI sensing (`gh pr checks` -> `gh run view --log-failed`)
+    ///    + bounded CI self-heal delegation (`ContinuationService`).
+    ///
+    /// Returns `(mutated, should_abort_sweep)`.
+    #[allow(clippy::too_many_arguments)]
+    fn process_candidate<P, C, L, F, H>(
         &self,
         task: &Task,
         project: &Project,
         has_non_terminal_peer: bool,
+        has_shared_worktree_peer: bool,
         now: Instant,
         ignore_backoff: bool,
-        prober: &P,
+        pr_prober: &P,
+        checks_prober: &C,
+        log_prober: &L,
         on_promoted: &F,
+        on_ci_failure: &H,
         report: &mut PrMergeSyncReport,
     ) -> Result<(bool, bool)>
     where
@@ -209,22 +512,20 @@ impl PrSyncService {
             Option<&str>,
             Option<&str>,
         ) -> std::result::Result<RemotePrInfo, RemotePrLookupError>,
+        C: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<RemotePrChecks, RemotePrLookupError>,
+        L: Fn(&str, &str) -> std::result::Result<String, RemotePrLookupError>,
         F: Fn(&str),
+        H: Fn(&Task, &Project, &mut TaskCiState, bool, bool, bool) -> CiSelfHealOutcome,
     {
-        // 1. Fast local pre-check BEFORE touching the network: avoid pointless `gh` calls when
-        //    the worktree is currently dirty, invalid, or shared with a non-terminal peer.
-        let local_check = git::evaluate_worktree_cleanup_safety_with_pr(
-            &task.workdir,
-            task.base_branch.as_deref(),
-            has_non_terminal_peer,
-            None,
-        );
-        if let Some(
-            reason @ (WorktreeCleanupBlockReason::SharedWithActiveTask
-            | WorktreeCleanupBlockReason::NotAGitRepo
-            | WorktreeCleanupBlockReason::WorktreeDirty),
-        ) = local_check.block_reason
-        {
+        // 1. Minimal local pre-check BEFORE touching the network: ONLY `NotAGitRepo` skips here.
+        //    `WorktreeDirty` and shared worktrees are intentionally NOT short-circuited so open
+        //    PRs can still perform read-only remote CI sensing (auto-heal remains strictly blocked).
+        let workdir_exists = Path::new(&task.workdir).exists();
+        if workdir_exists && !git::is_git_repo(&task.workdir) {
             report.skipped.push(SkippedWorktreeCleanupItem {
                 task_id: task.id.clone(),
                 project: task.project_name.clone(),
@@ -232,8 +533,8 @@ impl PrSyncService {
                 branch_name: task.branch_name.clone(),
                 pr_url: task.pr_url.clone(),
                 pr_state: None,
-                reason,
-                detail: local_check.detail,
+                reason: WorktreeCleanupBlockReason::NotAGitRepo,
+                detail: "目录不是有效的 Git Worktree，已保留现场避免误删。".to_string(),
             });
             return Ok((false, false));
         }
@@ -252,79 +553,50 @@ impl PrSyncService {
         } else {
             task.workdir.as_str()
         };
-        let remote_pr = match prober(repo_dir, task.branch_name.as_deref(), task.pr_url.as_deref())
-        {
-            Ok(info) => info,
-            Err(RemotePrLookupError::RateLimited) => {
-                self.set_backoff(now + PR_SYNC_RATE_LIMIT_BACKOFF);
-                report.rate_limited = true;
-                report.probe_errors += 1;
-                logging::warn_fields(
-                    "pr-sync",
-                    "gh_rate_limited_backoff",
-                    &[("task_id", &task.id), ("project_id", &project.id)],
-                );
-                return Ok((false, true));
-            }
-            Err(RemotePrLookupError::CliUnavailable) => {
-                self.set_backoff(now + PR_SYNC_CLI_UNAVAILABLE_BACKOFF);
-                report.cli_unavailable = true;
-                report.probe_errors += 1;
-                logging::debug_fields(
-                    "pr-sync",
-                    "gh_cli_unavailable_skip",
-                    &[("task_id", &task.id)],
-                );
-                return Ok((false, true));
-            }
-            Err(RemotePrLookupError::NetworkOrTimeout) => {
-                self.set_backoff(now + PR_SYNC_NETWORK_BACKOFF);
-                report.network_unavailable = true;
-                report.probe_errors += 1;
-                logging::debug_fields(
-                    "pr-sync",
-                    "gh_network_unavailable_skip",
-                    &[("task_id", &task.id)],
-                );
-                return Ok((false, true));
-            }
-            Err(RemotePrLookupError::NotAuthenticated) => {
-                self.set_host_auth_backoff(pr_host.clone(), now + PR_SYNC_AUTH_BACKOFF);
-                report.probe_errors += 1;
-                logging::debug_fields(
-                    "pr-sync",
-                    "gh_not_authenticated_skip",
-                    &[
-                        ("task_id", &task.id),
-                        ("project_id", &project.id),
-                        ("host", &pr_host),
-                    ],
-                );
-                return Ok((false, false));
-            }
-            Err(RemotePrLookupError::UnsupportedRemote) | Err(RemotePrLookupError::Other(_)) => {
-                report.probe_errors += 1;
-                logging::debug_fields(
-                    "pr-sync",
-                    "gh_probe_skipped",
-                    &[("task_id", &task.id), ("project_id", &project.id)],
-                );
-                return Ok((false, false));
-            }
-        };
+        let remote_pr =
+            match pr_prober(repo_dir, task.branch_name.as_deref(), task.pr_url.as_deref()) {
+                Ok(info) => info,
+                Err(err) => {
+                    let should_abort =
+                        self.handle_remote_lookup_error(err, task, project, &pr_host, now, report);
+                    return Ok((false, should_abort));
+                }
+            };
 
         let effective_pr_url = remote_pr.url.clone().or_else(|| task.pr_url.clone());
+
+        // 3. Branch by remote PR state: `open` -> CI sensing branch; `closed` -> skip; `merged` -> safe cleanup.
+        if remote_pr.is_open() {
+            report.skipped.push(SkippedWorktreeCleanupItem {
+                task_id: task.id.clone(),
+                project: task.project_name.clone(),
+                title: task.title.clone(),
+                branch_name: task.branch_name.clone(),
+                pr_url: effective_pr_url.clone(),
+                pr_state: Some(remote_pr.state.clone()),
+                reason: WorktreeCleanupBlockReason::PrStillOpen,
+                detail: "关联 PR 仍在审核中（open），尚未合入，已保留 Worktree。".to_string(),
+            });
+            return self.sense_open_pr_ci(
+                task,
+                project,
+                repo_dir,
+                &pr_host,
+                &remote_pr,
+                effective_pr_url,
+                workdir_exists,
+                has_shared_worktree_peer,
+                now,
+                checks_prober,
+                log_prober,
+                on_ci_failure,
+                report,
+            );
+        }
+
         if !remote_pr.is_merged() {
-            let block_reason = if remote_pr.state == "closed" {
-                WorktreeCleanupBlockReason::PrClosedUnmerged
-            } else {
-                WorktreeCleanupBlockReason::PrStillOpen
-            };
-            let detail = if remote_pr.state == "closed" {
-                "关联 PR 已关闭但未合入，已保留 Worktree 等待人工确认。".to_string()
-            } else {
-                "关联 PR 仍在审核中（open），尚未合入，已保留 Worktree。".to_string()
-            };
+            // PR is closed unmerged: clear any stale failing CI state so UI does not linger.
+            self.continuation_service.clear_task_ci_state(&task.id);
             report.skipped.push(SkippedWorktreeCleanupItem {
                 task_id: task.id.clone(),
                 project: task.project_name.clone(),
@@ -332,13 +604,15 @@ impl PrSyncService {
                 branch_name: task.branch_name.clone(),
                 pr_url: effective_pr_url,
                 pr_state: Some(remote_pr.state),
-                reason: block_reason,
-                detail,
+                reason: WorktreeCleanupBlockReason::PrClosedUnmerged,
+                detail: "关联 PR 已关闭但未合入，已保留 Worktree 等待人工确认。".to_string(),
             });
             return Ok((false, false));
         }
 
-        // 3. PR is confirmed MERGED -> reuse unified 5-step safety evaluator before touching disk.
+        // 4. PR is confirmed MERGED -> clear any prior open-PR CI state first, then reuse
+        //    unified 5-step safety evaluator before touching disk.
+        self.continuation_service.clear_task_ci_state(&task.id);
         let safety = git::evaluate_worktree_cleanup_safety_with_pr(
             &task.workdir,
             task.base_branch.as_deref(),
@@ -361,7 +635,7 @@ impl PrSyncService {
             return Ok((false, false));
         }
 
-        // 4. Execute TOCTOU-locked safe cleanup, archival, backlog completion & event logging.
+        // 5. Execute TOCTOU-locked safe cleanup, archival, backlog completion & event logging.
         match self.git_service.cleanup_verified_safe_worktree_under_lock(
             task,
             project,
@@ -424,6 +698,7 @@ impl PrSyncService {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_merged_prs_with_prober<P, F>(
         &self,
         now: Instant,
@@ -438,6 +713,47 @@ impl PrSyncService {
             Option<&str>,
         ) -> std::result::Result<RemotePrInfo, RemotePrLookupError>,
         F: Fn(&str),
+    {
+        self.sync_prs_with_probers(
+            now,
+            ignore_backoff,
+            prober,
+            |_, _, _| Ok(RemotePrChecks::default()),
+            |_, _| Ok(String::new()),
+            on_promoted,
+            |task, project, ci_state, is_dirty, is_shared, head_match| {
+                self.continuation_service.handle_ci_failure_for_task(
+                    task, project, ci_state, is_dirty, is_shared, head_match,
+                )
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sync_prs_with_probers<P, C, L, F, H>(
+        &self,
+        now: Instant,
+        ignore_backoff: bool,
+        pr_prober: P,
+        checks_prober: C,
+        log_prober: L,
+        on_promoted: F,
+        on_ci_failure: H,
+    ) -> Result<PrMergeSyncReport>
+    where
+        P: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<RemotePrInfo, RemotePrLookupError>,
+        C: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<RemotePrChecks, RemotePrLookupError>,
+        L: Fn(&str, &str) -> std::result::Result<String, RemotePrLookupError>,
+        F: Fn(&str),
+        H: Fn(&Task, &Project, &mut TaskCiState, bool, bool, bool) -> CiSelfHealOutcome,
     {
         let _sync_guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -495,20 +811,33 @@ impl PrSyncService {
                         && git::normalize_workdir_key(&other.workdir) == target_key
                         && !other.is_terminal()
                 });
+            let has_shared_worktree_peer = !target_key.is_empty()
+                && all_tasks.iter().any(|other| {
+                    other.id != task.id
+                        && other.project_id == task.project_id
+                        && git::normalize_workdir_key(&other.workdir) == target_key
+                        && !other.has_status(TaskStatus::Archived)
+                });
 
             let (mutated, should_abort) = self.process_candidate(
                 task,
                 project,
                 has_non_terminal_peer,
+                has_shared_worktree_peer,
                 now,
                 ignore_backoff,
-                &prober,
+                &pr_prober,
+                &checks_prober,
+                &log_prober,
                 &on_promoted,
+                &on_ci_failure,
                 &mut report,
             )?;
             if mutated {
                 any_mutated = true;
-                if !target_key.is_empty() {
+                if !target_key.is_empty()
+                    && report.cleaned.iter().any(|c| c.task_id == task.id)
+                {
                     cleaned_workdir_keys.insert(target_key);
                 }
                 if task.team_id.is_some() {
@@ -545,10 +874,16 @@ impl PrSyncService {
             let svc = Arc::clone(&self);
             match tokio::task::spawn_blocking(move || svc.sync_merged_prs_once()).await {
                 Ok(Ok(report)) => {
-                    if !report.cleaned.is_empty() || !report.errors.is_empty() {
+                    if !report.cleaned.is_empty()
+                        || !report.ci_heal_triggered.is_empty()
+                        || !report.errors.is_empty()
+                    {
                         let scanned = report.scanned_count.to_string();
                         let cleaned = report.cleaned.len().to_string();
                         let skipped = report.skipped.len().to_string();
+                        let ci_checked = report.ci_checked_count.to_string();
+                        let ci_failing = report.ci_failing_count.to_string();
+                        let ci_healed = report.ci_heal_triggered.len().to_string();
                         let errors = report.errors.len().to_string();
                         logging::info_fields(
                             "pr-sync",
@@ -557,6 +892,9 @@ impl PrSyncService {
                                 ("scanned", &scanned),
                                 ("cleaned", &cleaned),
                                 ("skipped", &skipped),
+                                ("ci_checked", &ci_checked),
+                                ("ci_failing", &ci_failing),
+                                ("ci_healed", &ci_healed),
                                 ("errors", &errors),
                             ],
                         );
@@ -934,7 +1272,7 @@ mod tests {
         run_git(&task_closed.workdir, &["commit", "-m", "feat: c"]);
         let head_c = git::head_commit_sha(Path::new(&task_closed.workdir)).unwrap();
 
-        // Task D: PR MERGED but worktree dirty -> MUST SKIP WITHOUT CALLING PROBER
+        // Task D: PR MERGED but worktree dirty -> probed for remote state, then safely skipped by 5-step evaluator
         let task_dirty = mk_wt(
             "sync-d-dirty",
             "proj-pr",
@@ -946,6 +1284,7 @@ mod tests {
         std::fs::write(Path::new(&task_dirty.workdir).join("d.txt"), "d\n").unwrap();
         run_git(&task_dirty.workdir, &["add", "-A"]);
         run_git(&task_dirty.workdir, &["commit", "-m", "feat: d"]);
+        let head_d = git::head_commit_sha(Path::new(&task_dirty.workdir)).unwrap();
         std::fs::write(Path::new(&task_dirty.workdir).join("untracked.txt"), "wip\n").unwrap();
 
         // Task E: PR MERGED but local branch has extra commit after merge -> Fail-Closed SKIP
@@ -988,7 +1327,7 @@ mod tests {
             Some("https://github.com/acme/local/pull/107"),
         );
 
-        // Task I: Shared with a LIVE running peer -> MUST SKIP WITHOUT CALLING PROBER
+        // Task I: Shared with a LIVE running peer -> probed for remote state, then safely skipped on MERGED
         let task_live_shared = mk_wt(
             "sync-i-shared",
             "proj-pr",
@@ -997,6 +1336,7 @@ mod tests {
             TaskStatus::Done,
             Some("https://github.com/acme/repo/pull/108"),
         );
+        let head_i = git::head_commit_sha(Path::new(&task_live_shared.workdir)).unwrap();
         let live_peer = sample_task(
             "sync-i-peer-running",
             "proj-pr",
@@ -1009,7 +1349,7 @@ mod tests {
         );
         db.insert_task(&live_peer).unwrap();
 
-        // Task J: Shared with a STANDBY peer (e.g. team @reviewer awaiting @mention) -> MUST SKIP WITHOUT CALLING PROBER
+        // Task J: Shared with a STANDBY peer -> probed for remote state, then safely skipped on MERGED
         let task_standby_shared = mk_wt(
             "sync-j-standby-shared",
             "proj-pr",
@@ -1018,6 +1358,7 @@ mod tests {
             TaskStatus::Done,
             Some("https://github.com/acme/repo/pull/109"),
         );
+        let head_j = git::head_commit_sha(Path::new(&task_standby_shared.workdir)).unwrap();
         let standby_peer = sample_task(
             "sync-j-peer-standby",
             "proj-pr",
@@ -1029,6 +1370,21 @@ mod tests {
             None,
         );
         db.insert_task(&standby_peer).unwrap();
+
+        // Task K: Existing directory that is NOT a git repo -> MUST STILL SKIP BEFORE CALLING PROBER
+        let non_git_dir = base_dir.join("not-a-git-repo");
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+        let task_not_git = sample_task(
+            "sync-k-not-git",
+            "proj-pr",
+            TaskStatus::Done,
+            ISOLATION_WORKTREE,
+            &non_git_dir.to_string_lossy(),
+            Some("feat/not-git".into()),
+            Some("main".into()),
+            Some("https://github.com/acme/repo/pull/110"),
+        );
+        db.insert_task(&task_not_git).unwrap();
 
         let probed_urls: RefCell<Vec<String>> = RefCell::new(Vec::new());
         let prober = |_repo_dir: &str, _branch: Option<&str>, pr_url: Option<&str>| {
@@ -1053,6 +1409,12 @@ mod tests {
                     merged_at: None,
                     head_ref_oid: Some(head_c.clone()),
                 }),
+                "https://github.com/acme/repo/pull/104" => Ok(RemotePrInfo {
+                    url: Some(url),
+                    state: "merged".into(),
+                    merged_at: Some("2026-12-30T02:02:00Z".into()),
+                    head_ref_oid: Some(head_d.clone()),
+                }),
                 "https://github.com/acme/repo/pull/105" => Ok(RemotePrInfo {
                     url: Some(url),
                     state: "merged".into(),
@@ -1065,6 +1427,18 @@ mod tests {
                     merged_at: Some("2026-12-30T02:10:00Z".into()),
                     head_ref_oid: None,
                 }),
+                "https://github.com/acme/repo/pull/108" => Ok(RemotePrInfo {
+                    url: Some(url),
+                    state: "merged".into(),
+                    merged_at: Some("2026-12-30T02:12:00Z".into()),
+                    head_ref_oid: Some(head_i.clone()),
+                }),
+                "https://github.com/acme/repo/pull/109" => Ok(RemotePrInfo {
+                    url: Some(url),
+                    state: "merged".into(),
+                    merged_at: Some("2026-12-30T02:14:00Z".into()),
+                    head_ref_oid: Some(head_j.clone()),
+                }),
                 other => panic!("unexpected PR probe for {}", other),
             }
         };
@@ -1074,20 +1448,22 @@ mod tests {
             .sync_merged_prs_with_prober(Instant::now(), false, prober, |_| {})
             .unwrap();
 
-        // Scanned A, B, C, D, E, F, I, J (8 tasks; G excluded by LocalMergeAndCleanup)
-        assert_eq!(report.scanned_count, 8);
+        // Scanned A, B, C, D, E, F, I, J, K (9 tasks; G excluded by LocalMergeAndCleanup)
+        assert_eq!(report.scanned_count, 9);
         assert_eq!(report.cleaned.len(), 1);
         assert_eq!(report.cleaned[0].task_id, "sync-a-merged");
-        assert_eq!(report.skipped.len(), 7);
+        assert_eq!(report.skipped.len(), 8);
         assert!(report.errors.is_empty());
 
-        // Dirty (104), LocalMergeAndCleanup (107), live-shared (108), and standby-shared (109)
-        // were NEVER probed over network!
+        // LocalMergeAndCleanup (107) and NotAGitRepo (110) were NEVER probed over network;
+        // Dirty (104), live-shared (108), and standby-shared (109) ARE probed (decoupled)
+        // and still safely skipped by the 5-step evaluator on MERGED!
         let probed = probed_urls.borrow();
-        assert!(!probed.iter().any(|u| u.ends_with("/104")));
         assert!(!probed.iter().any(|u| u.ends_with("/107")));
-        assert!(!probed.iter().any(|u| u.ends_with("/108")));
-        assert!(!probed.iter().any(|u| u.ends_with("/109")));
+        assert!(!probed.iter().any(|u| u.ends_with("/110")));
+        assert!(probed.iter().any(|u| u.ends_with("/104")));
+        assert!(probed.iter().any(|u| u.ends_with("/108")));
+        assert!(probed.iter().any(|u| u.ends_with("/109")));
 
         // Verify Task A cleaned + branch deleted + archived + event/audit/backlog/peer/notification updated
         assert!(!Path::new(&task_merged.workdir).exists());
@@ -1183,6 +1559,10 @@ mod tests {
             skip_reason("sync-j-standby-shared"),
             Some(WorktreeCleanupBlockReason::SharedWithActiveTask)
         );
+        assert_eq!(
+            skip_reason("sync-k-not-git"),
+            Some(WorktreeCleanupBlockReason::NotAGitRepo)
+        );
 
         // Idempotency: running a second sweep must NOT re-scan Task A
         let second_probed = RefCell::new(Vec::<String>::new());
@@ -1205,7 +1585,7 @@ mod tests {
                 |_| {},
             )
             .unwrap();
-        assert_eq!(second_report.scanned_count, 7);
+        assert_eq!(second_report.scanned_count, 8);
         assert!(second_report.cleaned.is_empty());
         assert!(!second_probed.borrow().iter().any(|u| u.ends_with("/101")));
 
@@ -1432,6 +1812,411 @@ mod tests {
             t3_enterprise.branch_name.as_deref(),
             true,
         );
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_pr_sync_two_stage_lazy_ci_sensing_and_bounded_self_heal() {
+        let base_dir =
+            std::env::temp_dir().join(format!("baton-pr-sync-ci-{}", Uuid::new_v4()));
+        let repo_str = init_repo(&base_dir.join("repo"));
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost::new()),
+            tokio::runtime::Handle::current(),
+        );
+        let mut settings = db.load_settings().unwrap();
+        settings.max_auto_verify_retries = 1;
+        settings.default_autonomy_level = crate::models::AutonomyLevel::Milestone;
+        db.save_settings(&settings).unwrap();
+
+        let proj = sample_project("proj-ci-sync", &repo_str, DeliveryPolicy::CreateReadyPr);
+        db.upsert_project(&proj).unwrap();
+
+        let mk_committed_wt = |id: &str, file: &str, pr_url: &str| {
+            let wt = git::prepare_workdir_in_root(
+                &repo_str,
+                "proj-ci-sync",
+                id,
+                id,
+                ISOLATION_WORKTREE,
+                0,
+                None,
+                orch.worktrees_root(),
+            )
+            .unwrap();
+            std::fs::write(Path::new(&wt.workdir).join(file), "content\n").unwrap();
+            run_git(&wt.workdir, &["add", "-A"]);
+            run_git(&wt.workdir, &["commit", "-m", "feat: ci test"]);
+            let head = git::head_commit_sha(Path::new(&wt.workdir)).unwrap();
+            let task = sample_task(
+                id,
+                "proj-ci-sync",
+                TaskStatus::Done,
+                ISOLATION_WORKTREE,
+                &wt.workdir,
+                wt.branch_name.clone(),
+                wt.base_branch.clone(),
+                Some(pr_url),
+            );
+            db.insert_task(&task).unwrap();
+            (task, head)
+        };
+
+        // 1. Passing PR -> Stage-1 runs, Stage-2 log fetch NEVER called
+        let (t_pass, head_pass) =
+            mk_committed_wt("ci-pass", "pass.txt", "https://github.com/acme/repo/pull/501");
+        // 2. Pending PR -> Stage-1 runs, Stage-2 log fetch NEVER called
+        let (t_pend, head_pend) =
+            mk_committed_wt("ci-pend", "pend.txt", "https://github.com/acme/repo/pull/502");
+        // 3. Dirty worktree + Failing PR -> read-only CI sensing persisted, auto-heal strictly blocked
+        let (t_dirty, head_dirty) =
+            mk_committed_wt("ci-dirty", "dirty.txt", "https://github.com/acme/repo/pull/503");
+        std::fs::write(Path::new(&t_dirty.workdir).join("wip.txt"), "dirty\n").unwrap();
+        // 4. Shared worktree + Failing PR -> read-only CI sensing persisted, auto-heal strictly blocked
+        let (t_shared, head_shared) =
+            mk_committed_wt("ci-shared", "shared.txt", "https://github.com/acme/repo/pull/504");
+        let shared_peer = sample_task(
+            "ci-shared-peer",
+            "proj-ci-sync",
+            TaskStatus::Done,
+            ISOLATION_SHARED,
+            &t_shared.workdir,
+            t_shared.branch_name.clone(),
+            t_shared.base_branch.clone(),
+            None,
+        );
+        db.insert_task(&shared_peer).unwrap();
+        // 5. Clean isolated worktree + Failing PR -> Stage-1 & Stage-2 run, bounded self-heal triggered!
+        let (t_heal, head_heal) =
+            mk_committed_wt("ci-heal", "heal.txt", "https://github.com/acme/repo/pull/505");
+
+        let log_calls: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let healed_tasks: RefCell<Vec<String>> = RefCell::new(Vec::new());
+
+        let pr_prober = |_: &str, _: Option<&str>, pr_url: Option<&str>| {
+            let url = pr_url.unwrap_or_default().to_string();
+            let head = match url.as_str() {
+                u if u.ends_with("/501") => head_pass.clone(),
+                u if u.ends_with("/502") => head_pend.clone(),
+                u if u.ends_with("/503") => head_dirty.clone(),
+                u if u.ends_with("/504") => head_shared.clone(),
+                u if u.ends_with("/505") => head_heal.clone(),
+                other => panic!("unexpected PR {}", other),
+            };
+            Ok(RemotePrInfo {
+                url: Some(url),
+                state: "open".into(),
+                merged_at: None,
+                head_ref_oid: Some(head),
+            })
+        };
+
+        let checks_prober = |_: &str, _: Option<&str>, pr_url: Option<&str>| {
+            let url = pr_url.unwrap_or_default();
+            if url.ends_with("/501") {
+                Ok(RemotePrChecks {
+                    status: CiStatus::Passing,
+                    total_checks: 2,
+                    passed_checks: 2,
+                    ..Default::default()
+                })
+            } else if url.ends_with("/502") {
+                Ok(RemotePrChecks {
+                    status: CiStatus::Pending,
+                    total_checks: 2,
+                    passed_checks: 1,
+                    pending_checks: 1,
+                    ..Default::default()
+                })
+            } else {
+                let run_id = if url.ends_with("/503") {
+                    "9003"
+                } else if url.ends_with("/504") {
+                    "9004"
+                } else {
+                    "9005"
+                };
+                Ok(RemotePrChecks {
+                    status: CiStatus::Failing,
+                    total_checks: 2,
+                    passed_checks: 1,
+                    failed_checks: 1,
+                    failed_check_names: vec!["CI / test".into()],
+                    primary_failed_run_id: Some(run_id.into()),
+                    ..Default::default()
+                })
+            }
+        };
+
+        let log_prober = |_: &str, run_id: &str| {
+            log_calls.borrow_mut().push(run_id.to_string());
+            Ok(format!("run {} error: assertion failed in module_x", run_id))
+        };
+
+        let report = orch
+            .pr_sync_service
+            .sync_prs_with_probers(
+                Instant::now(),
+                true,
+                pr_prober,
+                checks_prober,
+                log_prober,
+                |_| {},
+                |task, project, ci_state, is_dirty, is_shared, head_match| {
+                    orch.continuation_service
+                        .handle_ci_failure_for_task_with_dispatcher(
+                            task,
+                            project,
+                            ci_state,
+                            is_dirty,
+                            is_shared,
+                            head_match,
+                            |tid, _prompt| {
+                                healed_tasks.borrow_mut().push(tid.to_string());
+                                Ok(())
+                            },
+                        )
+                },
+            )
+            .unwrap();
+
+        assert_eq!(report.ci_checked_count, 5);
+        assert_eq!(report.ci_failing_count, 3);
+        assert_eq!(report.ci_heal_triggered, vec!["ci-heal".to_string()]);
+        assert_eq!(*healed_tasks.borrow(), vec!["ci-heal".to_string()]);
+
+        // Stage-2 lazy log fetch ONLY invoked for the 3 failing PRs (never for passing/pending)!
+        let logs = log_calls.borrow().clone();
+        assert_eq!(logs.len(), 3);
+        assert!(logs.contains(&"9003".to_string()));
+        assert!(logs.contains(&"9004".to_string()));
+        assert!(logs.contains(&"9005".to_string()));
+
+        // Verify persisted `task_ci_states`
+        let s_pass = db.get_task_ci_state("ci-pass").unwrap().unwrap();
+        assert_eq!(s_pass.status, CiStatus::Passing);
+        assert!(s_pass.failure_summary.is_empty());
+
+        let s_pend = db.get_task_ci_state("ci-pend").unwrap().unwrap();
+        assert_eq!(s_pend.status, CiStatus::Pending);
+
+        let s_dirty = db.get_task_ci_state("ci-dirty").unwrap().unwrap();
+        assert_eq!(s_dirty.status, CiStatus::Failing);
+        assert!(s_dirty.failure_summary.contains("9003"));
+        assert_eq!(s_dirty.heal_blocked_reason.as_deref(), Some("worktree_dirty"));
+
+        let s_shared = db.get_task_ci_state("ci-shared").unwrap().unwrap();
+        assert_eq!(s_shared.status, CiStatus::Failing);
+        assert!(s_shared.failure_summary.contains("9004"));
+        assert_eq!(
+            s_shared.heal_blocked_reason.as_deref(),
+            Some("shared_worktree")
+        );
+
+        let s_heal = db.get_task_ci_state("ci-heal").unwrap().unwrap();
+        assert_eq!(s_heal.status, CiStatus::Failing);
+        assert_eq!(s_heal.heal_blocked_reason, None);
+        assert_eq!(s_heal.last_healed_sha.as_deref(), Some(head_heal.as_str()));
+        assert_eq!(s_heal.heal_attempts_for_sha, 1);
+
+        // Second sweep on the exact same failing SHAs:
+        // - Stage-2 log prober MUST NOT be re-called (cached summary reused!)
+        // - `ci-heal` MUST NOT re-trigger self-heal (`already_healed_for_sha`)!
+        let second_log_calls = RefCell::new(0usize);
+        let second_report = orch
+            .pr_sync_service
+            .sync_prs_with_probers(
+                Instant::now(),
+                true,
+                pr_prober,
+                checks_prober,
+                |_, _| {
+                    *second_log_calls.borrow_mut() += 1;
+                    Ok("should not be called".into())
+                },
+                |_| {},
+                |task, project, ci_state, is_dirty, is_shared, head_match| {
+                    orch.continuation_service
+                        .handle_ci_failure_for_task_with_dispatcher(
+                            task,
+                            project,
+                            ci_state,
+                            is_dirty,
+                            is_shared,
+                            head_match,
+                            |_, _| panic!("must not re-trigger self-heal on second tick"),
+                        )
+                },
+            )
+            .unwrap();
+        assert_eq!(*second_log_calls.borrow(), 0);
+        assert!(second_report.ci_heal_triggered.is_empty());
+
+        for t in [&t_pass, &t_pend, &t_dirty, &t_shared, &t_heal] {
+            let _ = git::cleanup_worktree(&repo_str, &t.workdir, t.branch_name.as_deref(), true);
+        }
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_pr_sync_stage2_timeout_degrades_without_hol_blocking_and_merge_clears_ci_state() {
+        let base_dir =
+            std::env::temp_dir().join(format!("baton-pr-sync-stage2-{}", Uuid::new_v4()));
+        let repo_str = init_repo(&base_dir.join("repo"));
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(RecordingHost::new()),
+            tokio::runtime::Handle::current(),
+        );
+        let proj = sample_project("proj-s2", &repo_str, DeliveryPolicy::CreateReadyPr);
+        db.upsert_project(&proj).unwrap();
+
+        let mk_wt = |id: &str, file: &str, pr_url: &str| {
+            let wt = git::prepare_workdir_in_root(
+                &repo_str,
+                "proj-s2",
+                id,
+                id,
+                ISOLATION_WORKTREE,
+                0,
+                None,
+                orch.worktrees_root(),
+            )
+            .unwrap();
+            std::fs::write(Path::new(&wt.workdir).join(file), "x\n").unwrap();
+            run_git(&wt.workdir, &["add", "-A"]);
+            run_git(&wt.workdir, &["commit", "-m", "feat: x"]);
+            let head = git::head_commit_sha(Path::new(&wt.workdir)).unwrap();
+            let task = sample_task(
+                id,
+                "proj-s2",
+                TaskStatus::Done,
+                ISOLATION_WORKTREE,
+                &wt.workdir,
+                wt.branch_name.clone(),
+                wt.base_branch.clone(),
+                Some(pr_url),
+            );
+            db.insert_task(&task).unwrap();
+            (task, head)
+        };
+
+        let (_t_timeout, head_1) =
+            mk_wt("s2-timeout", "t1.txt", "https://github.com/acme/repo/pull/601");
+        let (t_next, head_2) =
+            mk_wt("s2-next", "t2.txt", "https://github.com/acme/repo/pull/602");
+
+        // Stage-2 log fetch times out on PR 601 -> must persist confirmed Stage-1 `Failing`
+        // degraded state AND still proceed to scan PR 602 without global network backoff!
+        let report = orch
+            .pr_sync_service
+            .sync_prs_with_probers(
+                Instant::now(),
+                true,
+                |_, _, pr_url| {
+                    let url = pr_url.unwrap_or_default().to_string();
+                    let head = if url.ends_with("/601") {
+                        head_1.clone()
+                    } else {
+                        head_2.clone()
+                    };
+                    Ok(RemotePrInfo {
+                        url: Some(url),
+                        state: "open".into(),
+                        merged_at: None,
+                        head_ref_oid: Some(head),
+                    })
+                },
+                |_, _, pr_url| {
+                    let url = pr_url.unwrap_or_default();
+                    if url.ends_with("/601") {
+                        Ok(RemotePrChecks {
+                            status: CiStatus::Failing,
+                            total_checks: 2,
+                            passed_checks: 1,
+                            failed_checks: 1,
+                            failed_check_names: vec!["CI / huge-log".into()],
+                            primary_failed_run_id: Some("60100".into()),
+                            ..Default::default()
+                        })
+                    } else {
+                        Ok(RemotePrChecks {
+                            status: CiStatus::Passing,
+                            total_checks: 2,
+                            passed_checks: 2,
+                            ..Default::default()
+                        })
+                    }
+                },
+                |_, run_id| {
+                    assert_eq!(run_id, "60100");
+                    Err(RemotePrLookupError::NetworkOrTimeout)
+                },
+                |_| {},
+                |_, _, _, _, _, _| panic!("degraded Stage-2 must stay read-only without blind heal"),
+            )
+            .unwrap();
+
+        assert!(!report.network_unavailable, "single huge log timeout must not trip global backoff");
+        assert_eq!(report.ci_checked_count, 2, "second PR must not be head-of-line blocked");
+        let s1 = db
+            .get_task_ci_state("s2-timeout")
+            .unwrap()
+            .expect("confirmed Stage-1 Failing must be persisted despite Stage-2 timeout");
+        assert_eq!(s1.status, CiStatus::Failing);
+        assert_eq!(s1.heal_blocked_reason.as_deref(), Some("log_fetch_degraded"));
+        assert!(s1.failure_summary.contains("CI / huge-log"));
+
+        let s2 = db.get_task_ci_state("s2-next").unwrap().unwrap();
+        assert_eq!(s2.status, CiStatus::Passing);
+
+        // Once PR 601 merges and PR 602 closes, both `task_ci_states` rows MUST be cleared!
+        let merge_report = orch
+            .pr_sync_service
+            .sync_prs_with_probers(
+                Instant::now(),
+                true,
+                |_, _, pr_url| {
+                    let url = pr_url.unwrap_or_default().to_string();
+                    if url.ends_with("/601") {
+                        Ok(RemotePrInfo {
+                            url: Some(url),
+                            state: "merged".into(),
+                            merged_at: Some("2026-12-30T03:00:00Z".into()),
+                            head_ref_oid: Some(head_1.clone()),
+                        })
+                    } else {
+                        Ok(RemotePrInfo {
+                            url: Some(url),
+                            state: "closed".into(),
+                            merged_at: None,
+                            head_ref_oid: Some(head_2.clone()),
+                        })
+                    }
+                },
+                |_, _, _| Ok(RemotePrChecks::default()),
+                |_, _| Ok(String::new()),
+                |_| {},
+                |_, _, _, _, _, _| panic!("merged/closed PRs must not invoke CI failure handler"),
+            )
+            .unwrap();
+        assert_eq!(merge_report.cleaned.len(), 1);
+        assert_eq!(merge_report.cleaned[0].task_id, "s2-timeout");
+        assert!(
+            db.get_task_ci_state("s2-timeout").unwrap().is_none(),
+            "merged PR must clear stale task_ci_states row"
+        );
+        assert!(
+            db.get_task_ci_state("s2-next").unwrap().is_none(),
+            "closed PR must clear stale task_ci_states row"
+        );
+
+        let _ = git::cleanup_worktree(&repo_str, &t_next.workdir, t_next.branch_name.as_deref(), true);
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

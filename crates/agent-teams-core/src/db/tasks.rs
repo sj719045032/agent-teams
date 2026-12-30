@@ -203,6 +203,21 @@ impl Database {
         Ok(used)
     }
 
+    pub fn decrement_task_verify_retries(&self, task_id: &str) -> Result<i64> {
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        conn.execute(
+            "UPDATE tasks SET verify_retries_used = MAX(verify_retries_used - 1, 0), updated_at = ?1 WHERE id = ?2",
+            params![now, task_id],
+        )?;
+        let used: i64 = conn.query_row(
+            "SELECT verify_retries_used FROM tasks WHERE id = ?1",
+            params![task_id],
+            |r| r.get(0),
+        )?;
+        Ok(used)
+    }
+
     pub fn reset_task_verify_retries(&self, task_id: &str) -> Result<()> {
         let conn = self.lock_conn();
         let now = Utc::now().timestamp_millis();

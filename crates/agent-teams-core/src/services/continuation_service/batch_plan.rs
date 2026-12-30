@@ -107,7 +107,7 @@ impl ContinuationService {
                         },
                     );
                 }
-                "error" | "verification_failed" | "team_paused" => {
+                "error" | "verification_failed" | "ci_failed" | "team_paused" => {
                     let err_brief: String = ev.detail.chars().take(400).collect();
                     let _ = self.workflow_service.advance_workflow_step(
                         &run.id,
@@ -181,7 +181,12 @@ impl ContinuationService {
         let has_hard_human_gate = batch.iter().any(|e| {
             matches!(
                 e.kind.as_str(),
-                "error" | "waiting_input" | "stalled" | "team_paused" | "verification_failed"
+                "error"
+                    | "waiting_input"
+                    | "stalled"
+                    | "team_paused"
+                    | "verification_failed"
+                    | "ci_failed"
             )
         });
         let has_delivery_blocked = batch.iter().any(|e| e.kind == "delivery_blocked");

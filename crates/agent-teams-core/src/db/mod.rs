@@ -2,6 +2,7 @@
 //! `settings`, `ops`, `workflows`, `backlog`).
 
 mod backlog;
+mod ci_states;
 mod master_messages;
 mod master_sessions;
 mod ops;

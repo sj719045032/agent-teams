@@ -10,7 +10,10 @@ import {
 } from "lucide-react";
 import type { ProviderBinaryStatus, Task, TaskEvent } from "../types";
 import { useI18n } from "../i18n";
+import { selectTaskCiState, useAppStore } from "../store/appStore";
+import { isCiFailing, isTaskArchived } from "../utils/status";
 import { AgentTimeline } from "./AgentTimeline";
+import { CiStatusBadge } from "./CiStatusBadge";
 import { TaskChangesPanel } from "./TaskChangesPanel";
 import { NativeSwarmPanel } from "./NativeSwarmPanel";
 import { SlideDrawer } from "./SlideDrawer";
@@ -81,6 +84,9 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
   onQuoteToMaster,
 }) => {
   const { t } = useI18n();
+  const ciState = useAppStore((s) =>
+    selectTaskCiState(s.ciStatesByTask, task.id)
+  );
   const ctrl = useTaskDrawerController({
     task,
     initialTab,
@@ -189,6 +195,16 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             onDirectPush={ctrl.handleDirectPush}
             onCleanupWorktree={ctrl.handleCleanupWorktree}
           />
+
+          {ciState &&
+            isCiFailing(ciState) &&
+            !isTaskArchived(task) &&
+            task.isolationType !== "worktree_cleaned" &&
+            !ctrl.isPrMerged && (
+              <div className="px-4 py-2 border-b border-line-subtle bg-panel shrink-0">
+                <CiStatusBadge taskId={task.id} ciStateOverride={ciState} />
+              </div>
+            )}
 
           {/* Clean Tab Bar */}
           <div className="px-4 h-9 border-b border-line-subtle bg-chrome flex items-center justify-between gap-2 shrink-0">

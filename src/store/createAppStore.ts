@@ -15,6 +15,7 @@ import type {
   QueuedTaskFollowup,
   SkillDef,
   Task,
+  TaskCiState,
   TaskStreamEvent,
   TeamDetail,
   VerificationReceipt,
@@ -126,7 +127,8 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setState((prev) => {
       const exists = prev.tasks.some((t) => t.id === taskId);
       const hasStream = taskId in prev.taskStreams;
-      if (!exists && !hasStream) return prev;
+      const hasCiState = taskId in prev.ciStatesByTask;
+      if (!exists && !hasStream && !hasCiState) return prev;
 
       let nextStreams = prev.taskStreams;
       if (hasStream) {
@@ -134,10 +136,17 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
         delete nextStreams[taskId];
       }
 
+      let nextCiStates = prev.ciStatesByTask;
+      if (hasCiState) {
+        nextCiStates = { ...prev.ciStatesByTask };
+        delete nextCiStates[taskId];
+      }
+
       return {
         ...prev,
         tasks: exists ? prev.tasks.filter((t) => t.id !== taskId) : prev.tasks,
         taskStreams: nextStreams,
+        ciStatesByTask: nextCiStates,
       };
     });
   };
@@ -313,6 +322,51 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     });
   };
 
+  const setTaskCiStates = (states: TaskCiState[]) => {
+    setState((prev) => {
+      const next: Record<string, TaskCiState> = {};
+      for (const item of states) {
+        if (item.taskId) {
+          next[item.taskId] = item;
+        }
+      }
+      return {
+        ...prev,
+        ciStatesByTask: next,
+      };
+    });
+  };
+
+  const upsertTaskCiState = (ciState: TaskCiState) => {
+    if (!ciState.taskId) return;
+    setState((prev) => {
+      const existing = prev.ciStatesByTask[ciState.taskId];
+      if (existing && shallowEqual(existing, ciState)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        ciStatesByTask: {
+          ...prev.ciStatesByTask,
+          [ciState.taskId]: ciState,
+        },
+      };
+    });
+  };
+
+  const removeTaskCiState = (taskId: string) => {
+    if (!taskId) return;
+    setState((prev) => {
+      if (!(taskId in prev.ciStatesByTask)) return prev;
+      const next = { ...prev.ciStatesByTask };
+      delete next[taskId];
+      return {
+        ...prev,
+        ciStatesByTask: next,
+      };
+    });
+  };
+
   const setPendingApprovals = (pendingApprovals: PendingApproval[]) => {
     setState((prev) =>
       Object.is(prev.pendingApprovals, pendingApprovals)
@@ -484,6 +538,9 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setPendingContinuations,
     setTaskVerifications,
     upsertVerificationReceipt,
+    setTaskCiStates,
+    upsertTaskCiState,
+    removeTaskCiState,
     setPendingApprovals,
     upsertPendingApproval,
     removePendingApproval,

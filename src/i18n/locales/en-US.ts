@@ -1218,6 +1218,26 @@ export const enUS = {
     runFailedToast: "Verification gate failed (exit {code})",
   },
 
+  ci: {
+    passingBadge: "CI Passing",
+    pendingBadge: "CI Running",
+    failingBadge: "CI Failing",
+    unknownBadge: "CI Unknown",
+    checksSummary: "{passed}/{total} passed",
+    failedChecksLabel: "Failed: {checks}",
+    autoHealTriggered: "Auto-heal triggered (attempt {attempts} for commit)",
+    blockedDirty: "Dirty worktree · read-only display, auto-heal blocked",
+    blockedShared: "Shared worktree · read-only display, auto-heal blocked",
+    blockedExhausted: "Auto-heal retry limit reached · manual action required",
+    blockedSupervised: "Supervised mode · read-only display, auto-heal paused",
+    blockedHeadMismatch: "Local HEAD differs from PR · auto-heal blocked",
+    blockedTeamNotResumable: "Team paused or disbanded · auto-heal blocked",
+    blockedLogDegraded: "Failed log fetch degraded · read-only display",
+    blockedReadOnlyGeneric: "Read-only display · auto-heal blocked",
+    showFailureLog: "Show CI failure summary",
+    hideFailureLog: "Hide CI failure summary",
+  },
+
   delivery: {
     mergeAndCleanupBtn: "Merge & Cleanup",
     mergeAndCleanupTitle: "Verify, merge into base branch, and cleanup?",

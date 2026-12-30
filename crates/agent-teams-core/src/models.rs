@@ -1272,6 +1272,111 @@ impl RemotePrInfo {
     pub fn is_merged(&self) -> bool {
         self.state.eq_ignore_ascii_case("merged")
     }
+
+    /// Returns `true` only when the remote PR state is canonically `"open"`.
+    pub fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+}
+
+/// First-class aggregated remote CI status for a PR-linked task (`AGENTS.md §1.2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CiStatus {
+    Pending,
+    Passing,
+    Failing,
+    #[default]
+    Unknown,
+}
+
+impl CiStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Passing => "passing",
+            Self::Failing => "failing",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pending" | "running" | "in_progress" | "queued" => Some(Self::Pending),
+            "passing" | "pass" | "success" => Some(Self::Passing),
+            "failing" | "fail" | "failure" | "error" => Some(Self::Failing),
+            "unknown" | "none" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        Self::from_str_opt(raw).unwrap_or(Self::Unknown)
+    }
+}
+
+/// Single check entry parsed from `gh pr checks --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrCheckItem {
+    pub name: String,
+    #[serde(default)]
+    pub workflow: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub link: Option<String>,
+}
+
+/// Aggregated result of stage-1 read-only `gh pr checks` probing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemotePrChecks {
+    pub status: CiStatus,
+    pub total_checks: usize,
+    pub passed_checks: usize,
+    pub failed_checks: usize,
+    pub pending_checks: usize,
+    #[serde(default)]
+    pub failed_check_names: Vec<String>,
+    /// First numeric GitHub Actions run ID extracted from a failing check link, if any.
+    #[serde(default)]
+    pub primary_failed_run_id: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<RemotePrCheckItem>,
+}
+
+/// Persisted per-task remote CI snapshot (`task_ci_states` table, schema v18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCiState {
+    pub task_id: String,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub head_sha: String,
+    pub status: CiStatus,
+    pub total_checks: i64,
+    pub passed_checks: i64,
+    pub failed_checks: i64,
+    pub pending_checks: i64,
+    #[serde(default)]
+    pub failed_check_names: Vec<String>,
+    #[serde(default)]
+    pub failure_summary: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub heal_blocked_reason: Option<String>,
+    #[serde(default)]
+    pub heal_attempts_for_sha: i64,
+    #[serde(default)]
+    pub last_healed_sha: Option<String>,
+    pub checked_at: i64,
+    pub updated_at: i64,
 }
 
 /// Structured reason why a worktree is verified safe to remove and archive.

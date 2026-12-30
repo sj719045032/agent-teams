@@ -321,6 +321,56 @@ pub(super) fn build_verify_retry_prompt(
     )
 }
 
+/// Builds a transient runtime prompt for bounded remote PR CI failure self-healing.
+/// Never persisted to SQLite (`AGENTS.md §1.3`) and never bypasses `VerificationReceipt` gating.
+pub(super) fn build_ci_self_heal_prompt(
+    pr_url: Option<&str>,
+    head_sha: &str,
+    failed_checks: &[String],
+    attempt: u8,
+    max_retries: u8,
+    failure_summary: &str,
+    verify_command: Option<&str>,
+) -> String {
+    let short_sha: String = head_sha.trim().chars().take(8).collect();
+    let pr_line = pr_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| format!("关联 PR：{}\n", u))
+        .unwrap_or_default();
+    let sha_line = if short_sha.is_empty() {
+        String::new()
+    } else {
+        format!("失败提交：`{}`\n", short_sha)
+    };
+    let checks_line = if failed_checks.is_empty() {
+        String::new()
+    } else {
+        format!("失败检查项：{}\n", failed_checks.join("、"))
+    };
+    let verify_line = verify_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|cmd| {
+            format!(
+                "修复完成后请在本 Worktree 中运行本地验证门禁（`{}`）确认通过；系统将重新签发绑定当前工作区树哈希的验证凭证后再走后续交付流程，严禁跳过验证。",
+                cmd
+            )
+        })
+        .unwrap_or_else(|| {
+            "修复完成后请在本 Worktree 中复跑相关测试确认通过，确保改动干净且符合原有需求。"
+                .to_string()
+        });
+    let preview: String = failure_summary.trim().chars().take(2000).collect();
+    format!(
+        "远端 PR CI 检查未通过（自动自愈第 {}/{} 次重试）。\n\
+         {}{}{}\
+         失败摘要与日志尾部：\n```\n{}\n```\n\
+         请直接定位并修复上述 CI 失败根因，{}",
+        attempt, max_retries, pr_line, sha_line, checks_line, preview, verify_line
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::engine::MasterContinuationEngine;

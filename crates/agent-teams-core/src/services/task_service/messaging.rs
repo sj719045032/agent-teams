@@ -29,18 +29,30 @@ impl TaskService {
             force_skip_permissions,
             attachment_ids,
             true,
+            true,
         )
     }
 
-    /// Internal self-heal follow-up invoked by deterministic post-task verification retries:
-    /// preserves `verify_retries_used` so retry budgets are strictly enforced.
+    /// Internal self-heal follow-up invoked by deterministic post-task verification or CI retries:
+    /// preserves `verify_retries_used` so retry budgets are strictly enforced, and keeps the
+    /// runtime repair prompt transient (`persist_followup_event = false`) per `AGENTS.md §1.3`.
     pub(crate) fn send_to_task_for_verify_retry(
         &self,
         task_id: &str,
         message: String,
     ) -> Result<Task> {
         self.mark_task_next_run_retry(task_id);
-        let res = self.send_to_task_inner(task_id, message, None, None, None, false, vec![], false);
+        let res = self.send_to_task_inner(
+            task_id,
+            message,
+            None,
+            None,
+            None,
+            false,
+            vec![],
+            false,
+            false,
+        );
         if res.is_err() {
             self.clear_task_run_metrics(task_id);
         }
@@ -58,6 +70,7 @@ impl TaskService {
         force_skip_permissions: bool,
         attachment_ids: Vec<String>,
         reset_verify_retries: bool,
+        persist_followup_event: bool,
     ) -> Result<Task> {
         let prev_task = self
             .db
@@ -208,15 +221,17 @@ impl TaskService {
             }
         }
 
-        if let Ok(ev) = self.db.append_task_event_with_attachments(
-            task_id,
-            "followup",
-            None,
-            Some("user_input"),
-            &format!("追问/批复：{}", base_msg),
-            &resolved_attachments,
-        ) {
-            self.emit_event("task-event", ev);
+        if persist_followup_event {
+            if let Ok(ev) = self.db.append_task_event_with_attachments(
+                task_id,
+                "followup",
+                None,
+                Some("user_input"),
+                &format!("追问/批复：{}", base_msg),
+                &resolved_attachments,
+            ) {
+                self.emit_event("task-event", ev);
+            }
         }
 
         let att_paths: Vec<String> = resolved_attachments
@@ -612,6 +627,32 @@ mod tests {
             orch.scheduler.snapshot().running_count,
             0,
             "scheduler slot must be released on launch failure"
+        );
+
+        // Verify `send_to_task_for_verify_retry` keeps self-heal prompts transient and NEVER
+        // persists them as `followup`/`user_input` in `task_events` (`AGENTS.md §1.3`).
+        let events_before = db.list_task_events("task-rb-1", 50).unwrap();
+        let followup_count_before = events_before
+            .iter()
+            .filter(|e| e.event_type == "followup")
+            .count();
+        let _ = orch
+            .task_service
+            .send_to_task_for_verify_retry("task-rb-1", "TRANSIENT_SELF_HEAL_PROMPT".into());
+        let events_after = db.list_task_events("task-rb-1", 50).unwrap();
+        let followup_count_after = events_after
+            .iter()
+            .filter(|e| e.event_type == "followup")
+            .count();
+        assert_eq!(
+            followup_count_after, followup_count_before,
+            "verify/CI self-heal retries must never persist prompt as followup/user_input"
+        );
+        assert!(
+            !events_after
+                .iter()
+                .any(|e| e.content.contains("TRANSIENT_SELF_HEAL_PROMPT")),
+            "transient self-heal prompt must never leak into persisted task_events"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

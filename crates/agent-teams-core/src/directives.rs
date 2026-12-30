@@ -117,33 +117,129 @@ fn is_inside_spans(pos: usize, spans: &[Span]) -> bool {
     false
 }
 
-/// Checks whether a trimmed directive payload looks like JSON (`[` / `{`) or empty,
-/// distinguishing real `<ui_cards>[...]` / `<next_actions>[...]` payloads from prose
-/// mentions like `禁止在 <next_actions> 中引导...`.
-fn looks_like_directive_body(trimmed_body: &str) -> bool {
-    trimmed_body.is_empty() || trimmed_body.starts_with('[') || trimmed_body.starts_with('{')
+fn canonical_widget_type(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("workflow") {
+        return Some("workflows");
+    }
+    REGISTERED_WIDGET_TYPES
+        .iter()
+        .copied()
+        .find(|&registered| registered.eq_ignore_ascii_case(trimmed))
 }
 
-/// Checks whether an unclosed text tail looks like an in-progress streaming directive
-/// rather than regular code or prose.
-fn looks_like_streaming_directive_prefix(trimmed: &str) -> bool {
+fn is_widget_type_prefix(lower: &str) -> bool {
+    REGISTERED_WIDGET_TYPES
+        .iter()
+        .any(|registered| registered.starts_with(lower))
+}
+
+fn parse_top_level_card_shorthand(trimmed: &str) -> Option<&'static str> {
+    let trimmed = trimmed.trim();
+    if let Some(card_type) = canonical_widget_type(trimmed) {
+        return Some(card_type);
+    }
+    if trimmed.starts_with('"') {
+        if let Ok(s) = serde_json::from_str::<String>(trimmed) {
+            return canonical_widget_type(&s);
+        }
+    }
+    None
+}
+
+/// Checks whether a trimmed directive payload looks like a real `<ui_cards>` / `<next_actions>`
+/// payload (JSON `[...]` / `{...}`, empty, or top-level registered card type shorthand for
+/// `<ui_cards>`) rather than prose mentions like `禁止在 <next_actions> 中引导...`.
+fn looks_like_directive_body(tag: DirectiveTag, trimmed_body: &str) -> bool {
+    if trimmed_body.is_empty() || trimmed_body.starts_with('[') || trimmed_body.starts_with('{') {
+        return true;
+    }
+    matches!(tag, DirectiveTag::UiCards) && parse_top_level_card_shorthand(trimmed_body).is_some()
+}
+
+/// Streaming variant of `looks_like_directive_body` that also matches in-progress prefixes of
+/// top-level `<ui_cards>` shorthand payloads (e.g. `"ta`, `"tasks"</ui_c`, `tas`, `tasks</ui_c`)
+/// so live streaming never flickers raw directive text before `</ui_cards>` completes.
+fn looks_like_streaming_directive_body(tag: DirectiveTag, trimmed_body: &str) -> bool {
+    if looks_like_directive_body(tag, trimmed_body) {
+        return true;
+    }
+    if !matches!(tag, DirectiveTag::UiCards) {
+        return false;
+    }
+
+    if let Some(after_open_quote) = trimmed_body.strip_prefix('"') {
+        if let Some(end_quote) = after_open_quote.find('"') {
+            let inner = &after_open_quote[..end_quote];
+            let rest = after_open_quote[end_quote + 1..].trim_start();
+            return canonical_widget_type(inner).is_some()
+                && (rest.is_empty()
+                    || DirectiveTag::UiCards
+                        .close()
+                        .starts_with(&rest.to_ascii_lowercase()));
+        }
+        let inner = after_open_quote.trim_start();
+        if inner.is_empty() {
+            return true;
+        }
+        if inner.ends_with(char::is_whitespace) {
+            return canonical_widget_type(inner).is_some();
+        }
+        let lower = inner.to_ascii_lowercase();
+        return !lower.contains(char::is_whitespace) && is_widget_type_prefix(&lower);
+    }
+
+    if let Some(lt_pos) = trimmed_body.find('<') {
+        let before = &trimmed_body[..lt_pos];
+        let from_lt = &trimmed_body[lt_pos..];
+        return canonical_widget_type(before).is_some()
+            && DirectiveTag::UiCards
+                .close()
+                .starts_with(&from_lt.to_ascii_lowercase());
+    }
+
+    let lower = trimmed_body.to_ascii_lowercase();
+    !lower.contains(char::is_whitespace) && is_widget_type_prefix(&lower)
+}
+
+fn looks_like_streaming_directive_prefix_inner(trimmed: &str, min_partial_open_len: usize) -> bool {
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
     for tag in ALL_TAGS {
         let open = tag.open();
-        if lower.starts_with(open) {
-            let rest = trimmed[open.len()..].trim_start();
-            return looks_like_directive_body(rest);
+        if let Some(lower_after_open) = lower.strip_prefix(open) {
+            let after_open = &trimmed[open.len()..];
+            if let Some(close_rel) = lower_after_open.find(tag.close()) {
+                let body = after_open[..close_rel].trim();
+                if !looks_like_directive_body(tag, body) {
+                    return false;
+                }
+                let after_close = after_open[close_rel + tag.close().len()..].trim();
+                return after_close.is_empty()
+                    || after_close.bytes().all(|b| b == b'`' || b == b'~')
+                    || looks_like_streaming_directive_prefix_inner(after_close, 1);
+            }
+            let rest = after_open.trim_start();
+            return looks_like_streaming_directive_body(tag, rest);
         }
         if lower.len() < open.len() && open.starts_with(&lower) {
-            // Require at least `<ui_` or `<next_` inside an unclosed fence so normal
-            // HTML/JSX fences starting with `<` aren't prematurely hidden.
-            return lower.len() >= 4;
+            return lower.len() >= min_partial_open_len;
         }
     }
     false
+}
+
+/// Checks whether an unclosed text tail looks like an in-progress streaming directive
+/// rather than regular code or prose.
+fn looks_like_streaming_directive_prefix(trimmed: &str) -> bool {
+    // Require at least `<ui_` or `<next_` at the start of an unclosed fence so normal
+    // HTML/JSX fences starting with `<` aren't prematurely hidden.
+    looks_like_streaming_directive_prefix_inner(trimmed, 4)
 }
 
 /// Matches closed `<ui_cards>...</ui_cards>` and `<next_actions>...</next_actions>` blocks
@@ -208,7 +304,7 @@ fn find_directive_blocks(text: &str, protected_spans: &[Span]) -> Vec<DirectiveM
         let raw_body = &text[open_end..c_start];
         let trimmed_body = raw_body.trim();
 
-        if !looks_like_directive_body(trimmed_body) {
+        if !looks_like_directive_body(tag, trimmed_body) {
             cursor = open_end;
             continue;
         }
@@ -415,23 +511,36 @@ fn scan_markdown_code_regions(text: &str) -> CodeScanResult {
     out
 }
 
-fn push_card_dedup(cards: &mut Vec<Value>, card: Value) {
+fn normalize_card_value(item: Value) -> Option<Value> {
+    match item {
+        Value::Object(_) => Some(item),
+        Value::String(s) => {
+            canonical_widget_type(&s).map(|card_type| serde_json::json!({ "type": card_type }))
+        }
+        _ => None,
+    }
+}
+
+fn push_card_dedup(cards: &mut Vec<Value>, mut card: Value) {
     let Some(card_type) = card
         .get("type")
         .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(canonical_widget_type)
     else {
         return;
     };
-    if !REGISTERED_WIDGET_TYPES.contains(&card_type) {
+    if let Some(obj) = card.as_object_mut() {
+        obj.insert("type".to_string(), Value::String(card_type.to_string()));
+    } else {
         return;
     }
     if SINGLETON_CARD_TYPES.contains(&card_type) {
-        if let Some(pos) = cards
-            .iter()
-            .position(|c| c.get("type").and_then(|v| v.as_str()).map(str::trim) == Some(card_type))
-        {
+        if let Some(pos) = cards.iter().position(|c| {
+            c.get("type")
+                .and_then(|v| v.as_str())
+                .and_then(canonical_widget_type)
+                == Some(card_type)
+        }) {
             cards[pos] = card;
             return;
         }
@@ -440,17 +549,22 @@ fn push_card_dedup(cards: &mut Vec<Value>, card: Value) {
 }
 
 fn parse_cards_payload(body: &str, out: &mut Vec<Value>) {
-    if body.is_empty() {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
         return;
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(body) else {
+    if let Some(card_type) = parse_top_level_card_shorthand(trimmed) {
+        push_card_dedup(out, serde_json::json!({ "type": card_type }));
+        return;
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
         return;
     };
     match parsed {
         Value::Array(arr) => {
             for item in arr {
-                if item.is_object() {
-                    push_card_dedup(out, item);
+                if let Some(card) = normalize_card_value(item) {
+                    push_card_dedup(out, card);
                 }
             }
         }
@@ -548,7 +662,12 @@ fn truncate_trailing_unclosed_directive(text: &str, streaming: bool) -> String {
                 continue;
             }
             let after_open = text[idx + open_tok.len()..cut_at].trim_start();
-            if looks_like_directive_body(after_open) {
+            let matches_body = if streaming {
+                looks_like_streaming_directive_body(tag, after_open)
+            } else {
+                looks_like_directive_body(tag, after_open.trim_end())
+            };
+            if matches_body {
                 cut_at = cut_at.min(idx);
             }
             break;
@@ -590,13 +709,19 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
     let mut next_actions: Vec<NextActionChip> = Vec::new();
     let mut removal_spans: Vec<Span> = Vec::new();
 
-    // Also treat directive-only fences as protected during top-level search so they are
-    // processed cleanly once (stripping the entire fence wrapper).
+    // Also treat directive-only fences (closed or trailing unclosed) as protected during
+    // top-level search so they are processed cleanly once without leaving dangling opening fences.
     let mut top_protected = scan.protected_spans.clone();
     for f in &scan.directive_fences {
         top_protected.push(Span {
             start: f.start,
             end: f.end,
+        });
+    }
+    if let Some(unclosed_start) = scan.unclosed_directive_fence_start {
+        top_protected.push(Span {
+            start: unclosed_start,
+            end: raw.len(),
         });
     }
     top_protected.sort_by_key(|s| s.start);
@@ -612,6 +737,17 @@ fn extract_master_directives_inner(raw: &str, streaming: bool) -> ExtractedMaste
         removal_spans.push(Span {
             start: f.start,
             end: f.end,
+        });
+    }
+
+    if let Some(unclosed_start) = scan.unclosed_directive_fence_start {
+        let tail = &raw[unclosed_start..];
+        for m in find_directive_blocks(tail, &[]) {
+            events.push((unclosed_start + m.start, m.tag, m.body));
+        }
+        removal_spans.push(Span {
+            start: unclosed_start,
+            end: raw.len(),
         });
     }
 
@@ -663,11 +799,11 @@ pub fn merge_structured_ui_cards(mut base: Vec<Value>, auto_cards: Vec<Value>) -
         .iter()
         .filter_map(|c| c.get("type").and_then(|v| v.as_str()).map(str::trim))
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+        .map(|s| canonical_widget_type(s).unwrap_or(s).to_string())
         .collect();
 
     for card in auto_cards {
-        let Some(card_type) = card
+        let Some(raw_type) = card
             .get("type")
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -675,6 +811,7 @@ pub fn merge_structured_ui_cards(mut base: Vec<Value>, auto_cards: Vec<Value>) -
         else {
             continue;
         };
+        let card_type = canonical_widget_type(raw_type).unwrap_or(raw_type);
         if !existing_types.contains(card_type) {
             base.push(card);
         }
@@ -804,5 +941,177 @@ mod tests {
             strip_streaming_directive_tail("耗时 < 100ms"),
             "耗时 < 100ms"
         );
+    }
+
+    #[test]
+    fn test_extracts_string_array_shorthand_cards() {
+        let single = "当前有 2 个活跃任务。\n<ui_cards>[\"tasks\"]</ui_cards>";
+        let res = extract_master_directives(single);
+        assert_eq!(res.clean_text, "当前有 2 个活跃任务。");
+        assert_eq!(res.ui_cards, vec![json!({ "type": "tasks" })]);
+
+        let all_registered = "概览。\n<ui_cards>[\"tasks\",\"projects\",\"repos\",\"sessions\",\"workflows\",\"backlog\"]</ui_cards>";
+        let res_all = extract_master_directives(all_registered);
+        assert_eq!(res_all.clean_text, "概览。");
+        assert_eq!(
+            res_all.ui_cards,
+            vec![
+                json!({ "type": "tasks" }),
+                json!({ "type": "projects" }),
+                json!({ "type": "repos" }),
+                json!({ "type": "sessions" }),
+                json!({ "type": "workflows" }),
+                json!({ "type": "backlog" }),
+            ]
+        );
+
+        // Trims whitespace, normalizes case & `workflow` alias, ignores unknown/non-string entries
+        let noisy = "概览。\n<ui_cards>[\" tasks \", \"WORKFLOW\", \"settings\", 42, null, \"projects\"]</ui_cards>";
+        let res_noisy = extract_master_directives(noisy);
+        assert_eq!(res_noisy.clean_text, "概览。");
+        assert_eq!(
+            res_noisy.ui_cards,
+            vec![
+                json!({ "type": "tasks" }),
+                json!({ "type": "workflows" }),
+                json!({ "type": "projects" }),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_extracts_mixed_string_and_object_array_with_singleton_dedup() {
+        let mixed = "状态总览。\n<ui_cards>[\"tasks\", {\"type\":\"projects\"}, {\"type\":\"tasks\",\"filter\":\"active\"}, \"backlog\", \"backlog\"]</ui_cards>";
+        let res = extract_master_directives(mixed);
+        assert_eq!(res.clean_text, "状态总览。");
+        assert_eq!(
+            res.ui_cards,
+            vec![
+                json!({ "type": "tasks", "filter": "active" }),
+                json!({ "type": "projects" }),
+                json!({ "type": "backlog" }),
+            ]
+        );
+
+        // Existing object-array format continues to work unchanged
+        let objects_only = "任务列表。\n<ui_cards>[{\"type\":\"tasks\",\"filter\":\"all\"},{\"type\":\"repos\",\"root\":\"~/work\"}]</ui_cards>";
+        let res_obj = extract_master_directives(objects_only);
+        assert_eq!(res_obj.clean_text, "任务列表。");
+        assert_eq!(
+            res_obj.ui_cards,
+            vec![
+                json!({ "type": "tasks", "filter": "all" }),
+                json!({ "type": "repos", "root": "~/work" }),
+            ]
+        );
+
+        // Single object payload continues to work unchanged
+        let single_obj = "单个对象。\n<ui_cards>{\"type\":\"backlog\"}</ui_cards>";
+        let res_single_obj = extract_master_directives(single_obj);
+        assert_eq!(res_single_obj.clean_text, "单个对象。");
+        assert_eq!(res_single_obj.ui_cards, vec![json!({ "type": "backlog" })]);
+
+        // Object card `type` normalization preserves extra fields & deduplicates aliases
+        let alias_obj = "流水线。\n<ui_cards>[{\"type\":\" WORKFLOW \",\"projectId\":\"p1\"}]</ui_cards>";
+        let res_alias = extract_master_directives(alias_obj);
+        assert_eq!(res_alias.clean_text, "流水线。");
+        assert_eq!(
+            res_alias.ui_cards,
+            vec![json!({ "type": "workflows", "projectId": "p1" })]
+        );
+
+        // `merge_structured_ui_cards` deduplicates across case and `workflow`/`workflows` aliases
+        let merged = merge_structured_ui_cards(
+            vec![
+                json!({ "type": "workflow", "projectId": "p1" }),
+                json!({ "type": " TASKS " }),
+            ],
+            vec![
+                json!({ "type": "workflows", "projectId": "p2" }),
+                json!({ "type": "tasks", "filter": "all" }),
+                json!({ "type": "backlog" }),
+            ],
+        );
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["projectId"], "p1");
+        assert_eq!(merged[2]["type"], "backlog");
+    }
+
+    #[test]
+    fn test_extracts_top_level_card_type_shorthand_and_preserves_prose() {
+        // Top-level JSON string shorthand
+        let quoted = "当前任务。\n<ui_cards>\"tasks\"</ui_cards>";
+        let res_quoted = extract_master_directives(quoted);
+        assert_eq!(res_quoted.clean_text, "当前任务。");
+        assert_eq!(res_quoted.ui_cards, vec![json!({ "type": "tasks" })]);
+
+        // Bare top-level registered card type shorthand
+        let bare = "当前待办。\n<ui_cards>backlog</ui_cards>";
+        let res_bare = extract_master_directives(bare);
+        assert_eq!(res_bare.clean_text, "当前待办。");
+        assert_eq!(res_bare.ui_cards, vec![json!({ "type": "backlog" })]);
+
+        // Non-card prose / unknown bare tags are NOT stripped silently
+        let prose_unknown = "示例：<ui_cards>unknown</ui_cards> 与 <ui_cards>\"settings\"</ui_cards> 不会被当作有效卡片。";
+        let res_prose = extract_master_directives(prose_unknown);
+        assert_eq!(res_prose.clean_text, prose_unknown);
+        assert!(res_prose.ui_cards.is_empty());
+
+        let prose_next = "示例：<next_actions>tasks</next_actions> 保持原样。";
+        let res_next = extract_master_directives(prose_next);
+        assert_eq!(res_next.clean_text, prose_next);
+        assert!(res_next.next_actions.is_empty());
+
+        // Streaming tail hides every prefix of string-array, quoted, and bare shorthands cleanly
+        for sample in [
+            "完成。\n<ui_cards>[\"tasks\"]</ui_cards>",
+            "完成。\n<ui_cards>\"tasks\"</ui_cards>",
+            "完成。\n<ui_cards>tasks</ui_cards>",
+        ] {
+            for (idx, _) in sample.char_indices() {
+                let prefix = &sample[..idx];
+                if prefix.len() >= "完成。".len() {
+                    assert_eq!(
+                        strip_streaming_directive_tail(prefix),
+                        "完成。",
+                        "unexpected streaming flicker for prefix: {prefix:?}"
+                    );
+                }
+            }
+        }
+
+        // Fenced top-level shorthands (and multi-directive fences) never flicker once `<ui_` arrives
+        for fenced in [
+            "完成。\n```\n<ui_cards>tasks</ui_cards>\n```",
+            "完成。\n```\n<ui_cards>\"tasks\"</ui_cards>\n```",
+            "完成。\n```\n<ui_cards>tasks</ui_cards>\n<next_actions>[{\"label\":\"继续\",\"prompt\":\"继续\",\"send\":true}]</next_actions>\n```",
+        ] {
+            let hide_from = fenced.find("<ui_").unwrap() + 4;
+            for (idx, _) in fenced.char_indices() {
+                if idx >= hide_from {
+                    let prefix = &fenced[..idx];
+                    assert_eq!(
+                        strip_streaming_directive_tail(prefix),
+                        "完成。",
+                        "unexpected fenced streaming flicker for prefix: {prefix:?}"
+                    );
+                }
+            }
+            assert_eq!(strip_streaming_directive_tail(fenced), "完成。");
+        }
+
+        // Unclosed trailing directive fence at final persistence still extracts complete cards cleanly
+        let unclosed_fenced = "完成。\n```\n<ui_cards>tasks</ui_cards>";
+        let res_unclosed = extract_master_directives(unclosed_fenced);
+        assert_eq!(res_unclosed.clean_text, "完成。");
+        assert_eq!(res_unclosed.ui_cards, vec![json!({ "type": "tasks" })]);
+
+        // Unclosed code fence containing regular code after `<ui_cards>` stays protected
+        let fenced_code = "示例：\n```ts\n<ui_cards>tasks</ui_cards>\nconsole.log(1);";
+        assert_eq!(strip_streaming_directive_tail(fenced_code), fenced_code);
+
+        // Prose after `<ui_cards>` in streaming mode is NOT truncated
+        let prose_stream = "In <ui_cards> tag we render cards";
+        assert_eq!(strip_streaming_directive_tail(prose_stream), prose_stream);
     }
 }

@@ -26,8 +26,9 @@ use crate::models::{
     CleanupMergedWorktreesReport, ContinuationUpdateMode, CreatePrResult, CreateTeamInput,
     DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
     MasterMessage, MergeResult, ModelInfo, PendingContinuation, Project, ProjectRunbook,
-    PushBranchResult, QueuedTaskFollowup, Task, TaskEvent, TaskGitContext, Team, TeamDetail,
-    TeamMessage, UiActionEvent, VerificationReceipt, WorkflowGateDecision, WorkflowRun,
+    PushBranchResult, QueuedTaskFollowup, Task, TaskCiState, TaskEvent, TaskGitContext, Team,
+    TeamDetail, TeamMessage, UiActionEvent, VerificationReceipt, WorkflowGateDecision,
+    WorkflowRun,
 };
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
@@ -288,6 +289,7 @@ impl Orchestrator {
             git_service: Arc::clone(&git_service),
             task_service: Arc::clone(&task_service),
             team_service: Arc::clone(&team_service),
+            continuation_service: Arc::clone(&continuation_service),
             shutting_down: Arc::clone(&shutting_down),
         }));
         let watchdog_service = Arc::new(WatchdogService::new(WatchdogServiceDeps {
@@ -1483,6 +1485,16 @@ impl Orchestrator {
 
     pub fn list_pending_continuations(&self) -> Vec<PendingContinuation> {
         self.continuation_service.list_pending_continuations()
+    }
+
+    pub fn get_task_ci_state(&self, task_id: &str) -> std::result::Result<Option<TaskCiState>, String> {
+        self.db
+            .get_task_ci_state(task_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_task_ci_states(&self) -> std::result::Result<Vec<TaskCiState>, String> {
+        self.db.list_task_ci_states().map_err(|e| e.to_string())
     }
 
     pub fn emit_continuations_changed(&self) {

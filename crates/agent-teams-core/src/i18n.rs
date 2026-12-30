@@ -140,6 +140,8 @@ pub fn notification_text_with_detail(
             ("pr_merged", Locale::EnUs) => {
                 format!("✓ [{}] PR Merged & Worktree Cleaned", project)
             }
+            ("ci_failed", Locale::ZhCn) => format!("✕ [{}] PR CI 检查未通过", project),
+            ("ci_failed", Locale::EnUs) => format!("✕ [{}] PR CI Checks Failed", project),
             (_, Locale::ZhCn) => format!("• [{}] 任务状态更新", project),
             (_, Locale::EnUs) => format!("• [{}] Task Update", project),
         }

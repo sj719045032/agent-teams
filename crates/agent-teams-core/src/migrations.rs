@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 17;
+pub const LATEST_SCHEMA_VERSION: u32 = 18;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -311,6 +311,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 17,
         name: "observability_telemetry_metrics",
         up: migrate_v17_observability_telemetry,
+    },
+    Migration {
+        version: 18,
+        name: "task_ci_states",
+        up: migrate_v18_task_ci_states,
     },
 ];
 
@@ -1121,6 +1126,36 @@ fn migrate_v17_observability_telemetry(conn: &Connection) -> Result<()> {
         ",
     )?;
 
+    Ok(())
+}
+
+fn migrate_v18_task_ci_states(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS task_ci_states (
+            task_id TEXT PRIMARY KEY,
+            pr_url TEXT,
+            head_sha TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'unknown',
+            total_checks INTEGER NOT NULL DEFAULT 0,
+            passed_checks INTEGER NOT NULL DEFAULT 0,
+            failed_checks INTEGER NOT NULL DEFAULT 0,
+            pending_checks INTEGER NOT NULL DEFAULT 0,
+            failed_check_names_json TEXT NOT NULL DEFAULT '[]',
+            failure_summary TEXT NOT NULL DEFAULT '',
+            run_id TEXT,
+            heal_blocked_reason TEXT,
+            heal_attempts_for_sha INTEGER NOT NULL DEFAULT 0,
+            last_healed_sha TEXT,
+            checked_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_task_ci_states_status
+            ON task_ci_states(status, updated_at DESC);
+        ",
+    )?;
     Ok(())
 }
 
@@ -2078,7 +2113,10 @@ mod tests {
         let report = run_migrations(&conn).unwrap();
         assert_eq!(report.from_version, 16);
         assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
-        assert_eq!(report.applied_versions, vec![17]);
+        assert_eq!(
+            report.applied_versions,
+            (17..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
 
         for col in ["run_kind", "stall_count", "retry_count", "auto_settled"] {
             assert!(
@@ -2099,6 +2137,51 @@ mod tests {
         assert_eq!(stalls, 0);
         assert_eq!(retries, 0);
         assert_eq!(settled, 0);
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v18_task_ci_states_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v17: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 17)
+            .collect();
+        run_migration_list(&conn, &up_to_v17).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 17);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 17);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(report.applied_versions, vec![18]);
+
+        assert!(table_exists(&conn, "task_ci_states").unwrap());
+        for col in [
+            "task_id",
+            "pr_url",
+            "head_sha",
+            "status",
+            "total_checks",
+            "passed_checks",
+            "failed_checks",
+            "pending_checks",
+            "failed_check_names_json",
+            "failure_summary",
+            "run_id",
+            "heal_blocked_reason",
+            "heal_attempts_for_sha",
+            "last_healed_sha",
+            "checked_at",
+            "updated_at",
+        ] {
+            assert!(
+                column_exists(&conn, "task_ci_states", col).unwrap(),
+                "expected task_ci_states.{col}"
+            );
+        }
 
         let second = run_migrations(&conn).unwrap();
         assert!(second.applied_versions.is_empty());

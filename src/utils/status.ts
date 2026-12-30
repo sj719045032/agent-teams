@@ -1,10 +1,12 @@
 import type {
   BacklogItem,
   BacklogStatus as BacklogStatusType,
+  CiStatus as CiStatusType,
   MasterTraceStep,
   MasterTraceStepStatus as MasterTraceStepStatusType,
   NativeSubAgentStatus as NativeSubAgentStatusType,
   Task,
+  TaskCiState,
   TaskStatus as TaskStatusType,
   Team,
   TeamDetail,
@@ -435,3 +437,38 @@ export const NativeSubAgentStatus = {
 } as const;
 
 export type NativeSubAgentStatus = NativeSubAgentStatusType;
+
+// ---------------------------------------------------------------------------
+// CiStatus
+// ---------------------------------------------------------------------------
+
+export const CiStatus = {
+  Pending: "pending",
+  Passing: "passing",
+  Failing: "failing",
+  Unknown: "unknown",
+} as const satisfies Record<string, CiStatusType>;
+
+export type CiStatus = (typeof CiStatus)[keyof typeof CiStatus];
+
+type CiStatusInput = CiStatusType | Pick<TaskCiState, "status">;
+
+function readCiStatus(input: CiStatusInput): CiStatusType {
+  return typeof input === "string" ? input : input.status;
+}
+
+export function isCiPassing(input: CiStatusInput): boolean {
+  return readCiStatus(input) === CiStatus.Passing;
+}
+
+export function isCiPending(input: CiStatusInput): boolean {
+  return readCiStatus(input) === CiStatus.Pending;
+}
+
+export function isCiFailing(input: CiStatusInput): boolean {
+  return readCiStatus(input) === CiStatus.Failing;
+}
+
+export function isCiUnknown(input: CiStatusInput): boolean {
+  return readCiStatus(input) === CiStatus.Unknown;
+}

@@ -15,6 +15,7 @@ import type {
   QueuedTaskFollowup,
   SkillDef,
   Task,
+  TaskCiState,
   TaskStreamEvent,
   TeamDetail,
   VerificationReceipt,
@@ -49,6 +50,7 @@ export interface AppState {
   backlogItems: BacklogItem[];
   pendingContinuations: PendingContinuation[];
   verificationsByTask: Record<string, VerificationReceipt[]>;
+  ciStatesByTask: Record<string, TaskCiState>;
   pendingApprovals: PendingApproval[];
   masterMessages: MasterMessage[];
   settings: AppSettings;
@@ -115,6 +117,7 @@ export function createInitialAppState(): AppState {
     backlogItems: [],
     pendingContinuations: [],
     verificationsByTask: {},
+    ciStatesByTask: {},
     pendingApprovals: [],
     masterMessages: [],
     settings: { ...DEFAULT_SETTINGS, providerPaths: {} },
@@ -157,6 +160,9 @@ export interface AppStoreActions {
   setPendingContinuations: (items: PendingContinuation[]) => void;
   setTaskVerifications: (taskId: string, receipts: VerificationReceipt[]) => void;
   upsertVerificationReceipt: (receipt: VerificationReceipt) => void;
+  setTaskCiStates: (states: TaskCiState[]) => void;
+  upsertTaskCiState: (ciState: TaskCiState) => void;
+  removeTaskCiState: (taskId: string) => void;
   setPendingApprovals: (approvals: PendingApproval[]) => void;
   upsertPendingApproval: (approval: PendingApproval) => void;
   removePendingApproval: (approvalId: string) => void;

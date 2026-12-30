@@ -231,7 +231,7 @@ impl ReportBatchTracker {
     ) -> Vec<SystemCallbackEvent> {
         let is_urgent = matches!(
             event.kind.as_str(),
-            "error" | "stalled" | "verification_failed" | "delivery_blocked"
+            "error" | "stalled" | "verification_failed" | "ci_failed" | "delivery_blocked"
         );
         let batch_id_opt = self.task_to_batch.get(&event.task_id).copied();
 

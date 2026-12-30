@@ -3,6 +3,7 @@ import type { AppStore } from "../../store/appStore";
 import type {
   PendingApproval,
   Task,
+  TaskCiState,
   TaskEvent,
   UiActionEvent,
   WorkflowRun,
@@ -52,6 +53,8 @@ export type BackendBridgeApi = Pick<
       typeof api,
       | "listWorkflowRuns"
       | "onTaskVerificationUpdated"
+      | "listTaskCiStates"
+      | "onTaskCiUpdated"
       | "onWorkflowRunUpdated"
       | "listBacklogItems"
       | "listPendingContinuations"
@@ -166,4 +169,23 @@ export function mergeWorkflowRunsWithDeltas(
     byId.set(id, run);
   }
   return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function mergeTaskCiStatesWithDeltas(
+  snapshot: TaskCiState[],
+  deltas: Map<string, TaskCiState | null>
+): TaskCiState[] {
+  if (deltas.size === 0) return snapshot;
+  const byTaskId = new Map<string, TaskCiState>();
+  for (const item of snapshot) {
+    byTaskId.set(item.taskId, item);
+  }
+  for (const [taskId, item] of deltas) {
+    if (item === null) {
+      byTaskId.delete(taskId);
+    } else {
+      byTaskId.set(taskId, item);
+    }
+  }
+  return Array.from(byTaskId.values());
 }

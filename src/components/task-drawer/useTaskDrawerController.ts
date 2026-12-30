@@ -197,10 +197,20 @@ export function useTaskDrawerController({
         if (active) appStoreActions.setTaskVerifications(task.id, receipts);
       })
       .catch(() => {});
+    if (task.prUrl && !isArchived && task.isolationType !== "worktree_cleaned") {
+      void api
+        .getTaskCiState(task.id)
+        .then((ciState) => {
+          if (!active) return;
+          if (ciState) appStoreActions.upsertTaskCiState(ciState);
+          else appStoreActions.removeTaskCiState(task.id);
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
     };
-  }, [task.id, loadNativeSwarm]);
+  }, [task.id, task.prUrl, task.isolationType, isArchived, loadNativeSwarm]);
 
   useEffect(() => {
     if (!isRunning || isArchived) {

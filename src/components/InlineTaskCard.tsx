@@ -23,6 +23,7 @@ import { formatTaskProjectLabel, isWorkspaceTask } from "../store/appStore";
 import { getTaskStatusFlags } from "../utils/status";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
+import { CiStatusBadge } from "./CiStatusBadge";
 import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
 
@@ -223,19 +224,24 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             )}
 
             {task.prUrl && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void api.openExternalUrl(task.prUrl!);
-                }}
-                title={t("artifactDrawer.pr.openInBrowser")}
-                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/32 border border-indigo-400/35 transition-colors cursor-pointer shrink-0"
-              >
-                <GitPullRequest className="w-3 h-3" />
-                <span>PR</span>
-                <ExternalLink className="w-2.5 h-2.5 opacity-80" />
-              </button>
+              <>
+                {!isArchived && task.isolationType !== "worktree_cleaned" && (
+                  <CiStatusBadge taskId={task.id} compact />
+                )}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void api.openExternalUrl(task.prUrl!);
+                  }}
+                  title={t("artifactDrawer.pr.openInBrowser")}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/32 border border-indigo-400/35 transition-colors cursor-pointer shrink-0"
+                >
+                  <GitPullRequest className="w-3 h-3" />
+                  <span>PR</span>
+                  <ExternalLink className="w-2.5 h-2.5 opacity-80" />
+                </button>
+              </>
             )}
 
             {isDone && (

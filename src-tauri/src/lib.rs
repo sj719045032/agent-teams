@@ -8,8 +8,8 @@ use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
     self, data_dir, AppSettings, Attachment, AutonomyLevel, CreatePrResult, DeliveryAction,
     DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
-    MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task, TaskEvent,
-    TaskGitContext, VerificationReceipt, WorkflowRun,
+    MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task, TaskCiState,
+    TaskEvent, TaskGitContext, VerificationReceipt, WorkflowRun,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -431,6 +431,19 @@ fn list_task_verifications(
     task_id: String,
 ) -> Result<Vec<VerificationReceipt>, String> {
     state.orch.list_task_verifications(&task_id)
+}
+
+#[tauri::command]
+fn get_task_ci_state(
+    state: State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<TaskCiState>, String> {
+    state.orch.get_task_ci_state(&task_id)
+}
+
+#[tauri::command]
+fn list_task_ci_states(state: State<'_, AppState>) -> Result<Vec<TaskCiState>, String> {
+    state.orch.list_task_ci_states()
 }
 
 #[tauri::command]
@@ -1488,6 +1501,8 @@ pub fn run() {
             set_default_autonomy_level,
             run_task_verification,
             list_task_verifications,
+            get_task_ci_state,
+            list_task_ci_states,
             deliver_task,
             detect_project_verify_command,
             update_project_autonomy_settings,
