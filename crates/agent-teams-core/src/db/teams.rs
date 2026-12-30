@@ -1,10 +1,33 @@
 //! Team lifecycle and team collaboration board message persistence on `Database`.
 
 use super::Database;
-use crate::models::{Attachment, Team, TeamMessage};
+use crate::models::{Attachment, Team, TeamMessage, TeamStatus};
 use anyhow::Result;
 use chrono::Utc;
 use rusqlite::{params, OptionalExtension};
+
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('%');
+    for ch in raw.to_ascii_lowercase().chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
+fn normalize_search_query(search: Option<&str>) -> Option<String> {
+    search
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(escape_like_pattern)
+}
 
 impl Database {
     fn map_team_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Team> {
@@ -54,10 +77,153 @@ impl Database {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
             "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
-             FROM teams ORDER BY updated_at DESC LIMIT ?1",
+             FROM teams ORDER BY updated_at DESC, id ASC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.max(1)], Self::map_team_row)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn list_active_teams_on_conn(conn: &rusqlite::Connection) -> Result<Vec<Team>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+             FROM teams
+             WHERE status != ?1
+             ORDER BY updated_at DESC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![TeamStatus::Disbanded.as_str()], Self::map_team_row)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    fn list_disbanded_teams_on_conn(
+        conn: &rusqlite::Connection,
+        limit: i64,
+        offset: i64,
+        search: Option<&str>,
+    ) -> Result<Vec<Team>> {
+        let lim = limit.clamp(1, 500);
+        let off = offset.max(0);
+        let disbanded = TeamStatus::Disbanded.as_str();
+
+        if let Some(pattern) = normalize_search_query(search) {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.title, t.goal, t.status, t.max_handoff_rounds, t.handoff_rounds_used, t.created_at, t.updated_at
+                 FROM teams t
+                 WHERE t.status = ?1
+                   AND (
+                       LOWER(t.title) LIKE ?2 ESCAPE '\\'
+                       OR LOWER(t.goal) LIKE ?2 ESCAPE '\\'
+                       OR EXISTS (
+                           SELECT 1 FROM tasks m
+                           WHERE m.team_id = t.id
+                             AND LOWER(m.member_name) LIKE ?2 ESCAPE '\\'
+                       )
+                   )
+                 ORDER BY t.updated_at DESC, t.id ASC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(params![disbanded, pattern, lim, off], Self::map_team_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, title, goal, status, max_handoff_rounds, handoff_rounds_used, created_at, updated_at
+                 FROM teams
+                 WHERE status = ?1
+                 ORDER BY updated_at DESC, id ASC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(params![disbanded, lim, off], Self::map_team_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }
+    }
+
+    fn count_disbanded_teams_on_conn(
+        conn: &rusqlite::Connection,
+        search: Option<&str>,
+    ) -> Result<i64> {
+        let disbanded = TeamStatus::Disbanded.as_str();
+
+        let count: i64 = if let Some(pattern) = normalize_search_query(search) {
+            conn.query_row(
+                "SELECT COUNT(*)
+                 FROM teams t
+                 WHERE t.status = ?1
+                   AND (
+                       LOWER(t.title) LIKE ?2 ESCAPE '\\'
+                       OR LOWER(t.goal) LIKE ?2 ESCAPE '\\'
+                       OR EXISTS (
+                           SELECT 1 FROM tasks m
+                           WHERE m.team_id = t.id
+                             AND LOWER(m.member_name) LIKE ?2 ESCAPE '\\'
+                       )
+                   )",
+                params![disbanded, pattern],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM teams WHERE status = ?1",
+                params![disbanded],
+                |r| r.get(0),
+            )?
+        };
+        Ok(count)
+    }
+
+    /// Returns all non-disbanded teams (`active | paused | completed`) without truncation,
+    /// ordered by `updated_at DESC, id ASC`.
+    pub fn list_active_teams(&self) -> Result<Vec<Team>> {
+        let conn = self.lock_conn();
+        Self::list_active_teams_on_conn(&conn)
+    }
+
+    /// Returns a page of disbanded teams ordered by `updated_at DESC, id ASC`,
+    /// optionally filtered by case-insensitive substring match against team `title`, `goal`,
+    /// or member `member_name`.
+    pub fn list_disbanded_teams(
+        &self,
+        limit: i64,
+        offset: i64,
+        search: Option<&str>,
+    ) -> Result<Vec<Team>> {
+        let conn = self.lock_conn();
+        Self::list_disbanded_teams_on_conn(&conn, limit, offset, search)
+    }
+
+    /// Counts disbanded teams matching the optional search query (same filter as `list_disbanded_teams`).
+    pub fn count_disbanded_teams(&self, search: Option<&str>) -> Result<i64> {
+        let conn = self.lock_conn();
+        Self::count_disbanded_teams_on_conn(&conn, search)
+    }
+
+    /// Atomically fetches a disbanded-team page and its matching total count under a single
+    /// connection lock so concurrent disbandment cannot cause transient `items`/`total` skew.
+    pub fn list_disbanded_teams_page(
+        &self,
+        limit: i64,
+        offset: i64,
+        search: Option<&str>,
+    ) -> Result<(Vec<Team>, i64)> {
+        let conn = self.lock_conn();
+        let total = Self::count_disbanded_teams_on_conn(&conn, search)?;
+        let teams = Self::list_disbanded_teams_on_conn(&conn, limit, offset, search)?;
+        Ok((teams, total))
+    }
+
+    /// Tiered team listing: returns **all** non-disbanded teams without truncation first,
+    /// followed by up to `disbanded_limit` most recently updated disbanded teams.
+    /// Executed under a single connection lock so concurrent disbandment cannot yield duplicate IDs.
+    pub fn list_teams_tiered(&self, disbanded_limit: i64) -> Result<Vec<Team>> {
+        let conn = self.lock_conn();
+        let mut teams = Self::list_active_teams_on_conn(&conn)?;
+        if disbanded_limit > 0 {
+            teams.extend(Self::list_disbanded_teams_on_conn(
+                &conn,
+                disbanded_limit,
+                0,
+                None,
+            )?);
+        }
+        Ok(teams)
     }
 
     pub fn update_team_status(&self, team_id: &str, status: &str) -> Result<()> {

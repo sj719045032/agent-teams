@@ -612,24 +612,6 @@ export const zhCN = {
     },
   },
 
-  continuation: {
-    headerActive: "完成后自动衔接 ({count})",
-    headerEmpty: "运行中可随时补挂后续衔接目标",
-    addBtn: "补挂后续目标",
-    editBtn: "追加/修改",
-    clearBtn: "取消衔接",
-    appendMode: "追加",
-    replaceMode: "覆盖",
-    inputPlaceholder: "例如：完成后自动验证、合入 main 并继续下一项待办...",
-    saveBtn: "挂载目标",
-    cancelBtn: "取消",
-    multiTriggerBadge: "联合等待 {count} 项",
-    attachedToast: "已挂载后续衔接目标，完成后将自动推进",
-    updatedToast: "已更新后续衔接目标",
-    triggeredNowToast: "目标已完成，已立即唤醒总控衔接执行",
-    clearedToast: "已取消待衔接目标",
-  },
-
   settings: {
     title: "全局设置",
     syncBanner:
@@ -1087,7 +1069,11 @@ export const zhCN = {
     tabDisbanded: "已解散 ({count})",
     emptyActive: "暂无活跃小队",
     emptyDisbanded: "暂无已解散小队",
-    searchPlaceholder: "筛选小队名称或目标...",
+    searchPlaceholder: "筛选小队名称、目标或成员...",
+    searchNoMatch: "没有匹配「{query}」的小队",
+    loadMoreDisbanded: "加载更多（已显示 {shown}/{total}）",
+    loadingDisbanded: "正在加载已解散小队...",
+    loadingTeamDetail: "正在加载小队详情...",
     backToBoard: "返回小队",
   },
 

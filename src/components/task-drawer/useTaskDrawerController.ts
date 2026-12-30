@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   NativeMultiAgentSnapshot,
   QueuedTaskFollowup,
@@ -11,10 +11,16 @@ import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../i18n";
 import { useImageAttachments } from "../../hooks/useImageAttachments";
 import { useStickyAutoScroll } from "../../hooks/useStickyAutoScroll";
-import type { ArtifactTab } from "./taskDrawerUtils";
+import {
+  type ArtifactTab,
+  resetScrollContainerToTop,
+  shouldEnableTaskDrawerStickyAutoScroll,
+} from "./taskDrawerUtils";
 import { useTaskGitActions } from "./useTaskGitActions";
 
 const EMPTY_QUEUED_FOLLOWUPS: QueuedTaskFollowup[] = [];
+const useIsomorphicLayoutEffect =
+  typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 interface UseTaskDrawerControllerParams {
   task: Task;
@@ -72,6 +78,8 @@ export function useTaskDrawerController({
   } | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
   const drawerContainerRef = useRef<HTMLDivElement>(null);
+  const summaryScrollContainerRef = useRef<HTMLDivElement>(null);
+  const timelineAutoScrollEnabled = shouldEnableTaskDrawerStickyAutoScroll(tab);
   const {
     scrollContainerRef,
     contentContainerRef,
@@ -81,8 +89,14 @@ export function useTaskDrawerController({
     engageSticky,
   } = useStickyAutoScroll({
     resetKey: `${task.id}:${tab}`,
-    enabled: tab === "timeline" || tab === "summary",
+    enabled: timelineAutoScrollEnabled,
   });
+
+  // Always start the Summary ("产出结论") tab at the top on open, tab switch, or task switch.
+  useIsomorphicLayoutEffect(() => {
+    if (tab !== "summary") return;
+    resetScrollContainerToTop(summaryScrollContainerRef.current);
+  }, [tab, task.id]);
   const moreMenuRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const titleCommitGuardRef = useRef(false);
@@ -387,6 +401,7 @@ export function useTaskDrawerController({
     nowTs,
     elapsed,
     drawerContainerRef,
+    summaryScrollContainerRef,
     scrollContainerRef,
     contentContainerRef,
     handleContentScroll,

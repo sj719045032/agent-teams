@@ -1290,6 +1290,16 @@ impl Orchestrator {
         self.team_service.list_team_details()
     }
 
+    pub fn list_disbanded_team_details(
+        &self,
+        limit: i64,
+        offset: i64,
+        search: Option<&str>,
+    ) -> Result<crate::models::TeamPage> {
+        self.team_service
+            .list_disbanded_team_details(limit, offset, search)
+    }
+
     pub fn get_team_detail(&self, team_id: &str) -> Result<TeamDetail> {
         self.team_service.get_team_detail(team_id)
     }

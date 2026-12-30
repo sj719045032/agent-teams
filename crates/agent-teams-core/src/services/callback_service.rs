@@ -71,7 +71,7 @@ impl CallbackDispatchService {
         check_batches: bool,
     ) -> Vec<SystemCallbackEvent> {
         let mut live_statuses = self.db.list_task_status_map().unwrap_or_default();
-        if let Ok(teams) = self.db.list_teams(48) {
+        if let Ok(teams) = self.db.list_teams_tiered(48) {
             for team in teams {
                 live_statuses.insert(format!("team:{}", team.id), team.status);
             }

@@ -1004,6 +1004,14 @@ pub struct TeamDetail {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TeamPage {
+    pub items: Vec<TeamDetail>,
+    pub total: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CreateTeamMemberInput {
     pub member_name: String,
     #[serde(default)]

@@ -619,25 +619,6 @@ export const enUS = {
     },
   },
 
-  continuation: {
-    headerActive: "Auto-Continue After Finish ({count})",
-    headerEmpty: "Attach a follow-up goal while running",
-    addBtn: "Attach Follow-up",
-    editBtn: "Append / Edit",
-    clearBtn: "Clear",
-    appendMode: "Append",
-    replaceMode: "Replace",
-    inputPlaceholder:
-      "e.g. Verify, merge into main, and advance the next backlog item...",
-    saveBtn: "Attach Goal",
-    cancelBtn: "Cancel",
-    multiTriggerBadge: "Waiting on {count} targets",
-    attachedToast: "Continuation goal attached — will auto-continue on settle",
-    updatedToast: "Continuation goal updated",
-    triggeredNowToast: "Target already finished — woke Master to continue now",
-    clearedToast: "Pending continuation cleared",
-  },
-
   settings: {
     title: "Global Settings",
     syncBanner:
@@ -1098,7 +1079,11 @@ export const enUS = {
     tabDisbanded: "Disbanded ({count})",
     emptyActive: "No active teams",
     emptyDisbanded: "No disbanded teams",
-    searchPlaceholder: "Filter teams by title or goal...",
+    searchPlaceholder: "Filter teams by title, goal, or member...",
+    searchNoMatch: "No teams matching \"{query}\"",
+    loadMoreDisbanded: "Load more ({shown}/{total})",
+    loadingDisbanded: "Loading disbanded teams...",
+    loadingTeamDetail: "Loading team details...",
     backToBoard: "Back to Team",
   },
 

@@ -321,7 +321,7 @@ impl TeamService {
         team_ids: Option<&[String]>,
         project_filter: Option<&str>,
     ) -> Result<BatchDisbandTeamsReport> {
-        let teams = self.db.list_teams(200)?;
+        let teams = self.db.list_active_teams()?;
         let (active_workflows, pending_continuations, pending_approval_task_ids) =
             self.task_service.collect_archive_eval_snapshot();
         let ctx = TaskArchiveEvalContext {

@@ -4,18 +4,41 @@ import { useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import type { PendingAttachment } from "../AttachmentStrip";
 import {
-  addMentionUnique,
   extractRelatedEntityIds,
-  popLastMention,
-  refreshMentionsFromEntities,
-  removeMentionByKey,
-  resolveComposerPrefill,
-  serializeComposerMentions,
-  stripMentionTrigger,
+  mentionKey,
   type ComposerMention,
   type ComposerPrefill,
 } from "./mentionHelpers";
 import {
+  applyPrefillToSegments,
+  clampSelection,
+  cloneSegments,
+  deleteRange,
+  getDocumentLength,
+  getDocumentMentions,
+  getDocumentPlainText,
+  hasAnyDocumentNodes,
+  hasVisibleDocumentText,
+  insertAtTriggerAtSelection,
+  insertMentionAtRange,
+  insertSlashTrigger,
+  insertTextAtRange,
+  isDocumentEmpty,
+  normalizeSegments,
+  refreshSegmentsFromEntities,
+  removeMentionAtSegmentIndex,
+  removeMentionByKeyFromSegments,
+  segmentsFromLegacyDraft,
+  serializeComposerSegments,
+  type ComposerSegment,
+  type ComposerSelection,
+} from "./composerDocument";
+import type {
+  InlineEditorKeyContext,
+  InlineMentionEditorHandle,
+} from "./InlineMentionEditor";
+import {
+  triggerDismissKey,
   useComposerPalette,
   type ComposerPaletteItem,
 } from "./useComposerPalette";
@@ -83,26 +106,43 @@ export function useMasterComposerController({
   const allTasks = useAppStore((s) => s.tasks);
   const allTeams = useAppStore((s) => s.teams);
 
-  const [input, setInput] = useState("");
+  const [segments, setSegments] = useState<ComposerSegment[]>([]);
+  const [selection, setSelection] = useState<ComposerSelection>({
+    start: 0,
+    end: 0,
+  });
+  const [domSyncVersion, setDomSyncVersion] = useState(0);
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
-  const [mentions, setMentions] = useState<ComposerMention[]>([]);
   const [quote, setQuote] = useState<ComposerQuote | null>(null);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const inputRef = useRef(input);
-  inputRef.current = input;
+  const editorRef = useRef<InlineMentionEditorHandle>(null);
 
-  const liveMentions = useMemo(
+  const liveSegments = useMemo(
     () =>
-      refreshMentionsFromEntities(mentions, {
+      refreshSegmentsFromEntities(segments, {
         projects,
         teams: allTeams,
         tasks: allTasks,
       }),
-    [mentions, projects, allTeams, allTasks]
+    [segments, projects, allTeams, allTasks]
   );
-  const mentionsRef = useRef(liveMentions);
+  const liveMentions = useMemo(
+    () => getDocumentMentions(liveSegments),
+    [liveSegments]
+  );
+  const isComposerEmpty = useMemo(
+    () => isDocumentEmpty(liveSegments),
+    [liveSegments]
+  );
+
+  const segmentsRef = useRef(liveSegments);
+  segmentsRef.current = liveSegments;
+  const selectionRef = useRef(selection);
+  selectionRef.current = selection;
+  const mentionsRef = useRef<ComposerMention[]>(liveMentions);
   mentionsRef.current = liveMentions;
+  const isComposerEmptyRef = useRef(isComposerEmpty);
+  isComposerEmptyRef.current = isComposerEmpty;
   const attachmentsRef = useRef<PendingAttachment[]>([]);
   const quoteRef = useRef<ComposerQuote | null>(quote);
   quoteRef.current = quote;
@@ -121,37 +161,67 @@ export function useMasterComposerController({
   const selectedSkillRef = useRef<SkillDef | null>(selectedSkill);
   selectedSkillRef.current = selectedSkill;
 
+  const commitDocument = useCallback(
+    (
+      nextSegments: ComposerSegment[],
+      nextSelection: ComposerSelection,
+      opts?: { syncDom?: boolean }
+    ) => {
+      const normalized = normalizeSegments(nextSegments);
+      const clamped = clampSelection(normalized, nextSelection);
+      segmentsRef.current = normalized;
+      selectionRef.current = clamped;
+      setSegments(normalized);
+      setSelection(clamped);
+      if (opts?.syncDom ?? true) {
+        setDomSyncVersion((v) => v + 1);
+      }
+    },
+    []
+  );
+
   const palette = useComposerPalette({
-    input,
+    segments: liveSegments,
+    cursorOffset: selection.end,
+    selectionCollapsed: selection.start === selection.end,
     selectedSkill,
     skills,
     projects,
     activeTeams,
     activeTasks,
-    mentions,
+    mentions: liveMentions,
   });
   const {
     setPaletteIdx,
     safePaletteIdx,
-    setPaletteDismissedFor,
+    setPaletteDismissedKey,
     triggerMatch,
     paletteItems,
     paletteOpen,
   } = palette;
 
-  const focusComposer = useCallback(() => {
-    requestAnimationFrame(() => {
-      const ta = textareaRef.current;
-      if (!ta) return;
-      ta.focus();
-      const len = ta.value.length;
-      ta.setSelectionRange(len, len);
-    });
+  const focusComposer = useCallback((targetOffset?: number) => {
+    editorRef.current?.focus(targetOffset);
   }, []);
 
   const submitDroppedMessage = useCallback(
     (msg: string) => handleSubmitRef.current(msg),
     []
+  );
+
+  const appendDroppedText = useCallback(
+    (msg: string) => {
+      const cur = segmentsRef.current;
+      const len = getDocumentLength(cur);
+      const prefix = hasAnyDocumentNodes(cur) ? "\n" : "";
+      const res = insertTextAtRange(cur, len, len, `${prefix}${msg}`);
+      commitDocument(
+        res.segments,
+        { start: res.cursor, end: res.cursor },
+        { syncDom: true }
+      );
+    },
+    [commitDocument]
   );
 
   const {
@@ -166,20 +236,13 @@ export function useMasterComposerController({
   } = useComposerAttachments({
     nativeDropEnabled,
     isWorking,
-    inputRef,
+    isComposerEmptyRef,
     onDragOverChange,
     onSubmitDirectMessage: submitDroppedMessage,
-    onAppendInput: setInput,
+    onAppendText: appendDroppedText,
     focusComposer,
   });
   attachmentsRef.current = attachments;
-
-  useEffect(() => {
-    const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(168, Math.max(46, ta.scrollHeight))}px`;
-  }, [input]);
 
   useEffect(() => {
     if (prevMasterBusyRef.current && !masterBusy) {
@@ -192,8 +255,9 @@ export function useMasterComposerController({
     const restorable = resolveRestorableDraftOnCancel(
       lastSubmittedDraftRef.current,
       {
-        text: inputRef.current,
+        text: getDocumentPlainText(segmentsRef.current),
         mentions: mentionsRef.current,
+        segments: segmentsRef.current,
         skillId: selectedSkillRef.current?.id ?? null,
         attachments: attachmentsRef.current,
         quote: quoteRef.current,
@@ -202,15 +266,28 @@ export function useMasterComposerController({
     lastSubmittedDraftRef.current = null;
     onCancelMaster();
     if (restorable) {
-      setInput(restorable.text);
-      setMentions(restorable.mentions);
+      const restoredSegments =
+        restorable.segments ??
+        segmentsFromLegacyDraft(restorable.mentions, restorable.text);
+      const endOffset = getDocumentLength(restoredSegments);
+      commitDocument(
+        restoredSegments,
+        { start: endOffset, end: endOffset },
+        { syncDom: true }
+      );
       setSelectedSkillId(restorable.skillId);
       setAttachments(restorable.attachments);
       setQuote(restorable.quote ?? null);
-      setPaletteDismissedFor(null);
-      focusComposer();
+      setPaletteDismissedKey(null);
+      focusComposer(endOffset);
     }
-  }, [focusComposer, onCancelMaster, setAttachments, setPaletteDismissedFor]);
+  }, [
+    commitDocument,
+    focusComposer,
+    onCancelMaster,
+    setAttachments,
+    setPaletteDismissedKey,
+  ]);
 
   const handleResetSession = useCallback(async () => {
     lastSubmittedDraftRef.current = null;
@@ -231,18 +308,20 @@ export function useMasterComposerController({
 
   useEffect(() => {
     if (!prefillInput) return;
-    const resolved = resolveComposerPrefill(
+    const applied = applyPrefillToSegments(
+      segmentsRef.current,
       prefillInput,
-      mentionsRef.current,
       { projects, teams: activeTeams, tasks: activeTasks },
       skills
     );
-    if (resolved.matchedSkillId) setSelectedSkillId(resolved.matchedSkillId);
-    if (resolved.mentions !== mentionsRef.current) {
-      setMentions(resolved.mentions);
-    }
-    if (resolved.nextInput !== null) setInput(resolved.nextInput);
-    focusComposer();
+    if (applied.matchedSkillId) setSelectedSkillId(applied.matchedSkillId);
+    commitDocument(
+      applied.segments,
+      { start: applied.cursor, end: applied.cursor },
+      { syncDom: true }
+    );
+    setPaletteDismissedKey(null);
+    focusComposer(applied.cursor);
     onClearPrefill?.();
   }, [
     prefillInput,
@@ -250,6 +329,8 @@ export function useMasterComposerController({
     activeTeams,
     activeTasks,
     skills,
+    commitDocument,
+    setPaletteDismissedKey,
     onClearPrefill,
     focusComposer,
   ]);
@@ -266,9 +347,12 @@ export function useMasterComposerController({
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.isComposing) return;
       const activeEl = document.activeElement;
-      const isOwnTextarea = activeEl === textareaRef.current;
+      const isOwnEditor = Boolean(
+        editorRef.current?.isElement(activeEl) ||
+          editorRef.current?.containsNode(activeEl)
+      );
       const isOtherInput =
-        !isOwnTextarea &&
+        !isOwnEditor &&
         activeEl instanceof HTMLElement &&
         (activeEl.tagName === "TEXTAREA" ||
           activeEl.tagName === "INPUT" ||
@@ -307,8 +391,15 @@ export function useMasterComposerController({
 
   const handleSubmit = useCallback(
     async (val?: string, explicitSkillId?: string | null) => {
-      const rawText = (val ?? inputRef.current).trim();
-      const activeMentions = val === undefined ? mentionsRef.current : [];
+      const activeSegments: ComposerSegment[] =
+        val !== undefined
+          ? val.trim()
+            ? [{ kind: "text", text: val.trim() }]
+            : []
+          : segmentsRef.current;
+      const activeMentions =
+        val !== undefined ? [] : getDocumentMentions(activeSegments);
+      const rawPlainText = getDocumentPlainText(activeSegments).trim();
       const activeSkill =
         explicitSkillId !== undefined
           ? skills.find((s) => s.id === explicitSkillId) ?? null
@@ -317,30 +408,30 @@ export function useMasterComposerController({
       if (
         !activeSkill &&
         activeMentions.length === 0 &&
-        rawText.startsWith("/") &&
-        !/\s/.test(rawText)
+        rawPlainText.startsWith("/") &&
+        !/\s/.test(rawPlainText)
       ) {
         const matchedDirect = skills.find(
           (s) =>
             s.executionMode === "direct_action" &&
-            s.cmd.toLowerCase() === rawText.toLowerCase()
+            s.cmd.toLowerCase() === rawPlainText.toLowerCase()
         );
         if (matchedDirect && runDirectAction(matchedDirect.directAction)) {
-          setInput("");
+          commitDocument([], { start: 0, end: 0 }, { syncDom: true });
           setSelectedSkillId(null);
-          setMentions([]);
-          setPaletteDismissedFor(null);
+          setPaletteDismissedKey(null);
           return;
         }
       }
 
       const attIds = attachments.map((a) => a.meta.id);
+      const hasText = hasVisibleDocumentText(activeSegments);
       const allowEmptyWithSkill = Boolean(
         activeSkill &&
           (!activeSkill.requiresTarget || activeMentions.length > 0)
       );
       if (
-        (!rawText && attIds.length === 0 && !allowEmptyWithSkill) ||
+        (!hasText && attIds.length === 0 && !allowEmptyWithSkill) ||
         isWorking ||
         submittingRef.current
       ) {
@@ -348,11 +439,10 @@ export function useMasterComposerController({
       }
 
       const activeQuote = val === undefined ? quoteRef.current : null;
-      const bodyWithMentions = serializeComposerMentions(
-        activeMentions,
-        rawText,
-        locale
-      );
+      const bodyWithMentions =
+        val !== undefined
+          ? val.trim()
+          : serializeComposerSegments(activeSegments, locale);
       const relatedTaskIds = extractRelatedEntityIds(
         activeMentions,
         bodyWithMentions,
@@ -365,20 +455,20 @@ export function useMasterComposerController({
       );
 
       lastSubmittedDraftRef.current = {
-        text: rawText,
+        text: rawPlainText,
         mentions: [...activeMentions],
+        segments: cloneSegments(activeSegments),
         skillId: activeSkill?.id ?? null,
         attachments: [...attachments],
         quote: activeQuote,
       };
       submittingRef.current = true;
-      setInput("");
+      commitDocument([], { start: 0, end: 0 }, { syncDom: true });
       setSelectedSkillId(null);
-      setMentions([]);
       setAttachments([]);
       setQuote(null);
       setAttachError(null);
-      setPaletteDismissedFor(null);
+      setPaletteDismissedKey(null);
       onBeforeSendScroll();
       onSendingChange(true);
       try {
@@ -398,6 +488,7 @@ export function useMasterComposerController({
       allTasks,
       allTeams,
       attachments,
+      commitDocument,
       isWorking,
       locale,
       onBeforeSendScroll,
@@ -407,7 +498,7 @@ export function useMasterComposerController({
       runDirectAction,
       setAttachError,
       setAttachments,
-      setPaletteDismissedFor,
+      setPaletteDismissedKey,
       skills,
     ]
   );
@@ -416,151 +507,291 @@ export function useMasterComposerController({
   const hasMentionTargets =
     projects.length > 0 || activeTeams.length > 0 || activeTasks.length > 0;
 
-  const applyPaletteItem = (item: ComposerPaletteItem) => {
-    if (!triggerMatch) return;
-    if (item.kind === "slash") {
-      const skill = item.skill;
-      setPaletteDismissedFor(null);
-      if (skill.executionMode === "direct_action") {
-        setInput("");
-        setSelectedSkillId(null);
-        runDirectAction(skill.directAction);
-        return;
-      }
-      if (skill.executionMode === "prompt_seed") {
-        setSelectedSkillId(null);
-        setInput(skill.promptSeed ?? "");
-        focusComposer();
-        return;
-      }
-      if (skill.autoSend) {
-        setInput("");
-        setSelectedSkillId(null);
-        void handleSubmit("", skill.id);
-        return;
-      }
-      setSelectedSkillId(skill.id);
-      if (
-        skill.requiresTarget &&
-        mentionsRef.current.length === 0 &&
-        hasMentionTargets
-      ) {
-        setInput("@");
-      } else {
-        setInput("");
-      }
-      focusComposer();
-      return;
-    }
-    setMentions((prev) => addMentionUnique(prev, item.mention));
-    setInput((prev) => stripMentionTrigger(prev, triggerMatch.start));
-    setPaletteDismissedFor(null);
-    focusComposer();
-  };
+  const applyPaletteItem = useCallback(
+    (item: ComposerPaletteItem) => {
+      if (!triggerMatch) return;
+      if (item.kind === "slash") {
+        const skill = item.skill;
+        setPaletteDismissedKey(null);
+        const stripped = deleteRange(
+          segmentsRef.current,
+          triggerMatch.start,
+          triggerMatch.end
+        );
+        const preservedMentions = getDocumentMentions(stripped.segments);
 
-  const handleRemoveMention = useCallback(
-    (key: string) => {
-      setMentions((prev) => removeMentionByKey(prev, key));
-      focusComposer();
+        if (skill.executionMode === "direct_action") {
+          const nextSegs = preservedMentions.length > 0 ? stripped.segments : [];
+          const nextCursor = getDocumentLength(nextSegs);
+          commitDocument(
+            nextSegs,
+            { start: nextCursor, end: nextCursor },
+            { syncDom: true }
+          );
+          setSelectedSkillId(null);
+          runDirectAction(skill.directAction);
+          return;
+        }
+        if (skill.executionMode === "prompt_seed") {
+          const seed = skill.promptSeed ?? "";
+          setSelectedSkillId(null);
+          const seeded = insertTextAtRange(
+            segmentsRef.current,
+            triggerMatch.start,
+            triggerMatch.end,
+            seed
+          );
+          commitDocument(
+            seeded.segments,
+            { start: seeded.cursor, end: seeded.cursor },
+            { syncDom: true }
+          );
+          focusComposer(seeded.cursor);
+          return;
+        }
+        if (skill.autoSend) {
+          commitDocument([], { start: 0, end: 0 }, { syncDom: true });
+          setSelectedSkillId(null);
+          void handleSubmit("", skill.id);
+          return;
+        }
+        setSelectedSkillId(skill.id);
+        if (preservedMentions.length > 0) {
+          // Preserve existing inline @ mention chips and keep caret ready for typing
+          const last = stripped.segments[stripped.segments.length - 1];
+          const nextSegs =
+            last && last.kind === "mention"
+              ? normalizeSegments([
+                  ...stripped.segments,
+                  { kind: "text", text: " " },
+                ])
+              : stripped.segments;
+          const nextCursor = getDocumentLength(nextSegs);
+          commitDocument(
+            nextSegs,
+            { start: nextCursor, end: nextCursor },
+            { syncDom: true }
+          );
+          focusComposer(nextCursor);
+        } else if (skill.requiresTarget && hasMentionTargets) {
+          commitDocument(
+            [{ kind: "text", text: "@" }],
+            { start: 1, end: 1 },
+            { syncDom: true }
+          );
+          focusComposer(1);
+        } else {
+          commitDocument([], { start: 0, end: 0 }, { syncDom: true });
+          focusComposer(0);
+        }
+        return;
+      }
+
+      const res = insertMentionAtRange(
+        segmentsRef.current,
+        triggerMatch.start,
+        triggerMatch.end,
+        item.mention
+      );
+      commitDocument(
+        res.segments,
+        { start: res.cursor, end: res.cursor },
+        { syncDom: true }
+      );
+      setPaletteDismissedKey(null);
+      focusComposer(res.cursor);
     },
-    [focusComposer]
+    [
+      commitDocument,
+      focusComposer,
+      handleSubmit,
+      hasMentionTargets,
+      runDirectAction,
+      setPaletteDismissedKey,
+      triggerMatch,
+    ]
   );
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing) return;
+  const handleRemoveMentionAt = useCallback(
+    (segmentIndex: number, key: string) => {
+      const cur = segmentsRef.current;
+      const target = cur[segmentIndex];
+      const res =
+        segmentIndex >= 0 &&
+        target?.kind === "mention" &&
+        (!key || mentionKey(target.mention) === key)
+          ? removeMentionAtSegmentIndex(cur, segmentIndex)
+          : removeMentionByKeyFromSegments(cur, key);
+      commitDocument(
+        res.segments,
+        { start: res.cursor, end: res.cursor },
+        { syncDom: true }
+      );
+      focusComposer(res.cursor);
+    },
+    [commitDocument, focusComposer]
+  );
 
-    if (e.key === "Backspace" && !input) {
-      if (mentions.length > 0) {
-        e.preventDefault();
-        setMentions((prev) => popLastMention(prev));
-        return;
-      }
-      if (selectedSkill) {
-        e.preventDefault();
-        setSelectedSkillId(null);
-        return;
-      }
-      if (quote) {
-        e.preventDefault();
-        setQuote(null);
-        return;
-      }
-    }
+  const handleDocumentChange = useCallback(
+    (
+      nextSegments: ComposerSegment[],
+      nextSelection: ComposerSelection,
+      opts?: { syncDom?: boolean }
+    ) => {
+      commitDocument(nextSegments, nextSelection, opts);
+    },
+    [commitDocument]
+  );
 
-    if (paletteItems.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setPaletteIdx((i) => (i + 1) % paletteItems.length);
-        return;
+  const handleSelectionChange = useCallback(
+    (nextSelection: ComposerSelection) => {
+      const clamped = clampSelection(segmentsRef.current, nextSelection);
+      selectionRef.current = clamped;
+      setSelection(clamped);
+    },
+    []
+  );
+
+  const handleKeyDownIntercept = useCallback(
+    (
+      e: React.KeyboardEvent<HTMLDivElement>,
+      { isComposing }: InlineEditorKeyContext
+    ): boolean => {
+      if (isComposing) return false;
+
+      if (e.key === "Backspace" && !hasAnyDocumentNodes(segmentsRef.current)) {
+        if (selectedSkill) {
+          e.preventDefault();
+          setSelectedSkillId(null);
+          return true;
+        }
+        if (quote) {
+          e.preventDefault();
+          setQuote(null);
+          return true;
+        }
       }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setPaletteIdx(
-          (i) => (i - 1 + paletteItems.length) % paletteItems.length
-        );
-        return;
+
+      if (paletteItems.length > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          setPaletteIdx((i) => (i + 1) % paletteItems.length);
+          return true;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          setPaletteIdx(
+            (i) => (i - 1 + paletteItems.length) % paletteItems.length
+          );
+          return true;
+        }
+        if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
+          e.preventDefault();
+          applyPaletteItem(paletteItems[safePaletteIdx] ?? paletteItems[0]);
+          return true;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (triggerMatch) {
+            setPaletteDismissedKey(triggerDismissKey(triggerMatch));
+          }
+          return true;
+        }
       }
-      if ((e.key === "Enter" && !e.shiftKey) || e.key === "Tab") {
-        e.preventDefault();
-        applyPaletteItem(paletteItems[safePaletteIdx] ?? paletteItems[0]);
-        return;
-      }
-      if (e.key === "Escape") {
+
+      if (e.key === "Escape" && isWorking) {
         e.preventDefault();
         e.stopPropagation();
-        setPaletteDismissedFor(input);
+        e.nativeEvent.stopImmediatePropagation();
+        handleCancelMaster();
+        return true;
+      }
+
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        void handleSubmit();
+        return true;
+      }
+
+      return false;
+    },
+    [
+      applyPaletteItem,
+      handleCancelMaster,
+      handleSubmit,
+      isWorking,
+      paletteItems,
+      quote,
+      safePaletteIdx,
+      selectedSkill,
+      setPaletteDismissedKey,
+      setPaletteIdx,
+      triggerMatch,
+    ]
+  );
+
+  const insertTrigger = useCallback(
+    (char: "@" | "/") => {
+      setPaletteDismissedKey(null);
+      if (char === "/") {
+        setSelectedSkillId(null);
+        const res = insertSlashTrigger(segmentsRef.current);
+        commitDocument(
+          res.segments,
+          { start: res.cursor, end: res.cursor },
+          { syncDom: true }
+        );
+        focusComposer(res.cursor);
         return;
       }
-    }
+      const curSel = editorRef.current?.getSelection() ?? selectionRef.current;
+      const res = insertAtTriggerAtSelection(segmentsRef.current, curSel);
+      commitDocument(
+        res.segments,
+        { start: res.cursor, end: res.cursor },
+        { syncDom: true }
+      );
+      focusComposer(res.cursor);
+    },
+    [commitDocument, focusComposer, setPaletteDismissedKey]
+  );
 
-    if (e.key === "Escape" && isWorking) {
-      e.preventDefault();
-      e.stopPropagation();
-      e.nativeEvent.stopImmediatePropagation();
-      handleCancelMaster();
-      return;
-    }
-
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void handleSubmit();
-    }
-  };
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    if (e.clipboardData?.files && e.clipboardData.files.length > 0) {
-      e.preventDefault();
-      void handlePasteFiles(e.clipboardData.files);
-    }
-  };
-
-  const insertTrigger = (char: "@" | "/") => {
-    setPaletteDismissedFor(null);
-    if (char === "/") {
-      setSelectedSkillId(null);
-      setInput("/");
-    } else {
-      setInput((prev) => (!prev || /\s$/.test(prev) ? `${prev}@` : `${prev} @`));
-    }
-    focusComposer();
-  };
+  const fillPlainText = useCallback(
+    (prompt: string) => {
+      const nextSegs: ComposerSegment[] = prompt
+        ? [{ kind: "text", text: prompt }]
+        : [];
+      commitDocument(
+        nextSegs,
+        { start: prompt.length, end: prompt.length },
+        { syncDom: true }
+      );
+      setPaletteDismissedKey(null);
+      focusComposer(prompt.length);
+    },
+    [commitDocument, focusComposer, setPaletteDismissedKey]
+  );
 
   const canSend = Boolean(
-    input.trim() ||
+    hasVisibleDocumentText(liveSegments) ||
       attachments.length > 0 ||
-      (selectedSkill && (!selectedSkill.requiresTarget || mentions.length > 0))
+      (selectedSkill &&
+        (!selectedSkill.requiresTarget || liveMentions.length > 0))
   );
 
   return {
     ...palette,
-    input,
-    setInput,
+    segments: liveSegments,
+    selection,
+    domSyncVersion,
+    isComposerEmpty,
     selectedSkill,
     clearSelectedSkill: () => {
       setSelectedSkillId(null);
       focusComposer();
     },
-    mentions,
+    mentions: liveMentions,
     liveMentions,
     attachments,
     removeAttachment,
@@ -571,18 +802,21 @@ export function useMasterComposerController({
     },
     uploadingImage,
     attachError,
-    textareaRef,
+    editorRef,
     hasMentionTargets,
     canSend,
     focusComposer,
+    fillPlainText,
     handleCancelMaster,
     handleResetSession,
     handleSubmit,
     handlePickImages,
+    handlePasteFiles,
     applyPaletteItem,
-    handleRemoveMention,
-    handleKeyDown,
-    handlePaste,
+    handleRemoveMentionAt,
+    handleDocumentChange,
+    handleSelectionChange,
+    handleKeyDownIntercept,
     insertTrigger,
   };
 }

@@ -10,7 +10,7 @@ import {
   selectOpenBacklogItems,
 } from "../store/appStore";
 import { BacklogWidget } from "../components/widgets/BacklogWidget";
-import { ContinuationBanner } from "../components/ContinuationBanner";
+import { TaskFollowupComposer } from "../components/task-drawer/TaskFollowupComposer";
 import {
   computeLatestSingletonOwners,
   getWidgetLifecycle,
@@ -159,46 +159,53 @@ describe("Project Backlog & Dynamic Continuation UI + Store", () => {
     expect(html).toContain("标记完成");
   });
 
-  it("renders ContinuationBanner for active targets, existing goals, and multi-trigger badges", () => {
+  it("does not render a manual continuation attach banner above TaskFollowupComposer", () => {
     appStoreActions.setPendingContinuations(SAMPLE_CONTINUATIONS);
 
-    const teamHtml = renderToStaticMarkup(
+    const html = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
-        children: React.createElement(ContinuationBanner, {
-          triggerId: "team:team-1",
-          targetActive: true,
+        children: React.createElement(TaskFollowupComposer, {
+          isRunning: true,
+          isSteerMode: false,
+          steerKeyHeld: false,
+          queuedFollowups: [],
+          steeringFollowupId: null,
+          followupInput: "",
+          sendingFollowup: false,
+          imageAttachments: {
+            attachments: [],
+            attachmentIds: [],
+            uploading: false,
+            error: null,
+            canAddMore: true,
+            draggingOver: false,
+            pickImages: async () => {},
+            addFiles: async () => {},
+            addPaths: async () => {},
+            handlePaste: () => {},
+            removeAttachment: () => {},
+            clearAttachments: () => {},
+            clearError: () => {},
+            dropHandlers: {
+              onDragEnter: () => {},
+              onDragOver: () => {},
+              onDragLeave: () => {},
+              onDrop: () => {},
+            },
+          },
+          onFollowupInputChange: () => {},
+          onSendFollowup: async () => {},
+          onSteerQueuedNow: async () => {},
+          onCancelQueuedFollowup: async () => {},
         }),
       })
     );
-    expect(teamHtml).toContain("完成后自动衔接 (1)");
-    expect(teamHtml).toContain("两边完成后一起回归验证");
-    expect(teamHtml).toContain("联合等待 2 项");
-    expect(teamHtml).toContain("追加/修改");
 
-    // Idle completed task with no pending continuation renders nothing
-    const hiddenHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "en-US",
-        children: React.createElement(ContinuationBanner, {
-          triggerId: "task-finished-none",
-          targetActive: false,
-        }),
-      })
-    );
-    expect(hiddenHtml).toBe("");
-
-    // Active running task without continuation yet shows quick-attach CTA
-    const ctaHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "en-US",
-        children: React.createElement(ContinuationBanner, {
-          triggerId: "task-running-new",
-          targetActive: true,
-        }),
-      })
-    );
-    expect(ctaHtml).toContain("Attach Follow-up");
+    expect(html).not.toContain("continuation-banner");
+    expect(html).not.toContain("补挂后续目标");
+    expect(html).not.toContain("运行中可随时补挂后续衔接目标");
+    expect(html).toContain("<textarea");
   });
 
   it("hydrates and live-syncs backlogItems and pendingContinuations via backendBridge", async () => {

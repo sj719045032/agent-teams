@@ -4,13 +4,15 @@
 use crate::db::Database;
 use crate::git;
 use crate::host::{emit_serialized, HostBridge};
-use crate::models::TeamDetail;
+use crate::models::{Team, TeamDetail, TeamPage};
 use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const DEFAULT_MAX_HANDOFF_ROUNDS: i64 = 8;
 pub const MAX_MEMBERS_PER_TEAM: usize = 8;
+pub const DEFAULT_DISBANDED_TEAMS_LIMIT: i64 = 24;
+pub const MAX_DISBANDED_TEAMS_PAGE_LIMIT: i64 = 100;
 
 /// Normalizes a team member roster name into a clean lowercase slug (`a-z0-9-_`).
 pub fn sanitize_member_name(raw: &str) -> String {
@@ -136,8 +138,7 @@ pub fn derive_team_mcp_url(
     Some(format!("{}/mcp/team/{}/{}/{}", prefix, worker_token, tid, wid))
 }
 
-pub(crate) fn list_team_details_for_db(db: &Database) -> Result<Vec<TeamDetail>> {
-    let teams = db.list_teams(24)?;
+fn hydrate_team_details(db: &Database, teams: Vec<Team>) -> Result<Vec<TeamDetail>> {
     let mut out = Vec::with_capacity(teams.len());
     for team in teams {
         let members = db.list_tasks_for_team(&team.id)?;
@@ -149,6 +150,31 @@ pub(crate) fn list_team_details_for_db(db: &Database) -> Result<Vec<TeamDetail>>
         });
     }
     Ok(out)
+}
+
+pub(crate) fn list_team_details_for_db(db: &Database) -> Result<Vec<TeamDetail>> {
+    let teams = db.list_teams_tiered(DEFAULT_DISBANDED_TEAMS_LIMIT)?;
+    hydrate_team_details(db, teams)
+}
+
+pub(crate) fn list_disbanded_team_details_for_db(
+    db: &Database,
+    limit: i64,
+    offset: i64,
+    search: Option<&str>,
+) -> Result<TeamPage> {
+    let sanitized_limit = limit.clamp(1, MAX_DISBANDED_TEAMS_PAGE_LIMIT);
+    let sanitized_offset = offset.max(0);
+    let normalized_search = search.map(str::trim).filter(|q| !q.is_empty());
+    let (teams, total) =
+        db.list_disbanded_teams_page(sanitized_limit, sanitized_offset, normalized_search)?;
+    let items = hydrate_team_details(db, teams)?;
+    let has_more = sanitized_offset.saturating_add(items.len() as i64) < total;
+    Ok(TeamPage {
+        items,
+        total,
+        has_more,
+    })
 }
 
 pub(crate) fn emit_teams_changed_for_db(db: &Database, host: &dyn HostBridge) {
@@ -467,5 +493,250 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_list_team_details_returns_all_non_disbanded_teams_beyond_24_and_under_disbanded_pressure(
+    ) {
+        use crate::models::{DeliveryPolicy, TeamStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-tiered-list-{}",
+            Uuid::new_v4()
+        ));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        db.upsert_project(&Project {
+            id: "proj-1".into(),
+            name: "demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 100,
+        })
+        .unwrap();
+
+        // Insert 30 non-disbanded teams (exceeding the legacy LIMIT 24) with OLDER updated_at,
+        // including DSI-14 and DSI-16 at the very oldest timestamps.
+        let statuses = [
+            TeamStatus::Active,
+            TeamStatus::Paused,
+            TeamStatus::Completed,
+        ];
+        for i in 0..30i64 {
+            let status = statuses[(i as usize) % statuses.len()];
+            let title = match i {
+                0 => "DSI-14 关键修复小队".to_string(),
+                1 => "DSI-16 协议对齐小队".to_string(),
+                _ => format!("Active Team #{i}"),
+            };
+            db.insert_team(&Team {
+                id: format!("live-{i:02}"),
+                title,
+                goal: format!("Goal for live team {i}"),
+                status: status.as_str().to_string(),
+                max_handoff_rounds: 8,
+                handoff_rounds_used: 0,
+                created_at: 1_000 + i,
+                updated_at: 1_000 + i,
+            })
+            .unwrap();
+        }
+
+        // Insert 40 NEWER disbanded teams that would completely crowd out all 30 non-disbanded
+        // teams under the old `ORDER BY updated_at DESC LIMIT 24` query.
+        for i in 0..40i64 {
+            db.insert_team(&Team {
+                id: format!("disbanded-{i:02}"),
+                title: format!("Disbanded Team #{i}"),
+                goal: format!("Old goal {i}"),
+                status: TeamStatus::Disbanded.as_str().to_string(),
+                max_handoff_rounds: 8,
+                handoff_rounds_used: 1,
+                created_at: 10_000 + i,
+                updated_at: 10_000 + i,
+            })
+            .unwrap();
+        }
+
+        let details = list_team_details_for_db(&db).unwrap();
+        let non_disbanded: Vec<&TeamDetail> = details
+            .iter()
+            .filter(|d| !d.team.is_disbanded())
+            .collect();
+        let disbanded: Vec<&TeamDetail> = details
+            .iter()
+            .filter(|d| d.team.is_disbanded())
+            .collect();
+
+        // All 30 non-disbanded teams must be returned without truncation.
+        assert_eq!(non_disbanded.len(), 30);
+        assert!(non_disbanded.iter().any(|d| d.team.id == "live-00" && d.team.title.contains("DSI-14")));
+        assert!(non_disbanded.iter().any(|d| d.team.id == "live-01" && d.team.title.contains("DSI-16")));
+
+        // Disbanded teams in the default snapshot are capped independently at DEFAULT_DISBANDED_TEAMS_LIMIT,
+        // ordered newest-first.
+        assert_eq!(disbanded.len(), DEFAULT_DISBANDED_TEAMS_LIMIT as usize);
+        assert_eq!(disbanded[0].team.id, "disbanded-39");
+        assert_eq!(
+            disbanded.last().unwrap().team.id,
+            format!("disbanded-{:02}", 40 - DEFAULT_DISBANDED_TEAMS_LIMIT)
+        );
+
+        // Tiered ordering places all non-disbanded teams before disbanded teams.
+        let first_disbanded_idx = details.iter().position(|d| d.team.is_disbanded()).unwrap();
+        assert_eq!(first_disbanded_idx, 30);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_list_disbanded_team_details_pagination_and_backend_search() {
+        use crate::models::{DeliveryPolicy, TaskStatus, TeamStatus};
+
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-disbanded-page-{}",
+            Uuid::new_v4()
+        ));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        db.upsert_project(&Project {
+            id: "proj-1".into(),
+            name: "demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 100,
+        })
+        .unwrap();
+
+        // Active teams with overlapping keywords must never leak into disbanded queries.
+        db.insert_team(&Team {
+            id: "active-dsi".into(),
+            title: "DSI-14 Active".into(),
+            goal: "100%_wildcard active".into(),
+            status: TeamStatus::Active.as_str().to_string(),
+            max_handoff_rounds: 8,
+            handoff_rounds_used: 0,
+            created_at: 90_000,
+            updated_at: 90_000,
+        })
+        .unwrap();
+
+        // 35 disbanded teams; oldest ones sit well beyond the default 24-item window.
+        for i in 0..35i64 {
+            let (title, goal) = match i {
+                0 => ("DSI-14 Legacy Audit".to_string(), "Archived audit goal".to_string()),
+                1 => ("Wildcard Escaping Check".to_string(), "Verify 100%_literal match".to_string()),
+                2 => ("Wildcard Decoy".to_string(), "Verify 100Xliteral decoy".to_string()),
+                3 => ("Member Search Target".to_string(), "Generic goal".to_string()),
+                4 => ("Équipe Ümlaut Archive".to_string(), "Non-ASCII uppercase goal".to_string()),
+                _ => (format!("Disbanded History #{i:02}"), format!("History goal {i}")),
+            };
+            db.insert_team(&Team {
+                id: format!("hist-{i:02}"),
+                title,
+                goal,
+                status: TeamStatus::Disbanded.as_str().to_string(),
+                max_handoff_rounds: 8,
+                handoff_rounds_used: 2,
+                created_at: 2_000 + i,
+                updated_at: 2_000 + i,
+            })
+            .unwrap();
+        }
+
+        // Attach a member to `hist-03` to verify backend search across member_name.
+        db.insert_task(&Task {
+            id: "task-member-delta".into(),
+            project_id: "proj-1".into(),
+            project_name: "demo".into(),
+            title: "Review".into(),
+            prompt: "review".into(),
+            status: TaskStatus::Archived.as_str().to_string(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "claude".into(),
+            isolation_type: "direct".into(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: Some("hist-03".into()),
+            member_name: "reviewer-delta".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: 2_003,
+            created_at: 2_003,
+            updated_at: 2_003,
+        })
+        .unwrap();
+
+        // Page 1 & Page 2 pagination cover all 35 disbanded teams with zero overlap.
+        let page1 = list_disbanded_team_details_for_db(&db, 20, 0, None).unwrap();
+        assert_eq!(page1.total, 35);
+        assert_eq!(page1.items.len(), 20);
+        assert!(page1.has_more);
+        assert_eq!(page1.items[0].team.id, "hist-34");
+
+        let page2 = list_disbanded_team_details_for_db(&db, 20, 20, Some("   ")).unwrap();
+        assert_eq!(page2.total, 35);
+        assert_eq!(page2.items.len(), 15);
+        assert!(!page2.has_more);
+        assert_eq!(page2.items.last().unwrap().team.id, "hist-00");
+
+        let ids_p1: HashSet<&str> = page1.items.iter().map(|d| d.team.id.as_str()).collect();
+        let ids_p2: HashSet<&str> = page2.items.iter().map(|d| d.team.id.as_str()).collect();
+        assert!(ids_p1.is_disjoint(&ids_p2));
+        assert_eq!(ids_p1.len() + ids_p2.len(), 35);
+
+        // Backend search finds older disbanded team beyond initial 24 window, excludes active team.
+        let by_title = list_disbanded_team_details_for_db(&db, 24, 0, Some("dsi-14")).unwrap();
+        assert_eq!(by_title.total, 1);
+        assert!(!by_title.has_more);
+        assert_eq!(by_title.items[0].team.id, "hist-00");
+
+        // LIKE wildcard characters `%` and `_` are escaped literally.
+        let by_wildcard =
+            list_disbanded_team_details_for_db(&db, 24, 0, Some("100%_literal")).unwrap();
+        assert_eq!(by_wildcard.total, 1);
+        assert_eq!(by_wildcard.items[0].team.id, "hist-01");
+
+        // Backend search matches member_name case-insensitively.
+        let by_member = list_disbanded_team_details_for_db(&db, 24, 0, Some("DELTA")).unwrap();
+        assert_eq!(by_member.total, 1);
+        assert_eq!(by_member.items[0].team.id, "hist-03");
+
+        // Non-ASCII uppercase characters remain intact (matching SQLite ASCII-only LOWER()).
+        let by_unicode =
+            list_disbanded_team_details_for_db(&db, 24, 0, Some("ÉQUIPE Ümlaut")).unwrap();
+        assert_eq!(by_unicode.total, 1);
+        assert_eq!(by_unicode.items[0].team.id, "hist-04");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

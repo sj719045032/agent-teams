@@ -329,10 +329,14 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               onRefresh={() => void ctrl.loadNativeSwarm(true)}
             />
           ) : ctrl.tab === "timeline" ? (
-            <div className="relative flex-1 min-h-0 flex flex-col">
+            <div
+              key="timeline-panel"
+              className="relative flex-1 min-h-0 flex flex-col"
+            >
               <div
                 ref={ctrl.scrollContainerRef}
                 onScroll={ctrl.handleContentScroll}
+                data-testid="task-timeline-scroll-container"
                 className="flex-1 overflow-y-auto px-5 py-4 min-h-0 scroll-stable no-scroll-anchor"
               >
                 <div ref={ctrl.contentContainerRef}>
@@ -355,37 +359,27 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               )}
             </div>
           ) : (
-            <div className="relative flex-1 min-h-0 flex flex-col">
+            <div
+              key="summary-panel"
+              className="relative flex-1 min-h-0 flex flex-col"
+            >
               <div
-                ref={ctrl.scrollContainerRef}
-                onScroll={ctrl.handleContentScroll}
+                ref={ctrl.summaryScrollContainerRef}
+                data-testid="task-summary-scroll-container"
                 className="flex-1 overflow-y-auto px-6 py-5 min-h-0 scroll-stable no-scroll-anchor"
               >
-                <div ref={ctrl.contentContainerRef}>
-                  <TaskSummaryPanel
-                    task={task}
-                    events={events}
-                    isRunning={ctrl.isRunning}
-                    onSwitchToTimeline={ctrl.switchToTimeline}
-                  />
-                </div>
+                <TaskSummaryPanel
+                  task={task}
+                  events={events}
+                  isRunning={ctrl.isRunning}
+                  onSwitchToTimeline={ctrl.switchToTimeline}
+                />
               </div>
-              {ctrl.showScrollToBottom && (
-                <button
-                  type="button"
-                  onClick={() => ctrl.scrollToBottom({ smooth: true })}
-                  className="absolute bottom-3 right-5 z-10 inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11.5px] font-medium bg-elevated text-indigo-200 border border-indigo-400/35 shadow-lg hover:bg-indigo-600/80 hover:text-slate-100 transition-colors cursor-pointer"
-                >
-                  <ArrowDown className="w-3 h-3" />
-                  {t("masterChat.latestMessages")}
-                </button>
-              )}
             </div>
           )}
 
           {!ctrl.isArchived && (
             <TaskFollowupComposer
-              task={task}
               isRunning={ctrl.isRunning}
               isSteerMode={ctrl.isSteerMode}
               steerKeyHeld={ctrl.steerKeyHeld}

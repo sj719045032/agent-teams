@@ -58,7 +58,7 @@ impl AttentionService {
         let pending_approvals = self.approvals.list_pending();
         let tasks = self.db.list_tasks(false)?;
         let projects = self.db.list_projects()?;
-        let teams = self.db.list_teams(500)?;
+        let teams = self.db.list_teams_tiered(500)?;
         let latest_receipts = self.db.list_latest_verification_receipts()?;
         let settings = self.db.load_settings().unwrap_or_default();
 

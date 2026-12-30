@@ -202,7 +202,7 @@ pub(super) fn build_live_state_prefix(orch: &Orchestrator) -> String {
     let loc = i18n::normalize_locale(&settings.language);
     let projects = orch.db.list_projects().unwrap_or_default();
     let tasks = orch.db.list_tasks(false).unwrap_or_default();
-    let teams = orch.db.list_teams(16).unwrap_or_default();
+    let teams = orch.db.list_active_teams().unwrap_or_default();
 
     let proj_json: Vec<Value> = projects
         .into_iter()

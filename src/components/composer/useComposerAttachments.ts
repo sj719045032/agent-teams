@@ -12,20 +12,20 @@ import {
 interface UseComposerAttachmentsParams {
   nativeDropEnabled: boolean;
   isWorking: boolean;
-  inputRef: React.MutableRefObject<string>;
+  isComposerEmptyRef: React.MutableRefObject<boolean>;
   onDragOverChange: (over: boolean) => void;
   onSubmitDirectMessage: (msg: string) => Promise<void>;
-  onAppendInput: (updater: (prev: string) => string) => void;
+  onAppendText: (text: string) => void;
   focusComposer: () => void;
 }
 
 export function useComposerAttachments({
   nativeDropEnabled,
   isWorking,
-  inputRef,
+  isComposerEmptyRef,
   onDragOverChange,
   onSubmitDirectMessage,
-  onAppendInput,
+  onAppendText,
   focusComposer,
 }: UseComposerAttachmentsParams) {
   const { t, locale } = useI18n();
@@ -73,10 +73,10 @@ export function useComposerAttachments({
             locale === "en-US"
               ? `Connect the dropped local directories ${dirList} to my project list.`
               : `请把拖入的本地目录 ${dirList} 接入项目列表。`;
-          if (!inputRef.current.trim() && !isWorking) {
+          if (isComposerEmptyRef.current && !isWorking) {
             void onSubmitDirectMessage(msg);
           } else {
-            onAppendInput((prev) => (prev ? `${prev}\n${msg}` : msg));
+            onAppendText(msg);
             focusComposer();
           }
         }
@@ -110,10 +110,10 @@ export function useComposerAttachments({
     [
       attachments.length,
       focusComposer,
-      inputRef,
+      isComposerEmptyRef,
       isWorking,
       locale,
-      onAppendInput,
+      onAppendText,
       onSubmitDirectMessage,
       t,
     ]

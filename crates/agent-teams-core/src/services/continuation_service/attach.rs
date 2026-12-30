@@ -43,7 +43,7 @@ pub fn resolve_continuation_trigger(db: &Database, raw: &str) -> Result<String> 
             return Ok(format!("team:{}", team.id));
         }
         if tid.len() >= 6 {
-            let teams = db.list_teams(200)?;
+            let teams = db.list_teams_tiered(200)?;
             let matches: Vec<String> = teams
                 .into_iter()
                 .filter(|t| t.id.starts_with(tid))
@@ -81,7 +81,7 @@ pub fn resolve_continuation_trigger(db: &Database, raw: &str) -> Result<String> 
             bail!("任务前缀「{}」匹配到多个任务，请提供更长前缀", trimmed);
         }
 
-        let teams = db.list_teams(200)?;
+        let teams = db.list_teams_tiered(200)?;
         let team_matches: Vec<String> = teams
             .into_iter()
             .filter(|t| t.id.starts_with(trimmed))

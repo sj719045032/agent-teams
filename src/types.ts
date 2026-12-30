@@ -667,6 +667,12 @@ export interface TeamDetail {
   messages: TeamMessage[];
 }
 
+export interface TeamPage {
+  items: TeamDetail[];
+  total: number;
+  hasMore: boolean;
+}
+
 export type NativeMultiAgentEngine =
   | "agy_swarm"
   | "codex_multi_agent"

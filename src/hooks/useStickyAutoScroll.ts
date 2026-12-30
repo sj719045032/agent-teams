@@ -84,7 +84,7 @@ export interface UseStickyAutoScrollResult {
 
 /**
  * Shared ResizeObserver-backed sticky auto-scroll hook reused across
- * `MasterChat`, `TaskArtifactDrawer` (`timeline` & `summary`), and `TeamBoardDrawer`.
+ * `MasterChat`, `TaskArtifactDrawer` (`timeline`), and `TeamBoardDrawer`.
  */
 export function useStickyAutoScroll(
   options: UseStickyAutoScrollOptions = {}
@@ -100,11 +100,21 @@ export function useStickyAutoScroll(
   const [scrollNode, setScrollNode] = useState<HTMLDivElement | null>(null);
   const [contentNode, setContentNode] = useState<HTMLDivElement | null>(null);
 
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
   const stickyRef = useRef(true);
   const lastScrollTopRef = useRef(0);
   const programmaticUntilRef = useRef(0);
   const rafRef = useRef<number | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
+
+  const cancelPendingScroll = useCallback(() => {
+    if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }, []);
 
   const scrollContainerRef = useCallback((node: HTMLDivElement | null) => {
     scrollElRef.current = node;
@@ -134,23 +144,29 @@ export function useStickyAutoScroll(
   }, []);
 
   const scheduleStickToBottom = useCallback(() => {
-    if (!enabled || !stickyRef.current || !scrollElRef.current) return;
+    if (
+      !enabled ||
+      !enabledRef.current ||
+      !stickyRef.current ||
+      !scrollElRef.current
+    ) {
+      return;
+    }
     if (typeof requestAnimationFrame !== "function") {
       applyScrollBottomNow(false);
       return;
     }
-    if (rafRef.current !== null) {
-      cancelAnimationFrame(rafRef.current);
-    }
+    cancelPendingScroll();
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
-      if (stickyRef.current && scrollElRef.current) {
+      if (enabledRef.current && stickyRef.current && scrollElRef.current) {
         applyScrollBottomNow(false);
       }
     });
-  }, [enabled, applyScrollBottomNow]);
+  }, [enabled, applyScrollBottomNow, cancelPendingScroll]);
 
   const handleScroll = useCallback(() => {
+    if (!enabledRef.current) return;
     const el = scrollElRef.current;
     if (!el) return;
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -178,6 +194,7 @@ export function useStickyAutoScroll(
 
   const scrollToBottom = useCallback(
     (opts?: { smooth?: boolean }) => {
+      if (!enabledRef.current) return;
       stickyRef.current = true;
       setShowScrollToBottom(false);
       applyScrollBottomNow(Boolean(opts?.smooth));
@@ -186,6 +203,7 @@ export function useStickyAutoScroll(
   );
 
   const engageSticky = useCallback(() => {
+    if (!enabledRef.current) return;
     stickyRef.current = true;
     setShowScrollToBottom(false);
     scheduleStickToBottom();
@@ -197,11 +215,16 @@ export function useStickyAutoScroll(
 
   // Re-engage & scroll to bottom cleanly whenever resetKey or mounted scroll node changes
   useEffect(() => {
-    if (!enabled || !scrollNode) return;
+    if (!enabled) {
+      cancelPendingScroll();
+      setShowScrollToBottom(false);
+      return;
+    }
+    if (!scrollNode) return;
     stickyRef.current = true;
     setShowScrollToBottom(false);
     scheduleStickToBottom();
-  }, [enabled, resetKey, scrollNode, scheduleStickToBottom]);
+  }, [enabled, resetKey, scrollNode, scheduleStickToBottom, cancelPendingScroll]);
 
   // Observe inner content height & viewport resize via ResizeObserver so streaming tokens,
   // async images, cards, and Mermaid diagrams always stay glued to bottom when sticky.
@@ -210,6 +233,7 @@ export function useStickyAutoScroll(
       return;
     }
     const ro = new ResizeObserver(() => {
+      if (!enabledRef.current) return;
       if (stickyRef.current) {
         scheduleStickToBottom();
       } else {
@@ -235,13 +259,7 @@ export function useStickyAutoScroll(
     };
   }, [enabled, scrollNode, contentNode, reengageThreshold, scheduleStickToBottom]);
 
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafRef.current);
-      }
-    };
-  }, []);
+  useEffect(() => cancelPendingScroll, [cancelPendingScroll]);
 
   return {
     scrollContainerRef,

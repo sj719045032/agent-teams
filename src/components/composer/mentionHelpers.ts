@@ -26,11 +26,37 @@ export {
 } from "./mentionPaletteBuilder";
 
 export {
+  formatSingleMention,
   parseUserMessageContent,
   resolveComposerPrefill,
   serializeComposerMentions,
   tokenizeUserMessageBody,
 } from "./mentionParser";
+
+export {
+  applyPrefillToSegments,
+  deleteBackwardAtSelection,
+  deleteForwardAtSelection,
+  extractSelectedSegments,
+  findActiveTrigger,
+  getDocumentLength,
+  getDocumentMentions,
+  getDocumentPlainText,
+  insertAtTriggerAtSelection,
+  insertMentionAtRange,
+  insertSlashTrigger,
+  insertTextAtRange,
+  isDocumentEmpty,
+  normalizeSegments,
+  refreshSegmentsFromEntities,
+  removeMentionAtSegmentIndex,
+  removeMentionByKeyFromSegments,
+  segmentsFromLegacyDraft,
+  serializeComposerSegments,
+  type ComposerSegment,
+  type ComposerSelection,
+  type ComposerTriggerMatch,
+} from "./composerDocument";
 
 export {
   extractRelatedEntityIds,

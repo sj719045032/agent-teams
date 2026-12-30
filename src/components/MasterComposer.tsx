@@ -13,13 +13,13 @@ import { ONBOARDING_TARGETS } from "./onboarding";
 import type { NextActionChip } from "./widgets/widgetDirectives";
 import { PendingAttachmentBar } from "./AttachmentStrip";
 import { SkillIcon } from "./composer/SkillIcon";
-import { MentionChipBar } from "./composer/MentionChip";
 import type { ComposerPrefill } from "./composer/mentionHelpers";
 import type { ComposerQuote } from "./composer/messageQuote";
 import { ComposerPalettePopup } from "./composer/ComposerPalettePopup";
 import { ComposerQuoteBanner } from "./composer/ComposerQuoteBanner";
 import { ComposerNextActions } from "./composer/ComposerNextActions";
 import { ComposerToolbar } from "./composer/ComposerToolbar";
+import { InlineMentionEditor } from "./composer/InlineMentionEditor";
 import { useMasterComposerController } from "./composer/useMasterComposerController";
 
 interface MasterComposerProps {
@@ -118,6 +118,11 @@ export const MasterComposer = React.memo<MasterComposerProps>(
       onOpenSettings,
     });
 
+    const editorPaddingTop =
+      ctrl.quote || ctrl.selectedSkill || ctrl.attachments.length > 0
+        ? "pt-2"
+        : "pt-3";
+
     return (
       <div className="px-4 pt-2.5 pb-3.5 border-t border-line-subtle bg-field shrink-0">
         <div className="max-w-[960px] xl:max-w-[1120px] 2xl:max-w-[1280px] mx-auto w-full relative space-y-1.5">
@@ -144,19 +149,13 @@ export const MasterComposer = React.memo<MasterComposerProps>(
             </p>
           )}
 
-          {!isWorking &&
-            !ctrl.input.trim() &&
-            ctrl.mentions.length === 0 &&
-            nextActions.length > 0 && (
-              <ComposerNextActions
-                nextActions={nextActions}
-                onSendChip={(prompt) => void ctrl.handleSubmit(prompt)}
-                onFillChip={(prompt) => {
-                  ctrl.setInput(prompt);
-                  ctrl.focusComposer();
-                }}
-              />
-            )}
+          {!isWorking && ctrl.isComposerEmpty && nextActions.length > 0 && (
+            <ComposerNextActions
+              nextActions={nextActions}
+              onSendChip={(prompt) => void ctrl.handleSubmit(prompt)}
+              onFillChip={ctrl.fillPlainText}
+            />
+          )}
 
           <div
             data-onboarding-target={ONBOARDING_TARGETS.COMPOSER_INPUT}
@@ -217,42 +216,20 @@ export const MasterComposer = React.memo<MasterComposerProps>(
               </div>
             )}
 
-            {ctrl.liveMentions.length > 0 && (
-              <div
-                className={`px-3 ${ctrl.selectedSkill ? "pt-1.5" : "pt-2.5"}`}
-              >
-                <MentionChipBar
-                  mentions={ctrl.liveMentions}
-                  surface="composer"
-                  onRemove={ctrl.handleRemoveMention}
-                />
-              </div>
-            )}
-
-            <textarea
-              ref={ctrl.textareaRef}
-              rows={2}
-              value={ctrl.input}
-              onChange={(e) => {
-                const v = e.target.value;
-                ctrl.setInput(v);
-                if (
-                  ctrl.paletteDismissedFor !== null &&
-                  v !== ctrl.paletteDismissedFor
-                ) {
-                  ctrl.setPaletteDismissedFor(null);
-                }
-              }}
-              onKeyDown={ctrl.handleKeyDown}
-              onPaste={ctrl.handlePaste}
+            <InlineMentionEditor
+              ref={ctrl.editorRef}
+              segments={ctrl.segments}
+              selection={ctrl.selection}
+              domSyncVersion={ctrl.domSyncVersion}
               placeholder={
                 ctrl.selectedSkill?.placeholder || t("composer.placeholder")
               }
-              className={`w-full resize-none bg-transparent px-3.5 ${
-                ctrl.quote || ctrl.selectedSkill || ctrl.mentions.length > 0
-                  ? "pt-2"
-                  : "pt-3"
-              } pb-1.5 text-[13.5px] leading-[1.6] text-slate-100 placeholder:text-slate-500 focus:outline-none`}
+              paddingTopClass={editorPaddingTop}
+              onDocumentChange={ctrl.handleDocumentChange}
+              onSelectionChange={ctrl.handleSelectionChange}
+              onRemoveMentionAt={ctrl.handleRemoveMentionAt}
+              onPasteFiles={(files) => void ctrl.handlePasteFiles(files)}
+              onKeyDownIntercept={ctrl.handleKeyDownIntercept}
             />
 
             <ComposerToolbar

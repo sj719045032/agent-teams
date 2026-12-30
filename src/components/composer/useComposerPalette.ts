@@ -8,13 +8,20 @@ import {
   type MentionCategoryFilter,
   type MentionPaletteEntry,
 } from "./mentionHelpers";
+import {
+  findActiveTrigger,
+  type ComposerSegment,
+  type ComposerTriggerMatch,
+} from "./composerDocument";
 
 export type ComposerPaletteItem =
   | { kind: "slash"; key: string; skill: SkillDef }
   | MentionPaletteEntry;
 
 interface UseComposerPaletteParams {
-  input: string;
+  segments: ComposerSegment[];
+  cursorOffset: number;
+  selectionCollapsed: boolean;
   selectedSkill: SkillDef | null;
   skills: SkillDef[];
   projects: Project[];
@@ -23,8 +30,14 @@ interface UseComposerPaletteParams {
   mentions: ComposerMention[];
 }
 
+export function triggerDismissKey(match: ComposerTriggerMatch): string {
+  return `${match.mode}:${match.start}:${match.end}:${match.query}`;
+}
+
 export function useComposerPalette({
-  input,
+  segments,
+  cursorOffset,
+  selectionCollapsed,
   selectedSkill,
   skills,
   projects,
@@ -35,34 +48,26 @@ export function useComposerPalette({
   const [paletteIdx, setPaletteIdx] = useState(0);
   const [mentionFilter, setMentionFilter] =
     useState<MentionCategoryFilter>("all");
-  const [paletteDismissedFor, setPaletteDismissedFor] = useState<string | null>(
+  const [paletteDismissedKey, setPaletteDismissedKey] = useState<string | null>(
     null
   );
   const paletteListRef = useRef<HTMLDivElement>(null);
 
+  const rawTriggerMatch = useMemo(() => {
+    if (!selectionCollapsed) return null;
+    return findActiveTrigger(segments, cursorOffset, selectedSkill);
+  }, [segments, cursorOffset, selectionCollapsed, selectedSkill]);
+
   const triggerMatch = useMemo(() => {
-    if (paletteDismissedFor === input) return null;
-    if (!selectedSkill) {
-      const slashMatch = input.match(/^\/([^\s/]*)$/);
-      if (slashMatch) {
-        return {
-          mode: "slash" as const,
-          query: slashMatch[1].toLowerCase(),
-          start: 0,
-        };
-      }
+    if (!rawTriggerMatch) return null;
+    if (
+      paletteDismissedKey !== null &&
+      paletteDismissedKey === triggerDismissKey(rawTriggerMatch)
+    ) {
+      return null;
     }
-    const mentionMatch = input.match(/(^|\s)@([^\s@]*)$/);
-    if (mentionMatch) {
-      const start = input.length - mentionMatch[2].length - 1;
-      return {
-        mode: "mention" as const,
-        query: mentionMatch[2].toLowerCase(),
-        start,
-      };
-    }
-    return null;
-  }, [input, paletteDismissedFor, selectedSkill]);
+    return rawTriggerMatch;
+  }, [rawTriggerMatch, paletteDismissedKey]);
 
   const filteredSlashSkills = useMemo(() => {
     if (!triggerMatch || triggerMatch.mode !== "slash") return [];
@@ -146,6 +151,16 @@ export function useComposerPalette({
     }
   }, [triggerMatch?.mode, triggerMatch?.query]);
 
+  useEffect(() => {
+    if (
+      paletteDismissedKey !== null &&
+      (!rawTriggerMatch ||
+        triggerDismissKey(rawTriggerMatch) !== paletteDismissedKey)
+    ) {
+      setPaletteDismissedKey(null);
+    }
+  }, [rawTriggerMatch, paletteDismissedKey]);
+
   const paletteOpen = Boolean(triggerMatch && paletteItems.length > 0);
   const safePaletteIdx =
     paletteItems.length > 0 ? Math.min(paletteIdx, paletteItems.length - 1) : 0;
@@ -171,8 +186,8 @@ export function useComposerPalette({
     safePaletteIdx,
     mentionFilter,
     setMentionFilter,
-    paletteDismissedFor,
-    setPaletteDismissedFor,
+    paletteDismissedKey,
+    setPaletteDismissedKey,
     paletteListRef,
     triggerMatch,
     filteredSlashSkills,

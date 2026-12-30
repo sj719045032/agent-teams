@@ -1,10 +1,17 @@
 import type { PendingAttachment } from "../AttachmentStrip";
+import {
+  cloneSegments,
+  isDocumentEmpty,
+  type ComposerSegment,
+} from "./composerDocument";
 import type { ComposerMention } from "./mentionHelpers";
 import type { ComposerQuote } from "./messageQuote";
 
 export interface ComposerDraftSnapshot {
   text: string;
   mentions: ComposerMention[];
+  /** Inline segment order preserving exact mention positions within text flow. */
+  segments?: ComposerSegment[];
   skillId: string | null;
   attachments: PendingAttachment[];
   quote?: ComposerQuote | null;
@@ -13,6 +20,7 @@ export interface ComposerDraftSnapshot {
 export interface ComposerDraftState {
   text: string;
   mentions: ComposerMention[];
+  segments?: ComposerSegment[];
   skillId: string | null;
   attachments: PendingAttachment[];
   quote?: ComposerQuote | null;
@@ -22,9 +30,12 @@ export interface ComposerDraftState {
  * Returns true when the composer holds no unsent text, mentions, skill pill, attachments, or quote.
  */
 export function isComposerDraftEmpty(state: ComposerDraftState): boolean {
+  const hasDocContent =
+    state.segments !== undefined
+      ? !isDocumentEmpty(state.segments)
+      : state.text.trim().length > 0 || state.mentions.length > 0;
   return (
-    state.text.trim().length === 0 &&
-    state.mentions.length === 0 &&
+    !hasDocContent &&
     !state.skillId &&
     state.attachments.length === 0 &&
     !state.quote
@@ -43,13 +54,17 @@ export function resolveRestorableDraftOnCancel(
   if (!lastSubmitted) return null;
   if (isComposerDraftEmpty(lastSubmitted)) return null;
   if (!isComposerDraftEmpty(currentState)) return null;
-  return {
+  const restored: ComposerDraftSnapshot = {
     text: lastSubmitted.text,
     mentions: [...lastSubmitted.mentions],
     skillId: lastSubmitted.skillId,
     attachments: [...lastSubmitted.attachments],
     quote: lastSubmitted.quote ?? null,
   };
+  if (lastSubmitted.segments) {
+    restored.segments = cloneSegments(lastSubmitted.segments);
+  }
+  return restored;
 }
 
 export interface EscCancelCheckInput {

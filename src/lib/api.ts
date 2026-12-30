@@ -63,6 +63,7 @@ import type {
   TeamDetail,
   TeamDisbandPreflight,
   TeamMessage,
+  TeamPage,
   TelemetrySummary,
   UiActionEvent,
   VerificationReceipt,
@@ -183,6 +184,16 @@ export const api = {
       overrides: overrides ?? null,
     }),
   listTeams: () => invoke<TeamDetail[]>("list_teams"),
+  listDisbandedTeams: (options?: {
+    limit?: number;
+    offset?: number;
+    search?: string | null;
+  }) =>
+    invoke<TeamPage>("list_disbanded_teams", {
+      limit: options?.limit ?? null,
+      offset: options?.offset ?? null,
+      search: options?.search ?? null,
+    }),
   getTeamDetail: (teamId: string) =>
     invoke<TeamDetail>("get_team_detail", { teamId }),
   postTeamMessage: (

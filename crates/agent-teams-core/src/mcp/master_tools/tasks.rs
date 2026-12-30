@@ -235,10 +235,14 @@ pub(super) fn execute(
                     })
                 })
                 .collect();
-            let teams: Vec<Value> = orch
-                .db
-                .list_teams(24)
-                .unwrap_or_default()
+            let raw_teams = if include_archived {
+                orch.db
+                    .list_teams_tiered(crate::services::team_service::DEFAULT_DISBANDED_TEAMS_LIMIT)
+                    .unwrap_or_default()
+            } else {
+                orch.db.list_active_teams().unwrap_or_default()
+            };
+            let teams: Vec<Value> = raw_teams
                 .into_iter()
                 .filter(|team| include_archived || !team.is_disbanded())
                 .filter_map(|team| {

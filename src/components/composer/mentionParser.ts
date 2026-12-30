@@ -22,7 +22,7 @@ function sanitizeQuoteText(raw: string): string {
   return raw.replace(/"/g, "'").trim();
 }
 
-function formatSingleMention(
+export function formatSingleMention(
   mention: ComposerMention,
   locale: Locale
 ): string {

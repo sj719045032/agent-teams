@@ -1,14 +1,11 @@
 import React from "react";
 import { Clock, Loader2, Paperclip, Send, X, Zap } from "lucide-react";
-import type { QueuedTaskFollowup, Task } from "../../types";
-import { isTaskLive } from "../../utils/status";
+import type { QueuedTaskFollowup } from "../../types";
 import { useI18n } from "../../i18n";
-import { ContinuationBanner } from "../ContinuationBanner";
 import { PendingAttachmentBar } from "../AttachmentStrip";
 import type { useImageAttachments } from "../../hooks/useImageAttachments";
 
 interface TaskFollowupComposerProps {
-  task: Task;
   isRunning: boolean;
   isSteerMode: boolean;
   steerKeyHeld: boolean;
@@ -24,7 +21,6 @@ interface TaskFollowupComposerProps {
 }
 
 export const TaskFollowupComposer: React.FC<TaskFollowupComposerProps> = ({
-  task,
   isRunning,
   isSteerMode,
   steerKeyHeld,
@@ -42,12 +38,6 @@ export const TaskFollowupComposer: React.FC<TaskFollowupComposerProps> = ({
 
   return (
     <div className="px-4 py-2.5 border-t border-line-subtle bg-panel shrink-0 space-y-2">
-      {!task.teamId && (
-        <ContinuationBanner
-          triggerId={task.id}
-          targetActive={isTaskLive(task)}
-        />
-      )}
       {queuedFollowups.length > 0 && (
         <div
           data-testid="queued-followups-panel"

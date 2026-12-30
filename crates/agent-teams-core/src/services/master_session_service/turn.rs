@@ -299,7 +299,7 @@ impl MasterSessionService {
         }
 
         let tasks = self.db.list_tasks(false).unwrap_or_default();
-        let teams = self.db.list_teams(50).unwrap_or_default();
+        let teams = self.db.list_active_teams().unwrap_or_default();
         let pending_approvals = orch.list_pending_approvals();
         let fast = build_fast_status_reply(
             prepared.locale,

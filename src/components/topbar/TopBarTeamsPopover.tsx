@@ -3,16 +3,13 @@ import {
   AlertTriangle,
   Archive,
   ChevronDown,
+  Loader2,
   Search,
   ShieldAlert,
   Users,
 } from "lucide-react";
 import type { TeamDetail } from "../../types";
-import {
-  getTeamSortRank,
-  isTeamCompleted,
-  isTeamPaused,
-} from "../../utils/status";
+import { isTeamCompleted, isTeamPaused } from "../../utils/status";
 import { partitionBatchDisbandTeams } from "../../utils/closureSafety";
 import { useI18n } from "../../i18n";
 import { TeamSummaryRow } from "../TeamSummaryRow";
@@ -22,6 +19,11 @@ import {
   selectDisbandedTeams,
   useAppStore,
 } from "../../store/appStore";
+import {
+  filterAndSortTeams,
+  shouldShowTeamSearch,
+  useDisbandedTeamsQuery,
+} from "./useDisbandedTeamsQuery";
 
 interface TopBarTeamsPopoverProps {
   teams: TeamDetail[];
@@ -57,7 +59,25 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
   );
 
   const activeTeams = useMemo(() => selectActiveTeams(teams), [teams]);
-  const disbandedTeams = useMemo(() => selectDisbandedTeams(teams), [teams]);
+  const fallbackDisbandedTeams = useMemo(
+    () => selectDisbandedTeams(teams),
+    [teams]
+  );
+  const {
+    disbandedTeams,
+    disbandedTabCount,
+    disbandedMatchedTotal,
+    hasMoreDisbanded,
+    loadingDisbanded,
+    loadingMoreDisbanded,
+    loadMoreDisbanded,
+  } = useDisbandedTeamsQuery({
+    isOpen,
+    teamFilter,
+    search: teamSearch,
+    fallbackDisbandedTeams,
+  });
+
   const completedTeams = useMemo(
     () => activeTeams.filter(isTeamCompleted),
     [activeTeams]
@@ -71,23 +91,18 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
     completedBatchPartition.unmergedSkipped.length;
 
   const visibleTeams = useMemo(() => {
-    const base = teamFilter === "active" ? activeTeams : disbandedTeams;
-    const q = teamSearch.trim().toLowerCase();
-    const filtered = q
-      ? base.filter(
-          (item) =>
-            item.team.title.toLowerCase().includes(q) ||
-            item.team.goal.toLowerCase().includes(q) ||
-            item.members.some((m) =>
-              (m.memberName ?? "").toLowerCase().includes(q)
-            )
-        )
-      : base;
-    return [...filtered].sort((a, b) => {
-      const d = getTeamSortRank(a) - getTeamSortRank(b);
-      return d !== 0 ? d : b.team.updatedAt - a.team.updatedAt;
-    });
+    if (teamFilter === "active") {
+      return filterAndSortTeams(activeTeams, teamSearch);
+    }
+    return disbandedTeams;
   }, [activeTeams, disbandedTeams, teamFilter, teamSearch]);
+
+  const showSearch = shouldShowTeamSearch({
+    activeCount: activeTeams.length,
+    disbandedTotal: disbandedTabCount,
+    search: teamSearch,
+  });
+  const trimmedSearch = teamSearch.trim();
 
   const hasRunning = activeTeams.some(isTeamRunning);
   const hasPaused = activeTeams.some(isTeamPaused);
@@ -149,7 +164,7 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {t("team.tabDisbanded", { count: disbandedTeams.length })}
+                {t("team.tabDisbanded", { count: disbandedTabCount })}
               </button>
             </div>
 
@@ -188,11 +203,15 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
               )}
           </div>
 
-          {/* Optional Search */}
-          {(activeTeams.length > 5 || disbandedTeams.length > 5) && (
+          {/* Search */}
+          {showSearch && (
             <div className="px-3 py-2 border-b border-line-subtle bg-panel">
               <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-tint border border-line-subtle">
-                <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                {teamFilter === "disbanded" && loadingDisbanded ? (
+                  <Loader2 className="w-3.5 h-3.5 text-violet-400 animate-spin shrink-0" />
+                ) : (
+                  <Search className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                )}
                 <input
                   value={teamSearch}
                   onChange={(e) => setTeamSearch(e.target.value)}
@@ -205,26 +224,56 @@ export const TopBarTeamsPopover: React.FC<TopBarTeamsPopoverProps> = ({
 
           {/* Team Rows */}
           <div className="max-h-[420px] overflow-y-auto p-2 space-y-1.5">
-            {visibleTeams.length === 0 ? (
+            {teamFilter === "disbanded" &&
+            loadingDisbanded &&
+            visibleTeams.length === 0 ? (
+              <div className="py-10 flex items-center justify-center gap-2 text-[12px] text-slate-400">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400 shrink-0" />
+                <span>{t("team.loadingDisbanded")}</span>
+              </div>
+            ) : visibleTeams.length === 0 ? (
               <div className="py-10 text-center text-[12px] text-slate-500">
-                {teamFilter === "active"
+                {trimmedSearch
+                  ? t("team.searchNoMatch", { query: trimmedSearch })
+                  : teamFilter === "active"
                   ? t("team.emptyActive")
                   : t("team.emptyDisbanded")}
               </div>
             ) : (
-              visibleTeams.map((item) => (
-                <TeamSummaryRow
-                  key={item.team.id}
-                  detail={item}
-                  density="popover"
-                  onOpenTeamBoard={(teamId) => {
-                    onClose();
-                    onOpenTeamBoard(teamId);
-                  }}
-                  onResumeTeam={onResumeTeam}
-                  onDisbandTeam={onDisbandTeam}
-                />
-              ))
+              <>
+                {visibleTeams.map((item) => (
+                  <TeamSummaryRow
+                    key={item.team.id}
+                    detail={item}
+                    density="popover"
+                    onOpenTeamBoard={(teamId) => {
+                      onClose();
+                      onOpenTeamBoard(teamId);
+                    }}
+                    onResumeTeam={onResumeTeam}
+                    onDisbandTeam={onDisbandTeam}
+                  />
+                ))}
+                {teamFilter === "disbanded" && hasMoreDisbanded && (
+                  <button
+                    type="button"
+                    data-testid="topbar-load-more-disbanded-teams-btn"
+                    disabled={loadingMoreDisbanded}
+                    onClick={loadMoreDisbanded}
+                    className="w-full py-1.5 rounded-lg text-[11.5px] font-medium text-violet-200 bg-tint hover:bg-tint-strong border border-line-subtle transition-colors cursor-pointer disabled:opacity-60 inline-flex items-center justify-center gap-1.5"
+                  >
+                    {loadingMoreDisbanded && (
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                    )}
+                    <span>
+                      {t("team.loadMoreDisbanded", {
+                        shown: visibleTeams.length,
+                        total: disbandedMatchedTotal,
+                      })}
+                    </span>
+                  </button>
+                )}
+              </>
             )}
           </div>
         </div>

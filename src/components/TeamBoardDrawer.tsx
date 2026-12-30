@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   Maximize2,
@@ -12,8 +12,8 @@ import {
   X,
 } from "lucide-react";
 import type { TeamDetail } from "../types";
+import { api } from "../lib/api";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
-import { ContinuationBanner } from "./ContinuationBanner";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
@@ -22,7 +22,6 @@ import { isTeamRunning, useAppStore } from "../store/appStore";
 import {
   TeamStatus,
   isTaskStoppedOrError,
-  isTeamActive,
   isTeamNotDisbanded,
   isTeamPaused,
 } from "../utils/status";
@@ -77,17 +76,62 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [expanded, setExpanded] = useState(false);
+  const [remoteDetail, setRemoteDetail] = useState<TeamDetail | null>(null);
+  const [loadingRemote, setLoadingRemote] = useState(false);
+  const [remoteFailedTeamId, setRemoteFailedTeamId] = useState<string | null>(
+    null
+  );
   const drawerContainerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const current = useMemo(() => {
-    if (teams.length === 0) return null;
-    if (activeTeamId) {
-      const found = teams.find((x) => x.team.id === activeTeamId);
-      if (found) return found;
-    }
-    return teams[0];
+  const teamInStore = useMemo(() => {
+    if (!activeTeamId) return null;
+    return teams.find((x) => x.team.id === activeTeamId) ?? null;
   }, [teams, activeTeamId]);
+
+  useEffect(() => {
+    if (!activeTeamId || teamInStore) {
+      setLoadingRemote(false);
+      setRemoteFailedTeamId(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRemote(true);
+    setRemoteFailedTeamId(null);
+    api
+      .getTeamDetail(activeTeamId)
+      .then((detail) => {
+        if (!cancelled) {
+          setRemoteDetail(detail);
+          setRemoteFailedTeamId(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setRemoteDetail((prev) =>
+            prev?.team.id === activeTeamId ? null : prev
+          );
+          setRemoteFailedTeamId(activeTeamId);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingRemote(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTeamId, teamInStore]);
+
+  const current = useMemo(() => {
+    if (activeTeamId) {
+      if (teamInStore) return teamInStore;
+      if (remoteDetail?.team.id === activeTeamId) return remoteDetail;
+      return null;
+    }
+    return teams[0] ?? null;
+  }, [teams, activeTeamId, teamInStore, remoteDetail]);
 
   const currentDisbandPreflight = useMemo(
     () =>
@@ -335,8 +379,20 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
 
           {!current ? (
             <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-[13px] px-6 text-center gap-2">
-              <Users className="w-8 h-8 text-slate-600" />
-              <p>{t("team.empty")}</p>
+              {loadingRemote ||
+              (Boolean(activeTeamId) &&
+                !teamInStore &&
+                remoteFailedTeamId !== activeTeamId) ? (
+                <>
+                  <Loader2 className="w-6 h-6 text-indigo-400 animate-spin" />
+                  <p>{t("team.loadingTeamDetail")}</p>
+                </>
+              ) : (
+                <>
+                  <Users className="w-8 h-8 text-slate-600" />
+                  <p>{t("team.empty")}</p>
+                </>
+              )}
             </div>
           ) : (
             <>
@@ -356,11 +412,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
               />
 
               {isTeamNotDisbanded(current) && (
-                <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0 space-y-2">
-                  <ContinuationBanner
-                    triggerId={`team:${current.team.id}`}
-                    targetActive={isTeamActive(current)}
-                  />
+                <div className="px-4 py-2.5 border-t border-line-subtle bg-card shrink-0">
                   <form
                     onSubmit={(e) => void handleSubmit(e)}
                     className="space-y-1.5"

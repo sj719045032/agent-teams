@@ -236,6 +236,21 @@ fn list_teams(state: State<'_, AppState>) -> Result<Vec<models::TeamDetail>, Str
 }
 
 #[tauri::command]
+fn list_disbanded_teams(
+    state: State<'_, AppState>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    search: Option<String>,
+) -> Result<models::TeamPage, String> {
+    let lim = limit.unwrap_or(agent_teams_core::services::team_service::DEFAULT_DISBANDED_TEAMS_LIMIT);
+    let off = offset.unwrap_or(0);
+    state
+        .orch
+        .list_disbanded_team_details(lim, off, search.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_team_detail(
     state: State<'_, AppState>,
     team_id: String,
@@ -1574,6 +1589,7 @@ pub fn run() {
             get_attention_inbox,
             resolve_task_approval,
             list_teams,
+            list_disbanded_teams,
             get_team_detail,
             post_team_message,
             disband_team,

@@ -607,24 +607,6 @@ export interface TranslationDict {
     };
   };
 
-  continuation: {
-    headerActive: string;
-    headerEmpty: string;
-    addBtn: string;
-    editBtn: string;
-    clearBtn: string;
-    appendMode: string;
-    replaceMode: string;
-    inputPlaceholder: string;
-    saveBtn: string;
-    cancelBtn: string;
-    multiTriggerBadge: string;
-    attachedToast: string;
-    updatedToast: string;
-    triggeredNowToast: string;
-    clearedToast: string;
-  };
-
   settings: {
     title: string;
     syncBanner: string;
@@ -1037,6 +1019,10 @@ export interface TranslationDict {
     emptyActive: string;
     emptyDisbanded: string;
     searchPlaceholder: string;
+    searchNoMatch: string;
+    loadMoreDisbanded: string;
+    loadingDisbanded: string;
+    loadingTeamDetail: string;
     backToBoard: string;
   };
 

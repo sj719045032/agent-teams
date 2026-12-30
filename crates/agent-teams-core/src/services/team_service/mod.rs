@@ -11,17 +11,17 @@ mod lifecycle;
 pub use disband_guard::{evaluate_team_disband_preflight, format_team_risk_reason_label};
 
 pub use helpers::{
-    derive_team_mcp_url, extract_mentions, sanitize_member_name, DEFAULT_MAX_HANDOFF_ROUNDS,
-    MAX_MEMBERS_PER_TEAM,
+    derive_team_mcp_url, extract_mentions, sanitize_member_name, DEFAULT_DISBANDED_TEAMS_LIMIT,
+    DEFAULT_MAX_HANDOFF_ROUNDS, MAX_DISBANDED_TEAMS_PAGE_LIMIT, MAX_MEMBERS_PER_TEAM,
 };
 pub(crate) use helpers::{
     build_team_member_preamble_for_db, build_team_peer_extra_dirs_for_db,
-    emit_teams_changed_for_db, list_team_details_for_db,
+    emit_teams_changed_for_db, list_disbanded_team_details_for_db, list_team_details_for_db,
 };
 
 use crate::db::Database;
 use crate::host::HostBridge;
-use crate::models::TeamDetail;
+use crate::models::{TeamDetail, TeamPage};
 use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
 use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
@@ -129,6 +129,15 @@ impl TeamService {
 
     pub fn list_team_details(&self) -> Result<Vec<TeamDetail>> {
         list_team_details_for_db(&self.db)
+    }
+
+    pub fn list_disbanded_team_details(
+        &self,
+        limit: i64,
+        offset: i64,
+        search: Option<&str>,
+    ) -> Result<TeamPage> {
+        list_disbanded_team_details_for_db(&self.db, limit, offset, search)
     }
 
     pub fn get_team_detail(&self, team_id: &str) -> Result<TeamDetail> {
