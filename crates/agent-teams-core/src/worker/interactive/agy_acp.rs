@@ -511,8 +511,12 @@ pub(crate) fn is_acp_terminal_tool_status(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
         "completed"
+            | "complete"
             | "done"
             | "success"
+            | "succeeded"
+            | "finished"
+            | "ok"
             | "failed"
             | "error"
             | "cancelled"
@@ -520,7 +524,14 @@ pub(crate) fn is_acp_terminal_tool_status(status: &str) -> bool {
             | "aborted"
             | "killed"
             | "timed_out"
+            | "timedout"
             | "timeout"
+            | "rejected"
+            | "denied"
+            | "declined"
+            | "skipped"
+            | "stopped"
+            | "interrupted"
     )
 }
 
@@ -975,6 +986,7 @@ pub(super) async fn run_agy_acp_worker(
                 // Check prompt completion RPC response
                 if val.get("id").and_then(|v| v.as_u64()) == Some(prompt_rpc_id) {
                     emitted_terminal = true;
+                    workers.clear_active_tools(&req.task_id, req.run_id);
                     stream_throttle.clear();
                     let _ = event_tx.send(WorkerEvent::Stream {
                         task_id: req.task_id.clone(),
@@ -1070,6 +1082,32 @@ pub(super) async fn run_agy_acp_worker(
                     };
 
                     let option_id = pick_acp_option_id(&params, &decision);
+                    workers.record_activity(
+                        &req.task_id,
+                        req.run_id,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
+                    if matches!(decision, ApprovalDecision::Deny { .. }) {
+                        let tc = params.get("toolCall").unwrap_or(&params);
+                        let denied_call_id = tc
+                            .get("toolCallId")
+                            .or_else(|| tc.get("id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(cid) = denied_call_id {
+                            workers.record_tool_finished(&req.task_id, req.run_id, cid);
+                        } else {
+                            let parsed_denied = parse_acp_permission_request(&params);
+                            workers.record_tool_finished_by_name(
+                                &req.task_id,
+                                req.run_id,
+                                None,
+                                &parsed_denied.tool_name,
+                                &parsed_denied.title,
+                            );
+                        }
+                    }
                     let resp = json!({
                         "jsonrpc": "2.0",
                         "id": rpc_id,
@@ -1105,6 +1143,12 @@ pub(super) async fn run_agy_acp_worker(
                                 .unwrap_or("");
                             if !text.is_empty() {
                                 workers.clear_prose_flushed(&req.task_id, req.run_id);
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                workers.mark_tool_wave_boundary(&req.task_id, req.run_id, None);
                                 thought_buffer.push_str(text);
                                 if thought_buffer.len() > 8192 {
                                     let mut trim_at = thought_buffer.len() - 4096;
@@ -1143,6 +1187,12 @@ pub(super) async fn run_agy_acp_worker(
                                 .unwrap_or("");
                             if !text.is_empty() {
                                 workers.clear_prose_flushed(&req.task_id, req.run_id);
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                workers.mark_tool_wave_boundary(&req.task_id, req.run_id, None);
                                 thought_buffer.clear();
                                 last_thought_hint.clear();
                                 accumulated_response.push_str(text);
@@ -1193,12 +1243,22 @@ pub(super) async fn run_agy_acp_worker(
                             // does not clutter the engineering tool timeline or split adjacent
                             // command deduplication.
                             if name.eq_ignore_ascii_case("update_steps") {
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
                                 continue;
                             }
 
                             // Promote lightweight `update_focus` tool calls into clean deduplicated
                             // timeline stage milestones instead of raw tool clutter.
                             if name.eq_ignore_ascii_case("update_focus") {
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
                                 if kind == "tool_call" {
                                     let focus = update
                                         .get("rawInput")
@@ -1242,6 +1302,16 @@ pub(super) async fn run_agy_acp_worker(
                                     call_id.clone()
                                 };
                                 if handled_question_calls.insert(dedup_key) {
+                                    let effective_q_id = if call_id.is_empty() {
+                                        format!("{}:{}", name, title)
+                                    } else {
+                                        call_id.clone()
+                                    };
+                                    workers.record_tool_finished(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &effective_q_id,
+                                    );
                                     let Some(decision) = await_live_question(
                                         &req,
                                         &approvals,
@@ -1286,6 +1356,14 @@ pub(super) async fn run_agy_acp_worker(
                                     }
                                     continue;
                                 }
+                                // Duplicate pending update for an already-handled `ask_question`:
+                                // never re-add it to `active_tools`.
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                continue;
                             }
                             let is_terminal = is_acp_terminal_tool_status(status);
                             let is_error_status = is_acp_error_tool_status(status);
@@ -1294,17 +1372,30 @@ pub(super) async fn run_agy_acp_worker(
                             } else {
                                 call_id.clone()
                             };
+                            let is_handled_question =
+                                !call_id.is_empty() && handled_question_calls.contains(&call_id);
                             if is_terminal {
-                                workers.record_tool_finished(
-                                    &req.task_id,
-                                    req.run_id,
-                                    &effective_call_id,
-                                );
-                            } else if kind == "tool_call"
-                                || matches!(
-                                    status.to_ascii_lowercase().as_str(),
-                                    "pending" | "running" | "in_progress" | "inprogress"
-                                )
+                                if !call_id.is_empty() {
+                                    workers.record_tool_finished(
+                                        &req.task_id,
+                                        req.run_id,
+                                        &effective_call_id,
+                                    );
+                                } else {
+                                    workers.record_tool_finished_by_name(
+                                        &req.task_id,
+                                        req.run_id,
+                                        None,
+                                        name,
+                                        title,
+                                    );
+                                }
+                            } else if !is_handled_question
+                                && (kind == "tool_call"
+                                    || matches!(
+                                        status.to_ascii_lowercase().as_str(),
+                                        "pending" | "running" | "in_progress" | "inprogress"
+                                    ))
                             {
                                 workers.record_tool_started(
                                     &req.task_id,
@@ -1312,6 +1403,12 @@ pub(super) async fn run_agy_acp_worker(
                                     &effective_call_id,
                                     name,
                                     title,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                            } else {
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
                                     chrono::Utc::now().timestamp_millis(),
                                 );
                             }
@@ -1378,6 +1475,11 @@ pub(super) async fn run_agy_acp_worker(
                             }
                         }
                         "usage_update" => {
+                            workers.record_activity(
+                                &req.task_id,
+                                req.run_id,
+                                chrono::Utc::now().timestamp_millis(),
+                            );
                             if let Some(tot) = update
                                 .get("_meta")
                                 .and_then(|m| m.get("antigravity"))
@@ -1982,6 +2084,12 @@ done
     #[tokio::test]
     async fn test_agy_acp_tracks_active_tools_and_handles_cancelled_terminal_status() {
         assert!(is_acp_terminal_tool_status("completed"));
+        assert!(is_acp_terminal_tool_status("complete"));
+        assert!(is_acp_terminal_tool_status("finished"));
+        assert!(is_acp_terminal_tool_status("succeeded"));
+        assert!(is_acp_terminal_tool_status("rejected"));
+        assert!(is_acp_terminal_tool_status("denied"));
+        assert!(is_acp_terminal_tool_status("interrupted"));
         assert!(is_acp_terminal_tool_status("cancelled"));
         assert!(is_acp_terminal_tool_status("canceled"));
         assert!(is_acp_terminal_tool_status("aborted"));
@@ -2080,6 +2188,107 @@ done
             "cancelled tool must be cleared from WorkerPool active_tools"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_retires_unclosed_old_command_when_superseded_by_next_turn_tool() {
+        let dir = std::env::temp_dir().join(format!("acp-supersede-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let stub = dir.join("supersede-acp.sh");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sup-sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      # Wave 0: old command starts without ever emitting a terminal update
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sup-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_old_bg","name":"run_command","status":"running","title":"cargo check"}}}\n'
+      # Model moves on to next turn thinking and invokes a new tool
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sup-sess-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"**Reading result**"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sup-sess-1","update":{"sessionUpdate":"tool_call","toolCallId":"call_next_read","name":"read_file","status":"running","title":"src/lib.rs"}}}\n'
+      sleep 0.35
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sup-sess-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_next_read","name":"read_file","status":"completed","title":"src/lib.rs"}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-sup".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-sup".into(),
+            run_id,
+            project_name: "p".into(),
+            task_title: "t".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "work".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+        };
+
+        let workers_bg = Arc::clone(&workers);
+        let handle = tokio::spawn(async move {
+            run_agy_acp_worker(req, event_tx, workers_bg, approvals, cancel_rx).await;
+        });
+
+        // Poll during the sleep window while `call_next_read` is active:
+        // `call_old_bg` must already have been retired!
+        let mut saw_only_next_tool = false;
+        for _ in 0..30 {
+            if let Some(snap) = workers.runtime_activity("t-acp-sup") {
+                let ids: Vec<&str> = snap.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+                if ids == vec!["call_next_read"] {
+                    saw_only_next_tool = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        handle.await.unwrap();
+
+        assert!(
+            saw_only_next_tool,
+            "unclosed old command must be retired as soon as next-turn tool starts"
+        );
+        assert!(
+            workers
+                .runtime_activity("t-acp-sup")
+                .unwrap()
+                .active_tools
+                .is_empty(),
+            "active_tools must be empty when prompt completes"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -110,10 +110,7 @@ impl TeamService {
             self.task_service.clear_worktree_tracking(&m.id);
             if m.is_live() {
                 self.approval_service.cancel_for_task(&m.id);
-                self.stalled_notified
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&m.id);
+                self.stall_alerts.clear(&m.id);
                 self.task_service.remove_queued_launch(&m.id);
                 self.task_service.detach_and_stop_task_worker(&m.id);
                 let _ = self.db.update_task_status_if(

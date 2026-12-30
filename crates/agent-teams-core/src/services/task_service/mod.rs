@@ -25,11 +25,12 @@ use crate::services::diagnostics_service::DiagnosticsService;
 use crate::services::settings_service::SettingsService;
 use crate::services::team_service::{derive_team_mcp_url, emit_teams_changed_for_db};
 use crate::services::verification_service::VerificationService;
+use crate::services::watchdog::StallAlertTracker;
 use crate::services::KeyedLockMap;
 use crate::worker::approval::ApprovalBroker;
 use crate::worker::registry::ProviderRegistry;
 use crate::worker::{WorkerEvent, WorkerPool};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -60,7 +61,7 @@ pub struct TaskServiceDeps {
     pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
     pub provider_registry: Arc<ProviderRegistry>,
-    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub stall_alerts: Arc<StallAlertTracker>,
     pub project_git_locks: Arc<KeyedLockMap>,
     pub team_locks: Arc<KeyedLockMap>,
     pub mcp_url: Arc<Mutex<String>>,
@@ -84,7 +85,7 @@ pub struct TaskService {
     approvals: Arc<ApprovalBroker>,
     scheduler: Arc<TaskScheduler>,
     provider_registry: Arc<ProviderRegistry>,
-    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    stall_alerts: Arc<StallAlertTracker>,
     project_git_locks: Arc<KeyedLockMap>,
     team_locks: Arc<KeyedLockMap>,
     mcp_url: Arc<Mutex<String>>,
@@ -112,7 +113,7 @@ impl TaskService {
             approvals: deps.approvals,
             scheduler: deps.scheduler,
             provider_registry: deps.provider_registry,
-            stalled_notified: deps.stalled_notified,
+            stall_alerts: deps.stall_alerts,
             project_git_locks: deps.project_git_locks,
             team_locks: deps.team_locks,
             mcp_url: deps.mcp_url,
@@ -224,10 +225,7 @@ impl TaskService {
         self.remove_queued_launch(task_id);
         self.clear_task_run_metrics(task_id);
         self.clear_queued_task_followups(task_id);
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
         self.clear_worktree_tracking(task_id);
     }
 

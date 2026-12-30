@@ -419,6 +419,27 @@ pub(crate) fn build_codex_mcp_elicitation_response(
     }
 }
 
+pub(crate) fn is_codex_terminal_item_status(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "completed"
+            | "complete"
+            | "done"
+            | "failed"
+            | "error"
+            | "declined"
+            | "rejected"
+            | "denied"
+            | "cancelled"
+            | "canceled"
+            | "aborted"
+            | "interrupted"
+            | "timed_out"
+            | "timedout"
+            | "timeout"
+    )
+}
+
 /// Returns whether a Codex `app-server` notification belongs to the root thread.
 /// In `multi_agent_v2` mode, child subagents emit their own `item/agentMessage/delta`
 /// and `turn/completed` notifications with distinct `threadId` values — those MUST NOT
@@ -1033,6 +1054,22 @@ pub(super) async fn run_codex_app_server_worker(
                             cancelled = true;
                             break;
                         };
+                        workers.record_activity(
+                            &req.task_id,
+                            req.run_id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        if matches!(decision, ApprovalDecision::Deny { .. }) {
+                            if let Some(iid) = params
+                                .get("itemId")
+                                .or_else(|| params.get("item_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                workers.record_tool_finished(&req.task_id, req.run_id, iid);
+                            }
+                        }
                         let resp = build_codex_mcp_elicitation_response(&rpc_id, &decision);
                         if let Err(e) = write_json_line(&mut stdin, &resp).await {
                             logging::warn(
@@ -1077,6 +1114,22 @@ pub(super) async fn run_codex_app_server_worker(
                             cancelled = true;
                             break;
                         };
+                        workers.record_activity(
+                            &req.task_id,
+                            req.run_id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        if matches!(decision, ApprovalDecision::Deny { .. }) {
+                            if let Some(iid) = params
+                                .get("itemId")
+                                .or_else(|| params.get("item_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                workers.record_tool_finished(&req.task_id, req.run_id, iid);
+                            }
+                        }
                         let resp =
                             build_codex_approval_response(&rpc_id, method, &params, &decision);
                         if let Err(e) = write_json_line(&mut stdin, &resp).await {
@@ -1104,8 +1157,23 @@ pub(super) async fn run_codex_app_server_worker(
                 // Server notifications
                 let params = val.get("params").cloned().unwrap_or(Value::Null);
                 let is_root_thread = is_root_codex_thread(&params, &thread_id);
+                let codex_scope = if is_root_thread {
+                    None
+                } else {
+                    params
+                        .get("threadId")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
                 match method {
                     "item/agentMessage/delta" => {
+                        workers.record_activity(
+                            &req.task_id,
+                            req.run_id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
+                        workers.mark_tool_wave_boundary(&req.task_id, req.run_id, codex_scope);
                         if !is_root_thread {
                             continue;
                         }
@@ -1146,6 +1214,16 @@ pub(super) async fn run_codex_app_server_worker(
                         );
                         match item_type {
                             "agentMessage" | "agent_message" => {
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                workers.mark_tool_wave_boundary(
+                                    &req.task_id,
+                                    req.run_id,
+                                    codex_scope,
+                                );
                                 if is_root_thread && method == "item/completed" {
                                     if let Some(txt) = item.get("text").and_then(|v| v.as_str()) {
                                         let trimmed_txt = txt.trim();
@@ -1202,10 +1280,7 @@ pub(super) async fn run_codex_app_server_worker(
                                     .map(str::to_string)
                                     .unwrap_or_else(|| format!("command_execution:{}", cmd_str));
                                 if method == "item/completed"
-                                    || matches!(
-                                        status,
-                                        "completed" | "failed" | "declined" | "cancelled" | "canceled"
-                                    )
+                                    || is_codex_terminal_item_status(status)
                                 {
                                     workers.record_tool_finished(
                                         &req.task_id,
@@ -1213,9 +1288,10 @@ pub(super) async fn run_codex_app_server_worker(
                                         &item_call_id,
                                     );
                                 } else {
-                                    workers.record_tool_started(
+                                    workers.record_tool_started_in_scope(
                                         &req.task_id,
                                         req.run_id,
+                                        codex_scope,
                                         &item_call_id,
                                         "command_execution",
                                         cmd_str,
@@ -1322,10 +1398,7 @@ pub(super) async fn run_codex_app_server_worker(
                                     .map(str::to_string)
                                     .unwrap_or_else(|| format!("mcp:{}/{}", server, tool));
                                 if method == "item/completed"
-                                    || matches!(
-                                        status,
-                                        "completed" | "failed" | "declined" | "cancelled" | "canceled"
-                                    )
+                                    || is_codex_terminal_item_status(status)
                                 {
                                     workers.record_tool_finished(
                                         &req.task_id,
@@ -1333,9 +1406,10 @@ pub(super) async fn run_codex_app_server_worker(
                                         &item_call_id,
                                     );
                                 } else {
-                                    workers.record_tool_started(
+                                    workers.record_tool_started_in_scope(
                                         &req.task_id,
                                         req.run_id,
+                                        codex_scope,
                                         &item_call_id,
                                         &format!("mcp/{}/{}", server, tool),
                                         &format!("{}/{}", server, tool),
@@ -1458,6 +1532,11 @@ pub(super) async fn run_codex_app_server_worker(
                         }
                     }
                     "thread/tokenUsage/updated" => {
+                        workers.record_activity(
+                            &req.task_id,
+                            req.run_id,
+                            chrono::Utc::now().timestamp_millis(),
+                        );
                         if let Some(tot) = params
                             .get("tokenUsage")
                             .and_then(|u| u.get("total"))
@@ -1469,12 +1548,16 @@ pub(super) async fn run_codex_app_server_worker(
                     }
                     "turn/completed" => {
                         if !is_root_thread {
-                            // Child subagent turn finished: emit its final report if captured,
-                            // and keep listening until the root thread finishes!
+                            // Child subagent turn finished: clear any active tools scoped to
+                            // this child thread, emit its final report if captured, and keep
+                            // listening until the root thread finishes!
                             let child_tid = params
                                 .get("threadId")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+                            if !child_tid.trim().is_empty() {
+                                workers.finish_tools_for_scope(&req.task_id, req.run_id, child_tid);
+                            }
                             let report_text = subagent_last_text
                                 .remove(child_tid)
                                 .filter(|s| !s.trim().is_empty())
@@ -1522,6 +1605,7 @@ pub(super) async fn run_codex_app_server_worker(
                             continue;
                         }
                         saw_terminal = true;
+                        workers.clear_active_tools(&req.task_id, req.run_id);
                         stream_throttle.clear();
                         let _ = event_tx.send(WorkerEvent::Stream {
                             task_id: req.task_id.clone(),

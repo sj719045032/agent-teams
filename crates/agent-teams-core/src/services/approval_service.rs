@@ -8,16 +8,17 @@
 use crate::db::Database;
 use crate::host::{emit_serialized, HostBridge};
 use crate::models::{TaskStatus, WorkflowGateDecision, WorkflowRun};
+use crate::services::watchdog::StallAlertTracker;
 use crate::worker::approval::{ApprovalBroker, ApprovalDecision, PendingApproval};
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct ApprovalService {
     db: Arc<Database>,
     approvals: Arc<ApprovalBroker>,
     host: Arc<dyn HostBridge>,
-    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    stall_alerts: Arc<StallAlertTracker>,
 }
 
 impl ApprovalService {
@@ -25,13 +26,13 @@ impl ApprovalService {
         db: Arc<Database>,
         approvals: Arc<ApprovalBroker>,
         host: Arc<dyn HostBridge>,
-        stalled_notified: Arc<Mutex<HashSet<String>>>,
+        stall_alerts: Arc<StallAlertTracker>,
     ) -> Self {
         Self {
             db,
             approvals,
             host,
-            stalled_notified,
+            stall_alerts,
         }
     }
 
@@ -106,10 +107,7 @@ impl ApprovalService {
     /// Persists a live approval/question pause into `waiting_reason` (never polluting
     /// `error_message`), records the clean timeline step event, and notifies the UI host.
     pub fn apply_approval_requested(&self, approval: &PendingApproval) {
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&approval.task_id);
+        self.stall_alerts.clear(&approval.task_id);
         let is_question = approval.interaction_type == "question";
         let step_summary = if is_question {
             format!("等待确认选项: {}", approval.title)
@@ -193,8 +191,10 @@ impl ApprovalService {
 mod tests {
     use super::*;
     use crate::models::{AutonomyLevel, DeliveryPolicy, Project, Task, WorkflowRunStatus};
+    use crate::services::watchdog::{StallFinding, StallReason};
     use crate::worker::approval::WorkflowGateRequest;
     use chrono::Utc;
+    use std::sync::Mutex;
     use uuid::Uuid;
 
     #[derive(Default)]
@@ -284,7 +284,18 @@ mod tests {
         let db = Arc::new(Database::open(db_path.clone()).unwrap());
         let approvals = Arc::new(ApprovalBroker::new());
         let host = Arc::new(RecordingHost::default());
-        let stalled = Arc::new(Mutex::new(HashSet::from(["task-1".to_string()])));
+        let stalled = Arc::new(StallAlertTracker::new());
+        stalled.record_if_should_notify(
+            "task-1",
+            &StallFinding {
+                reason: StallReason::SilentInactivity {
+                    silent_ms: 8 * 60_000,
+                    last_activity_at: 1000,
+                },
+                effective_threshold_ms: 8 * 60_000,
+            },
+            1000 + 8 * 60_000,
+        );
         let svc = ApprovalService::new(
             Arc::clone(&db),
             Arc::clone(&approvals),
@@ -309,7 +320,7 @@ mod tests {
         svc.apply_approval_requested(&pending);
 
         // Stalled flag cleared, waiting_reason persisted, error_message cleared
-        assert!(!stalled.lock().unwrap().contains("task-1"));
+        assert!(!stalled.is_tracked("task-1"));
         let task = db.get_task("task-1").unwrap().unwrap();
         assert_eq!(task.status_enum(), Some(TaskStatus::WaitingInput));
         assert_eq!(task.waiting_reason.as_deref(), Some("cargo test"));
@@ -361,7 +372,7 @@ mod tests {
             Arc::clone(&db),
             Arc::clone(&approvals),
             Arc::clone(&host) as Arc<dyn HostBridge>,
-            Arc::new(Mutex::new(HashSet::new())),
+            Arc::new(StallAlertTracker::new()),
         );
 
         let (pending, _) = approvals.register_workflow_gate(

@@ -17,16 +17,16 @@ use crate::orchestrator::Orchestrator;
 use crate::services::approval_service::ApprovalService;
 use crate::services::callback_service::CallbackDispatchService;
 use crate::services::report_batch::SystemCallbackEvent;
+use crate::services::watchdog::StallAlertTracker;
 use crate::worker::{WorkerEvent, WorkerPool};
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub struct WorkerEventService {
     db: Arc<Database>,
     workers: Arc<WorkerPool>,
     host: Arc<dyn HostBridge>,
-    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    stall_alerts: Arc<StallAlertTracker>,
     approval_service: Arc<ApprovalService>,
     callback_service: Arc<CallbackDispatchService>,
     worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -37,7 +37,7 @@ impl WorkerEventService {
         db: Arc<Database>,
         workers: Arc<WorkerPool>,
         host: Arc<dyn HostBridge>,
-        stalled_notified: Arc<Mutex<HashSet<String>>>,
+        stall_alerts: Arc<StallAlertTracker>,
         approval_service: Arc<ApprovalService>,
         callback_service: Arc<CallbackDispatchService>,
         worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -46,7 +46,7 @@ impl WorkerEventService {
             db,
             workers,
             host,
-            stalled_notified,
+            stall_alerts,
             approval_service,
             callback_service,
             worker_event_tx,
@@ -80,6 +80,9 @@ impl WorkerEventService {
                     text,
                 } => {
                     if self.workers.is_current_run(&task_id, run_id) {
+                        if active && !text.is_empty() {
+                            self.record_live_progress(&task_id, run_id);
+                        }
                         emit_serialized(
                             self.host.as_ref(),
                             "task-stream",
@@ -113,6 +116,11 @@ impl WorkerEventService {
                         self.approval_service.cancel_for_task(&approval.task_id);
                         continue;
                     }
+                    self.workers.mark_approval_paused(
+                        &approval.task_id,
+                        run_id,
+                        chrono::Utc::now().timestamp_millis(),
+                    );
                     self.approval_service.apply_approval_requested(&approval);
                 }
                 WorkerEvent::ApprovalResolved {
@@ -193,10 +201,15 @@ impl WorkerEventService {
     }
 
     fn clear_stalled(&self, task_id: &str) {
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
+    }
+
+    fn record_live_progress(&self, task_id: &str, run_id: u64) {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.workers.record_activity(task_id, run_id, now_ms);
+        let runtime_activity = self.workers.runtime_activity(task_id);
+        let active_tools = runtime_activity.as_ref().map(|a| a.active_tools.as_slice());
+        self.stall_alerts.on_progress(task_id, now_ms, active_tools);
     }
 
     fn emit_task_updated(&self, task_id: &str) {
@@ -261,7 +274,7 @@ impl WorkerEventService {
         if !self.workers.is_current_run(task_id, run_id) {
             return;
         }
-        self.clear_stalled(task_id);
+        self.record_live_progress(task_id, run_id);
         let _ = self
             .db
             .update_task_progress(task_id, summary_text, step_kind, total_tokens);
@@ -282,7 +295,7 @@ impl WorkerEventService {
         if !self.workers.is_current_run(task_id, run_id) {
             return;
         }
-        self.clear_stalled(task_id);
+        self.record_live_progress(task_id, run_id);
         let _ = self.db.update_task_progress(
             task_id,
             summary_text,
@@ -321,6 +334,11 @@ impl WorkerEventService {
         if !self.workers.is_current_run(task_id, run_id) {
             return;
         }
+        self.workers.mark_approval_resumed(
+            task_id,
+            run_id,
+            chrono::Utc::now().timestamp_millis(),
+        );
         let status_text = if allow_task {
             format!("已放行本任务后续权限，继续: {}", title)
         } else if allowed {
@@ -727,6 +745,7 @@ impl WorkerEventService {
 mod tests {
     use super::*;
     use crate::models::{DeliveryPolicy, Project, Task};
+    use std::sync::Mutex;
     use uuid::Uuid;
 
     #[tokio::test]

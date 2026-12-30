@@ -432,6 +432,43 @@ fn track_claude_active_tools(
     task_id: &str,
     run_id: u64,
 ) {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let scope = val
+        .get("parent_tool_use_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match msg_type {
+        "result" => {
+            workers.record_activity(task_id, run_id, now_ms);
+            workers.clear_active_tools(task_id, run_id);
+            return;
+        }
+        "stream_event" => {
+            workers.record_activity(task_id, run_id, now_ms);
+            let event_type = val
+                .get("event")
+                .and_then(|e| e.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let delta_type = val
+                .get("event")
+                .and_then(|e| e.get("delta"))
+                .and_then(|d| d.get("type"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if event_type == "message_start"
+                || matches!(delta_type, "text_delta" | "thinking_delta")
+            {
+                workers.mark_tool_wave_boundary(task_id, run_id, scope);
+            }
+            return;
+        }
+        _ => {}
+    }
+
     let Some(blocks) = val
         .get("message")
         .and_then(|m| m.get("content"))
@@ -439,7 +476,18 @@ fn track_claude_active_tools(
     else {
         return;
     };
-    let now_ms = chrono::Utc::now().timestamp_millis();
+
+    let has_text_or_thinking = blocks.iter().any(|b| {
+        matches!(
+            b.get("type").and_then(|v| v.as_str()),
+            Some("text") | Some("thinking")
+        )
+    });
+    if has_text_or_thinking {
+        workers.record_activity(task_id, run_id, now_ms);
+        workers.mark_tool_wave_boundary(task_id, run_id, scope);
+    }
+
     for block in blocks {
         match block.get("type").and_then(|v| v.as_str()) {
             Some("tool_use") => {
@@ -456,11 +504,16 @@ fn track_claude_active_tools(
                             .and_then(|v| v.as_str())
                     })
                     .unwrap_or("");
-                workers.record_tool_started(task_id, run_id, id, name, title, now_ms);
+                workers.record_tool_started_in_scope(
+                    task_id, run_id, scope, id, name, title, now_ms,
+                );
             }
             Some("tool_result") => {
                 if let Some(id) = block.get("tool_use_id").and_then(|v| v.as_str()) {
-                    workers.record_tool_finished(task_id, run_id, id);
+                    workers.record_tool_finished_at(task_id, run_id, id, now_ms);
+                    // If this `tool_result` closed a parent `Agent`/`Task` subagent,
+                    // flush any residual child-scope active tools too.
+                    workers.finish_tools_for_scope(task_id, run_id, id);
                 }
             }
             _ => {}
@@ -764,6 +817,21 @@ pub(super) async fn run_claude_interactive_worker(
                                     cancelled = true;
                                     break;
                                 };
+                                workers.record_activity(
+                                    &req.task_id,
+                                    req.run_id,
+                                    chrono::Utc::now().timestamp_millis(),
+                                );
+                                if matches!(decision, ApprovalDecision::Deny { .. }) {
+                                    if let Some(tid) = req_obj
+                                        .get("tool_use_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        workers.record_tool_finished(&req.task_id, req.run_id, tid);
+                                    }
+                                }
                                 build_claude_control_response(
                                     &request_id,
                                     &original_input,
@@ -1255,6 +1323,62 @@ mod tests {
         track_claude_active_tools(&end_val, &workers, "t-tools", run_id);
         let snap = workers.runtime_activity("t-tools").unwrap();
         assert!(snap.active_tools.is_empty());
+
+        // Parallel tool_use blocks separated by input_json_delta / ping stream_events
+        // must stay in the same wave without prematurely retiring the first tool.
+        let p1 = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "par-1", "name": "Read", "input": { "file_path": "a.rs" } }
+                ]
+            }
+        });
+        let input_delta = json!({
+            "type": "stream_event",
+            "event": {
+                "type": "content_block_delta",
+                "delta": { "type": "input_json_delta", "partial_json": "{\"file_path\":\"b.rs\"}" }
+            }
+        });
+        let ping_evt = json!({
+            "type": "stream_event",
+            "event": { "type": "ping" }
+        });
+        let p2 = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "par-2", "name": "Read", "input": { "file_path": "b.rs" } }
+                ]
+            }
+        });
+        track_claude_active_tools(&p1, &workers, "t-tools", run_id);
+        track_claude_active_tools(&input_delta, &workers, "t-tools", run_id);
+        track_claude_active_tools(&ping_evt, &workers, "t-tools", run_id);
+        track_claude_active_tools(&p2, &workers, "t-tools", run_id);
+        let snap_par = workers.runtime_activity("t-tools").unwrap();
+        let par_ids: Vec<&str> = snap_par.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+        assert_eq!(par_ids, vec!["par-1", "par-2"]);
+
+        // Once a new turn starts (`message_start` or `text_delta`), the next tool_use retires earlier unclosed tools.
+        let next_turn = json!({
+            "type": "stream_event",
+            "event": { "type": "message_start" }
+        });
+        let p3 = json!({
+            "type": "assistant",
+            "message": {
+                "content": [
+                    { "type": "tool_use", "id": "next-3", "name": "Edit", "input": { "file_path": "c.rs" } }
+                ]
+            }
+        });
+        track_claude_active_tools(&next_turn, &workers, "t-tools", run_id);
+        track_claude_active_tools(&p3, &workers, "t-tools", run_id);
+        let snap_next = workers.runtime_activity("t-tools").unwrap();
+        let next_ids: Vec<&str> = snap_next.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+        assert_eq!(next_ids, vec!["next-3"]);
     }
 
     #[tokio::test]

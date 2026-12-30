@@ -85,10 +85,7 @@ impl TaskService {
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -258,10 +255,7 @@ impl TaskService {
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -316,10 +310,7 @@ impl TaskService {
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())

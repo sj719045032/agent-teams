@@ -100,10 +100,7 @@ impl TaskService {
         let task_before = self.db.get_task(task_id).ok().flatten();
         self.cancel_task_approvals(task_id);
         let stopped = self.workers.stop(task_id);
-        self.stalled_notified
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(task_id);
+        self.stall_alerts.clear(task_id);
         self.queued_launches
             .lock()
             .unwrap_or_else(|e| e.into_inner())

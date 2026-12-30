@@ -27,7 +27,7 @@ use crate::services::report_batch::CallbackSignal;
 use crate::services::task_service::TaskService;
 use crate::services::KeyedLockMap;
 use anyhow::{anyhow, Result};
-use std::collections::HashSet;
+use crate::services::watchdog::StallAlertTracker;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -37,7 +37,7 @@ pub struct TeamServiceDeps {
     pub host: Arc<dyn HostBridge>,
     pub scheduler: Arc<TaskScheduler>,
     pub continuation: Arc<MasterContinuationEngine>,
-    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub stall_alerts: Arc<StallAlertTracker>,
     pub mcp_url: Arc<Mutex<String>>,
     pub team_mcp_secret: Arc<Mutex<String>>,
     pub project_git_locks: Arc<KeyedLockMap>,
@@ -56,7 +56,7 @@ pub struct TeamService {
     host: Arc<dyn HostBridge>,
     scheduler: Arc<TaskScheduler>,
     continuation: Arc<MasterContinuationEngine>,
-    stalled_notified: Arc<Mutex<HashSet<String>>>,
+    stall_alerts: Arc<StallAlertTracker>,
     mcp_url: Arc<Mutex<String>>,
     team_mcp_secret: Arc<Mutex<String>>,
     project_git_locks: Arc<KeyedLockMap>,
@@ -75,7 +75,7 @@ impl TeamService {
             host: deps.host,
             scheduler: deps.scheduler,
             continuation: deps.continuation,
-            stalled_notified: deps.stalled_notified,
+            stall_alerts: deps.stall_alerts,
             mcp_url: deps.mcp_url,
             team_mcp_secret: deps.team_mcp_secret,
             project_git_locks: deps.project_git_locks,
