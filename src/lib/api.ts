@@ -10,7 +10,6 @@ import type {
   ArchiveTaskOutcome,
   AttachContinuationResult,
   Attachment,
-  AttentionInboxSnapshot,
   AutonomyLevel,
   BacklogItem,
   BacklogPriority,
@@ -169,8 +168,6 @@ export const api = {
     }),
   listPendingApprovals: () =>
     invoke<PendingApproval[]>("list_pending_approvals"),
-  getAttentionInbox: () =>
-    invoke<AttentionInboxSnapshot>("get_attention_inbox"),
   resolveTaskApproval: (
     approvalId: string,
     decision: ApprovalDecisionAction,
@@ -629,12 +626,6 @@ export const api = {
     cb: (evt: ApprovalResolvedEvent) => void
   ): Promise<UnlistenFn> =>
     listen<ApprovalResolvedEvent>("approval-resolved", (e) => cb(e.payload)),
-  onAttentionInboxUpdated: (
-    cb: (snapshot: AttentionInboxSnapshot) => void
-  ): Promise<UnlistenFn> =>
-    listen<AttentionInboxSnapshot>("attention-inbox-updated", (e) =>
-      cb(e.payload)
-    ),
   onStartupRecoveryChanged: (
     cb: (state: StartupRecoveryState | null) => void
   ): Promise<UnlistenFn> =>

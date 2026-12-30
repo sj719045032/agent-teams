@@ -8,7 +8,6 @@ import type {
   AppSettings,
   ApprovalDecisionAction,
   AutonomyLevel,
-  DeliveryAction,
   PendingApproval,
   Project,
   Task,
@@ -378,10 +377,6 @@ export function useAppCommands({
           taskIds: done.map((item) => item.id),
           includeUnmerged: false,
         });
-        for (const archivedId of report.archivedIds) {
-          appStoreActions.removeAttentionItem(`deliver:${archivedId}`);
-          appStoreActions.removeAttentionItem(`verify:${archivedId}`);
-        }
         const skippedReasons = formatTaskArchiveReasons(
           report.skipped.flatMap((item) => item.reasons),
           tRef.current
@@ -437,8 +432,6 @@ export function useAppCommands({
           );
           return false;
         }
-        appStoreActions.removeAttentionItem(`deliver:${taskId}`);
-        appStoreActions.removeAttentionItem(`verify:${taskId}`);
         showToast("info", tRef.current("common.toast.taskArchived"));
         return true;
       } catch (e) {
@@ -485,15 +478,6 @@ export function useAppCommands({
     [showToast]
   );
 
-  const handleRefreshAttentionInbox = useCallback(async () => {
-    try {
-      const snapshot = await api.getAttentionInbox();
-      appStoreActions.setAttentionInbox(snapshot);
-    } catch {
-      // ignore transient refresh failure
-    }
-  }, []);
-
   const handleRunTaskVerification = useCallback(
     async (taskId: string) => {
       try {
@@ -507,42 +491,11 @@ export function useAppCommands({
                 code: receipt.exitCode,
               })
         );
-        void handleRefreshAttentionInbox();
       } catch (e) {
         showToast("error", String(e));
       }
     },
-    [handleRefreshAttentionInbox, showToast]
-  );
-
-  const handleDeliverTask = useCallback(
-    async (taskId: string, action: DeliveryAction) => {
-      try {
-        const outcome = await api.deliverTask(taskId, action, true);
-        if (outcome.downgradedReason) {
-          showToast(
-            "info",
-            tRef.current("delivery.downgradedNotice", {
-              reason: outcome.downgradedReason,
-            })
-          );
-        } else if (outcome.merged) {
-          showToast(
-            "success",
-            outcome.cleanedUp
-              ? tRef.current("delivery.mergedAndCleanedToast")
-              : tRef.current("delivery.mergedOnlyToast")
-          );
-        } else if (outcome.prUrl) {
-          api.openExternalUrl(outcome.prUrl).catch(() => {});
-          showToast("success", outcome.prUrl);
-        }
-        void handleRefreshAttentionInbox();
-      } catch (e) {
-        showToast("error", String(e));
-      }
-    },
-    [handleRefreshAttentionInbox, showToast]
+    [showToast]
   );
 
   const handleResolveApproval = useCallback(
@@ -562,7 +515,6 @@ export function useAppCommands({
           overrides
         );
         appStoreActions.removePendingApproval(approvalId);
-        appStoreActions.removeAttentionItem(`approval:${approvalId}`);
         if (decision === "allow_task") {
           showToast("success", tRef.current("approval.toastAllowedTask"));
         } else if (decision === "allow_once") {
@@ -578,17 +530,15 @@ export function useAppCommands({
         } else {
           showToast("info", tRef.current("approval.toastDenied"));
         }
-        void handleRefreshAttentionInbox();
       } catch (e) {
         showToast("error", String(e));
         api
           .listPendingApprovals()
           .then(appStoreActions.setPendingApprovals)
           .catch(() => {});
-        void handleRefreshAttentionInbox();
       }
     },
-    [handleRefreshAttentionInbox, showToast]
+    [showToast]
   );
 
   const handleQuickApprove = useCallback(
@@ -753,9 +703,7 @@ export function useAppCommands({
       handleUnarchiveTask,
       handleDeleteTask,
       handleQuickMerge,
-      handleRefreshAttentionInbox,
       handleRunTaskVerification,
-      handleDeliverTask,
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,
@@ -790,9 +738,7 @@ export function useAppCommands({
       handleUnarchiveTask,
       handleDeleteTask,
       handleQuickMerge,
-      handleRefreshAttentionInbox,
       handleRunTaskVerification,
-      handleDeliverTask,
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,

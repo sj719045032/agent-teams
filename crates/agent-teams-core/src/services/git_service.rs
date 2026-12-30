@@ -2320,10 +2320,6 @@ mod tests {
         db.set_task_workspace_baseline_if_absent("task-ro-merged", &baseline)
             .unwrap();
 
-        // Before merge: task appears in AttentionInbox
-        let inbox_before = orch.get_attention_inbox().unwrap();
-        assert_eq!(inbox_before.counts.ready_for_delivery, 1);
-
         // Merge worktree locally into main (without deleting worktree)
         let merge_res = git::merge_worktree(
             &repo_str,
@@ -2359,10 +2355,6 @@ mod tests {
         // `get_task_git_context` accurately reports `branch_merged = true`
         let ctx = orch.get_task_git_context("task-ro-merged").unwrap();
         assert!(ctx.branch_merged);
-
-        // AttentionInbox excludes the already-merged worktree even though historical diff stats remain preserved
-        let inbox_after = orch.get_attention_inbox().unwrap();
-        assert_eq!(inbox_after.counts.ready_for_delivery, 0);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
         let _ = std::fs::remove_dir_all(&base_dir);

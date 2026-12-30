@@ -3,12 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
 import { ThemeProvider } from "../theme";
-import {
-  appStoreActions,
-  AttentionApprovalKind,
-  AttentionCategory,
-  AttentionPrimaryAction,
-} from "../store/appStore";
+import { appStoreActions } from "../store/appStore";
 import {
   resolveTaskCardCapabilities,
   resolveTeamCardCapabilities,
@@ -28,13 +23,12 @@ import { TeamSummaryRow } from "../components/TeamSummaryRow";
 import { ProjectsWidget } from "../components/widgets/ProjectsWidget";
 import { TopBar } from "../components/TopBar";
 import { ComposerToolbar } from "../components/composer/ComposerToolbar";
-import { AttentionItemCard } from "../components/attention/AttentionItemCard";
+import { resolveSlideDrawerZIndexClass } from "../components/SlideDrawer";
 import {
   UiActionStatsSection,
   sortUiActionStats,
 } from "../components/settings/diagnostics/UiActionStatsSection";
 import type {
-  AttentionItem,
   Project,
   Task,
   TeamDetail,
@@ -377,7 +371,7 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     }
   });
 
-  it("converges InlineTaskCard, TeamSummaryRow, ProjectsWidget, TopBar, ComposerToolbar, and AttentionItemCard to primary actions + overflow menu", () => {
+  it("converges InlineTaskCard, TeamSummaryRow, ProjectsWidget, TopBar, and ComposerToolbar to primary actions + overflow menu", () => {
     appStoreActions.setProjects([SAMPLE_PROJECT]);
     const doneTask = makeTask({ id: "t-done" });
     const runningTask = makeTask({ id: "t-run", status: "running" });
@@ -476,7 +470,7 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     expect(projectsHtml).toContain('data-testid="project-overflow-proj-1"');
     expect(projectsHtml).not.toContain("project-quick-dispatch-proj-1");
 
-    // TopBar: omits QuickActions ⌘K, theme toggle, and hides onboarding `?` unless showOnboardingTrigger=true
+    // TopBar: omits QuickActions ⌘K, theme toggle, removed Attention Inbox trigger, and hides onboarding `?` unless showOnboardingTrigger=true
     const topBarHtml = renderToStaticMarkup(
       React.createElement(ThemeProvider, {
         children: React.createElement(I18nProvider, {
@@ -490,6 +484,7 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
             compact: false,
             showOnboardingTrigger: false,
             onOpenOnboarding: () => {},
+            onOpenTeamBoard: () => {},
             onToggleCompact: () => {},
             onOpenSettings: () => {},
             onInspectTask: () => {},
@@ -513,6 +508,9 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     expect(topBarHtml).not.toContain("⌘K");
     expect(topBarHtml).not.toContain("topbar-theme-toggle");
     expect(topBarHtml).not.toContain("topbar-onboarding-trigger");
+    expect(topBarHtml).not.toContain("topbar-attention-trigger");
+    expect(topBarHtml).not.toContain("待我处理");
+    expect(topBarHtml).toContain("relative z-30");
 
     // ComposerToolbar: compact icon-only new session button, no templates button, no separate autonomy pill
     const composerHtml = renderToStaticMarkup(
@@ -548,59 +546,27 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     expect(composerHtml).not.toContain("composer-autonomy-toggle");
     expect(composerHtml).not.toContain(">新会话<");
 
-    // AttentionItemCard: clickable title & team badge, overflow menu instead of duplicate inspect buttons
-    const attentionItem: AttentionItem = {
-      id: "delivery:task-1",
-      category: AttentionCategory.ReadyForDelivery,
-      priority: 1,
-      primaryAction: AttentionPrimaryAction.ReviewAndDeliver,
-      approvalKind: AttentionApprovalKind.Approval,
-      taskId: "task-1",
-      teamId: "team-ui",
-      teamTitle: "Team ui",
-      memberName: "coder",
-      projectId: "proj-1",
-      projectName: "agent-teams",
-      title: "Ready to ship",
-      summary: "All tests passed",
-      diffFilesCount: 2,
-      diffAdditions: 20,
-      diffDeletions: 4,
-      verifyRetriesUsed: 0,
-      maxAutoVerifyRetries: 2,
-      hasVerifyCommand: true,
-      latestReceiptPassed: true,
-      canMergeLocally: true,
-      canCreatePr: false,
-      createdAt: 1_700_000_000_000,
-      updatedAt: 1_700_000_000_000,
-    };
-    const attentionHtml = renderToStaticMarkup(
-      React.createElement(I18nProvider, {
-        initialLocale: "zh-CN",
-        children: React.createElement(AttentionItemCard, {
-          item: attentionItem,
-          linkedTask: doneTask,
-          onResolveApproval: async () => {},
-          onInspectTask: () => {},
-          onOpenTeamBoard: () => {},
-          onRunVerification: async () => {},
-          onDeliverTask: async () => {},
-          onResumeTask: () => {},
-          onArchiveTask: () => {},
-          onQuoteTaskToMaster: () => {},
-        }),
+    // Pinned SlideDrawer (z-20 / z-[25]) stays strictly below TopBar (z-30),
+    // while unpinned modal SlideDrawer (z-40 / z-50) stays above TopBar
+    expect(resolveSlideDrawerZIndexClass({ pinned: true, stacked: false })).toBe(
+      "z-20"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: true, stacked: true })).toBe(
+      "z-[25]"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: false, stacked: false })).toBe(
+      "z-40"
+    );
+    expect(resolveSlideDrawerZIndexClass({ pinned: false, stacked: true })).toBe(
+      "z-50"
+    );
+    expect(
+      resolveSlideDrawerZIndexClass({
+        pinned: true,
+        stacked: true,
+        zIndexClass: "z-[60]",
       })
-    );
-    expect(attentionHtml).toContain(
-      'data-testid="attention-inspect-task-delivery:task-1"'
-    );
-    expect(attentionHtml).toContain(
-      'data-testid="attention-open-team-delivery:task-1"'
-    );
-    expect(attentionHtml).toContain(
-      'data-testid="attention-overflow-delivery:task-1"'
-    );
+    ).toBe("z-[60]");
   });
 
   it("records local UI action telemetry safely and renders sorted UiActionStatsSection", () => {

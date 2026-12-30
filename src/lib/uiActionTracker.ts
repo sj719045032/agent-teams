@@ -11,7 +11,6 @@ export type UiActionSurface =
   | "projects_widget"
   | "task_drawer"
   | "team_drawer"
-  | "attention_card"
   | "settings";
 
 type UiActionSink = (actionId: string, surface: UiActionSurface) => void;

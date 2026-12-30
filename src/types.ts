@@ -630,66 +630,6 @@ export interface ApprovalResolvedEvent {
   allowTask: boolean;
 }
 
-export type AttentionCategory =
-  | "pending_approval"
-  | "verification_exhausted"
-  | "ready_for_delivery";
-
-export type AttentionApprovalKind = "approval" | "question" | "workflow_gate";
-
-export type AttentionPrimaryAction =
-  | "resolve_approval"
-  | "inspect_verification"
-  | "review_and_deliver";
-
-export interface AttentionItem {
-  id: string;
-  category: AttentionCategory;
-  priority: number;
-  primaryAction: AttentionPrimaryAction;
-  approvalId?: string | null;
-  approvalKind?: AttentionApprovalKind | null;
-  taskId?: string | null;
-  teamId?: string | null;
-  teamTitle?: string | null;
-  memberName?: string | null;
-  workflowRunId?: string | null;
-  workflowStepId?: string | null;
-  projectId: string;
-  projectName: string;
-  title: string;
-  summary: string;
-  detail?: string | null;
-  provider?: AgentCliProviderId | null;
-  branchName?: string | null;
-  prUrl?: string | null;
-  diffFilesCount: number;
-  diffAdditions: number;
-  diffDeletions: number;
-  verifyRetriesUsed: number;
-  maxAutoVerifyRetries: number;
-  latestReceiptPassed?: boolean | null;
-  latestReceiptExitCode?: number | null;
-  latestReceiptCommand?: string | null;
-  hasVerifyCommand: boolean;
-  canMergeLocally: boolean;
-  canCreatePr: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface AttentionCounts {
-  total: number;
-  pendingApprovals: number;
-  verificationExhausted: number;
-  readyForDelivery: number;
-}
-
-export interface AttentionInboxSnapshot {
-  counts: AttentionCounts;
-  items: AttentionItem[];
-}
-
 export type TeamStatus = "active" | "paused" | "completed" | "disbanded";
 
 export interface Team {
