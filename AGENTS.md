@@ -72,6 +72,9 @@
 - 一旦代码发生任何后续改动、凭证缺失/失败或 `verify_command` 变更，交付路径必须**拒绝合并/发布并保留 Worktree 现场**（自动交付策略须安全降级为 `KeepWorktreeForReview`），绝不丢失用户改动。
 - 上述核心安全与交付底线由自动化契约测试 `crates/agent-teams-core/tests/invariants_test.rs` 持续锁定，任何重构不得削弱或绕过。
 
+### 1.11 平台操作指南同步约定（Baton Guide Sync）
+- **文档与实现单一真相同步（硬性约定）**：每次平台新增或变更核心功能、领域概念（如权限档位、自治级别与容错上限、验证门禁、交付策略、工作空间隔离/自动分配、协作小队、长程工作流/Runbook、待办账本、待我处理收件箱与审批/发布闸门）、UI 操作入口或内置 `/` 技能时，**必须同步更新平台操作指南 Skill（`~/.gemini/config/skills/baton-guide/SKILL.md`）**，确保面向用户与总控的指南始终与最新实现保持一致；未同步更新指南的相关功能或 UI 变更不得视为完成。
+
 ---
 
 ## 2. 产品边界与绝不做清单（Product Boundary & Not-To-Do）
