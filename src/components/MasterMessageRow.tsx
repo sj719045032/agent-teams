@@ -257,7 +257,7 @@ export const MasterMessageRow = React.memo<MessageRowProps>(
               if (m.kind === "team" && teamMap.has(m.id)) {
                 handleOpenTeam(m.id);
               } else if (m.kind === "task" && taskMap.has(m.id)) {
-                onInspectTask(m.id, "summary");
+                onInspectTask(m.id, "timeline");
               }
             }
           : undefined;

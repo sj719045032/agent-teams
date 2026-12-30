@@ -29,6 +29,7 @@ import { MasterChat } from "./components/MasterChat";
 import type { ComposerPrefill } from "./components/composer/mentionHelpers";
 import { OnboardingQuickstart, useOnboarding } from "./components/onboarding";
 import type { ArtifactTab } from "./components/TaskArtifactDrawer";
+import { normalizeArtifactTab } from "./components/task-drawer/taskDrawerUtils";
 import type { ActiveWorkDrawer, WorkDrawerTab } from "./components/WorkDrawer";
 import { resolveDefaultTeamMemberId } from "./components/work-drawer/types";
 import type { WidgetContext } from "./components/widgets/WidgetRegistry";
@@ -236,8 +237,7 @@ function AppWorkspace({
         }
         case "open_task": {
           const taskId = typeof p.taskId === "string" ? p.taskId : "";
-          const tab =
-            typeof p.tab === "string" ? (p.tab as ArtifactTab) : undefined;
+          const tab = normalizeArtifactTab(p.tab);
           if (taskId) {
             openTaskInUnifiedDrawer(taskId, tab);
           }

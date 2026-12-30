@@ -177,7 +177,7 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
               <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotColor}`} />
               <button
                 type="button"
-                onClick={() => onInspectTask(task.id, "summary")}
+                onClick={() => onInspectTask(task.id, "timeline")}
                 className="text-slate-200 hover:text-indigo-200 truncate max-w-[220px] cursor-pointer"
                 title={`${formatTaskProjectLabel(task, t("common.generalWorkspace"))} · ${task.title}`}
               >
@@ -298,7 +298,7 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
               key={task.id}
               type="button"
               data-entity-superseded="true"
-              onClick={() => onInspectTask(task.id, "summary")}
+              onClick={() => onInspectTask(task.id, "timeline")}
               title={`${formatTaskProjectLabel(task, t("common.generalWorkspace"))} · ${task.title}`}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-tint-subtle hover:bg-tint border border-line-subtle text-[11.5px] text-slate-400 hover:text-indigo-200 transition-colors cursor-pointer max-w-full"
             >

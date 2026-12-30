@@ -208,9 +208,7 @@ export const AttentionItemCard: React.FC<AttentionItemCardProps> = ({
 
   const inspectDefaultTab: ArtifactTab = isVerifyExhausted
     ? "diff"
-    : isApproval
-    ? "timeline"
-    : "summary";
+    : "timeline";
 
   const overflowItems: RowOverflowMenuItem[] = [];
   if (linkedTask) {

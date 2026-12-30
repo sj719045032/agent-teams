@@ -332,7 +332,6 @@ export const zhCN = {
   },
 
   artifactDrawer: {
-    tabSummary: "产出结论",
     tabTimeline: "执行轨迹",
     tabSwarm: "Swarm / 子 Agent",
     tabDiff: "改动文件",
@@ -348,12 +347,6 @@ export const zhCN = {
     openTerminalTitle: "在终端中打开目录",
     errorPrefix: "报错：{message}",
     waitingPrefix: "等待确认：{reason}",
-    livePreview: "实时输出预览",
-    finalOutput: "子 Agent 最终产出",
-    updatedAt: "更新于 {time}",
-    runningNoSummary: "正在执行中，尚无文字结论...",
-    switchToTimeline: "切换到执行轨迹查看实时工具调用 →",
-    noSummary: "该任务暂无文字输出摘要。",
     copyWorkdir: "复制工作目录",
     renameTitleHint: "双击或点击修改任务名称",
     renameTitlePlaceholder: "输入新的任务名称…",
@@ -1103,17 +1096,6 @@ export const zhCN = {
     workspaceCountSummary: "{count} 个工作区",
     conclusion: {
       badgeExplicit: "结项结论",
-      badgeExplicitBy: "结项结论 · @{author}",
-      badgeAuto: "系统汇总结论",
-      badgeInProgress: "协作进行中",
-      copyFull: "复制结论",
-      goalLabel: "小队目标",
-      inProgressHint: "小队成员正在协作推进，收敛后或成员提交结项留言时将在此沉淀最终结论。",
-      jumpToBoard: "前往留言板",
-      jumpToChanges: "查看改动与交付",
-      membersAccordion: "各成员产出明细 ({count})",
-      memberNoOutput: "该成员暂无产出摘要。",
-      inspectTimeline: "看轨迹",
     },
     workspace: {
       multiBarLabel: "工作区",

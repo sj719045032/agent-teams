@@ -334,7 +334,6 @@ export interface TranslationDict {
   };
 
   artifactDrawer: {
-    tabSummary: string;
     tabTimeline: string;
     tabSwarm: string;
     tabDiff: string;
@@ -350,12 +349,6 @@ export interface TranslationDict {
     openTerminalTitle: string;
     errorPrefix: string;
     waitingPrefix: string;
-    livePreview: string;
-    finalOutput: string;
-    updatedAt: string;
-    runningNoSummary: string;
-    switchToTimeline: string;
-    noSummary: string;
     copyWorkdir: string;
     renameTitleHint: string;
     renameTitlePlaceholder: string;
@@ -1051,17 +1044,6 @@ export interface TranslationDict {
     workspaceCountSummary: string;
     conclusion: {
       badgeExplicit: string;
-      badgeExplicitBy: string;
-      badgeAuto: string;
-      badgeInProgress: string;
-      copyFull: string;
-      goalLabel: string;
-      inProgressHint: string;
-      jumpToBoard: string;
-      jumpToChanges: string;
-      membersAccordion: string;
-      memberNoOutput: string;
-      inspectTimeline: string;
     };
     workspace: {
       multiBarLabel: string;

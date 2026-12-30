@@ -2,7 +2,6 @@ import React from "react";
 import {
   ArrowDown,
   FileDiff,
-  FileText,
   FolderGit2,
   Loader2,
   MessageSquare,
@@ -30,7 +29,6 @@ import { TeamDrawerHeader } from "./TeamDrawerHeader";
 import { TeamMemberSwitcherStrip } from "./TeamMemberSwitcherStrip";
 import { WorkspaceDeliveryBar } from "./WorkspaceDeliveryBar";
 import { MultiWorkspaceSummaryStrip } from "./MultiWorkspaceSummaryStrip";
-import { TeamConclusionPanel } from "./TeamConclusionPanel";
 import { MultiWorkspaceChangesPanel } from "./MultiWorkspaceChangesPanel";
 import { TeamBoardComposer } from "./TeamBoardComposer";
 import { TeamDrawerFooter } from "./TeamDrawerFooter";
@@ -275,20 +273,6 @@ export const TeamWorkDrawerView: React.FC<TeamWorkDrawerViewProps> = ({
                 <div className="flex items-center gap-1 overflow-x-auto">
                   <button
                     type="button"
-                    data-testid="work-drawer-tab-summary"
-                    onClick={() => ctrl.setTab("summary")}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer shrink-0 ${
-                      ctrl.tab === "summary"
-                        ? "bg-indigo-500/20 text-indigo-200"
-                        : "text-slate-400 hover:text-slate-200 hover:bg-tint"
-                    }`}
-                  >
-                    <FileText className="w-3.5 h-3.5" />
-                    {t("artifactDrawer.tabSummary")}
-                  </button>
-
-                  <button
-                    type="button"
                     data-testid="work-drawer-tab-board"
                     onClick={() => ctrl.setTab("board")}
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[12px] font-medium transition-colors cursor-pointer shrink-0 ${
@@ -479,7 +463,7 @@ export const TeamWorkDrawerView: React.FC<TeamWorkDrawerViewProps> = ({
                     </button>
                   )}
                 </div>
-              ) : ctrl.tab === "board" ? (
+              ) : (
                 <TeamMessageList
                   messages={ctrl.current.messages}
                   scrollContainerRef={ctrl.boardScrollRef}
@@ -490,22 +474,6 @@ export const TeamWorkDrawerView: React.FC<TeamWorkDrawerViewProps> = ({
                     ctrl.scrollBoardToBottom({ smooth: true })
                   }
                 />
-              ) : (
-                <div
-                  data-testid="team-summary-scroll-container"
-                  className="flex-1 overflow-y-auto px-6 py-5 min-h-0 scroll-stable no-scroll-anchor"
-                >
-                  <TeamConclusionPanel
-                    teamDetail={ctrl.current}
-                    deliverables={ctrl.deliverables}
-                    onSwitchToBoard={() => ctrl.setTab("board")}
-                    onSwitchToChanges={(wsKey) => {
-                      if (wsKey) ctrl.setFocusedWorkspaceKey(wsKey);
-                      ctrl.setTab("diff");
-                    }}
-                    onInspectMemberTimeline={ctrl.handleInspectMemberTimeline}
-                  />
-                </div>
               )}
 
               {/* 6. Contextual Composer */}

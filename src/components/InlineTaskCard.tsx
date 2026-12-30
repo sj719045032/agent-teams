@@ -291,7 +291,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
       <div
         onClick={() => {
           trackUiAction("task.inspect_row", "inline_task_card");
-          onInspectTask(task.id, isRunning ? "timeline" : "summary");
+          onInspectTask(task.id, "timeline");
         }}
         className={containerClass}
       >

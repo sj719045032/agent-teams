@@ -145,7 +145,7 @@ export function useTeamWorkDrawerController({
   const resolvedTeamId = current?.team.id ?? null;
 
   const [tab, setLocalTab] = useState<WorkDrawerTab>(() =>
-    resolveDefaultTeamTab(current, initialTab, initialMemberId)
+    resolveDefaultTeamTab(initialTab, initialMemberId)
   );
 
   const setTab = useCallback(
@@ -165,8 +165,8 @@ export function useTeamWorkDrawerController({
     if (nextNavKey === lastNavKeyRef.current) return;
     lastNavKeyRef.current = nextNavKey;
     setInternalMemberId(initialMemberId);
-    setLocalTab(resolveDefaultTeamTab(current, initialTab, initialMemberId));
-  }, [teamId, navSeq, initialTab, initialMemberId, current]);
+    setLocalTab(resolveDefaultTeamTab(initialTab, initialMemberId));
+  }, [teamId, navSeq, initialTab, initialMemberId]);
 
   // Sequence-guarded deliverables fetching (fixes P2-6 out-of-order response overwrite).
   const deliverablesReqSeqRef = useRef(0);
@@ -584,9 +584,7 @@ export function useTeamWorkDrawerController({
   }, [deliverables, isMultiWorkspace, singleGit.diff]);
 
   const showBoardComposer =
-    Boolean(current) &&
-    canPostBoard &&
-    (tab === "board" || (tab === "summary" && !activeMember));
+    Boolean(current) && canPostBoard && tab === "board";
   const showMemberFollowupComposer =
     Boolean(timelineMember) &&
     !timelineMemberFlags?.isArchived &&

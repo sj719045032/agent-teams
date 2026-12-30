@@ -1,19 +1,24 @@
 import type { TaskEvent } from "../../types";
 
-export type ArtifactTab = "summary" | "timeline" | "swarm" | "diff";
+export type ArtifactTab = "timeline" | "swarm" | "diff";
 
-export type TaskDrawerScrollMode = "top" | "sticky-bottom" | "none";
+export type TaskDrawerScrollMode = "sticky-bottom" | "none";
+
+export function normalizeArtifactTab(raw: unknown): ArtifactTab | undefined {
+  if (raw === "timeline" || raw === "swarm" || raw === "diff") {
+    return raw;
+  }
+  return undefined;
+}
 
 /**
  * Resolves the scroll strategy for `TaskArtifactDrawer`'s active tab:
- * - `"summary"` (产出结论): always defaults to top (`scrollTop = 0`) and never auto-scrolls to bottom.
  * - `"timeline"` (执行轨迹): uses sticky auto-scroll to bottom (while running / until user scrolls up).
  * - `"diff"` / `"swarm"`: manage their own dedicated scroll containers.
  */
 export function resolveTaskDrawerScrollMode(
   tab: ArtifactTab
 ): TaskDrawerScrollMode {
-  if (tab === "summary") return "top";
   if (tab === "timeline") return "sticky-bottom";
   return "none";
 }
@@ -22,13 +27,6 @@ export function shouldEnableTaskDrawerStickyAutoScroll(
   tab: ArtifactTab
 ): boolean {
   return resolveTaskDrawerScrollMode(tab) === "sticky-bottom";
-}
-
-export function resetScrollContainerToTop(
-  el: Pick<HTMLElement, "scrollTop"> | null | undefined
-): void {
-  if (!el) return;
-  el.scrollTop = 0;
 }
 
 export function resolveLatestTaskOutput(

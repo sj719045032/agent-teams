@@ -338,7 +338,6 @@ export const enUS = {
   },
 
   artifactDrawer: {
-    tabSummary: "Summary",
     tabTimeline: "Timeline",
     tabSwarm: "Swarm / Subagents",
     tabDiff: "Changes",
@@ -354,12 +353,6 @@ export const enUS = {
     openTerminalTitle: "Open working directory in Terminal",
     errorPrefix: "Error: {message}",
     waitingPrefix: "Waiting for confirmation: {reason}",
-    livePreview: "Live Output Preview",
-    finalOutput: "Worker Final Output",
-    updatedAt: "Updated {time}",
-    runningNoSummary: "Running — no summary output yet...",
-    switchToTimeline: "Switch to Timeline to inspect live tool calls →",
-    noSummary: "No text summary available for this task.",
     copyWorkdir: "Copy working directory",
     renameTitleHint: "Click or double-click to rename task",
     renameTitlePlaceholder: "Enter new task title…",
@@ -1114,17 +1107,6 @@ export const enUS = {
     workspaceCountSummary: "{count} workspaces",
     conclusion: {
       badgeExplicit: "Conclusion",
-      badgeExplicitBy: "Conclusion · @{author}",
-      badgeAuto: "Auto-Synthesized",
-      badgeInProgress: "In Progress",
-      copyFull: "Copy Conclusion",
-      goalLabel: "Team Goal",
-      inProgressHint: "Members are actively collaborating. A final conclusion will appear here once posted or when the team settles.",
-      jumpToBoard: "Open Board",
-      jumpToChanges: "Inspect Changes & Delivery",
-      membersAccordion: "Per-Member Outputs ({count})",
-      memberNoOutput: "No output summary from this member yet.",
-      inspectTimeline: "Timeline",
     },
     workspace: {
       multiBarLabel: "Workspaces",
