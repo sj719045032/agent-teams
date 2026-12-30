@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkCjkFriendly from "remark-cjk-friendly";
+import { remarkAsciiAutolink } from "../lib/remarkAsciiAutolink";
 import {
   STREAMING_BLOCK_SPLIT_MIN_CHARS,
   createInlineMentionsRemarkPlugin,
@@ -47,10 +48,15 @@ interface MarkdownBlockProps {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const REMARK_PLUGINS_DEFAULT: any[] = [remarkGfm, remarkCjkFriendly];
+const REMARK_PLUGINS_DEFAULT: any[] = [
+  remarkGfm,
+  remarkAsciiAutolink,
+  remarkCjkFriendly,
+];
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const REMARK_PLUGINS_BREAKS: any[] = [
   remarkGfm,
+  remarkAsciiAutolink,
   remarkCjkFriendly,
   remarkSoftBreaks,
 ];
