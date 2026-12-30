@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub mod approval_service;
+pub mod attention_service;
 pub mod backlog_service;
 pub mod callback_service;
 pub mod continuation_service;

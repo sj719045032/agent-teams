@@ -6,10 +6,10 @@ use agent_teams_core::master;
 use agent_teams_core::mcp;
 use agent_teams_core::migrations::{MasterSession, TelemetrySummary};
 use agent_teams_core::models::{
-    self, data_dir, AppSettings, Attachment, AutonomyLevel, CreatePrResult, DeliveryAction,
-    DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus, MasterMessage,
-    MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task, TaskCiState,
-    TaskEvent, TaskGitContext, VerificationReceipt, WorkflowRun,
+    self, data_dir, AppSettings, Attachment, AttentionInboxSnapshot, AutonomyLevel, CreatePrResult,
+    DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
+    MasterMessage, MergeResult, ModelInfo, Project, ProjectRunbook, PushBranchResult, Task,
+    TaskCiState, TaskEvent, TaskGitContext, VerificationReceipt, WorkflowRun,
 };
 use agent_teams_core::orchestrator::Orchestrator;
 use agent_teams_core::recovery::WorktreeGcReport;
@@ -208,6 +208,11 @@ fn list_pending_approvals(
     state: State<'_, AppState>,
 ) -> Vec<approval::PendingApproval> {
     state.orch.list_pending_approvals()
+}
+
+#[tauri::command]
+fn get_attention_inbox(state: State<'_, AppState>) -> Result<AttentionInboxSnapshot, String> {
+    state.orch.get_attention_inbox().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1481,6 +1486,7 @@ pub fn run() {
             send_queued_task_followup_now,
             resume_task,
             list_pending_approvals,
+            get_attention_inbox,
             resolve_task_approval,
             list_teams,
             get_team_detail,

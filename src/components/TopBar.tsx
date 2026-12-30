@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   HelpCircle,
+  Inbox,
   Maximize2,
   Minimize2,
   Monitor,
@@ -8,13 +9,17 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
-import type { Project, Task, TeamDetail } from "../types";
+import type { AttentionCounts, Project, Task, TeamDetail } from "../types";
 import { useI18n } from "../i18n";
 import { useTheme } from "../theme";
 import { UpdateBadge } from "./UpdateBadge";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { BatonLogo } from "./BatonLogo";
-import { selectStandaloneTasks } from "../store/appStore";
+import {
+  EMPTY_ATTENTION_COUNTS,
+  selectHasUrgentAttention,
+  selectStandaloneTasks,
+} from "../store/appStore";
 import { TopBarTasksPopover } from "./topbar/TopBarTasksPopover";
 import { TopBarTeamsPopover } from "./topbar/TopBarTeamsPopover";
 import { TopBarProjectsPopover } from "./topbar/TopBarProjectsPopover";
@@ -25,6 +30,9 @@ interface TopBarProps {
   teams?: TeamDetail[];
   runningCount: number;
   attentionCount: number;
+  attentionCounts?: AttentionCounts;
+  attentionDrawerOpen?: boolean;
+  onToggleAttentionInbox?: () => void;
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
@@ -55,6 +63,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     teams = [],
     runningCount,
     attentionCount,
+    attentionCounts = EMPTY_ATTENTION_COUNTS,
+    attentionDrawerOpen = false,
+    onToggleAttentionInbox,
     compact,
     onToggleCompact,
     onOpenSettings,
@@ -124,6 +135,16 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       [tasks]
     );
 
+    const hasUrgentAttention = selectHasUrgentAttention(attentionCounts);
+    const attentionTooltip =
+      attentionCounts.total > 0
+        ? t("topBar.attention.tooltipBreakdown", {
+            approvals: attentionCounts.pendingApprovals,
+            verify: attentionCounts.verificationExhausted,
+            delivery: attentionCounts.readyForDelivery,
+          })
+        : t("topBar.attention.tooltipEmpty");
+
     return (
       <header
         data-tauri-drag-region
@@ -176,6 +197,60 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onResumeTeam={onResumeTeam}
               onDisbandTeam={onDisbandTeam}
             />
+          )}
+
+          {onToggleAttentionInbox && (
+            <button
+              type="button"
+              data-testid="topbar-attention-trigger"
+              onClick={() => {
+                setOpenMenu(null);
+                onToggleAttentionInbox();
+              }}
+              title={attentionTooltip}
+              aria-label={attentionTooltip}
+              aria-pressed={attentionDrawerOpen}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer shrink-0 ${
+                attentionDrawerOpen
+                  ? "bg-indigo-500/22 text-indigo-100 border-indigo-400/45"
+                  : attentionCounts.pendingApprovals > 0
+                  ? "bg-rose-500/15 text-rose-200 border-rose-400/40 hover:bg-rose-500/24"
+                  : attentionCounts.verificationExhausted > 0
+                  ? "bg-amber-500/15 text-amber-200 border-amber-400/40 hover:bg-amber-500/24"
+                  : attentionCounts.readyForDelivery > 0
+                  ? "bg-emerald-500/12 text-emerald-200 border-emerald-400/35 hover:bg-emerald-500/20"
+                  : "bg-tint text-slate-400 border-line hover:bg-tint-strong hover:text-slate-200"
+              }`}
+            >
+              <Inbox
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  attentionDrawerOpen
+                    ? "text-indigo-300"
+                    : attentionCounts.pendingApprovals > 0
+                    ? "text-rose-300"
+                    : attentionCounts.verificationExhausted > 0
+                    ? "text-amber-300"
+                    : attentionCounts.readyForDelivery > 0
+                    ? "text-emerald-300"
+                    : "text-slate-400"
+                }`}
+              />
+              {!compact && <span>{t("topBar.attention.label")}</span>}
+              {attentionCounts.total > 0 && (
+                <span
+                  data-testid="topbar-attention-badge"
+                  className={`inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full text-[10.5px] font-semibold tabular-nums leading-none ${
+                    hasUrgentAttention
+                      ? "bg-rose-500 text-white"
+                      : "bg-emerald-500/25 text-emerald-100 border border-emerald-400/35"
+                  }`}
+                >
+                  {t("topBar.attention.compactCount", {
+                    count: attentionCounts.total,
+                  })}
+                </span>
+              )}
+            </button>
           )}
 
           {!compact && (

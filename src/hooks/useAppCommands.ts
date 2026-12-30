@@ -4,6 +4,7 @@ import type {
   AppSettings,
   ApprovalDecisionAction,
   AutonomyLevel,
+  DeliveryAction,
   PendingApproval,
   Project,
   Task,
@@ -303,6 +304,8 @@ export function useAppCommands({
     async (taskId: string) => {
       try {
         await api.archiveTask(taskId);
+        appStoreActions.removeAttentionItem(`deliver:${taskId}`);
+        appStoreActions.removeAttentionItem(`verify:${taskId}`);
         showToast("info", tRef.current("common.toast.taskArchived"));
       } catch (e) {
         showToast("error", String(e));
@@ -347,6 +350,66 @@ export function useAppCommands({
     [showToast]
   );
 
+  const handleRefreshAttentionInbox = useCallback(async () => {
+    try {
+      const snapshot = await api.getAttentionInbox();
+      appStoreActions.setAttentionInbox(snapshot);
+    } catch {
+      // ignore transient refresh failure
+    }
+  }, []);
+
+  const handleRunTaskVerification = useCallback(
+    async (taskId: string) => {
+      try {
+        const receipt = await api.runTaskVerification(taskId);
+        appStoreActions.upsertVerificationReceipt(receipt);
+        showToast(
+          receipt.passed ? "success" : "error",
+          receipt.passed
+            ? tRef.current("verification.runSuccessToast")
+            : tRef.current("verification.runFailedToast", {
+                code: receipt.exitCode,
+              })
+        );
+        void handleRefreshAttentionInbox();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [handleRefreshAttentionInbox, showToast]
+  );
+
+  const handleDeliverTask = useCallback(
+    async (taskId: string, action: DeliveryAction) => {
+      try {
+        const outcome = await api.deliverTask(taskId, action, true);
+        if (outcome.downgradedReason) {
+          showToast(
+            "info",
+            tRef.current("delivery.downgradedNotice", {
+              reason: outcome.downgradedReason,
+            })
+          );
+        } else if (outcome.merged) {
+          showToast(
+            "success",
+            outcome.cleanedUp
+              ? tRef.current("delivery.mergedAndCleanedToast")
+              : tRef.current("delivery.mergedOnlyToast")
+          );
+        } else if (outcome.prUrl) {
+          api.openExternalUrl(outcome.prUrl).catch(() => {});
+          showToast("success", outcome.prUrl);
+        }
+        void handleRefreshAttentionInbox();
+      } catch (e) {
+        showToast("error", String(e));
+      }
+    },
+    [handleRefreshAttentionInbox, showToast]
+  );
+
   const handleResolveApproval = useCallback(
     async (
       approvalId: string,
@@ -364,6 +427,7 @@ export function useAppCommands({
           overrides
         );
         appStoreActions.removePendingApproval(approvalId);
+        appStoreActions.removeAttentionItem(`approval:${approvalId}`);
         if (decision === "allow_task") {
           showToast("success", tRef.current("approval.toastAllowedTask"));
         } else if (decision === "allow_once") {
@@ -379,15 +443,17 @@ export function useAppCommands({
         } else {
           showToast("info", tRef.current("approval.toastDenied"));
         }
+        void handleRefreshAttentionInbox();
       } catch (e) {
         showToast("error", String(e));
         api
           .listPendingApprovals()
           .then(appStoreActions.setPendingApprovals)
           .catch(() => {});
+        void handleRefreshAttentionInbox();
       }
     },
-    [showToast]
+    [handleRefreshAttentionInbox, showToast]
   );
 
   const handleQuickApprove = useCallback(
@@ -534,6 +600,9 @@ export function useAppCommands({
       handleUnarchiveTask,
       handleDeleteTask,
       handleQuickMerge,
+      handleRefreshAttentionInbox,
+      handleRunTaskVerification,
+      handleDeliverTask,
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,
@@ -564,6 +633,9 @@ export function useAppCommands({
       handleUnarchiveTask,
       handleDeleteTask,
       handleQuickMerge,
+      handleRefreshAttentionInbox,
+      handleRunTaskVerification,
+      handleDeliverTask,
       handleResolveApproval,
       handleQuickApprove,
       handleQuoteTaskToMaster,

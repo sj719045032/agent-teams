@@ -11,6 +11,7 @@ import { appUpdater } from "./lib/appUpdater";
 import type { AppSettings, UiActionEvent } from "./types";
 import {
   appStoreActions,
+  selectAttentionInbox,
   selectStandaloneTaskCounts,
   useAppStore,
 } from "./store/appStore";
@@ -55,6 +56,7 @@ function AppWorkspace({
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const attentionInbox = useAppStore(selectAttentionInbox);
   const messages = useAppStore((s) => s.masterMessages);
   const settings = useAppStore((s) => s.settings);
   const health = useAppStore((s) => s.health);
@@ -67,6 +69,7 @@ function AppWorkspace({
     open: boolean;
     teamId: string | null;
   }>({ open: false, teamId: null });
+  const [attentionDrawerOpen, setAttentionDrawerOpen] = useState(false);
   const [compact, setCompact] = useState(false);
   const [inspectedTask, setInspectedTask] = useState<{
     id: string;
@@ -115,6 +118,12 @@ function AppWorkspace({
   settingsRef.current = settings;
   const compactRef = useRef(compact);
   compactRef.current = compact;
+  const attentionDrawerOpenRef = useRef(attentionDrawerOpen);
+  attentionDrawerOpenRef.current = attentionDrawerOpen;
+  const inspectedTaskRef = useRef(inspectedTask);
+  inspectedTaskRef.current = inspectedTask;
+  const teamBoardOpenRef = useRef(teamBoardDrawer.open);
+  teamBoardOpenRef.current = teamBoardDrawer.open;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -293,6 +302,23 @@ function AppWorkspace({
     api.listTeams().then(appStoreActions.setTeams).catch(() => {});
   }, []);
 
+  const handleToggleAttentionInbox = useCallback(() => {
+    const isCovered =
+      Boolean(inspectedTaskRef.current) || teamBoardOpenRef.current;
+    if (!attentionDrawerOpenRef.current || isCovered) {
+      if (compactRef.current) {
+        setCompact(false);
+        void api.setCompactMode(false);
+      }
+      setInspectedTask(null);
+      setTeamBoardDrawer({ open: false, teamId: null });
+      setAttentionDrawerOpen(true);
+      void commands.handleRefreshAttentionInbox();
+    } else {
+      setAttentionDrawerOpen(false);
+    }
+  }, [commands.handleRefreshAttentionInbox]);
+
   const handleClearPrefill = useCallback(() => setChatPrefill(undefined), []);
 
   const widgetContext = useMemo<WidgetContext>(
@@ -328,7 +354,8 @@ function AppWorkspace({
     ? projects.find((p) => p.id === editingProjectId) ?? null
     : null;
 
-  const anyDrawerOpen = teamBoardDrawer.open || Boolean(activeArtifactTask);
+  const anyDrawerOpen =
+    attentionDrawerOpen || teamBoardDrawer.open || Boolean(activeArtifactTask);
   const effectiveDrawerPinned = drawerPinned && isWideViewport && !compact;
   const pinnedRightOffset =
     effectiveDrawerPinned && anyDrawerOpen
@@ -345,6 +372,7 @@ function AppWorkspace({
   const nativeDropEnabled =
     (!activeArtifactTask &&
       !teamBoardDrawer.open &&
+      !attentionDrawerOpen &&
       !previewFile &&
       !settingsOpen &&
       !editingProject) ||
@@ -430,6 +458,9 @@ function AppWorkspace({
         teams={teams}
         runningCount={runningCount}
         attentionCount={attentionCount}
+        attentionCounts={attentionInbox.counts}
+        attentionDrawerOpen={attentionDrawerOpen}
+        onToggleAttentionInbox={handleToggleAttentionInbox}
         compact={compact}
         onToggleCompact={handleToggleCompact}
         onOpenSettings={handleOpenSettings}
@@ -520,6 +551,15 @@ function AppWorkspace({
       </main>
 
       <AppOverlays
+        attentionDrawerOpen={attentionDrawerOpen}
+        onCloseAttentionDrawer={() => setAttentionDrawerOpen(false)}
+        attentionInbox={attentionInbox}
+        pendingApprovals={pendingApprovals}
+        tasks={tasks}
+        onRefreshAttentionInbox={commands.handleRefreshAttentionInbox}
+        onResolveApproval={commands.handleResolveApproval}
+        onRunTaskVerification={commands.handleRunTaskVerification}
+        onDeliverTask={commands.handleDeliverTask}
         teams={teams}
         teamBoardDrawer={teamBoardDrawer}
         setTeamBoardDrawer={setTeamBoardDrawer}

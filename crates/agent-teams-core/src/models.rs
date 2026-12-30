@@ -1770,6 +1770,128 @@ pub struct AttachContinuationResult {
     pub immediate_wakeup_dispatched: bool,
 }
 
+/// First-class category of an item in the backend-aggregated Needs Attention inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionCategory {
+    /// Live interactive permission approval, structured user question, or irreversible workflow gate.
+    PendingApproval,
+    /// Deterministic verification gate failed and automatic retry budget is exhausted.
+    VerificationExhausted,
+    /// Writable task completed with local changes awaiting user review & delivery.
+    ReadyForDelivery,
+}
+
+impl AttentionCategory {
+    pub const fn priority_rank(self) -> u8 {
+        match self {
+            Self::PendingApproval => 0,
+            Self::VerificationExhausted => 1,
+            Self::ReadyForDelivery => 2,
+        }
+    }
+}
+
+/// Sub-kind of a `PendingApproval` attention item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionApprovalKind {
+    Approval,
+    Question,
+    WorkflowGate,
+}
+
+/// Canonical action hint that UI shells can render directly on an attention item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionPrimaryAction {
+    ResolveApproval,
+    InspectVerification,
+    ReviewAndDeliver,
+}
+
+/// One aggregated item in the backend single-source-of-truth Needs Attention inbox.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionItem {
+    /// Stable deduplicated identifier (`approval:<id>` | `verify:<taskId>` | `deliver:<taskId>`).
+    pub id: String,
+    pub category: AttentionCategory,
+    /// Deterministic sort priority (`0 = PendingApproval`, `1 = VerificationExhausted`, `2 = ReadyForDelivery`).
+    pub priority: u8,
+    pub primary_action: AttentionPrimaryAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_kind: Option<AttentionApprovalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_step_id: Option<String>,
+    pub project_id: String,
+    pub project_name: String,
+    pub title: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_url: Option<String>,
+    #[serde(default)]
+    pub diff_files_count: i64,
+    #[serde(default)]
+    pub diff_additions: i64,
+    #[serde(default)]
+    pub diff_deletions: i64,
+    #[serde(default)]
+    pub verify_retries_used: i64,
+    #[serde(default)]
+    pub max_auto_verify_retries: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_passed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_receipt_command: Option<String>,
+    #[serde(default)]
+    pub has_verify_command: bool,
+    #[serde(default)]
+    pub can_merge_locally: bool,
+    #[serde(default)]
+    pub can_create_pr: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Per-category counts for the Needs Attention badge and filter tabs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionCounts {
+    pub total: usize,
+    pub pending_approvals: usize,
+    pub verification_exhausted: usize,
+    pub ready_for_delivery: usize,
+}
+
+/// Backend single-source-of-truth snapshot of all items awaiting user action.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionInboxSnapshot {
+    pub counts: AttentionCounts,
+    pub items: Vec<AttentionItem>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

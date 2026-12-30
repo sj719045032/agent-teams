@@ -2,8 +2,12 @@ import React, { Suspense, lazy } from "react";
 import { api } from "../../lib/api";
 import type {
   AppSettings,
+  ApprovalDecisionAction,
+  AttentionInboxSnapshot,
+  DeliveryAction,
   HealthStatus,
   ModelInfo,
+  PendingApproval,
   Project,
   ProviderBinaryStatus,
   Task,
@@ -40,7 +44,28 @@ const LazyFilePreviewDrawer = lazy(() =>
   }))
 );
 
+const LazyAttentionInboxDrawer = lazy(() =>
+  import("../AttentionInboxDrawer").then((m) => ({
+    default: m.AttentionInboxDrawer,
+  }))
+);
+
 interface AppOverlaysProps {
+  attentionDrawerOpen: boolean;
+  onCloseAttentionDrawer: () => void;
+  attentionInbox: AttentionInboxSnapshot;
+  pendingApprovals: PendingApproval[];
+  tasks: Task[];
+  onRefreshAttentionInbox: () => Promise<void>;
+  onResolveApproval: (
+    approvalId: string,
+    decision: ApprovalDecisionAction,
+    reason?: string,
+    answers?: Record<string, string[]>,
+    overrides?: Record<string, unknown>
+  ) => Promise<void>;
+  onRunTaskVerification: (taskId: string) => Promise<void>;
+  onDeliverTask: (taskId: string, action: DeliveryAction) => Promise<void>;
   teams: TeamDetail[];
   teamBoardDrawer: { open: boolean; teamId: string | null };
   setTeamBoardDrawer: React.Dispatch<
@@ -105,6 +130,15 @@ interface AppOverlaysProps {
 }
 
 export const AppOverlays: React.FC<AppOverlaysProps> = ({
+  attentionDrawerOpen,
+  onCloseAttentionDrawer,
+  attentionInbox,
+  pendingApprovals,
+  tasks,
+  onRefreshAttentionInbox,
+  onResolveApproval,
+  onRunTaskVerification,
+  onDeliverTask,
   teams,
   teamBoardDrawer,
   setTeamBoardDrawer,
@@ -173,6 +207,43 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
         </div>
       )}
 
+      {attentionDrawerOpen && (
+        <ErrorBoundary
+          boundaryName="AttentionInboxDrawer"
+          overlay
+          fallbackTitle={t("settings.diagnostics.errorBoundaryTitle")}
+          retryLabel={t("settings.diagnostics.errorBoundaryRetry")}
+          dismissLabel={t("common.actions.close")}
+          onDismiss={onCloseAttentionDrawer}
+        >
+          <Suspense fallback={null}>
+            <LazyAttentionInboxDrawer
+              inbox={attentionInbox}
+              pendingApprovals={pendingApprovals}
+              tasks={tasks}
+              isTopLayer={
+                !activeArtifactTask && !teamBoardDrawer.open && !previewFile
+              }
+              pinned={effectiveDrawerPinned}
+              onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}
+              onClose={onCloseAttentionDrawer}
+              onRefresh={onRefreshAttentionInbox}
+              onResolveApproval={onResolveApproval}
+              onInspectTask={(taskId, tab) => onInspectTask(taskId, tab)}
+              onOpenTeamBoard={(teamId) => onOpenTeamBoard(teamId)}
+              onRunVerification={onRunTaskVerification}
+              onDeliverTask={onDeliverTask}
+              onResumeTask={onResumeTask}
+              onArchiveTask={onArchiveTask}
+              onQuoteTaskToMaster={(task) => {
+                onCloseAttentionDrawer();
+                onQuoteTaskToMaster(task);
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
       {teamBoardDrawer.open && (
         <ErrorBoundary
           boundaryName="TeamBoardDrawer"
@@ -188,6 +259,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
             <LazyTeamBoardDrawer
               teams={teams}
               activeTeamId={teamBoardDrawer.teamId}
+              stacked={attentionDrawerOpen}
               isTopLayer={!activeArtifactTask && !previewFile}
               pinned={effectiveDrawerPinned}
               nativeDropEnabled={drawerNativeDropEnabled}
@@ -229,7 +301,7 @@ export const AppOverlays: React.FC<AppOverlaysProps> = ({
               task={activeArtifactTask}
               events={inspectedTaskEvents}
               initialTab={inspectedTask?.tab}
-              stacked={teamBoardDrawer.open}
+              stacked={teamBoardDrawer.open || attentionDrawerOpen}
               pinned={effectiveDrawerPinned}
               nativeDropEnabled={drawerNativeDropEnabled}
               onTogglePin={canToggleDrawerPin ? onToggleDrawerPin : undefined}

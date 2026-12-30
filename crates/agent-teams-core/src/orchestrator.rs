@@ -22,17 +22,18 @@ use crate::master::{
 };
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::{
-    AppSettings, AttachContinuationResult, Attachment, AutonomyLevel, BacklogItem, BacklogStatus,
-    CleanupMergedWorktreesReport, ContinuationUpdateMode, CreatePrResult, CreateTeamInput,
-    DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DispatchTaskInput, HealthStatus,
-    MasterMessage, MergeResult, ModelInfo, PendingContinuation, Project, ProjectRunbook,
-    PushBranchResult, QueuedTaskFollowup, Task, TaskCiState, TaskEvent, TaskGitContext, Team,
-    TeamDetail, TeamMessage, UiActionEvent, VerificationReceipt, WorkflowGateDecision,
-    WorkflowRun,
+    AppSettings, AttachContinuationResult, Attachment, AttentionInboxSnapshot, AutonomyLevel,
+    BacklogItem, BacklogStatus, CleanupMergedWorktreesReport, ContinuationUpdateMode,
+    CreatePrResult, CreateTeamInput, DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult,
+    DispatchTaskInput, HealthStatus, MasterMessage, MergeResult, ModelInfo, PendingContinuation,
+    Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup, Task, TaskCiState, TaskEvent,
+    TaskGitContext, Team, TeamDetail, TeamMessage, UiActionEvent, VerificationReceipt,
+    WorkflowGateDecision, WorkflowRun,
 };
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
 use crate::services::approval_service::ApprovalService;
+use crate::services::attention_service::AttentionService;
 use crate::services::backlog_service::{
     BacklogCreateSource, BacklogService, CreateBacklogRequest, UpdateBacklogRequest,
 };
@@ -92,6 +93,7 @@ pub struct Orchestrator {
     // Independent domain services composed via explicit dependency injection
     pub recovery: Arc<StartupRecoveryService>,
     pub approval_service: Arc<ApprovalService>,
+    pub attention_service: Arc<AttentionService>,
     pub backlog_service: Arc<BacklogService>,
     pub delivery_service: Arc<DeliveryService>,
     pub master_session_service: Arc<MasterSessionService>,
@@ -174,6 +176,11 @@ impl Orchestrator {
             Arc::clone(&approvals),
             Arc::clone(&host),
             Arc::clone(&stall_alerts),
+        ));
+        let attention_service = Arc::new(AttentionService::new(
+            Arc::clone(&db),
+            Arc::clone(&approvals),
+            Arc::clone(&host),
         ));
         let backlog_service = Arc::new(BacklogService::new(Arc::clone(&db), Arc::clone(&host)));
         let delivery_service = Arc::new(DeliveryService::new(Arc::clone(&db), Arc::clone(&host)));
@@ -325,6 +332,7 @@ impl Orchestrator {
             runtime: runtime.clone(),
             recovery,
             approval_service,
+            attention_service,
             backlog_service,
             delivery_service,
             master_session_service,
@@ -426,10 +434,14 @@ impl Orchestrator {
         &self.worktrees_root
     }
 
-    // ---------- Approval Service Facade ----------
+    // ---------- Approval & Attention Service Facade ----------
 
     pub fn list_pending_approvals(&self) -> Vec<PendingApproval> {
         self.approval_service.list_pending()
+    }
+
+    pub fn get_attention_inbox(&self) -> Result<AttentionInboxSnapshot> {
+        self.attention_service.compute_inbox()
     }
 
     pub fn resolve_approval(
