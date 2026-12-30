@@ -1,6 +1,6 @@
 [package]
 name = "agent-teams-core"
-version = "0.1.4"
+version = "0.1.5"
 description = "GUI-independent Rust core engine for Agent Teams (orchestrator, services, MCP, interactive CLI workers, SQLite, Git)"
 authors = ["tinystone"]
 edition = "2021"
