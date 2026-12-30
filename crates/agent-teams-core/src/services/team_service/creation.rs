@@ -5,8 +5,9 @@ use super::{
 };
 use crate::git;
 use crate::models::{
-    CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput, Task, Team, TeamDetail, TeamStatus,
+    CreateTeamInput, DispatchTaskInput, Project, Task, Team, TeamDetail, TeamStatus,
 };
+use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -28,7 +29,8 @@ impl TeamService {
             ));
         }
 
-        let normalized_names = self.normalize_and_validate_team_members(&input.members)?;
+        let (normalized_names, resolved_projects) =
+            self.normalize_and_validate_team_members(&input)?;
 
         let now = Utc::now().timestamp_millis();
         let team = Team {
@@ -77,7 +79,12 @@ impl TeamService {
         let mut name_to_task_id: HashMap<String, String> = HashMap::new();
         let mut created_tasks: Vec<Task> = Vec::with_capacity(input.members.len());
 
-        for (member, norm_name) in input.members.into_iter().zip(normalized_names) {
+        for ((member, norm_name), resolved_project) in input
+            .members
+            .into_iter()
+            .zip(normalized_names)
+            .zip(resolved_projects)
+        {
             let share_task_id = member.share_workdir_with.as_deref().and_then(|target| {
                 let key = sanitize_member_name(target);
                 name_to_task_id.get(&key).cloned()
@@ -99,7 +106,7 @@ impl TeamService {
                 .unwrap_or_else(|| title.clone());
 
             match self.task_service.dispatch_task(DispatchTaskInput {
-                project_id: member.project,
+                project_id: resolved_project.id,
                 title: task_title,
                 prompt: member.prompt,
                 isolation: member.isolation,
@@ -138,8 +145,9 @@ impl TeamService {
 
     fn normalize_and_validate_team_members(
         &self,
-        members: &[CreateTeamMemberInput],
-    ) -> Result<Vec<String>> {
+        input: &CreateTeamInput,
+    ) -> Result<(Vec<String>, Vec<Project>)> {
+        let members = &input.members;
         // Deduplicate member names while preserving order
         let mut used_names: HashSet<String> = HashSet::new();
         let mut normalized_names: Vec<String> = Vec::with_capacity(members.len());
@@ -154,9 +162,38 @@ impl TeamService {
             normalized_names.push(candidate);
         }
 
+        // Resolve optional team-level default project up front (fail-fast if invalid).
+        let team_level_project = if let Some(raw_team_proj) = input
+            .project
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut team_texts: Vec<&str> = vec![input.title.as_str(), input.goal.as_str()];
+            for m in members {
+                team_texts.push(m.prompt.as_str());
+            }
+            let proj = resolve_project_binding(
+                &self.db,
+                &ProjectBindingRequest {
+                    raw_project: raw_team_proj,
+                    context_texts: team_texts,
+                    ..Default::default()
+                },
+            )
+            .map_err(|e| anyhow!("小队默认项目配置无效: {}", e))?;
+            Some(proj)
+        } else {
+            None
+        };
+
         // Pre-validate ALL members BEFORE inserting the team or dispatching any worker
         // so invalid projects / empty prompts / invalid references fail fast with zero partial state.
         let mut seen_prior_names: HashSet<String> = HashSet::new();
+        let mut resolved_by_name: HashMap<String, Project> = HashMap::new();
+        let mut resolved_projects: Vec<Project> = Vec::with_capacity(members.len());
+        let mut implicit_general_members: Vec<String> = Vec::new();
+
         for (idx, (m, norm_name)) in members.iter().zip(normalized_names.iter()).enumerate() {
             if m.prompt.trim().is_empty() {
                 return Err(anyhow!(
@@ -165,18 +202,7 @@ impl TeamService {
                     idx + 1
                 ));
             }
-            let project = self
-                .db
-                .resolve_project_or_workspace(&m.project)?
-                .ok_or_else(|| anyhow!("成员 @{} 指定的项目不存在: {}", norm_name, m.project))?;
-            if !std::path::Path::new(&project.path).exists() {
-                return Err(anyhow!(
-                    "成员 @{} 指定的项目目录不存在: {}",
-                    norm_name,
-                    project.path
-                ));
-            }
-            if let Some(target) = m
+            let shared_owner_project = if let Some(target) = m
                 .share_workdir_with
                 .as_deref()
                 .map(str::trim)
@@ -190,7 +216,10 @@ impl TeamService {
                         target
                     ));
                 }
-            }
+                resolved_by_name.get(&key).cloned()
+            } else {
+                None
+            };
             for dep in &m.depends_on_members {
                 let dep_trim = dep.trim();
                 if dep_trim.is_empty() {
@@ -205,10 +234,74 @@ impl TeamService {
                     ));
                 }
             }
+
+            let (inherited_project_id, inherited_source, enforce_inherited_match) =
+                if let Some(ref owner_proj) = shared_owner_project {
+                    (
+                        Some(owner_proj.id.as_str()),
+                        Some("share_workdir_with"),
+                        true,
+                    )
+                } else if let Some(ref team_proj) = team_level_project {
+                    (Some(team_proj.id.as_str()), Some("team.project"), false)
+                } else {
+                    (None, None, false)
+                };
+
+            let mut context_texts: Vec<&str> = vec![input.title.as_str(), input.goal.as_str()];
+            if let Some(t) = m.title.as_deref() {
+                context_texts.push(t);
+            }
+            context_texts.push(m.prompt.as_str());
+
+            let project = resolve_project_binding(
+                &self.db,
+                &ProjectBindingRequest {
+                    raw_project: &m.project,
+                    inherited_project_id,
+                    inherited_source,
+                    enforce_inherited_match,
+                    requested_isolation: m.isolation.as_deref(),
+                    context_texts,
+                    require_explicit_project: false,
+                },
+            )
+            .map_err(|e| anyhow!("成员 @{} 项目绑定失败: {}", norm_name, e))?;
+
+            if !std::path::Path::new(&project.path).exists() {
+                return Err(anyhow!(
+                    "成员 @{} 指定的项目目录不存在: {}",
+                    norm_name,
+                    project.path
+                ));
+            }
+            if project.is_builtin_workspace() && m.project.trim().is_empty() {
+                implicit_general_members.push(norm_name.clone());
+            }
+
             seen_prior_names.insert(norm_name.clone());
+            resolved_by_name.insert(norm_name.clone(), project.clone());
+            resolved_projects.push(project);
         }
 
-        Ok(normalized_names)
+        // Cross-member consistency guard: if ANY member in the team binds to a concrete user
+        // repository, other members that omitted `project` MUST NOT silently fall back to General.
+        let has_concrete_repo_member = resolved_projects
+            .iter()
+            .any(|p| !p.is_builtin_workspace());
+        if has_concrete_repo_member && !implicit_general_members.is_empty() {
+            let names = implicit_general_members
+                .iter()
+                .map(|n| format!("@{}", n))
+                .collect::<Vec<_>>()
+                .join("、");
+            return Err(anyhow!(
+                "协作小队已绑定具体代码仓库，但成员 {} 未指定 project，禁止静默回退到 General 通用工作区；请为其显式指定 project、配置小队级 project 或使用 share_workdir_with",
+                names
+            ));
+        }
+
+        Ok((normalized_names, resolved_projects))
     }
 
     /// Rolls back all already-created member tasks & the team row so no orphan state remains,
@@ -258,7 +351,7 @@ mod tests {
     use super::*;
     use crate::db::Database;
     use crate::host::HostBridge;
-    use crate::models::{AppSettings, Project};
+    use crate::models::{AppSettings, CreateTeamMemberInput, Project};
     use crate::orchestrator::Orchestrator;
     use std::sync::Arc;
 
@@ -370,6 +463,7 @@ done
             .create_team(CreateTeamInput {
                 title: "异步共享工作区小队".into(),
                 goal: "验证共享工作区等待与同步".into(),
+                project: None,
                 max_handoff_rounds: Some(4),
                 members: vec![
                     CreateTeamMemberInput {
@@ -589,6 +683,7 @@ done
         let bad_team = orch.create_team(CreateTeamInput {
             title: "Bad Team".to_string(),
             goal: "Should fail before insert".to_string(),
+            project: None,
             max_handoff_rounds: Some(4),
             members: vec![
                 CreateTeamMemberInput {
@@ -628,6 +723,7 @@ done
             .create_team(CreateTeamInput {
                 title: "Good Team".to_string(),
                 goal: "Verify disband".to_string(),
+                project: None,
                 max_handoff_rounds: Some(4),
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".to_string(),
@@ -694,5 +790,203 @@ done
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[tokio::test]
+    async fn test_create_team_project_binding_inheritance_and_no_silent_general_fallback() {
+        struct NoopHost;
+        impl HostBridge for NoopHost {
+            fn emit_event(&self, _event: &str, _payload: serde_json::Value) {}
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let root = std::env::temp_dir().join(format!("baton-team-bind-{}", Uuid::new_v4()));
+        let repo_dir = root.join("baton-core");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo_str)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(root.join("data.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(NoopHost),
+            tokio::runtime::Handle::current(),
+        );
+        db.upsert_project(&Project {
+            id: "proj-baton-core".into(),
+            name: "baton-core".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: crate::models::PROJECT_KIND_USER.into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: Utc::now().timestamp_millis(),
+        })
+        .unwrap();
+
+        // 1. Mixed team where coder binds repo and tester omits project without share_workdir_with -> REJECTED
+        assert!(orch
+            .create_team(CreateTeamInput {
+                title: "漏绑测试小队".into(),
+                goal: "防止成员静默落入 General".into(),
+                project: None,
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "coder".into(),
+                        project: "baton-core".into(),
+                        title: None,
+                        prompt: "实现功能".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: Some("worktree".into()),
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "tester".into(),
+                        project: String::new(),
+                        title: None,
+                        prompt: "运行验证".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .is_err());
+        assert!(db.list_teams(20).unwrap().is_empty());
+
+        // 2. Team referencing registered repo name in goal/prompt while omitting project -> REJECTED
+        assert!(orch
+            .create_team(CreateTeamInput {
+                title: "修复 baton-core 绑定".into(),
+                goal: "修改 baton-core 小队派发".into(),
+                project: None,
+                max_handoff_rounds: Some(4),
+                members: vec![CreateTeamMemberInput {
+                    member_name: "coder".into(),
+                    project: String::new(),
+                    title: None,
+                    prompt: "修复 baton-core 的项目解析".into(),
+                    provider: Some("agy".into()),
+                    model: None,
+                    isolation: None,
+                    share_workdir_with: None,
+                    native_team: false,
+                    start_immediately: false,
+                    depends_on_members: vec![],
+                }],
+            })
+            .is_err());
+        assert!(db.list_teams(20).unwrap().is_empty());
+
+        // 3. Team-level `project` AND `share_workdir_with` cleanly bind all members (no General!)
+        let detail = orch
+            .create_team(CreateTeamInput {
+                title: "写审小队".into(),
+                goal: "实现并只读审查".into(),
+                project: Some("baton-core".into()),
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "coder".into(),
+                        project: String::new(),
+                        title: None,
+                        prompt: "实现需求".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "reviewer".into(),
+                        project: String::new(),
+                        title: None,
+                        prompt: "只读审查".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: Some("coder".into()),
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(detail.members.len(), 2);
+        assert_eq!(detail.members[0].project_id, "proj-baton-core");
+        assert_eq!(detail.members[0].isolation_type, "worktree");
+        assert_eq!(detail.members[1].project_id, "proj-baton-core");
+        assert_eq!(detail.members[1].isolation_type, "shared");
+        assert_eq!(detail.members[1].workdir, detail.members[0].workdir);
+
+        // 4. Reviewer sharing coder's workdir cannot explicitly bind to General
+        assert!(orch
+            .create_team(CreateTeamInput {
+                title: "冲突绑定小队".into(),
+                goal: "拒绝共享工作区绑定 General".into(),
+                project: None,
+                max_handoff_rounds: Some(4),
+                members: vec![
+                    CreateTeamMemberInput {
+                        member_name: "coder".into(),
+                        project: "baton-core".into(),
+                        title: None,
+                        prompt: "实现需求".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: Some("worktree".into()),
+                        share_workdir_with: None,
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                    CreateTeamMemberInput {
+                        member_name: "reviewer".into(),
+                        project: "general".into(),
+                        title: None,
+                        prompt: "审查".into(),
+                        provider: Some("agy".into()),
+                        model: None,
+                        isolation: None,
+                        share_workdir_with: Some("coder".into()),
+                        native_team: false,
+                        start_immediately: false,
+                        depends_on_members: vec![],
+                    },
+                ],
+            })
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

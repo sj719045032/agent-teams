@@ -289,7 +289,7 @@ fn map_match_to_decision(m: RuleMatch, mode: GuardrailMode) -> GuardrailDecision
     }
 }
 
-fn expand_shell_wrappers(command: &str) -> Vec<String> {
+pub(crate) fn expand_shell_wrappers(command: &str) -> Vec<String> {
     let mut out = vec![command.to_string()];
     let mut queue = vec![command.to_string()];
     let mut depth = 0usize;
@@ -585,7 +585,7 @@ fn check_rm_command(args: &[String], workdir: &Path) -> Option<RuleMatch> {
     None
 }
 
-fn find_git_subcommand(args: &[String]) -> Option<(&str, usize)> {
+pub(crate) fn find_git_subcommand(args: &[String]) -> Option<(&str, usize)> {
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -824,7 +824,7 @@ fn is_workdir_allowed(workdir: &Path, allowed_workdirs: &[PathBuf]) -> bool {
     })
 }
 
-fn normalize_lexical(path: &Path) -> PathBuf {
+pub(crate) fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -840,7 +840,7 @@ fn normalize_lexical(path: &Path) -> PathBuf {
 
 /// Splits a shell command into segments separated by `&&`, `||`, `;`, `|`, or `\n`
 /// outside of single/double quotes.
-fn split_command_segments(input: &str) -> Vec<String> {
+pub(crate) fn split_command_segments(input: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let chars: Vec<char> = input.chars().collect();
@@ -1019,7 +1019,7 @@ fn split_pipeline_stages(input: &str) -> Vec<String> {
     stages
 }
 
-fn tokenize_shell(input: &str) -> Vec<String> {
+pub(crate) fn tokenize_shell(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
@@ -1061,7 +1061,7 @@ fn tokenize_shell(input: &str) -> Vec<String> {
 }
 
 /// Strips leading env assignments (`FOO=bar`) and command wrappers (`sudo`, `env`, `command`, `nohup`, `time`).
-fn strip_command_prefixes(tokens: &[String]) -> Vec<String> {
+pub(crate) fn strip_command_prefixes(tokens: &[String]) -> Vec<String> {
     let mut idx = 0usize;
     while idx < tokens.len() {
         let t = tokens[idx].as_str();
@@ -1100,7 +1100,7 @@ fn is_env_assignment(token: &str) -> bool {
         && !key.chars().next().unwrap().is_ascii_digit()
 }
 
-fn basename_lower(token: &str) -> String {
+pub(crate) fn basename_lower(token: &str) -> String {
     Path::new(token)
         .file_name()
         .and_then(|s| s.to_str())

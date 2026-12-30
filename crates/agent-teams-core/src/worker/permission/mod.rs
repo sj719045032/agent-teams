@@ -11,10 +11,13 @@
 //!
 //! Submodule layout:
 //! - [`tool_descriptor`]: CLI tool normalization (`ToolDescriptor`, `ToolTrustTier`, localized labels)
+//! - [`workspace_lock`]: Workspace write lock & cross-directory write protection (`WorkspaceWritePolicy`)
 
 mod tool_descriptor;
+mod workspace_lock;
 
 pub use tool_descriptor::{canonical_tool_label, ToolDescriptor, ToolTrustTier};
+pub use workspace_lock::{WorkspaceWriteMode, WorkspaceWritePolicy, WriteLockViolation};
 
 use crate::i18n::{normalize_locale, Locale};
 use crate::models::AutonomyLevel;
@@ -168,11 +171,67 @@ impl PermissionPolicy {
         "auto"
     }
 
+    /// Write-lock-aware `agy acp` `session/set_mode` modeId selection:
+    /// - `ReadOnlyLocked` (`direct` Git main repo / cleaned worktree) -> `"plan"` so `agy`
+    ///   never auto-approves in-cwd edits without consulting Baton.
+    /// - Otherwise -> `"auto"`.
+    pub fn agy_acp_mode_id_for_policy(
+        mode: PermissionMode,
+        write_policy: &WorkspaceWritePolicy,
+    ) -> &'static str {
+        if write_policy.is_read_only_locked() {
+            "plan"
+        } else {
+            Self::agy_acp_mode_id(mode)
+        }
+    }
+
+    /// Returns whether `agy acp` should enable `--sandbox` (terminal restrictions) at launch.
+    /// Enforced for read-only locked main repos and unbound General workspace tasks.
+    pub fn agy_acp_uses_sandbox(write_policy: &WorkspaceWritePolicy) -> bool {
+        write_policy.is_read_only_locked() || write_policy.is_unbound_workspace
+    }
+
+    /// Returns whether `agy acp` may launch with `--dangerously-skip-permissions`.
+    /// Read-only locked (`direct` Git repo), unbound General workspace tasks, AND worktree
+    /// tasks with protected main repositories keep permission callbacks active so
+    /// `WorkspaceWritePolicy` enforces hard write locks & cross-directory protection even
+    /// in Turbo (while `decide_tool_permission` auto-allows valid in-worktree ops silently).
+    pub fn agy_acp_allows_skip_permissions(
+        mode: PermissionMode,
+        write_policy: &WorkspaceWritePolicy,
+    ) -> bool {
+        mode == PermissionMode::Turbo
+            && !write_policy.enforce_cli_sandbox
+            && !write_policy.is_read_only_locked()
+            && write_policy.protected_repo_roots.is_empty()
+    }
+
     /// Maps `PermissionMode` to Claude Code `--permission-mode` for interactive stdio runs.
     pub fn claude_interactive_permission_mode(mode: PermissionMode) -> &'static str {
         match mode {
             PermissionMode::Auto => "auto",
             PermissionMode::Turbo => "bypassPermissions",
+        }
+    }
+
+    /// Write-lock-aware Claude Code `--permission-mode` selection:
+    /// - `ReadOnlyLocked` -> `"plan"` (strict read-only + stdio approval callbacks)
+    /// - `enforce_cli_sandbox` or non-empty `protected_repo_roots` -> `"auto"` (keeps
+    ///   `can_use_tool` callbacks active for cross-directory protection even in Turbo, while
+    ///   `decide_tool_permission` auto-allows valid in-worktree ops without prompting)
+    /// - Otherwise delegates to [`Self::claude_interactive_permission_mode`].
+    pub fn claude_interactive_permission_mode_for_policy(
+        mode: PermissionMode,
+        write_policy: &WorkspaceWritePolicy,
+    ) -> &'static str {
+        if write_policy.is_read_only_locked() {
+            "plan"
+        } else if write_policy.enforce_cli_sandbox || !write_policy.protected_repo_roots.is_empty()
+        {
+            "auto"
+        } else {
+            Self::claude_interactive_permission_mode(mode)
         }
     }
 
@@ -183,6 +242,26 @@ impl PermissionPolicy {
         match mode {
             PermissionMode::Auto => ("on-request", "workspace-write", "auto-review"),
             PermissionMode::Turbo => ("never", "danger-full-access", "user"),
+        }
+    }
+
+    /// Write-lock-aware Codex `app-server` `(approvalPolicy, sandbox, approvalsReviewer)` selection:
+    /// - `ReadOnlyLocked` -> `("on-request", "read-only", "user")` (OS read-only sandbox)
+    /// - `enforce_cli_sandbox` (e.g. unbound General workspace) -> `("on-request", "workspace-write", "auto-review")`
+    /// - Isolated `worktree` tasks in `Turbo` retain `("never", "danger-full-access", "user")`
+    ///   because Git worktrees must write to `<main_repo>/.git/worktrees/<id>` for `git add`/`commit`
+    ///   (which Codex's OS `workspace-write` sandbox blocks); in `Auto` mode `workspace-write` +
+    ///   `on-request` callbacks still enforce cross-directory protection via `WorkspaceWritePolicy`.
+    pub fn codex_app_server_policy_for_policy(
+        mode: PermissionMode,
+        write_policy: &WorkspaceWritePolicy,
+    ) -> (&'static str, &'static str, &'static str) {
+        if write_policy.is_read_only_locked() {
+            ("on-request", "read-only", "user")
+        } else if write_policy.enforce_cli_sandbox {
+            ("on-request", "workspace-write", "auto-review")
+        } else {
+            Self::codex_app_server_policy(mode)
         }
     }
 }
@@ -296,6 +375,108 @@ mod tests {
         assert_eq!(
             PermissionPolicy::codex_app_server_policy(PermissionMode::Turbo),
             ("never", "danger-full-access", "user")
+        );
+
+        // Write-lock-aware CLI policy overrides even in Turbo mode
+        let wt_no_protected = WorkspaceWritePolicy::scoped_to_workdir("/tmp/wt", vec![]);
+        let wt_with_protected =
+            WorkspaceWritePolicy::scoped_to_workdir("/tmp/wt", vec!["/tmp/repo".into()]);
+        let gen_policy = WorkspaceWritePolicy::unbound_workspace("/tmp/ws", vec!["/tmp/repo".into()]);
+        let ro_policy = WorkspaceWritePolicy::read_only_locked(
+            "/tmp/repo",
+            vec!["/tmp/repo".into()],
+            "direct read-only lock",
+        );
+
+        assert_eq!(
+            PermissionPolicy::agy_acp_mode_id_for_policy(PermissionMode::Turbo, &wt_with_protected),
+            "auto"
+        );
+        assert_eq!(
+            PermissionPolicy::agy_acp_mode_id_for_policy(PermissionMode::Turbo, &gen_policy),
+            "auto"
+        );
+        assert_eq!(
+            PermissionPolicy::agy_acp_mode_id_for_policy(PermissionMode::Turbo, &ro_policy),
+            "plan"
+        );
+        assert!(!PermissionPolicy::agy_acp_uses_sandbox(&wt_with_protected));
+        assert!(PermissionPolicy::agy_acp_uses_sandbox(&gen_policy));
+        assert!(PermissionPolicy::agy_acp_uses_sandbox(&ro_policy));
+
+        assert!(PermissionPolicy::agy_acp_allows_skip_permissions(
+            PermissionMode::Turbo,
+            &wt_no_protected
+        ));
+        assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+            PermissionMode::Turbo,
+            &wt_with_protected
+        ));
+        assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+            PermissionMode::Turbo,
+            &gen_policy
+        ));
+        assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+            PermissionMode::Turbo,
+            &ro_policy
+        ));
+
+        assert_eq!(
+            PermissionPolicy::claude_interactive_permission_mode_for_policy(
+                PermissionMode::Turbo,
+                &wt_no_protected
+            ),
+            "bypassPermissions"
+        );
+        assert_eq!(
+            PermissionPolicy::claude_interactive_permission_mode_for_policy(
+                PermissionMode::Turbo,
+                &wt_with_protected
+            ),
+            "auto"
+        );
+        assert_eq!(
+            PermissionPolicy::claude_interactive_permission_mode_for_policy(
+                PermissionMode::Turbo,
+                &gen_policy
+            ),
+            "auto"
+        );
+        assert_eq!(
+            PermissionPolicy::claude_interactive_permission_mode_for_policy(
+                PermissionMode::Turbo,
+                &ro_policy
+            ),
+            "plan"
+        );
+
+        assert_eq!(
+            PermissionPolicy::codex_app_server_policy_for_policy(
+                PermissionMode::Turbo,
+                &wt_with_protected
+            ),
+            ("never", "danger-full-access", "user")
+        );
+        assert_eq!(
+            PermissionPolicy::codex_app_server_policy_for_policy(
+                PermissionMode::Auto,
+                &wt_with_protected
+            ),
+            ("on-request", "workspace-write", "auto-review")
+        );
+        assert_eq!(
+            PermissionPolicy::codex_app_server_policy_for_policy(
+                PermissionMode::Turbo,
+                &gen_policy
+            ),
+            ("on-request", "workspace-write", "auto-review")
+        );
+        assert_eq!(
+            PermissionPolicy::codex_app_server_policy_for_policy(
+                PermissionMode::Turbo,
+                &ro_policy
+            ),
+            ("on-request", "read-only", "user")
         );
     }
 

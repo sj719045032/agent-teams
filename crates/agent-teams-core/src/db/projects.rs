@@ -91,6 +91,48 @@ impl Database {
             .optional()?)
     }
 
+    /// Resolves a user project by ID, case-insensitive name, raw path, `~`-expanded path,
+    /// canonical path (ignoring trailing slashes / symlinks), or a subdirectory inside a
+    /// registered project root (longest-prefix match).
+    pub fn find_project_by_name_or_id_or_path(&self, query: &str) -> Result<Option<Project>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(exact) = self.find_project_by_name_or_id(trimmed)? {
+            return Ok(Some(exact));
+        }
+        let looks_like_path = trimmed.starts_with('/')
+            || trimmed.starts_with("~/")
+            || trimmed == "~"
+            || trimmed.contains('/')
+            || trimmed.contains('\\');
+        if !looks_like_path {
+            return Ok(None);
+        }
+
+        let expanded = expand_leading_tilde(trimmed);
+        let query_norm = canonical_or_lexical_path(&expanded);
+        let projects = self.list_projects()?;
+
+        let mut best: Option<(usize, Project)> = None;
+        for proj in projects {
+            let trimmed_proj_path = proj.path.trim();
+            if trimmed_proj_path.is_empty() {
+                continue;
+            }
+            let proj_path = expand_leading_tilde(trimmed_proj_path);
+            let proj_norm = canonical_or_lexical_path(&proj_path);
+            if query_norm == proj_norm || query_norm.starts_with(&proj_norm) {
+                let depth = proj_norm.components().count();
+                if best.as_ref().is_none_or(|(best_depth, _)| depth > *best_depth) {
+                    best = Some((depth, proj));
+                }
+            }
+        }
+        Ok(best.map(|(_, p)| p))
+    }
+
     /// Ensures the built-in general workspace directory and its single `projects` row exist.
     pub fn ensure_builtin_workspace(&self) -> Result<Project> {
         std::fs::create_dir_all(&self.workspace_root)?;
@@ -128,21 +170,34 @@ impl Database {
         Ok(proj)
     }
 
+    /// Returns true if `query` explicitly refers to the built-in General workspace alias.
+    pub fn is_explicit_general_workspace_alias(query: &str) -> bool {
+        let trimmed = query.trim();
+        if is_builtin_workspace_id(trimmed) {
+            return true;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        matches!(lower.as_str(), "general" | "workspace" | "通用" | "通用工作区")
+    }
+
     /// Resolves a project query (ID / name / path) or falls back to the built-in general
     /// workspace when `query` is empty or explicitly refers to the general workspace.
+    ///
+    /// Note: Task dispatch, team creation, and workflow creation MUST go through
+    /// `crate::services::project_binding::resolve_project_binding` so concrete repositories
+    /// never silently fall back to the General workspace.
     pub fn resolve_project_or_workspace(&self, query: &str) -> Result<Option<Project>> {
         let trimmed = query.trim();
         if trimmed.is_empty() || is_builtin_workspace_id(trimmed) {
             return Ok(Some(self.ensure_builtin_workspace()?));
         }
-        if let Some(found) = self.find_project_by_name_or_id(trimmed)? {
+        if let Some(found) = self.find_project_by_name_or_id_or_path(trimmed)? {
             if found.is_builtin_workspace() {
                 return Ok(Some(self.ensure_builtin_workspace()?));
             }
             return Ok(Some(found));
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if matches!(lower.as_str(), "general" | "workspace" | "通用" | "通用工作区") {
+        if Self::is_explicit_general_workspace_alias(trimmed) {
             return Ok(Some(self.ensure_builtin_workspace()?));
         }
         Ok(None)
@@ -341,4 +396,55 @@ impl Database {
         )?;
         Ok(affected > 0)
     }
+}
+
+fn expand_leading_tilde(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from(trimmed));
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
+fn canonical_or_lexical_path(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut normalized = std::path::PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    // Canonicalize the deepest existing ancestor so macOS symlinks like `/var` -> `/private/var`
+    // match consistently even when querying a non-existent subdirectory path.
+    let mut existing = normalized.as_path();
+    let mut missing_parts: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            return normalized;
+        };
+        missing_parts.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            return normalized;
+        };
+        if parent == existing {
+            return normalized;
+        }
+        existing = parent;
+    }
+    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for part in missing_parts.into_iter().rev() {
+        base.push(part);
+    }
+    base
 }

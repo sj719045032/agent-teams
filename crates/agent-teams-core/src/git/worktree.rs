@@ -185,10 +185,14 @@ pub fn plan_workdir_with_prompt_in_root(
 
     let base_branch =
         current_branch(project_path).unwrap_or_else(|| detect_default_base_branch(project_path));
+    let _ = running_tasks_count;
+    // Default `"auto"` on any Git repository with commits ALWAYS uses an isolated worktree
+    // so main repository directories remain write-locked against direct in-place mutation.
+    // Only explicit `"direct"` lands in `project_path` (which is enforced read-only locked).
     let use_worktree = match requested_isolation {
         "worktree" => true,
         "direct" => false,
-        _ => running_tasks_count > 0 || is_dirty(project_path),
+        _ => true,
     };
 
     if !use_worktree {
@@ -1047,20 +1051,34 @@ mod tests {
         let wt_root = repo.with_extension("worktrees");
         let repo_str = repo.to_string_lossy().to_string();
 
-        // 1. Single clean task -> direct
-        let p1 = prepare_workdir_in_root(
+        // 1. Explicit `direct` -> main repo (write-locked at worker layer); `auto` -> isolated worktree
+        let p_direct = prepare_workdir_in_root(
             &repo_str,
             "demo",
             "11112222-aaaa",
             "direct task",
-            "auto",
+            "direct",
             0,
             None,
             &wt_root,
         )
         .unwrap();
-        assert_eq!(p1.isolation_type, "direct");
-        assert_eq!(p1.workdir, repo_str);
+        assert_eq!(p_direct.isolation_type, "direct");
+        assert_eq!(p_direct.workdir, repo_str);
+
+        let p_auto_clean = plan_workdir_with_prompt_in_root(
+            &repo_str,
+            "demo",
+            "11112222-auto",
+            "auto task on clean repo",
+            None,
+            "auto",
+            0,
+            &wt_root,
+        )
+        .unwrap();
+        assert_eq!(p_auto_clean.isolation_type, "worktree");
+        assert!(p_auto_clean.needs_materialization);
 
         // 2. Concurrent task (running_tasks_count = 1) -> auto worktree
         let p2 = prepare_workdir_in_root(

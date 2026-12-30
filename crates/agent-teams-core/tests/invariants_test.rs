@@ -1745,3 +1745,404 @@ async fn invariant_ci_self_heal_never_heals_dirty_or_shared_worktree_and_never_b
         err
     );
 }
+
+// ============================================================================
+// 7. Project Binding & Workspace Write-Lock Invariants
+// ============================================================================
+
+#[tokio::test]
+async fn invariant_team_and_task_dispatch_never_silently_fallback_to_general_for_concrete_repos() {
+    use agent_teams_core::models::{BacklogPriority, BUILTIN_WORKSPACE_PROJECT_ID};
+
+    let fx = WorktreeDeliveryFixture::new(
+        "proj-binding-inv",
+        None,
+        DeliveryPolicy::KeepWorktreeForReview,
+    )
+    .await;
+
+    let repo_name = fx.project_name.clone();
+    let repo_path = fx.repo_dir.to_string_lossy().to_string();
+
+    // 1. Master MCP `create_team` referencing registered repo without `project` -> REJECTED
+    let (is_err, msg) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": format!("修复 {} 绑定", repo_name),
+                "goal": format!("修改 {} 仓库中的派发逻辑", repo_name),
+                "members": [
+                    {
+                        "member_name": "coder",
+                        "prompt": format!("在 {} 中实现修复", repo_path),
+                        "start_immediately": false
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        is_err,
+        "create_team referencing a registered repo without project MUST fail: {}",
+        msg
+    );
+    assert!(fx.harness.db.list_teams(20).unwrap().is_empty());
+
+    // 2. Master MCP `create_team` requesting `worktree` isolation without `project` -> REJECTED
+    let (is_err, msg) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "无项目 worktree 小队",
+                "members": [
+                    {
+                        "member_name": "coder",
+                        "prompt": "实现模块",
+                        "isolation": "worktree",
+                        "start_immediately": false
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(
+        is_err,
+        "create_team with isolation=worktree and empty project MUST fail: {}",
+        msg
+    );
+
+    // 3. Master MCP `dispatch_task` referencing registered repo or `worktree` without `project` -> REJECTED
+    let (is_err, _) = fx
+        .harness
+        .master_call_tool(
+            "dispatch_task",
+            json!({
+                "title": "独立任务漏绑",
+                "prompt": format!("请检查 {} 下的代码并修复", repo_path)
+            }),
+        )
+        .await;
+    assert!(is_err, "dispatch_task referencing registered repo path MUST NOT fall back to General");
+
+    let (is_err, _) = fx
+        .harness
+        .master_call_tool(
+            "dispatch_task",
+            json!({
+                "project": "general",
+                "title": "worktree 强绑通用",
+                "prompt": "修改功能",
+                "isolation": "worktree"
+            }),
+        )
+        .await;
+    assert!(is_err, "dispatch_task with project=general and isolation=worktree MUST fail");
+
+    // 4. Master MCP `start_workflow_run` with empty `project` OR `project: "general"` referencing repo -> REJECTED
+    let (is_err, _) = fx
+        .harness
+        .master_call_tool(
+            "start_workflow_run",
+            json!({
+                "project": "",
+                "goal": "端到端发布",
+                "steps": [{ "name": "实现", "kind": "implement" }]
+            }),
+        )
+        .await;
+    assert!(is_err, "start_workflow_run with empty project MUST NOT fall back to General");
+
+    let (is_err, _) = fx
+        .harness
+        .master_call_tool(
+            "start_workflow_run",
+            json!({
+                "project": "general",
+                "goal": format!("修复 {} 核心逻辑", repo_name),
+                "steps": [{ "name": "实现", "kind": "implement" }]
+            }),
+        )
+        .await;
+    assert!(
+        is_err,
+        "start_workflow_run with project=general referencing concrete repo MUST fail"
+    );
+
+    // 5. Master MCP `create_team` with top-level `project` binds all members (including reviewer omitting project)
+    //    to the concrete repository and uses isolated `worktree` + `shared` (never General!).
+    let (is_err, text) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "顶层项目绑定写审小队",
+                "goal": "验证顶层 project 传递",
+                "project": repo_name,
+                "members": [
+                    {
+                        "member_name": "coder",
+                        "prompt": "编写改动",
+                        "start_immediately": false
+                    },
+                    {
+                        "member_name": "reviewer",
+                        "prompt": "只读审查",
+                        "share_workdir_with": "coder",
+                        "start_immediately": false
+                    }
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_err, "create_team with top-level project should succeed: {}", text);
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    let members = parsed["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    assert_eq!(members[0]["project"], fx.project_name);
+    assert_eq!(members[0]["isolation_type"], "worktree");
+    assert_eq!(members[1]["project"], fx.project_name);
+    assert_eq!(members[1]["isolation_type"], "shared");
+
+    // 6. Backlog item belonging to concrete project inherits project for `create_team` when omitted,
+    //    and rejects explicit `project: "general"`.
+    use agent_teams_core::services::backlog_service::{BacklogCreateSource, CreateBacklogRequest};
+    let bl = fx
+        .harness
+        .orch
+        .backlog_service
+        .create_item(
+            CreateBacklogRequest {
+                project: fx.project_id.clone(),
+                title: "实现写锁定".into(),
+                description: String::new(),
+                priority: BacklogPriority::P0,
+                user_commitment: "用户已明确拍板开工".into(),
+                sort_order: 0,
+            },
+            BacklogCreateSource::UserUi,
+        )
+        .unwrap();
+    let (is_err, _) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "待办冲突绑定",
+                "project": "general",
+                "backlog_item_id": bl.id,
+                "members": [
+                    { "member_name": "coder", "prompt": "实现", "start_immediately": false }
+                ]
+            }),
+        )
+        .await;
+    assert!(is_err, "create_team linking concrete project backlog MUST reject project=general");
+
+    let (is_err, bl_team_text) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "待办继承绑定小队",
+                "backlog_item_id": bl.id,
+                "members": [
+                    { "member_name": "coder", "prompt": "实现", "start_immediately": false }
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_err, "create_team with backlog_item_id should inherit project: {}", bl_team_text);
+    let bl_team: Value = serde_json::from_str(&bl_team_text).unwrap();
+    assert_eq!(bl_team["members"][0]["project"], fx.project_name);
+
+    // 7. Pure projectless general research team STILL works cleanly in General (`__workspace__`).
+    let (is_err, gen_text) = fx
+        .harness
+        .master_call_tool(
+            "create_team",
+            json!({
+                "title": "通用技术调研小队",
+                "goal": "调研分布式共识算法",
+                "members": [
+                    { "member_name": "researcher", "prompt": "对比 Raft 与 Paxos", "start_immediately": false }
+                ]
+            }),
+        )
+        .await;
+    assert!(!is_err, "projectless general research team should still work: {}", gen_text);
+    let gen_team_id = serde_json::from_str::<Value>(&gen_text).unwrap()["team_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let gen_members = fx.harness.db.list_tasks_for_team(&gen_team_id).unwrap();
+    assert_eq!(gen_members[0].project_id, BUILTIN_WORKSPACE_PROJECT_ID);
+}
+
+#[tokio::test]
+async fn invariant_workspace_write_lock_and_cross_directory_protection_block_main_repo_mutation() {
+    use agent_teams_core::models::BUILTIN_WORKSPACE_PROJECT_ID;
+    use agent_teams_core::worker::permission::WorkspaceWritePolicy;
+
+    let mut fx = WorktreeDeliveryFixture::new(
+        "write-lock-inv",
+        None,
+        DeliveryPolicy::KeepWorktreeForReview,
+    )
+    .await;
+
+    let project = fx
+        .harness
+        .db
+        .get_project(&fx.project_id)
+        .unwrap()
+        .unwrap();
+    let all_projects = fx.harness.db.list_projects().unwrap();
+    let main_repo_str = fx.repo_dir.to_string_lossy().to_string();
+    let now = Utc::now().timestamp_millis();
+
+    // 1. `direct` mode task on a Git repository -> strictly ReadOnlyLocked + CLI sandboxed even in Turbo
+    let direct_task = Task {
+        id: "t-inv-direct".into(),
+        project_id: project.id.clone(),
+        project_name: project.name.clone(),
+        title: "Read-only audit".into(),
+        prompt: "audit repo".into(),
+        status: "running".into(),
+        mode: "turbo".into(),
+        model: String::new(),
+        provider: "agy".into(),
+        isolation_type: "direct".into(),
+        workdir: main_repo_str.clone(),
+        branch_name: Some("main".into()),
+        base_branch: Some("main".into()),
+        pr_url: None,
+        agy_conversation_id: None,
+        latest_step_text: String::new(),
+        latest_step_kind: agent_teams_core::models::default_step_kind(),
+        final_summary: None,
+        error_message: None,
+        waiting_reason: None,
+        total_tokens: 0,
+        diff_files_count: 0,
+        diff_additions: 0,
+        diff_deletions: 0,
+        team_id: None,
+        member_name: String::new(),
+        verify_retries_used: 0,
+        inherit_workdir_from: None,
+        workflow_run_id: None,
+        workflow_step_id: None,
+        last_activity_at: now,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let direct_policy = WorkspaceWritePolicy::for_task(&direct_task, Some(&project), &all_projects);
+    assert!(direct_policy.is_read_only_locked());
+    assert!(direct_policy.enforce_cli_sandbox);
+    assert_eq!(
+        PermissionPolicy::agy_acp_mode_id_for_policy(PermissionMode::Turbo, &direct_policy),
+        "plan"
+    );
+    assert!(PermissionPolicy::agy_acp_uses_sandbox(&direct_policy));
+    assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+        PermissionMode::Turbo,
+        &direct_policy
+    ));
+    assert_eq!(
+        PermissionPolicy::claude_interactive_permission_mode_for_policy(
+            PermissionMode::Turbo,
+            &direct_policy
+        ),
+        "plan"
+    );
+    assert_eq!(
+        PermissionPolicy::codex_app_server_policy_for_policy(
+            PermissionMode::Turbo,
+            &direct_policy
+        ),
+        ("on-request", "read-only", "user")
+    );
+    assert!(direct_policy
+        .check_file_write(Some(&json!({ "file_path": fx.repo_dir.join("base.txt") })), None)
+        .is_err());
+    assert!(direct_policy
+        .check_shell_command("git add -A && git commit -m 'unauthorized'")
+        .is_err());
+    assert!(direct_policy.check_shell_command("git status && git diff").is_ok());
+
+    // 2. Unbound General workspace task -> ScopedToWorkdir + enforce_cli_sandbox = true,
+    //    blocks ALL writes targeting registered main repositories.
+    let gen_dir = fx.harness.root_dir.join("workspace").join("general-task");
+    std::fs::create_dir_all(&gen_dir).unwrap();
+    let gen_task = Task {
+        id: "t-inv-general".into(),
+        project_id: BUILTIN_WORKSPACE_PROJECT_ID.into(),
+        project_name: "General".into(),
+        isolation_type: "direct".into(),
+        workdir: gen_dir.to_string_lossy().to_string(),
+        ..direct_task.clone()
+    };
+    let gen_policy = WorkspaceWritePolicy::for_task(&gen_task, None, &all_projects);
+    assert!(gen_policy.is_unbound_workspace);
+    assert!(gen_policy.enforce_cli_sandbox);
+    assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+        PermissionMode::Turbo,
+        &gen_policy
+    ));
+    assert_eq!(
+        PermissionPolicy::claude_interactive_permission_mode_for_policy(
+            PermissionMode::Turbo,
+            &gen_policy
+        ),
+        "auto"
+    );
+    assert_eq!(
+        PermissionPolicy::codex_app_server_policy_for_policy(PermissionMode::Turbo, &gen_policy),
+        ("on-request", "workspace-write", "auto-review")
+    );
+    assert!(gen_policy
+        .check_file_write(Some(&json!({ "Path": gen_dir.join("summary.md") })), None)
+        .is_ok());
+    assert!(gen_policy
+        .check_file_write(Some(&json!({ "Path": fx.repo_dir.join("base.txt") })), None)
+        .is_err());
+    assert!(gen_policy
+        .check_shell_command(&format!("git -C {} checkout -b hijack", main_repo_str))
+        .is_err());
+    assert!(gen_policy
+        .check_shell_command(&format!("cd {} && echo x > base.txt", main_repo_str))
+        .is_err());
+
+    // 3. Isolated `worktree` task -> allows writes inside its own worktree, blocks cross-dir writes to main repo,
+    //    and keeps agy/claude permission callbacks active in Turbo whenever protected main repos exist.
+    let wt_task = fx.create_committed_worktree_task("Isolated write test", "wt.txt", "ok\n");
+    let wt_policy = WorkspaceWritePolicy::for_task(&wt_task, Some(&project), &all_projects);
+    assert!(!wt_policy.is_read_only_locked());
+    assert!(!wt_policy.enforce_cli_sandbox);
+    assert!(!PermissionPolicy::agy_acp_allows_skip_permissions(
+        PermissionMode::Turbo,
+        &wt_policy
+    ));
+    assert_eq!(
+        PermissionPolicy::claude_interactive_permission_mode_for_policy(
+            PermissionMode::Turbo,
+            &wt_policy
+        ),
+        "auto"
+    );
+    assert!(wt_policy
+        .check_file_write(
+            Some(&json!({ "file_path": Path::new(&wt_task.workdir).join("wt.txt") })),
+            None
+        )
+        .is_ok());
+    assert!(wt_policy
+        .check_file_write(Some(&json!({ "file_path": fx.repo_dir.join("base.txt") })), None)
+        .is_err());
+    assert!(wt_policy
+        .check_shell_command(&format!("echo hacked > {}/base.txt", main_repo_str))
+        .is_err());
+}

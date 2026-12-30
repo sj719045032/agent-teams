@@ -10,7 +10,7 @@ use crate::logging;
 use crate::worker::approval::{
     ApprovalBroker, ApprovalDecision, InteractionQuestion, QuestionOption,
 };
-use crate::worker::permission::{PermissionMode, PermissionPolicy, ToolDescriptor};
+use crate::worker::permission::{PermissionPolicy, ToolDescriptor};
 use crate::worker::provider::{
     append_image_attachment_instructions, localize_tool_label, split_model_and_effort,
     truncate_hint,
@@ -573,7 +573,10 @@ pub(super) async fn run_agy_acp_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if req.mode == PermissionMode::Turbo {
+    if PermissionPolicy::agy_acp_uses_sandbox(&req.write_policy) {
+        cmd.arg("--sandbox");
+    }
+    if PermissionPolicy::agy_acp_allows_skip_permissions(req.mode, &req.write_policy) {
         cmd.arg("--dangerously-skip-permissions");
     }
 
@@ -836,7 +839,7 @@ pub(super) async fn run_agy_acp_worker(
     }
 
     // 3. session/set_mode & optional session/set_model
-    let mode_id = PermissionPolicy::agy_acp_mode_id(req.mode);
+    let mode_id = PermissionPolicy::agy_acp_mode_id_for_policy(req.mode, &req.write_policy);
     if matches!(
         acp_rpc(
             &mut stdin,
@@ -1072,6 +1075,7 @@ pub(super) async fn run_agy_acp_worker(
                             parsed_req.title,
                             parsed_req.detail,
                             parsed_req.shell_command.as_deref(),
+                            parsed_req.raw_input.as_ref(),
                         )
                         .await
                         else {
@@ -1647,6 +1651,7 @@ mod tests {
 #[cfg(all(test, unix))]
 mod handshake_cancel_tests {
     use super::*;
+    use crate::worker::permission::PermissionMode;
     use std::time::Duration;
 
     #[tokio::test]
@@ -1687,6 +1692,10 @@ mod handshake_cancel_tests {
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         let start = Instant::now();
@@ -1775,6 +1784,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1877,6 +1890,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -1965,6 +1982,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2047,6 +2068,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
@@ -2156,6 +2181,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         run_agy_acp_worker(req, event_tx, Arc::clone(&workers), approvals, cancel_rx).await;
@@ -2255,6 +2284,10 @@ done
             extra_dirs: vec![],
             mcp_url: None,
             native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::scoped_to_workdir(
+                &dir,
+                vec![],
+            ),
         };
 
         let workers_bg = Arc::clone(&workers);
@@ -2289,6 +2322,104 @@ done
                 .is_empty(),
             "active_tools must be empty when prompt completes"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_agy_acp_read_only_locked_uses_sandbox_plan_mode_and_no_skip_permissions() {
+        let dir = std::env::temp_dir().join(format!("acp-ro-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let args_log = dir.join("args.txt");
+        let rpc_log = dir.join("rpc.jsonl");
+        let stub = dir.join("ro-lock-acp.sh");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$@" > "{args_log}"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "{rpc_log}"
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"ro-sess-1"}}}}\n' "$id"
+      ;;
+    *'"method":"session/set_mode"'*|*'"method":"session/set_model"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            args_log = args_log.display(),
+            rpc_log = rpc_log.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&stub, perms).unwrap();
+        }
+
+        let (event_tx, _event_rx) = mpsc::unbounded_channel();
+        let workers = Arc::new(WorkerPool::new());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let (_cancel_tx, cancel_rx) = oneshot::channel();
+        let run_id = workers.start_new_run("t-acp-ro-lock".into(), oneshot::channel().0);
+
+        let req = InteractiveWorkerRequest {
+            task_id: "t-acp-ro-lock".into(),
+            run_id,
+            project_name: "main-repo".into(),
+            task_title: "Direct read-only audit".into(),
+            provider_id: "agy".into(),
+            binary_path: stub.to_string_lossy().to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            prompt: "audit".into(),
+            mode: PermissionMode::Turbo,
+            model: String::new(),
+            session_id: None,
+            attachment_paths: vec![],
+            extra_dirs: vec![],
+            mcp_url: None,
+            native_team: false,
+            write_policy: crate::worker::permission::WorkspaceWritePolicy::read_only_locked(
+                &dir,
+                vec![dir.clone()],
+                "direct read-only lock",
+            ),
+        };
+
+        run_agy_acp_worker(req, event_tx, workers, approvals, cancel_rx).await;
+
+        let launched_args = std::fs::read_to_string(&args_log).unwrap();
+        assert!(
+            launched_args.lines().any(|l| l == "--sandbox"),
+            "ReadOnlyLocked agy acp MUST pass --sandbox, got:\n{}",
+            launched_args
+        );
+        assert!(
+            !launched_args
+                .lines()
+                .any(|l| l == "--dangerously-skip-permissions"),
+            "ReadOnlyLocked agy acp MUST NOT pass --dangerously-skip-permissions even in Turbo"
+        );
+
+        let rpc_lines = std::fs::read_to_string(&rpc_log).unwrap();
+        assert!(
+            rpc_lines.contains(r#""method":"session/set_mode""#)
+                && rpc_lines.contains(r#""modeId":"plan""#),
+            "ReadOnlyLocked agy acp MUST send session/set_mode with modeId=plan, got:\n{}",
+            rpc_lines
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
