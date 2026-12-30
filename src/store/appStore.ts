@@ -12,6 +12,8 @@ import {
   type PreviewFileTarget,
   type PushToastInput,
   type StoreListener,
+  type TaskArchivePreflightCacheMeta,
+  type TaskArchivePreflightUpsertInput,
   type ToastType,
 } from "./appStoreTypes";
 import { createAppStore } from "./createAppStore";
@@ -126,6 +128,8 @@ export {
   type ProjectActiveWorkSummary,
   type PushToastInput,
   type StoreListener,
+  type TaskArchivePreflightCacheMeta,
+  type TaskArchivePreflightUpsertInput,
   type ToastType,
 };
 
@@ -150,6 +154,8 @@ export const appStoreActions: AppStoreActions = {
   setTaskCiStates: appStore.setTaskCiStates,
   upsertTaskCiState: appStore.upsertTaskCiState,
   removeTaskCiState: appStore.removeTaskCiState,
+  upsertTaskArchivePreflights: appStore.upsertTaskArchivePreflights,
+  removeTaskArchivePreflight: appStore.removeTaskArchivePreflight,
   setPendingApprovals: appStore.setPendingApprovals,
   upsertPendingApproval: appStore.upsertPendingApproval,
   removePendingApproval: appStore.removePendingApproval,

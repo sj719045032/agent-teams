@@ -13,6 +13,7 @@ import { useAppStore } from "../../store/appStore";
 import { assessTaskArchiveSafety } from "../../utils/closureSafety";
 import { CopyButton } from "../CopyButton";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { formatTaskArchiveButtonTitle } from "../ClosureSafetyBadge";
 import { TaskArchiveAction } from "../SafeArchiveAction";
 import type { ArtifactTab } from "./taskDrawerUtils";
 
@@ -56,14 +57,16 @@ export const TaskDrawerFooter: React.FC<TaskDrawerFooterProps> = ({
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
   const preflight = useMemo(
     () =>
       assessTaskArchiveSafety(task, {
         workflowRuns,
         pendingContinuations,
         pendingApprovals,
+        livePreflights,
       }),
-    [task, workflowRuns, pendingContinuations, pendingApprovals]
+    [task, workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
   );
 
   return (
@@ -151,9 +154,12 @@ export const TaskDrawerFooter: React.FC<TaskDrawerFooterProps> = ({
             <button
               type="button"
               data-testid="drawer-archive-task-btn"
+              title={formatTaskArchiveButtonTitle(preflight, t)}
               className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] cursor-pointer ${
                 preflight.requiresConfirmation
                   ? "text-amber-300/90 hover:text-amber-200 hover:bg-amber-500/15"
+                  : preflight.safeForBatchArchive
+                  ? "text-emerald-300/90 hover:text-emerald-200 hover:bg-emerald-500/15"
                   : "text-slate-400 hover:text-slate-100 hover:bg-tint"
               }`}
             >

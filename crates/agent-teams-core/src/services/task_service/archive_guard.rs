@@ -118,7 +118,8 @@ pub fn evaluate_task_archive_preflight(
     let is_worktree_like = task.isolation_type == ISOLATION_WORKTREE
         || (task.team_id.is_none() && task.isolation_type == ISOLATION_SHARED);
     if is_worktree_like {
-        let git_unmerged = ctx.check_git_worktree
+        let git_unmerged = !has_tracked_diff
+            && ctx.check_git_worktree
             && !task.workdir.trim().is_empty()
             && Path::new(&task.workdir).exists()
             && git::worktree_has_unmerged_changes(&task.workdir, task.base_branch.as_deref());
@@ -265,6 +266,70 @@ impl TaskService {
             check_git_worktree: true,
         };
         Ok(evaluate_task_archive_preflight(&task, &ctx))
+    }
+
+    /// Runs a read-only batch archive safety preflight check using a single orchestration snapshot.
+    ///
+    /// - When `task_ids` is `Some(&[])`, returns an empty vector immediately without DB/git work.
+    /// - When `task_ids` is `Some(ids)`, evaluates each existing requested task (deduplicated,
+    ///   preserving request order, skipping concurrently deleted IDs without failing the batch).
+    /// - When `task_ids` is `None`, evaluates all unarchived `Done` tasks.
+    pub fn preflight_archive_tasks(
+        &self,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<TaskArchivePreflight>> {
+        if let Some(ids) = task_ids {
+            if ids.is_empty() {
+                return Ok(Vec::new());
+            }
+        }
+
+        let (active_workflows, pending_continuations, pending_approval_task_ids) =
+            self.collect_archive_eval_snapshot();
+        let ctx = TaskArchiveEvalContext {
+            active_workflows: &active_workflows,
+            pending_continuations: &pending_continuations,
+            pending_approval_task_ids: &pending_approval_task_ids,
+            check_git_worktree: true,
+        };
+
+        let mut results = Vec::new();
+        if let Some(ids) = task_ids {
+            let mut seen = HashSet::new();
+            let unique_ids: Vec<&str> = ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| seen.insert(*id))
+                .collect();
+
+            if unique_ids.len() <= 8 {
+                for id in unique_ids {
+                    if let Some(task) = self.db.get_task(id)? {
+                        results.push(evaluate_task_archive_preflight(&task, &ctx));
+                    }
+                }
+            } else {
+                let tasks_by_id: std::collections::HashMap<String, Task> = self
+                    .db
+                    .list_tasks(true)?
+                    .into_iter()
+                    .map(|t| (t.id.clone(), t))
+                    .collect();
+                for id in unique_ids {
+                    if let Some(task) = tasks_by_id.get(id) {
+                        results.push(evaluate_task_archive_preflight(task, &ctx));
+                    }
+                }
+            }
+        } else {
+            for task in self.db.list_tasks(false)? {
+                if task.has_status(TaskStatus::Done) {
+                    results.push(evaluate_task_archive_preflight(&task, &ctx));
+                }
+            }
+        }
+
+        Ok(results)
     }
 
     /// Archives a single task with preflight protection:
@@ -782,6 +847,98 @@ mod tests {
         assert_eq!(mcp_batch_mut.intent, ToolIntent::Mutation);
         let mut_json: Value = serde_json::from_str(&mcp_batch_mut.text).unwrap();
         assert_eq!(mut_json["archived_count"], json!(1));
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn test_preflight_archive_tasks_batches_live_worktree_checks_and_deduplicates() {
+        let (root, db, orch, proj_id) = setup_test_orch("batch-preflight");
+
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.email", "test@baton.dev"]);
+        run_git(&repo_dir, &["config", "user.name", "Baton Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let wt_clean = root.join("wt-clean");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", "-b", "feat/clean", wt_clean.to_str().unwrap()],
+        );
+
+        let wt_dirty = root.join("wt-dirty");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", "-b", "feat/dirty", wt_dirty.to_str().unwrap()],
+        );
+        std::fs::write(wt_dirty.join("untracked.txt"), "pending work\n").unwrap();
+
+        let mut t_clean = make_task("t-wt-clean", &proj_id, TaskStatus::Done);
+        t_clean.isolation_type = ISOLATION_WORKTREE.to_string();
+        t_clean.workdir = wt_clean.to_string_lossy().to_string();
+        t_clean.branch_name = Some("feat/clean".to_string());
+        t_clean.base_branch = Some("main".to_string());
+        t_clean.diff_files_count = 0;
+
+        let mut t_dirty = make_task("t-wt-dirty", &proj_id, TaskStatus::Done);
+        t_dirty.isolation_type = ISOLATION_WORKTREE.to_string();
+        t_dirty.workdir = wt_dirty.to_string_lossy().to_string();
+        t_dirty.branch_name = Some("feat/dirty".to_string());
+        t_dirty.base_branch = Some("main".to_string());
+        // Intentionally zero in DB to prove batch preflight runs live git check on disk
+        t_dirty.diff_files_count = 0;
+
+        let t_running = make_task("t-running", &proj_id, TaskStatus::Running);
+        let t_archived = make_task("t-archived", &proj_id, TaskStatus::Archived);
+
+        for t in [&t_clean, &t_dirty, &t_running, &t_archived] {
+            db.insert_task(t).unwrap();
+        }
+
+        // Empty slice -> immediate empty response
+        assert!(orch.preflight_archive_tasks(Some(&[])).unwrap().is_empty());
+
+        // Explicit list deduplicates IDs, skips missing IDs, preserves order, and runs live git checks
+        let requested = vec![
+            "t-wt-dirty".to_string(),
+            "t-missing".to_string(),
+            "t-wt-clean".to_string(),
+            "t-wt-dirty".to_string(),
+        ];
+        let explicit = orch.preflight_archive_tasks(Some(&requested)).unwrap();
+        assert_eq!(explicit.len(), 2);
+        assert_eq!(explicit[0].task_id, "t-wt-dirty");
+        assert_eq!(explicit[0].closure_stage, TaskClosureStage::PendingAcceptance);
+        assert_eq!(explicit[0].risk_level, ArchiveRiskLevel::HighRisk);
+        assert!(!explicit[0].safe_for_batch_archive);
+        assert!(explicit[0]
+            .reasons
+            .contains(&TaskArchiveRiskReason::UnmergedWorktree));
+
+        assert_eq!(explicit[1].task_id, "t-wt-clean");
+        assert_eq!(explicit[1].closure_stage, TaskClosureStage::Closed);
+        assert_eq!(explicit[1].risk_level, ArchiveRiskLevel::Safe);
+        assert!(explicit[1].safe_for_batch_archive);
+        assert!(explicit[1].reasons.is_empty());
+
+        // None -> evaluates all unarchived Done tasks (excludes running & archived)
+        let all_done = orch.preflight_archive_tasks(None).unwrap();
+        let mut done_ids: Vec<&str> = all_done.iter().map(|p| p.task_id.as_str()).collect();
+        done_ids.sort();
+        assert_eq!(done_ids, vec!["t-wt-clean", "t-wt-dirty"]);
 
         let _ = std::fs::remove_dir_all(root);
     }

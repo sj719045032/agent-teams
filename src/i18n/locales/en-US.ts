@@ -1359,12 +1359,16 @@ export const enUS = {
 
   archiveSafety: {
     badges: {
+      safeToArchive: "Safe to archive",
       activeWorkflow: "In Workflow",
       pendingContinuation: "Continuation Pending",
-      unmergedWorktree: "Unmerged",
+      unmergedWorktree: "Unmerged changes",
       openPr: "PR Open",
       pendingAcceptance: "Pending Review",
     },
+    safeToArchiveTooltip: "No unmerged changes or active planning links — safe to archive",
+    archiveBtnSafeTitle: "Safe to archive: no unmerged changes or active planning links",
+    archiveBtnRiskTitle: "Confirmation required before archiving: {reasons}",
     taskReasons: {
       activeWorkflow: "carries an active long-horizon workflow",
       pendingContinuation: "has a pending continuation goal",

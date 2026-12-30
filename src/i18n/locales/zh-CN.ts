@@ -1347,12 +1347,16 @@ export const zhCN = {
 
   archiveSafety: {
     badges: {
+      safeToArchive: "可安全归档",
       activeWorkflow: "工作流中",
       pendingContinuation: "待自动衔接",
-      unmergedWorktree: "未合入",
+      unmergedWorktree: "有未合入改动",
       openPr: "PR 待合入",
       pendingAcceptance: "待验收",
     },
+    safeToArchiveTooltip: "无未合入改动或活跃规划关联，可安全归档",
+    archiveBtnSafeTitle: "可安全归档：无未合入改动或活跃规划关联",
+    archiveBtnRiskTitle: "归档前需确认：{reasons}",
     taskReasons: {
       activeWorkflow: "仍承载活跃长程工作流",
       pendingContinuation: "仍绑定待衔接后续目标",

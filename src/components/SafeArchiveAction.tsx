@@ -2,6 +2,8 @@ import React, { useRef, useState } from "react";
 import type { TaskArchivePreflight, TeamDisbandPreflight } from "../types";
 import { api } from "../lib/api";
 import { useI18n } from "../i18n";
+import { appStore, type AppStore } from "../store/appStore";
+import { computeTaskArchiveFingerprint } from "../utils/closureSafety";
 import {
   ConfirmPopover,
   type ConfirmPopoverAnchorRect,
@@ -10,6 +12,53 @@ import {
   formatTaskArchiveReasons,
   formatTeamDisbandReasons,
 } from "./ClosureSafetyBadge";
+
+/**
+ * Queries live backend archive preflight on click and syncs the result into `store`
+ * ONLY when:
+ * 1. The backend fetch actually succeeded (never caching local fallback on IPC error), and
+ * 2. The task's archive fingerprint did not mutate while the fetch was in flight.
+ */
+export async function resolveAndSyncTaskArchivePreflight(
+  fallbackPreflight: TaskArchivePreflight,
+  fetcher: (taskId: string) => Promise<TaskArchivePreflight> = api.preflightArchiveTask,
+  store: AppStore = appStore
+): Promise<TaskArchivePreflight> {
+  const beforeTask = store
+    .getState()
+    .tasks.find((item) => item.id === fallbackPreflight.taskId);
+  const beforeFingerprint = beforeTask
+    ? computeTaskArchiveFingerprint(beforeTask)
+    : null;
+
+  let resolved: TaskArchivePreflight;
+  let fetchedSuccessfully = false;
+  try {
+    resolved = await fetcher(fallbackPreflight.taskId);
+    fetchedSuccessfully = true;
+  } catch {
+    resolved = fallbackPreflight;
+  }
+
+  if (fetchedSuccessfully && beforeFingerprint !== null) {
+    const afterTask = store
+      .getState()
+      .tasks.find((item) => item.id === resolved.taskId);
+    if (
+      afterTask &&
+      computeTaskArchiveFingerprint(afterTask) === beforeFingerprint
+    ) {
+      store.upsertTaskArchivePreflights([
+        {
+          preflight: resolved,
+          fingerprint: beforeFingerprint,
+        },
+      ]);
+    }
+  }
+
+  return resolved;
+}
 
 interface TaskArchiveActionProps {
   preflight: TaskArchivePreflight;
@@ -62,8 +111,10 @@ export const TaskArchiveAction: React.FC<TaskArchiveActionProps> = ({
     };
     checkingRef.current = true;
     try {
-      const fetcher = resolvePreflight ?? api.preflightArchiveTask;
-      const resolved = await fetcher(preflight.taskId).catch(() => preflight);
+      const resolved = await resolveAndSyncTaskArchivePreflight(
+        preflight,
+        resolvePreflight ?? api.preflightArchiveTask
+      );
       setLivePreflight(resolved);
       if (!resolved.requiresConfirmation) {
         await onConfirmArchive(false);

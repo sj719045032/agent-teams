@@ -14,6 +14,7 @@ import {
   isTaskUnarchived,
 } from "../../utils/status";
 import { partitionBatchArchiveCandidates } from "../../utils/closureSafety";
+import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
 import { CollapsibleWidgetShell } from "./CollapsibleWidgetShell";
@@ -27,6 +28,7 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
 
   const taskIds = useMemo(() => {
     const ids = getScopedTasksCardIds(card);
@@ -92,14 +94,16 @@ export const TasksWidget: WidgetRenderer = ({ card, ctx }) => {
     () => filteredTasks.filter(isTaskDone),
     [filteredTasks]
   );
+  useTaskArchivePreflights(filteredTasks, filteredTasks.length > 0);
   const doneBatchPartition = useMemo(
     () =>
       partitionBatchArchiveCandidates(doneInView, {
         workflowRuns,
         pendingContinuations,
         pendingApprovals,
+        livePreflights,
       }),
-    [doneInView, workflowRuns, pendingContinuations, pendingApprovals]
+    [doneInView, workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
   );
   const skippedDoneCount =
     doneBatchPartition.protectedSkipped.length +

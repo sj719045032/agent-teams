@@ -337,6 +337,10 @@ export const api = {
   archiveTask: (taskId: string) => invoke<void>("archive_task", { taskId }),
   preflightArchiveTask: (taskId: string) =>
     invoke<TaskArchivePreflight>("preflight_archive_task", { taskId }),
+  preflightArchiveTasks: (taskIds?: string[] | null) =>
+    invoke<TaskArchivePreflight[]>("preflight_archive_tasks", {
+      taskIds: taskIds ?? null,
+    }),
   archiveTaskSafe: (taskId: string, force?: boolean) =>
     invoke<ArchiveTaskOutcome>("archive_task_safe", {
       taskId,

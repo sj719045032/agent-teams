@@ -16,6 +16,8 @@ import type {
   QueuedTaskFollowup,
   SkillDef,
   Task,
+  TaskArchivePreflight,
+  TaskArchiveRiskReason,
   TaskCiState,
   TaskStreamEvent,
   TeamDetail,
@@ -32,9 +34,155 @@ import {
   type PreviewFileTarget,
   type PushToastInput,
   type StoreListener,
+  type TaskArchivePreflightCacheMeta,
+  type TaskArchivePreflightUpsertInput,
 } from "./appStoreTypes";
 import { shallowEqual } from "./appStoreSelectors";
 import { computeAttentionCounts } from "./attentionSelectors";
+import { computeTaskArchiveFingerprint } from "../utils/closureSafety";
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function taskArchivePreflightEqual(
+  a: TaskArchivePreflight | undefined,
+  b: TaskArchivePreflight
+): boolean {
+  if (!a) return false;
+  return (
+    a.taskId === b.taskId &&
+    a.taskTitle === b.taskTitle &&
+    a.status === b.status &&
+    a.closureStage === b.closureStage &&
+    a.riskLevel === b.riskLevel &&
+    a.safeForBatchArchive === b.safeForBatchArchive &&
+    a.requiresConfirmation === b.requiresConfirmation &&
+    a.detail === b.detail &&
+    stringArraysEqual(a.reasons, b.reasons) &&
+    stringArraysEqual(a.activeWorkflowIds, b.activeWorkflowIds) &&
+    stringArraysEqual(a.pendingContinuationIds, b.pendingContinuationIds)
+  );
+}
+
+function prunePreflightForTask(
+  prev: AppState,
+  task: Task
+): {
+  taskArchivePreflights: Record<string, TaskArchivePreflight>;
+  taskArchivePreflightMeta: Record<string, TaskArchivePreflightCacheMeta>;
+} {
+  const hasPreflight = task.id in prev.taskArchivePreflights;
+  const hasMeta = task.id in prev.taskArchivePreflightMeta;
+  if (!hasPreflight && !hasMeta) {
+    return {
+      taskArchivePreflights: prev.taskArchivePreflights,
+      taskArchivePreflightMeta: prev.taskArchivePreflightMeta,
+    };
+  }
+  const meta = prev.taskArchivePreflightMeta[task.id];
+  if (meta && meta.fingerprint === computeTaskArchiveFingerprint(task)) {
+    return {
+      taskArchivePreflights: prev.taskArchivePreflights,
+      taskArchivePreflightMeta: prev.taskArchivePreflightMeta,
+    };
+  }
+  const nextPreflights = hasPreflight
+    ? { ...prev.taskArchivePreflights }
+    : prev.taskArchivePreflights;
+  const nextMeta = hasMeta
+    ? { ...prev.taskArchivePreflightMeta }
+    : prev.taskArchivePreflightMeta;
+  if (hasPreflight) delete nextPreflights[task.id];
+  if (hasMeta) delete nextMeta[task.id];
+  return {
+    taskArchivePreflights: nextPreflights,
+    taskArchivePreflightMeta: nextMeta,
+  };
+}
+
+function prunePreflightsForTaskList(
+  prev: AppState,
+  tasks: Task[]
+): {
+  taskArchivePreflights: Record<string, TaskArchivePreflight>;
+  taskArchivePreflightMeta: Record<string, TaskArchivePreflightCacheMeta>;
+} {
+  const existingIds = Object.keys(prev.taskArchivePreflights);
+  const existingMetaIds = Object.keys(prev.taskArchivePreflightMeta);
+  if (existingIds.length === 0 && existingMetaIds.length === 0) {
+    return {
+      taskArchivePreflights: prev.taskArchivePreflights,
+      taskArchivePreflightMeta: prev.taskArchivePreflightMeta,
+    };
+  }
+  const taskById = new Map<string, Task>();
+  for (const t of tasks) taskById.set(t.id, t);
+
+  const staleIds = new Set<string>();
+  for (const id of new Set([...existingIds, ...existingMetaIds])) {
+    const t = taskById.get(id);
+    if (!t) {
+      staleIds.add(id);
+      continue;
+    }
+    const meta = prev.taskArchivePreflightMeta[id];
+    if (meta && meta.fingerprint !== computeTaskArchiveFingerprint(t)) {
+      staleIds.add(id);
+    }
+  }
+  if (staleIds.size === 0) {
+    return {
+      taskArchivePreflights: prev.taskArchivePreflights,
+      taskArchivePreflightMeta: prev.taskArchivePreflightMeta,
+    };
+  }
+  const nextPreflights = { ...prev.taskArchivePreflights };
+  const nextMeta = { ...prev.taskArchivePreflightMeta };
+  for (const id of staleIds) {
+    delete nextPreflights[id];
+    delete nextMeta[id];
+  }
+  return {
+    taskArchivePreflights: nextPreflights,
+    taskArchivePreflightMeta: nextMeta,
+  };
+}
+
+function prunePreflightsByReason(
+  prev: AppState,
+  reason: TaskArchiveRiskReason
+): {
+  taskArchivePreflights: Record<string, TaskArchivePreflight>;
+  taskArchivePreflightMeta: Record<string, TaskArchivePreflightCacheMeta>;
+} {
+  const matchingIds: string[] = [];
+  for (const [id, preflight] of Object.entries(prev.taskArchivePreflights)) {
+    if (preflight.reasons.includes(reason)) {
+      matchingIds.push(id);
+    }
+  }
+  if (matchingIds.length === 0) {
+    return {
+      taskArchivePreflights: prev.taskArchivePreflights,
+      taskArchivePreflightMeta: prev.taskArchivePreflightMeta,
+    };
+  }
+  const nextPreflights = { ...prev.taskArchivePreflights };
+  const nextMeta = { ...prev.taskArchivePreflightMeta };
+  for (const id of matchingIds) {
+    delete nextPreflights[id];
+    delete nextMeta[id];
+  }
+  return {
+    taskArchivePreflights: nextPreflights,
+    taskArchivePreflightMeta: nextMeta,
+  };
+}
 
 export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
   const initialSnapshot = (): AppState => ({
@@ -92,7 +240,16 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
   };
 
   const setTasks = (tasks: Task[]) => {
-    setState((prev) => (Object.is(prev.tasks, tasks) ? prev : { ...prev, tasks }));
+    setState((prev) => {
+      if (Object.is(prev.tasks, tasks)) return prev;
+      const pruned = prunePreflightsForTaskList(prev, tasks);
+      return {
+        ...prev,
+        tasks,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
+    });
   };
 
   const upsertTask = (task: Task) => {
@@ -107,7 +264,13 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
       }
       const nextTasks = prev.tasks.slice();
       nextTasks[idx] = merged;
-      return { ...prev, tasks: nextTasks };
+      const pruned = prunePreflightForTask(prev, merged);
+      return {
+        ...prev,
+        tasks: nextTasks,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
     });
   };
 
@@ -121,7 +284,13 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
       }
       const nextTasks = prev.tasks.slice();
       nextTasks[idx] = merged;
-      return { ...prev, tasks: nextTasks };
+      const pruned = prunePreflightForTask(prev, merged);
+      return {
+        ...prev,
+        tasks: nextTasks,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
     });
   };
 
@@ -130,7 +299,17 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
       const exists = prev.tasks.some((t) => t.id === taskId);
       const hasStream = taskId in prev.taskStreams;
       const hasCiState = taskId in prev.ciStatesByTask;
-      if (!exists && !hasStream && !hasCiState) return prev;
+      const hasPreflight = taskId in prev.taskArchivePreflights;
+      const hasPreflightMeta = taskId in prev.taskArchivePreflightMeta;
+      if (
+        !exists &&
+        !hasStream &&
+        !hasCiState &&
+        !hasPreflight &&
+        !hasPreflightMeta
+      ) {
+        return prev;
+      }
 
       let nextStreams = prev.taskStreams;
       if (hasStream) {
@@ -144,11 +323,25 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
         delete nextCiStates[taskId];
       }
 
+      let nextPreflights = prev.taskArchivePreflights;
+      if (hasPreflight) {
+        nextPreflights = { ...prev.taskArchivePreflights };
+        delete nextPreflights[taskId];
+      }
+
+      let nextPreflightMeta = prev.taskArchivePreflightMeta;
+      if (hasPreflightMeta) {
+        nextPreflightMeta = { ...prev.taskArchivePreflightMeta };
+        delete nextPreflightMeta[taskId];
+      }
+
       return {
         ...prev,
         tasks: exists ? prev.tasks.filter((t) => t.id !== taskId) : prev.tasks,
         taskStreams: nextStreams,
         ciStatesByTask: nextCiStates,
+        taskArchivePreflights: nextPreflights,
+        taskArchivePreflightMeta: nextPreflightMeta,
       };
     });
   };
@@ -216,15 +409,21 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
   };
 
   const setWorkflowRuns = (workflowRuns: WorkflowRun[]) => {
-    setState((prev) =>
-      Object.is(prev.workflowRuns, workflowRuns)
-        ? prev
-        : { ...prev, workflowRuns }
-    );
+    setState((prev) => {
+      if (Object.is(prev.workflowRuns, workflowRuns)) return prev;
+      const pruned = prunePreflightsByReason(prev, "active_workflow");
+      return {
+        ...prev,
+        workflowRuns,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
+    });
   };
 
   const upsertWorkflowRun = (run: WorkflowRun) => {
     setState((prev) => {
+      const pruned = prunePreflightsByReason(prev, "active_workflow");
       const idx = prev.workflowRuns.findIndex((r) => r.id === run.id);
       if (idx === -1) {
         return {
@@ -232,21 +431,31 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
           workflowRuns: [run, ...prev.workflowRuns].sort(
             (a, b) => b.updatedAt - a.updatedAt
           ),
+          taskArchivePreflights: pruned.taskArchivePreflights,
+          taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
         };
       }
       const next = prev.workflowRuns.slice();
       next[idx] = run;
       next.sort((a, b) => b.updatedAt - a.updatedAt);
-      return { ...prev, workflowRuns: next };
+      return {
+        ...prev,
+        workflowRuns: next,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
     });
   };
 
   const removeWorkflowRun = (runId: string) => {
     setState((prev) => {
       if (!prev.workflowRuns.some((r) => r.id === runId)) return prev;
+      const pruned = prunePreflightsByReason(prev, "active_workflow");
       return {
         ...prev,
         workflowRuns: prev.workflowRuns.filter((r) => r.id !== runId),
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
       };
     });
   };
@@ -284,11 +493,18 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
   const setPendingContinuations = (
     pendingContinuations: PendingContinuation[]
   ) => {
-    setState((prev) =>
-      Object.is(prev.pendingContinuations, pendingContinuations)
-        ? prev
-        : { ...prev, pendingContinuations }
-    );
+    setState((prev) => {
+      if (Object.is(prev.pendingContinuations, pendingContinuations)) {
+        return prev;
+      }
+      const pruned = prunePreflightsByReason(prev, "pending_continuation");
+      return {
+        ...prev,
+        pendingContinuations,
+        taskArchivePreflights: pruned.taskArchivePreflights,
+        taskArchivePreflightMeta: pruned.taskArchivePreflightMeta,
+      };
+    });
   };
 
   const setTaskVerifications = (
@@ -365,6 +581,76 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
       return {
         ...prev,
         ciStatesByTask: next,
+      };
+    });
+  };
+
+  const upsertTaskArchivePreflights = (
+    entries: TaskArchivePreflightUpsertInput[]
+  ) => {
+    if (entries.length === 0) return;
+    setState((prev) => {
+      let nextPreflights = prev.taskArchivePreflights;
+      let nextMeta = prev.taskArchivePreflightMeta;
+      let preflightsChanged = false;
+      let metaChanged = false;
+      const now = Date.now();
+
+      for (const entry of entries) {
+        const taskId = entry.preflight.taskId;
+        if (!taskId) continue;
+        const fetchedAt = entry.fetchedAt ?? now;
+        if (!taskArchivePreflightEqual(nextPreflights[taskId], entry.preflight)) {
+          if (!preflightsChanged) {
+            nextPreflights = { ...prev.taskArchivePreflights };
+            preflightsChanged = true;
+          }
+          nextPreflights[taskId] = entry.preflight;
+        }
+        const prevMeta = nextMeta[taskId];
+        if (
+          !prevMeta ||
+          prevMeta.fingerprint !== entry.fingerprint ||
+          prevMeta.fetchedAt !== fetchedAt
+        ) {
+          if (!metaChanged) {
+            nextMeta = { ...prev.taskArchivePreflightMeta };
+            metaChanged = true;
+          }
+          nextMeta[taskId] = {
+            fingerprint: entry.fingerprint,
+            fetchedAt,
+          };
+        }
+      }
+
+      if (!preflightsChanged && !metaChanged) return prev;
+      return {
+        ...prev,
+        taskArchivePreflights: nextPreflights,
+        taskArchivePreflightMeta: nextMeta,
+      };
+    });
+  };
+
+  const removeTaskArchivePreflight = (taskId: string) => {
+    if (!taskId) return;
+    setState((prev) => {
+      const hasPreflight = taskId in prev.taskArchivePreflights;
+      const hasMeta = taskId in prev.taskArchivePreflightMeta;
+      if (!hasPreflight && !hasMeta) return prev;
+      const nextPreflights = hasPreflight
+        ? { ...prev.taskArchivePreflights }
+        : prev.taskArchivePreflights;
+      const nextMeta = hasMeta
+        ? { ...prev.taskArchivePreflightMeta }
+        : prev.taskArchivePreflightMeta;
+      if (hasPreflight) delete nextPreflights[taskId];
+      if (hasMeta) delete nextMeta[taskId];
+      return {
+        ...prev,
+        taskArchivePreflights: nextPreflights,
+        taskArchivePreflightMeta: nextMeta,
       };
     });
   };
@@ -570,6 +856,8 @@ export function createAppStore(initialOverrides?: Partial<AppState>): AppStore {
     setTaskCiStates,
     upsertTaskCiState,
     removeTaskCiState,
+    upsertTaskArchivePreflights,
+    removeTaskArchivePreflight,
     setPendingApprovals,
     upsertPendingApproval,
     removePendingApproval,

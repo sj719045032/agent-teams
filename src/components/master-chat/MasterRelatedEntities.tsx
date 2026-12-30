@@ -19,6 +19,7 @@ import {
 } from "../../utils/status";
 import { InlineTaskCard } from "../InlineTaskCard";
 import { TeamSummaryRow } from "../TeamSummaryRow";
+import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import { RunLocationBadge, TeamRunLocationBadges } from "../RunLocationBadge";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 
@@ -70,6 +71,7 @@ export const MasterRelatedEntities: React.FC<MasterRelatedEntitiesProps> = ({
   onQuoteTeamToMaster,
 }) => {
   const { t } = useI18n();
+  useTaskArchivePreflights(liveTasks, !isSystem && liveTasks.length > 0);
 
   if (isSystem) {
     return (

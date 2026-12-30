@@ -22,6 +22,7 @@ import {
 } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { TaskClosureBadge } from "../ClosureSafetyBadge";
+import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 
 interface TaskDrawerHeaderProps {
   task: Task;
@@ -68,14 +69,18 @@ export const TaskDrawerHeader: React.FC<TaskDrawerHeaderProps> = ({
   const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingContinuations = useAppStore((s) => s.pendingContinuations);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const livePreflights = useAppStore((s) => s.taskArchivePreflights);
+  const singleTaskList = useMemo(() => [task], [task]);
+  useTaskArchivePreflights(singleTaskList, true);
   const preflight = useMemo(
     () =>
       assessTaskArchiveSafety(task, {
         workflowRuns,
         pendingContinuations,
         pendingApprovals,
+        livePreflights,
       }),
-    [task, workflowRuns, pendingContinuations, pendingApprovals]
+    [task, workflowRuns, pendingContinuations, pendingApprovals, livePreflights]
   );
   const { isRunning, isWaiting, isError, isDone, isStopped, isArchived } =
     getTaskStatusFlags(task);

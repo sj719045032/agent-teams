@@ -667,6 +667,18 @@ async fn preflight_archive_task(
 }
 
 #[tauri::command]
+async fn preflight_archive_tasks(
+    state: State<'_, AppState>,
+    task_ids: Option<Vec<String>>,
+) -> Result<Vec<models::TaskArchivePreflight>, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.preflight_archive_tasks(task_ids.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn archive_task_safe(
     state: State<'_, AppState>,
     task_id: String,
@@ -1642,6 +1654,7 @@ pub fn run() {
             stop_task,
             archive_task,
             preflight_archive_task,
+            preflight_archive_tasks,
             archive_task_safe,
             archive_completed_tasks,
             unarchive_task,

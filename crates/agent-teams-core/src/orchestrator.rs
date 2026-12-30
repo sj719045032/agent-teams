@@ -1257,6 +1257,13 @@ impl Orchestrator {
         self.task_service.preflight_archive_task(task_id)
     }
 
+    pub fn preflight_archive_tasks(
+        &self,
+        task_ids: Option<&[String]>,
+    ) -> Result<Vec<TaskArchivePreflight>> {
+        self.task_service.preflight_archive_tasks(task_ids)
+    }
+
     pub fn archive_task_safe(&self, task_id: &str, force: bool) -> Result<ArchiveTaskOutcome> {
         self.task_service.archive_task_safe(task_id, force)
     }

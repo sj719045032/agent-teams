@@ -1293,12 +1293,16 @@ export interface TranslationDict {
 
   archiveSafety: {
     badges: {
+      safeToArchive: string;
       activeWorkflow: string;
       pendingContinuation: string;
       unmergedWorktree: string;
       openPr: string;
       pendingAcceptance: string;
     };
+    safeToArchiveTooltip: string;
+    archiveBtnSafeTitle: string;
+    archiveBtnRiskTitle: string;
     taskReasons: {
       activeWorkflow: string;
       pendingContinuation: string;
