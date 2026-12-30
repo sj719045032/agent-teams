@@ -98,18 +98,42 @@ pub enum WorkerEvent {
     },
 }
 
+/// Maximum wall-clock gap between sibling tool calls in the same execution scope to still
+/// be treated as a single parallel model-turn batch (when no intervening thinking, prose,
+/// or tool-completion boundary occurred).
+pub(crate) const TOOL_PARALLEL_BATCH_WINDOW_MS: i64 = 5_000;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveToolCall {
     pub call_id: String,
     pub tool_name: String,
     pub title: String,
     pub started_at_ms: i64,
+    /// Execution scope (`None` for root turn, `Some(id)` for a nested subagent/thread)
+    /// so parallel subagents do not supersede each other's in-flight tools.
+    pub scope: Option<String>,
+    /// Turn/wave generation within `scope`.
+    pub wave: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerRuntimeActivity {
     pub active_tools: Vec<ActiveToolCall>,
     pub last_prose_flushed_at_ms: Option<i64>,
+    /// Latest in-memory activity timestamp (stream output, thoughts, previews, steps, tool events).
+    pub last_activity_at_ms: Option<i64>,
+    /// Latest timestamp at which any tool call started or finished in this run.
+    pub last_tool_activity_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Default)]
+struct ScopeToolWave {
+    current_wave: u64,
+    /// Set once thinking, prose, or a tool completion occurs after tools in `current_wave`,
+    /// signaling that a subsequent new tool call starts a new turn wave and supersedes any
+    /// unclosed tools left behind in earlier waves of the same scope.
+    advance_on_next_tool: bool,
+    last_tool_started_at_ms: Option<i64>,
 }
 
 struct RunningEntry {
@@ -117,7 +141,11 @@ struct RunningEntry {
     pid: Option<u32>,
     cancel_tx: Option<oneshot::Sender<()>>,
     active_tools: Vec<ActiveToolCall>,
+    tool_waves: HashMap<Option<String>, ScopeToolWave>,
     last_prose_flushed_at_ms: Option<i64>,
+    last_activity_at_ms: Option<i64>,
+    last_tool_activity_at_ms: Option<i64>,
+    approval_paused_since_ms: Option<i64>,
 }
 
 pub struct WorkerPool {
@@ -201,7 +229,11 @@ impl WorkerPool {
                 pid: None,
                 cancel_tx: Some(cancel_tx),
                 active_tools: Vec::new(),
+                tool_waves: HashMap::new(),
                 last_prose_flushed_at_ms: None,
+                last_activity_at_ms: None,
+                last_tool_activity_at_ms: None,
+                approval_paused_since_ms: None,
             },
         ) {
             if let Some(tx) = old.cancel_tx.take() {
@@ -223,6 +255,87 @@ impl WorkerPool {
         }
     }
 
+    fn bump_opt_ts(slot: &mut Option<i64>, ts_ms: i64) {
+        *slot = Some(slot.map_or(ts_ms, |prev| prev.max(ts_ms)));
+    }
+
+    pub fn record_activity(&self, task_id: &str, run_id: u64, activity_at_ms: i64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                Self::bump_opt_ts(&mut entry.last_activity_at_ms, activity_at_ms);
+            }
+        }
+    }
+
+    /// Marks the start of a user approval / interactive question wait (`waiting_input`)
+    /// so wall-clock wait duration can be excluded from active tool elapsed timers on resume.
+    pub fn mark_approval_paused(&self, task_id: &str, run_id: u64, paused_at_ms: i64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.approval_paused_since_ms.get_or_insert(paused_at_ms);
+                Self::bump_opt_ts(&mut entry.last_activity_at_ms, paused_at_ms);
+            }
+        }
+    }
+
+    /// Ends a user approval / interactive question wait, shifting in-flight tool timestamps
+    /// forward by the paused wait duration (capped at `resumed_at_ms`) so waiting for human
+    /// input never triggers an immediate false-positive `stalled` alert after approval.
+    pub fn mark_approval_resumed(&self, task_id: &str, run_id: u64, resumed_at_ms: i64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id != run_id {
+                return;
+            }
+            Self::bump_opt_ts(&mut entry.last_activity_at_ms, resumed_at_ms);
+            if let Some(paused_since) = entry.approval_paused_since_ms.take() {
+                let paused_ms = resumed_at_ms.saturating_sub(paused_since).max(0);
+                if paused_ms > 0 {
+                    for tool in &mut entry.active_tools {
+                        tool.started_at_ms = tool
+                            .started_at_ms
+                            .saturating_add(paused_ms)
+                            .min(resumed_at_ms);
+                    }
+                    if let Some(ref mut last_tool_ts) = entry.last_tool_activity_at_ms {
+                        *last_tool_ts = last_tool_ts.saturating_add(paused_ms).min(resumed_at_ms);
+                    }
+                    for wave in entry.tool_waves.values_mut() {
+                        if let Some(ref mut ts) = wave.last_tool_started_at_ms {
+                            *ts = ts.saturating_add(paused_ms).min(resumed_at_ms);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Marks that the model has moved past the current tool-call wave in `scope`
+    /// (e.g. emitted thinking/prose). Does not drop currently active tools immediately
+    /// so genuinely orphaned background tools after a final prose flush are still tracked;
+    /// once a *new* tool call starts in `scope`, earlier-wave tools are retired as superseded.
+    pub fn mark_tool_wave_boundary(&self, task_id: &str, run_id: u64, scope: Option<&str>) {
+        let scope_key = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id != run_id {
+                return;
+            }
+            if entry.active_tools.iter().any(|t| t.scope == scope_key) {
+                entry
+                    .tool_waves
+                    .entry(scope_key)
+                    .or_default()
+                    .advance_on_next_tool = true;
+            }
+        }
+    }
+
     pub fn record_tool_started(
         &self,
         task_id: &str,
@@ -232,15 +345,42 @@ impl WorkerPool {
         title: &str,
         started_at_ms: i64,
     ) {
+        self.record_tool_started_in_scope(
+            task_id,
+            run_id,
+            None,
+            call_id,
+            tool_name,
+            title,
+            started_at_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_tool_started_in_scope(
+        &self,
+        task_id: &str,
+        run_id: u64,
+        scope: Option<&str>,
+        call_id: &str,
+        tool_name: &str,
+        title: &str,
+        started_at_ms: i64,
+    ) {
         let trimmed_id = call_id.trim();
         if trimmed_id.is_empty() {
             return;
         }
+        let scope_key = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let mut map = self.lock_entries();
         if let Some(entry) = map.get_mut(task_id) {
             if entry.run_id != run_id {
                 return;
             }
+            Self::bump_opt_ts(&mut entry.last_activity_at_ms, started_at_ms);
             if let Some(existing) = entry.active_tools.iter_mut().find(|t| t.call_id == trimmed_id)
             {
                 if !title.trim().is_empty() {
@@ -248,6 +388,26 @@ impl WorkerPool {
                 }
                 return;
             }
+            Self::bump_opt_ts(&mut entry.last_tool_activity_at_ms, started_at_ms);
+
+            let wave_state = entry.tool_waves.entry(scope_key.clone()).or_default();
+            let gap_exceeded = wave_state
+                .last_tool_started_at_ms
+                .map(|prev| started_at_ms.saturating_sub(prev) >= TOOL_PARALLEL_BATCH_WINDOW_MS)
+                .unwrap_or(false);
+            if wave_state.advance_on_next_tool || gap_exceeded {
+                wave_state.current_wave = wave_state.current_wave.saturating_add(1);
+                wave_state.advance_on_next_tool = false;
+                let new_wave = wave_state.current_wave;
+                // Retire any unclosed tools from earlier waves in the same scope so
+                // superseded commands (or missed terminal updates) never linger as "running".
+                entry
+                    .active_tools
+                    .retain(|t| t.scope != scope_key || t.wave >= new_wave);
+            }
+            Self::bump_opt_ts(&mut wave_state.last_tool_started_at_ms, started_at_ms);
+            let current_wave = wave_state.current_wave;
+
             if entry.active_tools.len() >= 64 {
                 entry.active_tools.remove(0);
             }
@@ -256,11 +416,28 @@ impl WorkerPool {
                 tool_name: tool_name.trim().to_string(),
                 title: title.trim().to_string(),
                 started_at_ms,
+                scope: scope_key,
+                wave: current_wave,
             });
         }
     }
 
     pub fn record_tool_finished(&self, task_id: &str, run_id: u64, call_id: &str) {
+        self.record_tool_finished_at(
+            task_id,
+            run_id,
+            call_id,
+            chrono::Utc::now().timestamp_millis(),
+        );
+    }
+
+    pub fn record_tool_finished_at(
+        &self,
+        task_id: &str,
+        run_id: u64,
+        call_id: &str,
+        finished_at_ms: i64,
+    ) {
         let trimmed_id = call_id.trim();
         if trimmed_id.is_empty() {
             return;
@@ -268,7 +445,123 @@ impl WorkerPool {
         let mut map = self.lock_entries();
         if let Some(entry) = map.get_mut(task_id) {
             if entry.run_id == run_id {
-                entry.active_tools.retain(|t| t.call_id != trimmed_id);
+                Self::bump_opt_ts(&mut entry.last_activity_at_ms, finished_at_ms);
+                Self::bump_opt_ts(&mut entry.last_tool_activity_at_ms, finished_at_ms);
+                let mut touched_scopes: Vec<Option<String>> = Vec::new();
+                entry.active_tools.retain(|t| {
+                    if t.call_id == trimmed_id {
+                        touched_scopes.push(t.scope.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for sc in touched_scopes {
+                    if entry.active_tools.iter().any(|t| t.scope == sc) {
+                        entry.tool_waves.entry(sc).or_default().advance_on_next_tool = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fallback tool completion matcher when a CLI emits a terminal update without `call_id`.
+    /// Removes the oldest matching `(tool_name, title)` (or `tool_name`) entry in `scope`.
+    pub fn record_tool_finished_by_name(
+        &self,
+        task_id: &str,
+        run_id: u64,
+        scope: Option<&str>,
+        tool_name: &str,
+        title: &str,
+    ) {
+        let trimmed_name = tool_name.trim();
+        let trimmed_title = title.trim();
+        if trimmed_name.is_empty() && trimmed_title.is_empty() {
+            return;
+        }
+        let scope_key = scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id != run_id {
+                return;
+            }
+            Self::bump_opt_ts(&mut entry.last_activity_at_ms, now_ms);
+            Self::bump_opt_ts(&mut entry.last_tool_activity_at_ms, now_ms);
+            let idx = entry
+                .active_tools
+                .iter()
+                .position(|t| {
+                    t.scope == scope_key
+                        && !trimmed_title.is_empty()
+                        && t.tool_name.eq_ignore_ascii_case(trimmed_name)
+                        && t.title == trimmed_title
+                })
+                .or_else(|| {
+                    entry.active_tools.iter().position(|t| {
+                        t.scope == scope_key
+                            && !trimmed_name.is_empty()
+                            && t.tool_name.eq_ignore_ascii_case(trimmed_name)
+                    })
+                })
+                .or_else(|| {
+                    if !trimmed_title.is_empty()
+                        && (trimmed_name.is_empty() || trimmed_name.eq_ignore_ascii_case("tool"))
+                    {
+                        entry
+                            .active_tools
+                            .iter()
+                            .position(|t| t.scope == scope_key && t.title == trimmed_title)
+                    } else {
+                        None
+                    }
+                });
+            if let Some(i) = idx {
+                entry.active_tools.remove(i);
+                if entry.active_tools.iter().any(|t| t.scope == scope_key) {
+                    entry
+                        .tool_waves
+                        .entry(scope_key)
+                        .or_default()
+                        .advance_on_next_tool = true;
+                }
+            }
+        }
+    }
+
+    /// Clears all in-flight tools belonging to a completed subagent/thread scope.
+    pub fn finish_tools_for_scope(&self, task_id: &str, run_id: u64, scope: &str) {
+        let trimmed = scope.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let scope_key = Some(trimmed.to_string());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                let before = entry.active_tools.len();
+                entry.active_tools.retain(|t| t.scope != scope_key);
+                entry.tool_waves.remove(&scope_key);
+                if entry.active_tools.len() != before {
+                    Self::bump_opt_ts(&mut entry.last_activity_at_ms, now_ms);
+                    Self::bump_opt_ts(&mut entry.last_tool_activity_at_ms, now_ms);
+                }
+            }
+        }
+    }
+
+    /// Clears all active tools for a run (e.g. when the CLI reports turn completion).
+    pub fn clear_active_tools(&self, task_id: &str, run_id: u64) {
+        let mut map = self.lock_entries();
+        if let Some(entry) = map.get_mut(task_id) {
+            if entry.run_id == run_id {
+                entry.active_tools.clear();
+                entry.tool_waves.clear();
             }
         }
     }
@@ -296,6 +589,8 @@ impl WorkerPool {
         map.get(task_id).map(|entry| WorkerRuntimeActivity {
             active_tools: entry.active_tools.clone(),
             last_prose_flushed_at_ms: entry.last_prose_flushed_at_ms,
+            last_activity_at_ms: entry.last_activity_at_ms,
+            last_tool_activity_at_ms: entry.last_tool_activity_at_ms,
         })
     }
 
@@ -450,6 +745,104 @@ mod tests {
         // finish_run drops runtime state
         pool.finish_run("task-a", run1);
         assert!(pool.runtime_activity("task-a").is_none());
+    }
+
+    #[test]
+    fn test_worker_pool_supersedes_earlier_wave_tools_and_isolates_subagent_scopes() {
+        let pool = WorkerPool::new();
+        let (tx, _rx) = oneshot::channel();
+        let run1 = pool.start_new_run("task-waves".to_string(), tx);
+
+        // Same-turn parallel batch (within 5s window, no wave boundary) stays active together
+        pool.record_tool_started("task-waves", run1, "c1", "run_command", "cmd1", 10_000);
+        pool.record_tool_started("task-waves", run1, "c2", "read_file", "a.rs", 10_500);
+        // Subagent tool in isolated scope does not interfere with root wave
+        pool.record_tool_started_in_scope(
+            "task-waves",
+            run1,
+            Some("sub-1"),
+            "sub_c1",
+            "Bash",
+            "cargo test",
+            10_600,
+        );
+        let snap1 = pool.runtime_activity("task-waves").unwrap();
+        assert_eq!(snap1.active_tools.len(), 3);
+
+        // Wave boundary (e.g. model thought/prose) does NOT drop active tools until next tool starts
+        pool.mark_tool_wave_boundary("task-waves", run1, None);
+        assert_eq!(
+            pool.runtime_activity("task-waves").unwrap().active_tools.len(),
+            3
+        );
+
+        // Next root tool call retires earlier-wave root tools (c1, c2), keeping sub-1 intact
+        pool.record_tool_started("task-waves", run1, "c3", "edit_file", "b.rs", 12_000);
+        let snap2 = pool.runtime_activity("task-waves").unwrap();
+        let ids: Vec<&str> = snap2.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+        assert_eq!(ids, vec!["sub_c1", "c3"]);
+
+        // Gap >= 5s without explicit boundary also starts a new wave in the same scope
+        pool.record_tool_started("task-waves", run1, "c4", "run_command", "cmd4", 20_000);
+        let snap3 = pool.runtime_activity("task-waves").unwrap();
+        let ids3: Vec<&str> = snap3.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+        assert_eq!(ids3, vec!["sub_c1", "c4"]);
+
+        // Completing subagent scope clears only sub-1 tools
+        pool.finish_tools_for_scope("task-waves", run1, "sub-1");
+        let snap4 = pool.runtime_activity("task-waves").unwrap();
+        let ids4: Vec<&str> = snap4.active_tools.iter().map(|t| t.call_id.as_str()).collect();
+        assert_eq!(ids4, vec!["c4"]);
+
+        // Fallback finish by tool_name clears un-ID'd terminal updates
+        pool.record_tool_finished_by_name("task-waves", run1, None, "run_command", "cmd4");
+        assert!(pool
+            .runtime_activity("task-waves")
+            .unwrap()
+            .active_tools
+            .is_empty());
+
+        // Fallback finish by title when terminal update omits both call_id and concrete tool name
+        pool.record_tool_started("task-waves", run1, "c5", "run_command", "cargo clippy", 30_000);
+        pool.record_tool_finished_by_name("task-waves", run1, None, "tool", "cargo clippy");
+        assert!(pool
+            .runtime_activity("task-waves")
+            .unwrap()
+            .active_tools
+            .is_empty());
+    }
+
+    #[test]
+    fn test_worker_pool_duplicate_tool_update_and_approval_pause_resume() {
+        let pool = WorkerPool::new();
+        let (tx, _rx) = oneshot::channel();
+        let run1 = pool.start_new_run("task-pause".to_string(), tx);
+
+        // Duplicate status update for the same call_id updates last_activity_at_ms
+        // WITHOUT advancing last_tool_activity_at_ms.
+        pool.record_tool_started("task-pause", run1, "c1", "run_command", "cargo test", 1_000);
+        pool.record_tool_started(
+            "task-pause",
+            run1,
+            "c1",
+            "run_command",
+            "cargo test --workspace",
+            1_050,
+        );
+        let snap1 = pool.runtime_activity("task-pause").unwrap();
+        assert_eq!(snap1.active_tools.len(), 1);
+        assert_eq!(snap1.active_tools[0].title, "cargo test --workspace");
+        assert_eq!(snap1.last_activity_at_ms, Some(1_050));
+        assert_eq!(snap1.last_tool_activity_at_ms, Some(1_000));
+
+        // Approval pause for 10 minutes shifts active tool start forward by 10m on resume.
+        let min_ms = 60_000_i64;
+        pool.mark_approval_paused("task-pause", run1, 2_000);
+        pool.mark_approval_resumed("task-pause", run1, 2_000 + 10 * min_ms);
+        let snap2 = pool.runtime_activity("task-pause").unwrap();
+        assert_eq!(snap2.active_tools[0].started_at_ms, 1_000 + 10 * min_ms);
+        assert_eq!(snap2.last_tool_activity_at_ms, Some(1_000 + 10 * min_ms));
+        assert_eq!(snap2.last_activity_at_ms, Some(2_000 + 10 * min_ms));
     }
 
     #[test]

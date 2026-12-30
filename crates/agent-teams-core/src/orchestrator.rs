@@ -51,7 +51,9 @@ use crate::services::settings_service::SettingsService;
 use crate::services::task_service::{TaskDispatchOptions, TaskService, TaskServiceDeps};
 use crate::services::team_service::{TeamService, TeamServiceDeps};
 use crate::services::verification_service::VerificationService;
-use crate::services::watchdog::{StallFinding, WatchdogService, WatchdogServiceDeps};
+use crate::services::watchdog::{
+    StallAlertTracker, StallFinding, WatchdogService, WatchdogServiceDeps,
+};
 use crate::services::worker_event_service::WorkerEventService;
 use crate::services::workflow_service::{WorkflowService, WorkflowStepOutcome, WorkflowStepSpec};
 use crate::services::KeyedLockMap;
@@ -62,7 +64,7 @@ use crate::worker::registry::ProviderRegistry;
 use crate::worker::{kill_process_group, WorkerEvent, WorkerPool};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -117,7 +119,7 @@ pub struct Orchestrator {
     pub shutting_down: Arc<AtomicBool>,
     pub mcp_url: Arc<Mutex<String>>,
     team_mcp_secret: Arc<Mutex<String>>,
-    pub stalled_notified: Arc<Mutex<HashSet<String>>>,
+    pub stall_alerts: Arc<StallAlertTracker>,
     worktrees_root: PathBuf,
 }
 
@@ -148,7 +150,7 @@ impl Orchestrator {
         let approvals = Arc::new(ApprovalBroker::new());
         let continuation = Arc::new(MasterContinuationEngine::with_db(Arc::clone(&db)));
         let provider_registry = Arc::new(ProviderRegistry::with_builtin_providers());
-        let stalled_notified = Arc::new(Mutex::new(HashSet::new()));
+        let stall_alerts = Arc::new(StallAlertTracker::new());
         let master_lock = Arc::new(AsyncMutex::new(()));
         let master_acp = Arc::new(AsyncMutex::new(None));
         let master_acp_pid = Arc::new(AtomicU32::new(0));
@@ -170,7 +172,7 @@ impl Orchestrator {
             Arc::clone(&db),
             Arc::clone(&approvals),
             Arc::clone(&host),
-            Arc::clone(&stalled_notified),
+            Arc::clone(&stall_alerts),
         ));
         let backlog_service = Arc::new(BacklogService::new(Arc::clone(&db), Arc::clone(&host)));
         let delivery_service = Arc::new(DeliveryService::new(Arc::clone(&db), Arc::clone(&host)));
@@ -229,7 +231,7 @@ impl Orchestrator {
             approvals: Arc::clone(&approvals),
             scheduler: Arc::clone(&scheduler),
             provider_registry: Arc::clone(&provider_registry),
-            stalled_notified: Arc::clone(&stalled_notified),
+            stall_alerts: Arc::clone(&stall_alerts),
             project_git_locks: Arc::clone(&project_git_locks),
             team_locks: Arc::clone(&team_locks),
             mcp_url: Arc::clone(&mcp_url),
@@ -269,7 +271,7 @@ impl Orchestrator {
             host: Arc::clone(&host),
             scheduler: Arc::clone(&scheduler),
             continuation: Arc::clone(&continuation),
-            stalled_notified: Arc::clone(&stalled_notified),
+            stall_alerts: Arc::clone(&stall_alerts),
             mcp_url: Arc::clone(&mcp_url),
             team_mcp_secret: Arc::clone(&team_mcp_secret),
             project_git_locks: Arc::clone(&project_git_locks),
@@ -293,7 +295,7 @@ impl Orchestrator {
             host: Arc::clone(&host),
             workers: Arc::clone(&workers),
             continuation: Arc::clone(&continuation),
-            stalled_notified: Arc::clone(&stalled_notified),
+            stall_alerts: Arc::clone(&stall_alerts),
             system_callback_tx: system_callback_tx.clone(),
             approval_service: Arc::clone(&approval_service),
             task_service: Arc::clone(&task_service),
@@ -304,7 +306,7 @@ impl Orchestrator {
             Arc::clone(&db),
             Arc::clone(&workers),
             Arc::clone(&host),
-            Arc::clone(&stalled_notified),
+            Arc::clone(&stall_alerts),
             Arc::clone(&approval_service),
             Arc::clone(&callback_service),
             worker_event_tx.clone(),
@@ -347,7 +349,7 @@ impl Orchestrator {
             shutting_down,
             mcp_url,
             team_mcp_secret,
-            stalled_notified,
+            stall_alerts,
             worktrees_root,
         });
 
