@@ -1,7 +1,10 @@
 import type { MasterMessage, Task, TeamDetail } from "../types";
 import { isCompactionDividerMessage } from "./composer/compactSessionHelpers";
 import {
-  isRegisteredWidgetType,
+  canonicalWidgetType,
+  getScopedTasksCardIds,
+  isScopedTasksCard,
+  shouldSuppressUiCard,
   type UiCardSpec,
 } from "./widgets/widgetDirectives";
 import { splitCardLeadAndVerbose } from "./masterChatUtils";
@@ -40,6 +43,8 @@ export interface ResolvedMasterMessageTemplate {
   cleanText: string;
   renderableCards: UiCardSpec[];
   hasTasksCard: boolean;
+  hasUnscopedTasksCard: boolean;
+  scopedTasksCardIds: ReadonlySet<string>;
   collapsedCardProse: { lead: string; hasLead: boolean } | null;
   compaction?: CompactionDividerContent;
   reportTone?: SystemReportTone;
@@ -221,19 +226,36 @@ export function resolveMasterMessageTemplate(params: {
   const cleanText = msg.content;
   const rawCards = msg.uiCards ?? [];
 
-  // Filter out unregistered/legacy card types (e.g. removed `settings`/`diff`/`git_log`)
-  // BEFORE checking whether prose should collapse, preventing empty collapsed bubbles.
-  const registeredCards = rawCards.filter((c) => isRegisteredWidgetType(c.type));
+  const hasRelatedEntities = relatedTasks.length > 0 || relatedTeams.length > 0;
 
-  // Avoid redundant "tasks" widget wrapper when this message already tracks specific entities
-  const renderableCards =
-    relatedTasks.length === 0 &&
-    relatedTeams.length === 0 &&
-    msg.role !== "system_event"
-      ? registeredCards
-      : registeredCards.filter((c) => c.type !== "tasks");
+  // Filter out unregistered/legacy card types and redundant unscoped global `tasks`
+  // wrappers while preserving explicitly scoped `tasks` cards (`taskIds` / `ids`) even
+  // when the same message also displays related team/task cards.
+  const renderableCards = rawCards.filter(
+    (c) =>
+      !shouldSuppressUiCard(c, {
+        role: msg.role,
+        hasRelatedEntities,
+      })
+  );
 
-  const hasTasksCard = renderableCards.some((c) => c.type === "tasks");
+  const hasTasksCard = renderableCards.some(
+    (c) => canonicalWidgetType(c.type) === "tasks"
+  );
+  const hasUnscopedTasksCard = renderableCards.some(
+    (c) => canonicalWidgetType(c.type) === "tasks" && !isScopedTasksCard(c)
+  );
+  const scopedTasksCardIds = new Set(
+    renderableCards.flatMap((c) => getScopedTasksCardIds(c))
+  );
+  const visibleRelatedTeams = relatedTeams.filter(
+    (d) =>
+      !scopedTasksCardIds.has(d.team.id) &&
+      !scopedTasksCardIds.has(`team:${d.team.id}`)
+  );
+  const visibleRelatedTasks = relatedTasks.filter(
+    (t) => !scopedTasksCardIds.has(t.id)
+  );
   const collapsedCardProse =
     renderableCards.length > 0 ? splitCardLeadAndVerbose(cleanText) : null;
 
@@ -244,6 +266,8 @@ export function resolveMasterMessageTemplate(params: {
         cleanText,
         renderableCards: [],
         hasTasksCard: false,
+        hasUnscopedTasksCard: false,
+        scopedTasksCardIds: new Set<string>(),
         collapsedCardProse: null,
         compaction: parseCompactionDividerContent(cleanText),
       };
@@ -260,6 +284,8 @@ export function resolveMasterMessageTemplate(params: {
       cleanText,
       renderableCards,
       hasTasksCard,
+      hasUnscopedTasksCard,
+      scopedTasksCardIds,
       collapsedCardProse,
       reportSource,
       reportTone: classifySystemReportTone(
@@ -283,6 +309,8 @@ export function resolveMasterMessageTemplate(params: {
         cleanText: trimmed,
         renderableCards: [],
         hasTasksCard: false,
+        hasUnscopedTasksCard: false,
+        scopedTasksCardIds: new Set<string>(),
         collapsedCardProse: null,
       };
     }
@@ -292,16 +320,21 @@ export function resolveMasterMessageTemplate(params: {
         cleanText: trimmed.replace(ASSISTANT_ERROR_PREFIX_RE, "").trim() || trimmed,
         renderableCards: [],
         hasTasksCard: false,
+        hasUnscopedTasksCard: false,
+        scopedTasksCardIds: new Set<string>(),
         collapsedCardProse: null,
       };
     }
   }
 
-  if (!hasTasksCard && (relatedTeams.length > 0 || relatedTasks.length > 0)) {
+  if (
+    !hasUnscopedTasksCard &&
+    (visibleRelatedTeams.length > 0 || visibleRelatedTasks.length > 0)
+  ) {
     const dispatchScope: DispatchScope =
-      relatedTeams.length > 0 && relatedTasks.length > 0
+      visibleRelatedTeams.length > 0 && visibleRelatedTasks.length > 0
         ? "mixed"
-        : relatedTeams.length > 0
+        : visibleRelatedTeams.length > 0
         ? "team"
         : "tasks";
     return {
@@ -309,6 +342,8 @@ export function resolveMasterMessageTemplate(params: {
       cleanText,
       renderableCards,
       hasTasksCard,
+      hasUnscopedTasksCard,
+      scopedTasksCardIds,
       collapsedCardProse,
       dispatchScope,
     };
@@ -320,6 +355,8 @@ export function resolveMasterMessageTemplate(params: {
       cleanText,
       renderableCards,
       hasTasksCard,
+      hasUnscopedTasksCard,
+      scopedTasksCardIds,
       collapsedCardProse,
     };
   }
@@ -329,6 +366,8 @@ export function resolveMasterMessageTemplate(params: {
     cleanText,
     renderableCards: [],
     hasTasksCard: false,
+    hasUnscopedTasksCard: false,
+    scopedTasksCardIds: new Set<string>(),
     collapsedCardProse: null,
   };
 }

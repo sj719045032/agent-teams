@@ -2,7 +2,11 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { I18nProvider } from "../i18n";
-import { computeLatestEntityOwners } from "../components/widgets/widgetDirectives";
+import { appStoreActions } from "../store/appStore";
+import {
+  computeLatestEntityOwners,
+  computeLatestSingletonOwners,
+} from "../components/widgets/widgetDirectives";
 import { MasterMessageRow } from "../components/MasterMessageRow";
 import type { WidgetContext } from "../components/widgets/WidgetRegistry";
 import type { MasterMessage, Task, TeamDetail } from "../types";
@@ -168,5 +172,95 @@ describe("computeLatestEntityOwners & MasterMessageRow live-singleton deduplicat
     expect(newerHtml).not.toContain('data-entity-superseded="true"');
     expect(newerHtml).toContain("执行命令: cat cbdc-deployment/charts/rb.yaml");
     expect(newerHtml).toContain("看进展");
+  });
+
+  it("renders both related team card and scoped TasksWidget in the same message without singleton collapse or entity duplication", () => {
+    appStoreActions.resetStore();
+    try {
+      const archivedTask = makeTask({
+        id: "t-archived",
+        title: "已归档历史任务",
+        status: "archived",
+      });
+      const activeTask = makeTask({
+        id: "t-active",
+        title: "正在执行的任务",
+        status: "running",
+      });
+      const team = makeTeam("tm-9", "写审联调小队", "t-team-mem");
+      const allTasks = [archivedTask, activeTask, ...team.members];
+      const allTeams = [team];
+      appStoreActions.setTasks(allTasks);
+      appStoreActions.setTeams(allTeams);
+
+      const taskMap = new Map<string, Task>(allTasks.map((t) => [t.id, t]));
+      const teamMap = new Map<string, TeamDetail>([[team.team.id, team]]);
+
+      // Earlier message owns global `"tasks"` live-singleton slot
+      const earlierGlobalTasksMsg: MasterMessage = {
+        id: "m-global",
+        role: "assistant",
+        content: "当前全局任务看板：",
+        relatedTaskIds: [],
+        uiCards: [{ type: "tasks", filter: "active" }],
+        createdAt: 1_700_000_001_000,
+      };
+      // Newer message has BOTH a related team + overlapping related task AND a scoped `tasks` card
+      const combinedMsg: MasterMessage = {
+        id: "m-combined",
+        role: "assistant",
+        content: "已拉起小队，同时展示指定任务卡片：",
+        relatedTaskIds: ["team:tm-9", "t-active"],
+        uiCards: [{ type: "tasks", taskIds: ["t-active", "t-archived"] }],
+        createdAt: 1_700_000_002_000,
+      };
+
+      const singletonOwners = computeLatestSingletonOwners(
+        [earlierGlobalTasksMsg, combinedMsg],
+        taskMap,
+        teamMap
+      );
+      expect(singletonOwners.tasks).toBe("m-global");
+
+      const entityOwners = computeLatestEntityOwners(
+        [earlierGlobalTasksMsg, combinedMsg],
+        taskMap,
+        teamMap
+      );
+
+      const html = renderToStaticMarkup(
+        React.createElement(I18nProvider, {
+          initialLocale: "zh-CN",
+          children: React.createElement(MasterMessageRow, {
+            msg: combinedMsg,
+            projects: [],
+            allTasks,
+            allTeams,
+            taskMap,
+            teamMap,
+            widgetContext: dummyWidgetContext,
+            latestSingletonOwners: singletonOwners,
+            latestEntityOwners: entityOwners,
+            onInspectTask: () => {},
+            onStopTask: () => {},
+            onResumeTask: () => {},
+            onQuickApprove: () => {},
+            onArchiveTask: () => {},
+            onQuoteTaskToMaster: () => {},
+          }),
+        })
+      );
+
+      // Must NOT collapse into SupersededWidgetStub pointing to m-global
+      expect(html).not.toContain("最新视图已在下方更新");
+      // Must render BOTH the related team card AND the scoped TasksWidget (including archived task!)
+      expect(html).toContain("写审联调小队");
+      expect(html).toContain("正在执行的任务");
+      expect(html).toContain("已归档历史任务");
+      // Overlapping `t-active` must appear inside TasksWidget only once (not duplicated in MasterRelatedEntities)
+      expect(html.split("正在执行的任务").length - 1).toBe(1);
+    } finally {
+      appStoreActions.resetStore();
+    }
   });
 });

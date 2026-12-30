@@ -6,8 +6,12 @@ import { CollapsibleWidgetShell } from "../components/widgets/CollapsibleWidgetS
 import { SessionsWidget } from "../components/widgets/SessionsWidget";
 import {
   computeLatestSingletonOwners,
+  getScopedTasksCardIds,
+  getWidgetCardLifecycle,
   getWidgetLifecycle,
   isRegisteredWidgetType,
+  isScopedTasksCard,
+  shouldSuppressUiCard,
 } from "../components/widgets/widgetDirectives";
 import {
   humanizeActionPrompt,
@@ -135,6 +139,95 @@ describe("computeLatestSingletonOwners", () => {
       tasks: "m3",
       projects: "m2",
     });
+  });
+
+  it("treats scoped tasks cards as non-singleton snapshots that never steal or collapse global tasks ownership", () => {
+    expect(getScopedTasksCardIds({ type: "tasks", taskIds: ["t1", "t2"] })).toEqual([
+      "t1",
+      "t2",
+    ]);
+    expect(getScopedTasksCardIds({ type: "tasks", ids: "t1, t2, t1" })).toEqual([
+      "t1",
+      "t2",
+    ]);
+    expect(isScopedTasksCard({ type: "tasks", taskIds: ["t1"] })).toBe(true);
+    expect(isScopedTasksCard({ type: "tasks", filter: "active" })).toBe(false);
+    expect(getWidgetCardLifecycle({ type: "tasks", taskIds: ["t1"] })).toBe(
+      "snapshot"
+    );
+    expect(getWidgetCardLifecycle({ type: "tasks", filter: "active" })).toBe(
+      "live-singleton"
+    );
+
+    // Scoped tasks card is NOT suppressed even when message also has related entities or is system_event
+    expect(
+      shouldSuppressUiCard(
+        { type: "tasks", taskIds: ["t1"] },
+        { role: "assistant", hasRelatedEntities: true }
+      )
+    ).toBe(false);
+    expect(
+      shouldSuppressUiCard(
+        { type: "tasks", taskIds: ["t1"] },
+        { role: "system_event", hasRelatedEntities: true }
+      )
+    ).toBe(false);
+    // Unscoped global tasks card IS suppressed when message already has related entities
+    expect(
+      shouldSuppressUiCard(
+        { type: "tasks", filter: "active" },
+        { role: "assistant", hasRelatedEntities: true }
+      )
+    ).toBe(true);
+
+    const owners = computeLatestSingletonOwners([
+      {
+        id: "m1",
+        role: "assistant",
+        uiCards: [{ type: "tasks", filter: "active" }],
+      },
+      {
+        id: "m2",
+        role: "assistant",
+        relatedTaskIds: ["team:tm-1"],
+        uiCards: [{ type: "tasks", taskIds: ["t1", "t2"] }],
+      },
+      {
+        id: "m3",
+        role: "assistant",
+        uiCards: [{ type: "workflow" }],
+      },
+      {
+        id: "m4",
+        role: "assistant",
+        uiCards: [{ type: "workflows" }],
+      },
+    ]);
+
+    expect(owners).toEqual({
+      tasks: "m1",
+      workflows: "m4",
+    });
+
+    // When taskMap/teamMap are supplied, deleted relatedTaskIds do not block an unscoped tasks card
+    const ownersWithDeletedRef = computeLatestSingletonOwners(
+      [
+        {
+          id: "m1",
+          role: "assistant",
+          uiCards: [{ type: "tasks", filter: "active" }],
+        },
+        {
+          id: "m2",
+          role: "assistant",
+          relatedTaskIds: ["deleted-task-id"],
+          uiCards: [{ type: "tasks", filter: "active" }],
+        },
+      ],
+      new Map(),
+      new Map()
+    );
+    expect(ownersWithDeletedRef).toEqual({ tasks: "m2" });
   });
 });
 

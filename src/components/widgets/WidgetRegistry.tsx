@@ -9,6 +9,8 @@ import { WorkflowWidget } from "./WorkflowWidget";
 import { BacklogWidget } from "./BacklogWidget";
 import { WidgetPersistKeyProvider } from "./CollapsibleWidgetShell";
 import {
+  canonicalWidgetType,
+  getWidgetCardLifecycle,
   getWidgetLifecycle,
   type NextActionChip,
   type UiCardSpec,
@@ -124,19 +126,23 @@ export const WidgetList: React.FC<{
     return (
       <div className="mt-2.5 space-y-2">
         {cards.map((card, idx) => {
-          const reg = WIDGET_REGISTRY[card.type];
+          const canonicalType = canonicalWidgetType(card.type);
+          const reg = WIDGET_REGISTRY[canonicalType];
           if (!reg) return null;
 
-          const latestOwnerId = latestSingletonOwners?.[card.type];
+          const cardLifecycle = getWidgetCardLifecycle(card);
+          const latestOwnerId =
+            latestSingletonOwners?.[canonicalType] ??
+            latestSingletonOwners?.[card.type];
           if (
-            reg.lifecycle === "live-singleton" &&
+            cardLifecycle === "live-singleton" &&
             messageId &&
             latestOwnerId &&
             latestOwnerId !== messageId
           ) {
             return (
               <SupersededWidgetStub
-                key={`${card.type}-stub-${idx}`}
+                key={`${canonicalType}-stub-${idx}`}
                 title={t(reg.titleKey)}
                 targetMessageId={latestOwnerId}
                 onJumpToMessage={onJumpToMessage}
@@ -146,11 +152,11 @@ export const WidgetList: React.FC<{
 
           const Renderer = reg.component;
           const persistKey = messageId
-            ? `${messageId}:${card.type}:${idx}`
+            ? `${messageId}:${canonicalType}:${idx}`
             : undefined;
           return (
             <WidgetPersistKeyProvider
-              key={`${card.type}-${String(card.projectId ?? card.taskId ?? idx)}-${idx}`}
+              key={`${canonicalType}-${String(card.projectId ?? card.taskId ?? idx)}-${idx}`}
               persistKey={persistKey}
             >
               <Renderer card={card} ctx={ctx} />
