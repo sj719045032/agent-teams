@@ -54,7 +54,6 @@ import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge } from "../RunLocationBadge";
-import { StepActivityText } from "../StepActivityText";
 import {
   appStoreActions,
   formatTaskProjectLabel,
@@ -636,24 +635,6 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         />
                       </div>
                     </div>
-
-                    {(isRun || isWait || isErr) && (
-                      <div className="mt-1 pl-3.5 text-[11px] text-slate-400 flex items-center min-w-0">
-                        <StepActivityText
-                          text={
-                            isErr
-                              ? task.errorMessage || task.latestStepText
-                              : isWait
-                              ? task.waitingReason || task.latestStepText
-                              : task.latestStepText
-                          }
-                          kind={
-                            isErr || isWait ? "step" : task.latestStepKind
-                          }
-                          iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
-                        />
-                      </div>
-                    )}
                   </div>
                 );
               })

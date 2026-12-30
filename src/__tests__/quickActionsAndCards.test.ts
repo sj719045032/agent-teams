@@ -823,19 +823,32 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
       diffAdditions: 0,
       diffDeletions: 0,
     });
+    const runningTask = makeTask({
+      id: "t-running",
+      title: "Live research task",
+      status: "running",
+      isolationType: "direct",
+      diffFilesCount: 0,
+      diffAdditions: 0,
+      diffDeletions: 0,
+      latestStepText: "执行命令: curl -sS https://api.github.com/repos/example",
+      latestStepKind: "step",
+    });
 
-    // 1. TopBarTasksPopover renders exactly 1 primary quick button for safe/review/PR rows and 0 for protected row
+    // 1. TopBarTasksPopover renders exactly 1 primary quick button for safe/review/PR/running rows, 0 for protected row,
+    // and omits noisy live step/thought subtitle lines from task cards.
     const topBarTasksHtml = renderToStaticMarkup(
       React.createElement(I18nProvider, {
         initialLocale: "zh-CN",
         children: React.createElement(TopBarTasksPopover, {
           standaloneTasks: [
+            runningTask,
             safeArchiveTask,
             pendingReviewTask,
             openPrWithDiffTask,
             protectedTask,
           ],
-          runningCount: 0,
+          runningCount: 1,
           attentionCount: 0,
           compact: false,
           isOpen: true,
@@ -855,6 +868,7 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
       })
     );
 
+    expect(topBarTasksHtml).toContain('data-testid="topbar-primary-stop-t-running"');
     expect(topBarTasksHtml).toContain('data-testid="topbar-primary-archive-t-safe"');
     expect(topBarTasksHtml).toContain('data-testid="topbar-primary-view-diff-t-review"');
     expect(topBarTasksHtml).toContain('data-testid="topbar-primary-open-pr-t-pr"');
@@ -862,8 +876,12 @@ describe("Simplified UI surfaces & RowOverflowMenu", () => {
     expect(topBarTasksHtml).not.toContain('data-testid="topbar-primary-view-diff-t-pr"');
     // Protected row must NOT expose inline archive
     expect(topBarTasksHtml).not.toContain('data-testid="topbar-primary-archive-t-protected"');
-    // Total primary actions across the 4 rows: 1 (safe) + 1 (review) + 1 (pr) + 0 (protected) = 3
-    expect(topBarTasksHtml.match(/data-primary-action="/g)?.length).toBe(3);
+    // TopBar task list cards omit bottom live activity / thought subtitle lines
+    expect(topBarTasksHtml).not.toContain(
+      "执行命令: curl -sS https://api.github.com/repos/example"
+    );
+    // Total primary actions across the 5 rows: 1 (running) + 1 (safe) + 1 (review) + 1 (pr) + 0 (protected) = 4
+    expect(topBarTasksHtml.match(/data-primary-action="/g)?.length).toBe(4);
 
     // 2. Conversation stream task cards (MasterRelatedEntities -> InlineTaskCard) apply identical single-primary-action rules
     const streamHtml = renderToStaticMarkup(
