@@ -7,18 +7,14 @@ import {
   ChevronDown,
   Code2,
   CornerDownLeft,
-  ExternalLink,
   FileDiff,
   GitMerge,
   GitPullRequest,
   PauseCircle,
-  Play,
   Radar,
   RefreshCw,
   Search,
   ShieldAlert,
-  ShieldCheck,
-  Square,
   Trash2,
   XCircle,
 } from "lucide-react";
@@ -37,7 +33,10 @@ import {
   assessTaskArchiveSafety,
   partitionBatchArchiveCandidates,
 } from "../../utils/closureSafety";
-import { resolveTaskCardCapabilities } from "../../utils/cardQuickActions";
+import {
+  resolveTaskCardCapabilities,
+  resolveTaskPrimaryQuickAction,
+} from "../../utils/cardQuickActions";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
@@ -46,6 +45,7 @@ import {
   formatTaskArchiveButtonTitle,
 } from "../ClosureSafetyBadge";
 import { TaskArchiveAction } from "../SafeArchiveAction";
+import { TaskPrimaryActionButton } from "../TaskPrimaryActionButton";
 import {
   RowOverflowMenu,
   type RowOverflowMenuItem,
@@ -54,7 +54,6 @@ import { useTaskArchivePreflights } from "../../hooks/useTaskArchivePreflights";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge } from "../RunLocationBadge";
-import { StepActivityText } from "../StepActivityText";
 import {
   appStoreActions,
   formatTaskProjectLabel,
@@ -337,8 +336,37 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                 });
                 const hasDiff = caps.hasDiff;
                 const preflight = assessTaskArchiveSafety(task, safetyCtx);
+                const primaryAction = resolveTaskPrimaryQuickAction(task, {
+                  caps,
+                  preflight,
+                  hasUnarchiveHandler: true,
+                });
 
                 const overflowItems: RowOverflowMenuItem[] = [];
+                if (caps.canOpenPr && task.prUrl && primaryAction !== "open_pr") {
+                  overflowItems.push({
+                    id: "task.open_pr",
+                    label: t("artifactDrawer.pr.openInBrowser"),
+                    icon: <GitPullRequest className="w-3.5 h-3.5 text-indigo-300" />,
+                    testId: `topbar-open-pr-task-${task.id}`,
+                    onSelect: () => {
+                      void api.openExternalUrl(task.prUrl!);
+                    },
+                  });
+                }
+                if (hasDiff && primaryAction !== "view_diff") {
+                  overflowItems.push({
+                    id: "task.view_diff",
+                    label: t("common.actions.viewDiff"),
+                    title: t("topBar.tasks.viewDiffTitle"),
+                    icon: <FileDiff className="w-3.5 h-3.5 text-indigo-300" />,
+                    testId: `topbar-view-diff-task-${task.id}`,
+                    onSelect: () => {
+                      onClose();
+                      onInspectTask(task.id, "diff");
+                    },
+                  });
+                }
                 if (caps.canRunVerify && onRunTaskVerification) {
                   overflowItems.push({
                     id: "task.verify",
@@ -418,18 +446,21 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                   },
                 });
                 if (isArch) {
-                  overflowItems.push({
-                    id: "task.unarchive",
-                    dividerBefore: true,
-                    label: t("common.actions.unarchive"),
-                    title: t("topBar.tasks.unarchiveTitle"),
-                    icon: (
-                      <ArchiveRestore className="w-3.5 h-3.5 text-slate-400" />
-                    ),
-                    onSelect: () => onUnarchiveTask(task.id),
-                  });
+                  if (primaryAction !== "unarchive") {
+                    overflowItems.push({
+                      id: "task.unarchive",
+                      dividerBefore: true,
+                      label: t("common.actions.unarchive"),
+                      title: t("topBar.tasks.unarchiveTitle"),
+                      icon: (
+                        <ArchiveRestore className="w-3.5 h-3.5 text-slate-400" />
+                      ),
+                      onSelect: () => onUnarchiveTask(task.id),
+                    });
+                  }
                   overflowItems.push({
                     id: "task.delete_permanent",
+                    dividerBefore: primaryAction === "unarchive",
                     render: ({ closeMenu, dangerItemClassName, trackClick }) => (
                       <ConfirmPopover
                         title={t("common.confirm.deleteTaskPermanent")}
@@ -456,7 +487,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                       </ConfirmPopover>
                     ),
                   });
-                } else if (!isRun) {
+                } else if (!isRun && primaryAction !== "archive") {
                   overflowItems.push({
                     id: "task.archive",
                     dividerBefore: true,
@@ -580,90 +611,22 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         className="flex items-center gap-1 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {isWait && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              trackUiAction(
-                                "task.quick_approve",
-                                "topbar_tasks_popover"
-                              );
-                              onQuickApprove(task.id);
-                            }}
-                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-100 hover:bg-amber-500/35 text-[10.5px] font-medium cursor-pointer"
-                          >
-                            <ShieldCheck className="w-3 h-3" />
-                            {t("topBar.tasks.approveShort")}
-                          </button>
-                        )}
-                        {isRun && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              trackUiAction("task.stop", "topbar_tasks_popover");
-                              onStopTask(task.id);
-                            }}
-                            title={t("topBar.tasks.stopTitle")}
-                            className="p-1 rounded text-rose-300 hover:bg-rose-500/20 cursor-pointer"
-                          >
-                            <Square className="w-3 h-3 fill-current" />
-                          </button>
-                        )}
-                        {(isStop || isErr) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              trackUiAction(
-                                "task.resume",
-                                "topbar_tasks_popover"
-                              );
-                              onResumeTask(task);
-                            }}
-                            title={
-                              isErr
-                                ? t("common.actions.retry")
-                                : t("common.actions.resume")
-                            }
-                            className="p-1 rounded text-sky-300 hover:bg-sky-500/20 cursor-pointer"
-                          >
-                            <Play className="w-3 h-3 fill-current" />
-                          </button>
-                        )}
-                        {caps.canOpenPr && task.prUrl && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              trackUiAction(
-                                "task.open_pr",
-                                "topbar_tasks_popover"
-                              );
-                              void api.openExternalUrl(task.prUrl!);
-                            }}
-                            title={t("artifactDrawer.pr.openInBrowser")}
-                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10.5px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 cursor-pointer"
-                          >
-                            <GitPullRequest className="w-3 h-3" />
-                            <span>PR</span>
-                            <ExternalLink className="w-2.5 h-2.5 opacity-80" />
-                          </button>
-                        )}
-                        {isDone && hasDiff && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              trackUiAction(
-                                "task.view_diff",
-                                "topbar_tasks_popover"
-                              );
-                              onClose();
-                              onInspectTask(task.id, "diff");
-                            }}
-                            title={t("topBar.tasks.viewDiffTitle")}
-                            className="p-1 rounded text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
-                          >
-                            <FileDiff className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                        <TaskPrimaryActionButton
+                          task={task}
+                          action={primaryAction}
+                          preflight={preflight}
+                          density="compact"
+                          telemetrySurface="topbar_tasks_popover"
+                          onQuickApprove={onQuickApprove}
+                          onStopTask={onStopTask}
+                          onResumeTask={onResumeTask}
+                          onViewDiff={() => {
+                            onClose();
+                            onInspectTask(task.id, "diff");
+                          }}
+                          onArchiveTask={onArchiveTask}
+                          onUnarchiveTask={onUnarchiveTask}
+                        />
                         <RowOverflowMenu
                           items={overflowItems}
                           testId={`topbar-task-overflow-${task.id}`}
@@ -672,24 +635,6 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         />
                       </div>
                     </div>
-
-                    {(isRun || isWait || isErr) && (
-                      <div className="mt-1 pl-3.5 text-[11px] text-slate-400 flex items-center min-w-0">
-                        <StepActivityText
-                          text={
-                            isErr
-                              ? task.errorMessage || task.latestStepText
-                              : isWait
-                              ? task.waitingReason || task.latestStepText
-                              : task.latestStepText
-                          }
-                          kind={
-                            isErr || isWait ? "step" : task.latestStepKind
-                          }
-                          iconClassName="w-3 h-3 text-indigo-300/80 shrink-0"
-                        />
-                      </div>
-                    )}
                   </div>
                 );
               })

@@ -18,6 +18,7 @@ import { useI18n } from "../i18n";
 import {
   getTaskClosureDisplayBadge,
   getTeamClosureDisplayBadge,
+  isTaskSafeToArchive,
   type ClosureDisplayBadge,
 } from "../utils/closureSafety";
 
@@ -89,11 +90,7 @@ export function formatTaskArchiveButtonTitle(
   preflight: TaskArchivePreflight,
   t: TranslateFn
 ): string {
-  if (
-    preflight.closureStage === "closed" &&
-    preflight.riskLevel === "safe" &&
-    preflight.safeForBatchArchive
-  ) {
+  if (isTaskSafeToArchive(preflight)) {
     return t("archiveSafety.archiveBtnSafeTitle");
   }
   if (preflight.requiresConfirmation && preflight.reasons.length > 0) {

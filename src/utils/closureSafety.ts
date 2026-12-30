@@ -642,6 +642,23 @@ export interface ClosureDisplayBadge {
 }
 
 /**
+ * True when a task is settled (`closed`), risk-free (`safe`), and eligible for
+ * immediate 1-click safe archival without confirmation.
+ */
+export function isTaskSafeToArchive(
+  preflight: Pick<
+    TaskArchivePreflight,
+    "closureStage" | "riskLevel" | "safeForBatchArchive"
+  >
+): boolean {
+  return (
+    preflight.closureStage === "closed" &&
+    preflight.riskLevel === "safe" &&
+    preflight.safeForBatchArchive
+  );
+}
+
+/**
  * Computes the orthogonal business-closure badge to display on a task row/card/header:
  * - Completed & settled without active planning or unmerged changes -> `"safeToArchive"` (emerald)
  * - Active workflow / pending continuation -> violet protection badge
@@ -675,11 +692,7 @@ export function getTaskClosureDisplayBadge(
       return { key: "pendingAcceptance", tone: "amber" };
     }
   }
-  if (
-    preflight.closureStage === "closed" &&
-    preflight.riskLevel === "safe" &&
-    preflight.safeForBatchArchive
-  ) {
+  if (isTaskSafeToArchive(preflight)) {
     return { key: "safeToArchive", tone: "emerald" };
   }
   return null;

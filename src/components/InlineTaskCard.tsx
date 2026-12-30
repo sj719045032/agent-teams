@@ -7,16 +7,12 @@ import {
   Clock,
   Code2,
   CornerDownLeft,
-  ExternalLink,
   FileDiff,
   GitMerge,
   GitPullRequest,
   Loader2,
   PauseCircle,
-  Play,
   RefreshCw,
-  ShieldCheck,
-  Square,
   Users,
   XCircle,
 } from "lucide-react";
@@ -33,10 +29,12 @@ import {
 } from "../store/appStore";
 import { getTaskStatusFlags } from "../utils/status";
 import { assessTaskArchiveSafety } from "../utils/closureSafety";
-import { resolveTaskCardCapabilities } from "../utils/cardQuickActions";
+import {
+  resolveTaskCardCapabilities,
+  resolveTaskPrimaryQuickAction,
+} from "../utils/cardQuickActions";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { ProviderBadge } from "./ProviderBadge";
-import { CiStatusBadge } from "./CiStatusBadge";
 import { RunLocationBadge } from "./RunLocationBadge";
 import { StepActivityText } from "./StepActivityText";
 import {
@@ -44,6 +42,7 @@ import {
   formatTaskArchiveButtonTitle,
 } from "./ClosureSafetyBadge";
 import { TaskArchiveAction } from "./SafeArchiveAction";
+import { TaskPrimaryActionButton } from "./TaskPrimaryActionButton";
 import { ConfirmPopover } from "./ConfirmPopover";
 import {
   RowOverflowMenu,
@@ -123,6 +122,15 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
         }),
       [task, project, latestVerification]
     );
+    const primaryAction = useMemo(
+      () =>
+        resolveTaskPrimaryQuickAction(task, {
+          caps,
+          preflight,
+          hasUnarchiveHandler: Boolean(onUnarchiveTask),
+        }),
+      [task, caps, preflight, onUnarchiveTask]
+    );
     const displayTitle =
       task.teamId && task.memberName
         ? task.title.replace(
@@ -182,6 +190,27 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
     };
 
     const overflowItems: RowOverflowMenuItem[] = [];
+    if (caps.canOpenPr && task.prUrl && primaryAction !== "open_pr") {
+      overflowItems.push({
+        id: "task.open_pr",
+        label: t("artifactDrawer.pr.openInBrowser"),
+        icon: <GitPullRequest className="w-3.5 h-3.5 text-indigo-300" />,
+        testId: `inline-open-pr-task-${task.id}`,
+        onSelect: () => {
+          void api.openExternalUrl(task.prUrl!);
+        },
+      });
+    }
+    if (caps.hasDiff && primaryAction !== "view_diff") {
+      overflowItems.push({
+        id: "task.view_diff",
+        label: t("common.actions.viewDiff"),
+        title: t("topBar.tasks.viewDiffTitle"),
+        icon: <FileDiff className="w-3.5 h-3.5 text-indigo-300" />,
+        testId: `inline-view-diff-task-${task.id}`,
+        onSelect: () => onInspectTask(task.id, "diff"),
+      });
+    }
     if (caps.canRunVerify && onRunTaskVerification) {
       overflowItems.push({
         id: "task.verify",
@@ -242,7 +271,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
       icon: <CornerDownLeft className="w-3.5 h-3.5 text-indigo-300" />,
       onSelect: () => onQuoteTaskToMaster(task),
     });
-    if (isDone) {
+    if (!isRunning && !isArchived && primaryAction !== "archive") {
       overflowItems.push({
         id: "task.archive",
         dividerBefore: true,
@@ -275,7 +304,7 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
         ),
       });
     }
-    if (isArchived && onUnarchiveTask) {
+    if (isArchived && onUnarchiveTask && primaryAction !== "unarchive") {
       overflowItems.push({
         id: "task.unarchive",
         dividerBefore: true,
@@ -367,40 +396,11 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
             )}
           </div>
 
-          {/* Right: Primary Action(s) + Overflow Menu */}
+          {/* Right: 1 Primary Action + Overflow Menu */}
           <div
             className="flex items-center gap-1 shrink-0"
             onClick={(e) => e.stopPropagation()}
           >
-            {isRunning && (
-              <button
-                type="button"
-                onClick={() => {
-                  trackUiAction("task.stop", "inline_task_card");
-                  onStopTask(task.id);
-                }}
-                title={t("topBar.tasks.stopTitle")}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-rose-300 bg-rose-500/12 hover:bg-rose-500/25 border border-rose-500/20 transition-colors cursor-pointer"
-              >
-                <Square className="w-2.5 h-2.5 fill-current" />
-                {t("common.actions.stop")}
-              </button>
-            )}
-
-            {isWaiting && (
-              <button
-                type="button"
-                onClick={() => {
-                  trackUiAction("task.quick_approve", "inline_task_card");
-                  onQuickApprove(task.id);
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-amber-100 bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/35 transition-colors cursor-pointer"
-              >
-                <ShieldCheck className="w-3 h-3" />
-                {t("common.actions.quickApprove")}
-              </button>
-            )}
-
             {isStandby ? (
               <span
                 title={t("masterChat.inlineCard.standbyTitle")}
@@ -409,57 +409,19 @@ export const InlineTaskCard: React.FC<InlineTaskCardProps> = React.memo(
                 {t("masterChat.inlineCard.standbyLabel")}
               </span>
             ) : (
-              (isStopped || isError) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    trackUiAction("task.resume", "inline_task_card");
-                    onResumeTask(task);
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-sky-100 bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/30 transition-colors cursor-pointer"
-                >
-                  <Play className="w-2.5 h-2.5 fill-current" />
-                  {isError
-                    ? t("common.actions.retry")
-                    : t("common.actions.resume")}
-                </button>
-              )
-            )}
-
-            {caps.canOpenPr && task.prUrl && (
-              <>
-                {!isArchived && task.isolationType !== "worktree_cleaned" && (
-                  <CiStatusBadge taskId={task.id} compact />
-                )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    trackUiAction("task.open_pr", "inline_task_card");
-                    void api.openExternalUrl(task.prUrl!);
-                  }}
-                  title={t("artifactDrawer.pr.openInBrowser")}
-                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/32 border border-indigo-400/35 transition-colors cursor-pointer shrink-0"
-                >
-                  <GitPullRequest className="w-3 h-3" />
-                  <span>PR</span>
-                  <ExternalLink className="w-2.5 h-2.5 opacity-80" />
-                </button>
-              </>
-            )}
-
-            {isDone && caps.hasDiff && (
-              <button
-                type="button"
-                onClick={() => {
-                  trackUiAction("task.view_diff", "inline_task_card");
-                  onInspectTask(task.id, "diff");
-                }}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium text-indigo-200 bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/30 transition-colors cursor-pointer"
-              >
-                <FileDiff className="w-3 h-3" />
-                {t("common.actions.viewDiff")}
-              </button>
+              <TaskPrimaryActionButton
+                task={task}
+                action={primaryAction}
+                preflight={preflight}
+                density="inline"
+                telemetrySurface="inline_task_card"
+                onQuickApprove={onQuickApprove}
+                onStopTask={onStopTask}
+                onResumeTask={onResumeTask}
+                onViewDiff={() => onInspectTask(task.id, "diff")}
+                onArchiveTask={onArchiveTask}
+                onUnarchiveTask={onUnarchiveTask}
+              />
             )}
 
             {isArchived && !onUnarchiveTask && (
