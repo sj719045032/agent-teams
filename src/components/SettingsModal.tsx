@@ -65,7 +65,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const hasFrontendErrorAttention = useFrontendTelemetrySelector(
     (s) => s.errorCount > 0
   );
-  const hasUpdateAttention = isUpdateActionable(updater.status);
+  const hasUpdateAttention =
+    isUpdateActionable(updater.status) ||
+    updater.status === AppUpdateStatus.Error;
   const [activeTab, setActiveTab] = useState<SettingsTab>("engines");
   const [form, setForm] = useState<AppSettings>({
     ...settings,
@@ -308,6 +310,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         className={`w-1.5 h-1.5 rounded-full ${
                           hasFrontendErrorAttention
                             ? "bg-amber-400"
+                            : updater.status === AppUpdateStatus.Error
+                            ? "bg-rose-400"
                             : updater.status === AppUpdateStatus.Ready
                             ? "bg-emerald-400"
                             : "bg-indigo-400"

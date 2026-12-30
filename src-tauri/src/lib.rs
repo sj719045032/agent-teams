@@ -1333,6 +1333,42 @@ async fn run_worktree_gc(
         .map_err(|e| e.to_string())
 }
 
+fn sanitize_updater_log_field(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut truncated: String = trimmed.chars().take(max_chars).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+fn format_updater_log_entry(stage: &str, message: &str) -> String {
+    let safe_stage = sanitize_updater_log_field(stage, 32);
+    let safe_stage = if safe_stage.is_empty() {
+        "unknown".to_string()
+    } else {
+        safe_stage
+    };
+    let safe_message = sanitize_updater_log_field(message, 500);
+    format!("stage={} {}", safe_stage, safe_message)
+}
+
+#[tauri::command]
+fn log_updater_event(level: String, stage: String, message: String) {
+    let entry = format_updater_log_entry(&stage, &message);
+    match level.trim().to_ascii_lowercase().as_str() {
+        "error" => logging::error("updater", &entry),
+        "warn" | "warning" => logging::warn("updater", &entry),
+        _ => logging::info("updater", &entry),
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     if !agent_teams_core::models::has_custom_data_dir_env() {
@@ -1515,6 +1551,7 @@ pub fn run() {
             attach_continuation_goal,
             clear_continuation_goal,
             run_worktree_gc,
+            log_updater_event,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");
@@ -1530,8 +1567,24 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_external_http_url;
+    use super::{format_updater_log_entry, sanitize_updater_log_field, validate_external_http_url};
     use agent_teams_core::orchestrator::parse_ide_command;
+
+    #[test]
+    fn test_format_updater_log_entry_sanitizes_control_chars_and_truncates() {
+        assert_eq!(
+            format_updater_log_entry("download\n", "failed:\tnetwork\r\ntimeout"),
+            "stage=download failed: network  timeout"
+        );
+        assert_eq!(
+            format_updater_log_entry("   ", "ok"),
+            "stage=unknown ok"
+        );
+        let long_msg = "啊".repeat(600);
+        let truncated = sanitize_updater_log_field(&long_msg, 500);
+        assert_eq!(truncated.chars().count(), 501);
+        assert!(truncated.ends_with('…'));
+    }
 
     #[test]
     fn test_parse_ide_command_blocks_shell_injection() {

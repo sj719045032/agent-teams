@@ -11,6 +11,7 @@ import {
 import type { DiagnosticExportResult, TelemetrySummary } from "../../types";
 import { useI18n } from "../../i18n";
 import {
+  AppUpdateStage,
   AppUpdateStatus,
   appUpdater,
   computeDownloadPercent,
@@ -18,6 +19,7 @@ import {
   useAppUpdater,
 } from "../../lib/appUpdater";
 import {
+  appStoreActions,
   isTeamRunning,
   selectStandaloneTaskCounts,
   useAppStore,
@@ -69,6 +71,34 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
     updater.downloadedBytes,
     updater.totalBytes
   );
+  const updateBusy = isUpdateBusy(updater.status, updater.relaunching);
+  const isDownloadError =
+    updater.status === AppUpdateStatus.Error &&
+    updater.failedStage === AppUpdateStage.Download &&
+    Boolean(updater.latestVersion);
+  const isRelaunchError =
+    updater.status === AppUpdateStatus.Error &&
+    updater.failedStage === AppUpdateStage.Relaunch;
+
+  const handleDownloadUpdate = async () => {
+    const res = await appUpdater.downloadAndInstall();
+    if (!res.ok) {
+      appStoreActions.pushToast({
+        type: "error",
+        text: t("updater.statusDownloadError", { error: res.error }),
+      });
+    }
+  };
+
+  const handleRelaunchUpdate = async () => {
+    const res = await appUpdater.relaunchApp();
+    if (!res.ok) {
+      appStoreActions.pushToast({
+        type: "error",
+        text: t("updater.statusRelaunchError", { error: res.error }),
+      });
+    }
+  };
 
   return (
     <>
@@ -83,7 +113,13 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                 v{updater.currentVersion}
               </span>
             </div>
-            <p className="text-[11.5px] text-slate-400 mt-0.5">
+            <p
+              className={`text-[11.5px] mt-0.5 break-words ${
+                updater.status === AppUpdateStatus.Error
+                  ? "text-rose-300"
+                  : "text-slate-400"
+              }`}
+            >
               {updater.status === AppUpdateStatus.Checking
                 ? t("updater.statusChecking")
                 : updater.status === AppUpdateStatus.UpToDate
@@ -101,58 +137,88 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
                     version: updater.latestVersion ?? "",
                   })
                 : updater.status === AppUpdateStatus.Error
-                ? t("updater.statusError", { error: updater.error ?? "" })
+                ? updater.failedStage === AppUpdateStage.Download
+                  ? t("updater.statusDownloadError", {
+                      error: updater.error ?? "",
+                    })
+                  : updater.failedStage === AppUpdateStage.Relaunch
+                  ? t("updater.statusRelaunchError", {
+                      error: updater.error ?? "",
+                    })
+                  : t("updater.statusError", { error: updater.error ?? "" })
                 : t("updater.sectionDesc")}
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {updater.status === AppUpdateStatus.Available ? (
+            {(updater.status === AppUpdateStatus.Available ||
+              isDownloadError) && (
               <button
                 type="button"
-                onClick={() => void appUpdater.downloadAndInstall()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 cursor-pointer transition-colors"
+                disabled={updateBusy}
+                onClick={() => void handleDownloadUpdate()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-indigo-600 hover:bg-indigo-500 cursor-pointer disabled:opacity-45 transition-colors"
               >
                 <Download className="w-3.5 h-3.5" />
-                {t("updater.downloadBtn")}
+                {isDownloadError
+                  ? t("updater.retryDownloadBtn")
+                  : t("updater.downloadBtn")}
               </button>
-            ) : updater.status === AppUpdateStatus.Ready ? (
+            )}
+
+            {(updater.status === AppUpdateStatus.Ready || isRelaunchError) && (
               <button
                 type="button"
-                onClick={() => void appUpdater.relaunchApp()}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 cursor-pointer transition-colors"
+                disabled={updater.relaunching}
+                onClick={() => void handleRelaunchUpdate()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-white bg-emerald-600 hover:bg-emerald-500 cursor-pointer disabled:opacity-50 transition-colors"
               >
-                <RotateCw className="w-3.5 h-3.5" />
-                {activeWorkCount > 0
+                {updater.relaunching ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RotateCw className="w-3.5 h-3.5" />
+                )}
+                {updater.relaunching
+                  ? t("updater.relaunchingBtn")
+                  : isRelaunchError
+                  ? t("updater.retryRelaunchBtn")
+                  : activeWorkCount > 0
                   ? t("updater.relaunchAnywayBtn")
                   : t("updater.relaunchBtn")}
               </button>
-            ) : (
-              <button
-                type="button"
-                disabled={isUpdateBusy(updater.status)}
-                onClick={() => void appUpdater.checkForUpdates({ silent: false })}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 cursor-pointer disabled:opacity-40 transition-colors"
-              >
-                {isUpdateBusy(updater.status) ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5" />
-                )}
-                {t("updater.checkBtn")}
-              </button>
             )}
+
+            {updater.status !== AppUpdateStatus.Available &&
+              updater.status !== AppUpdateStatus.Downloading &&
+              updater.status !== AppUpdateStatus.Ready && (
+                <button
+                  type="button"
+                  disabled={updateBusy}
+                  onClick={() =>
+                    void appUpdater.checkForUpdates({ silent: false })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-indigo-200 bg-indigo-500/15 hover:bg-indigo-500/25 border border-indigo-400/25 cursor-pointer disabled:opacity-40 transition-colors"
+                >
+                  {updateBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  {t("updater.checkBtn")}
+                </button>
+              )}
           </div>
         </div>
 
-        {updater.status === AppUpdateStatus.Ready && activeWorkCount > 0 && (
-          <div className="rounded-lg bg-amber-500/[0.08] border border-amber-400/25 px-3 py-1.5 flex items-center gap-2 text-[11.5px] text-amber-200">
-            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            <span>
-              {t("updater.runningTasksWarning", { count: activeWorkCount })}
-            </span>
-          </div>
-        )}
+        {(updater.status === AppUpdateStatus.Ready || isRelaunchError) &&
+          activeWorkCount > 0 && (
+            <div className="rounded-lg bg-amber-500/[0.08] border border-amber-400/25 px-3 py-1.5 flex items-center gap-2 text-[11.5px] text-amber-200">
+              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>
+                {t("updater.runningTasksWarning", { count: activeWorkCount })}
+              </span>
+            </div>
+          )}
       </div>
 
       {/* Backend Observability (Master / Worker / MCP / Providers) */}

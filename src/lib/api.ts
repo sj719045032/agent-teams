@@ -446,6 +446,8 @@ export const api = {
     }),
   runWorktreeGc: (dryRun = false, minAgeSecs = 3600) =>
     invoke<WorktreeGcReport>("run_worktree_gc", { dryRun, minAgeSecs }),
+  logUpdaterEvent: (level: string, stage: string, message: string) =>
+    invoke<void>("log_updater_event", { level, stage, message }),
 
   saveAttachmentBytes: (bytes: number[], fileName?: string) =>
     invoke<Attachment>("save_attachment_bytes", {
