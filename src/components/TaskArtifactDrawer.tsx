@@ -177,6 +177,7 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
             hasRemote={ctrl.hasRemote}
             activePrUrl={ctrl.activePrUrl}
             isPrMerged={ctrl.isPrMerged}
+            isLocallyMerged={ctrl.isLocallyMerged}
             canCreatePr={ctrl.canCreatePr}
             canMerge={ctrl.canMerge}
             canDirectPush={ctrl.canDirectPush}
@@ -268,14 +269,27 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               >
                 <FileDiff className="w-3.5 h-3.5" />
                 {t("artifactDrawer.tabDiff")}
-                {ctrl.hasDiff && (
-                  <span className="text-[10.5px] font-mono">
-                    <span className="text-emerald-400">
-                      +{task.diffAdditions}
-                    </span>{" "}
-                    <span className="text-rose-400">-{task.diffDeletions}</span>
-                  </span>
-                )}
+                {(() => {
+                  const hasLiveDiff = (ctrl.diff?.files?.length ?? 0) > 0;
+                  const showStats = ctrl.hasDiff || hasLiveDiff;
+                  if (!showStats) return null;
+                  const displayAdditions = hasLiveDiff
+                    ? ctrl.diff!.totalAdditions
+                    : task.diffAdditions;
+                  const displayDeletions = hasLiveDiff
+                    ? ctrl.diff!.totalDeletions
+                    : task.diffDeletions;
+                  return (
+                    <span className="text-[10.5px] font-mono">
+                      <span className="text-emerald-400">
+                        +{displayAdditions}
+                      </span>{" "}
+                      <span className="text-rose-400">
+                        -{displayDeletions}
+                      </span>
+                    </span>
+                  );
+                })()}
               </button>
             </div>
 
@@ -321,6 +335,15 @@ export const TaskArtifactDrawer: React.FC<TaskArtifactDrawerProps> = ({
               workdir={task.workdir}
               baseBranch={ctrl.effectiveBaseBranch}
               isolationType={task.isolationType}
+              historicalStats={
+                ctrl.hasDiff
+                  ? {
+                      filesCount: task.diffFilesCount,
+                      additions: task.diffAdditions,
+                      deletions: task.diffDeletions,
+                    }
+                  : undefined
+              }
             />
           ) : ctrl.tab === "swarm" && ctrl.nativeSwarm ? (
             <NativeSwarmPanel

@@ -1225,6 +1225,21 @@ pub struct DiffFile {
     pub deletions: i64,
 }
 
+/// Explicit semantic scope describing what Git range a [`DiffResult`] represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffScope {
+    /// Live uncommitted / unmerged changes relative to the active base reference (`merge-base` or `HEAD`).
+    #[default]
+    Working,
+    /// Worktree feature branch has already been merged into `base_branch`; showing its historical branch diff.
+    MergedBranch,
+    /// Direct-mode task committed changes on the branch; showing commits since its launch baseline.
+    CommittedDirect,
+    /// Task does not own workspace diffs (e.g. shared team reviewer or cleaned worktree).
+    NotTracked,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffResult {
@@ -1234,6 +1249,10 @@ pub struct DiffResult {
     pub total_deletions: i64,
     pub branch: String,
     pub is_git_repo: bool,
+    #[serde(default)]
+    pub scope: DiffScope,
+    #[serde(default)]
+    pub base_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1263,6 +1282,8 @@ pub struct TaskGitContext {
     pub default_base_branch: String,
     pub target_branches: Vec<String>,
     pub pr_state: Option<String>,
+    #[serde(default)]
+    pub branch_merged: bool,
 }
 
 /// Read-only remote PR metadata returned by hosting provider CLI (`gh pr view`).

@@ -6,6 +6,7 @@ import type {
 } from "../../types";
 import { api } from "../../lib/api";
 import { getTaskStatusFlags } from "../../utils/status";
+import { taskHasCodeDiff, taskTracksCodeDiff } from "../../utils/closureSafety";
 import { appStoreActions, useAppStore } from "../../store/appStore";
 import { formatDuration } from "../../lib/format";
 import { useI18n } from "../../i18n";
@@ -48,8 +49,8 @@ export function useTaskDrawerController({
       : undefined
   );
   const { isRunning, isStandby, isDone, isArchived } = getTaskStatusFlags(task);
-  const hasDiff =
-    task.diffFilesCount > 0 || task.diffAdditions > 0 || task.diffDeletions > 0;
+  const tracksCodeDiff = taskTracksCodeDiff(task);
+  const hasDiff = tracksCodeDiff && taskHasCodeDiff(task);
 
   const [tab, setTab] = useState<ArtifactTab>(() => {
     if (initialTab) return initialTab;

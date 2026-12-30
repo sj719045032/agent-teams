@@ -459,6 +459,11 @@ export const zhCN = {
       truncatedNotice:
         "Diff 内容超出 300KB 上限已截断，建议在 IDE 中查看完整改动。",
       vsBase: "相对 {base}",
+      mergedBranchBadge: "已合入 {base} · 历史变更",
+      committedDirectBadge: "已提交至当前分支 · 相对基线 {base}",
+      worktreeCleanedNotice: "独立 Worktree 已清理并归档，本地 Diff 已移除。",
+      noLiveChangesWithHistory:
+        "当前工作区相对基线已无未合入改动（历史统计：{files} 个文件 +{add} -{del}，可能已合入、提交或重置）。",
     },
     push: {
       btn: "推送远端",
@@ -492,6 +497,7 @@ export const zhCN = {
     },
     git: {
       mergeIntoBranch: "合入 {branch}",
+      branchMerged: "已合入 {branch}",
       moreActions: "更多操作",
       localMergeLabel: "本地合入 {branch}",
       localMergeWarn:

@@ -3,9 +3,9 @@ use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::master::TaskStreamEvent;
 use crate::models::{
-    CleanedWorktreeItem, CleanupMergedWorktreesReport, CreatePrResult, DiffResult, MergeResult,
-    Project, PushBranchResult, SkippedWorktreeCleanupItem, Task, TaskGitContext, TaskStatus,
-    WorktreeCleanupBlockReason, WorktreeCleanupSafeReason, WorktreeCleanupSafety,
+    CleanedWorktreeItem, CleanupMergedWorktreesReport, CreatePrResult, DiffResult, DiffScope,
+    MergeResult, Project, PushBranchResult, SkippedWorktreeCleanupItem, Task, TaskGitContext,
+    TaskStatus, WorktreeCleanupBlockReason, WorktreeCleanupSafeReason, WorktreeCleanupSafety,
     ISOLATION_DIRECT, ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
 };
 use crate::recovery::{self, WorktreeGcReport};
@@ -111,24 +111,45 @@ impl GitService {
             task.workdir.as_str()
         };
 
-        Ok(git::inspect_git_context(
+        let mut ctx = git::inspect_git_context(
             repo_dir,
             task.branch_name.as_deref(),
             task.base_branch.as_deref(),
             task.pr_url.as_deref(),
-        ))
+        );
+        if task.isolation_type == ISOLATION_WORKTREE {
+            let baseline = self
+                .db
+                .get_task_workspace_baseline(task_id)
+                .ok()
+                .flatten();
+            let effective_base = task
+                .base_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(ctx.default_base_branch.as_str());
+            let has_historical_diff = task.diff_files_count > 0
+                || task.diff_additions > 0
+                || task.diff_deletions > 0;
+            ctx.branch_merged = git::is_worktree_branch_locally_merged(
+                &task.workdir,
+                Some(effective_base),
+                baseline.as_ref(),
+                has_historical_diff,
+            );
+        }
+        Ok(ctx)
     }
 
+    /// Pure read-only diff query for UI inspection, Master MCP `get_task_diff`, and team board
+    /// diff snapshots. Never mutates persisted task diff statistics or emits `task-updated`.
     pub fn get_task_diff(&self, task_id: &str) -> Result<DiffResult> {
         let task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
         if !task.tracks_code_diff() {
-            if task.diff_files_count != 0 || task.diff_additions != 0 || task.diff_deletions != 0 {
-                let _ = self.db.update_task_diff_stats(task_id, 0, 0, 0);
-                self.emit_task_updated(task_id);
-            }
             return Ok(DiffResult {
                 files: vec![],
                 total_additions: 0,
@@ -136,6 +157,8 @@ impl GitService {
                 raw_diff: String::new(),
                 branch: task.branch_name.unwrap_or_default(),
                 is_git_repo: git::is_git_repo(&task.workdir),
+                scope: DiffScope::NotTracked,
+                base_ref: None,
             });
         }
         let baseline = self
@@ -143,21 +166,31 @@ impl GitService {
             .get_task_workspace_baseline(task_id)
             .ok()
             .flatten();
+        let effective_base = task
+            .base_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.db
+                    .get_project(&task.project_id)
+                    .ok()
+                    .flatten()
+                    .filter(|p| {
+                        !p.is_builtin_workspace()
+                            && Path::new(&p.path).exists()
+                            && git::is_git_repo(&p.path)
+                    })
+                    .map(|p| git::detect_default_base_branch(&p.path))
+            });
         let outcome = git::get_diff_since_baseline(
             &task.workdir,
-            task.base_branch.as_deref(),
+            effective_base.as_deref(),
             &task.isolation_type,
             baseline.as_ref(),
         )?;
-        let diff = outcome.diff;
-        let _ = self.db.update_task_diff_stats(
-            task_id,
-            diff.files.len() as i64,
-            diff.total_additions,
-            diff.total_deletions,
-        );
-        self.emit_task_updated(task_id);
-        Ok(diff)
+        Ok(outcome.diff)
     }
 
     pub fn create_task_pr(
@@ -1195,10 +1228,13 @@ mod tests {
         assert!(reviewer_diff.files.is_empty());
         assert_eq!(reviewer_diff.total_additions, 0);
         assert_eq!(reviewer_diff.total_deletions, 0);
+        assert_eq!(reviewer_diff.scope, crate::models::DiffScope::NotTracked);
+        // Strictly read-only query invariant: `get_task_diff` must NEVER mutate persisted task stats.
         let refreshed_reviewer = db.get_task("task-gitsvc-shared-reviewer").unwrap().unwrap();
-        assert_eq!(refreshed_reviewer.diff_files_count, 0);
-        assert_eq!(refreshed_reviewer.diff_additions, 0);
-        assert_eq!(refreshed_reviewer.diff_deletions, 0);
+        assert_eq!(refreshed_reviewer.diff_files_count, 3);
+        assert_eq!(refreshed_reviewer.diff_additions, 810);
+        assert_eq!(refreshed_reviewer.diff_deletions, 75);
+        assert_eq!(refreshed_reviewer.updated_at, now);
 
         let _ = git::cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = std::fs::remove_dir_all(&repo_dir);
@@ -1815,6 +1851,179 @@ mod tests {
         assert_eq!(standby_after.workdir, task.workdir);
 
         let _ = git::cleanup_worktree(&repo_str, &task.workdir, task.branch_name.as_deref(), true);
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_get_task_diff_is_strictly_readonly_and_shows_merged_branch_history() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct RecordingHost {
+            events: Mutex<Vec<String>>,
+        }
+        impl HostBridge for RecordingHost {
+            fn emit_event(&self, event: &str, _payload: serde_json::Value) {
+                self.events.lock().unwrap().push(event.to_string());
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let base_dir = std::env::temp_dir().join(format!(
+            "agent-teams-readonly-diff-{}",
+            Uuid::new_v4()
+        ));
+        let repo_dir = base_dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |dir: &str, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&repo_str, &["init", "-b", "main"]);
+        run_git(&repo_str, &["config", "user.email", "test@local"]);
+        run_git(&repo_str, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "base\n").unwrap();
+        run_git(&repo_str, &["add", "-A"]);
+        run_git(&repo_str, &["commit", "-m", "init"]);
+
+        let db = Arc::new(Database::open(base_dir.join("data.db")).unwrap());
+        let host = Arc::new(RecordingHost::default());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            host.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-ro-diff".into(),
+            name: "ro-diff-demo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "turbo".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let wt = git::prepare_workdir_in_root(
+            &repo_str,
+            "ro-diff-demo",
+            "task-ro-merged",
+            "Feature to merge",
+            "worktree",
+            0,
+            None,
+            orch.worktrees_root(),
+        )
+        .unwrap();
+        let baseline = git::snapshot_workspace_baseline(Path::new(&wt.workdir)).unwrap();
+
+        std::fs::write(Path::new(&wt.workdir).join("merged_mod.rs"), "pub fn ok() {}\nline2\n")
+            .unwrap();
+        run_git(&wt.workdir, &["add", "-A"]);
+        run_git(&wt.workdir, &["commit", "-m", "feat: merged_mod"]);
+
+        db.insert_task(&Task {
+            id: "task-ro-merged".into(),
+            project_id: "proj-ro-diff".into(),
+            project_name: "ro-diff-demo".into(),
+            title: "Feature to merge".into(),
+            prompt: "implement".into(),
+            status: "done".into(),
+            mode: "turbo".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: wt.branch_name.clone(),
+            base_branch: wt.base_branch.clone(),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("done".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 2,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+        db.set_task_workspace_baseline_if_absent("task-ro-merged", &baseline)
+            .unwrap();
+
+        // Before merge: task appears in AttentionInbox
+        let inbox_before = orch.get_attention_inbox().unwrap();
+        assert_eq!(inbox_before.counts.ready_for_delivery, 1);
+
+        // Merge worktree locally into main (without deleting worktree)
+        let merge_res = git::merge_worktree(
+            &repo_str,
+            &wt.workdir,
+            wt.branch_name.as_deref().unwrap(),
+            "main",
+            "Feature to merge",
+        )
+        .unwrap();
+        assert!(merge_res.success);
+
+        host.events.lock().unwrap().clear();
+
+        // Querying `get_task_diff` on the merged worktree:
+        // 1. Returns the full historical diff (`DiffScope::MergedBranch`, 1 file +2 -0)
+        // 2. Does NOT mutate DB diff stats or `updated_at`
+        // 3. Does NOT emit `task-updated`
+        let diff = orch.get_task_diff("task-ro-merged").unwrap();
+        assert_eq!(diff.scope, crate::models::DiffScope::MergedBranch);
+        assert_eq!(diff.base_ref.as_deref(), Some("main"));
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "merged_mod.rs");
+        assert_eq!(diff.total_additions, 2);
+        assert!(
+            host.events.lock().unwrap().is_empty(),
+            "read-only get_task_diff must emit zero host events"
+        );
+        let task_after = db.get_task("task-ro-merged").unwrap().unwrap();
+        assert_eq!(task_after.diff_files_count, 1);
+        assert_eq!(task_after.diff_additions, 2);
+        assert_eq!(task_after.updated_at, now);
+
+        // `get_task_git_context` accurately reports `branch_merged = true`
+        let ctx = orch.get_task_git_context("task-ro-merged").unwrap();
+        assert!(ctx.branch_merged);
+
+        // AttentionInbox excludes the already-merged worktree even though historical diff stats remain preserved
+        let inbox_after = orch.get_attention_inbox().unwrap();
+        assert_eq!(inbox_after.counts.ready_for_delivery, 0);
+
+        let _ = git::cleanup_worktree(&repo_str, &wt.workdir, wt.branch_name.as_deref(), true);
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

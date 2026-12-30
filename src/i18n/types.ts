@@ -458,6 +458,10 @@ export interface TranslationDict {
       copyRawPatch: string;
       truncatedNotice: string;
       vsBase: string;
+      mergedBranchBadge: string;
+      committedDirectBadge: string;
+      worktreeCleanedNotice: string;
+      noLiveChangesWithHistory: string;
     };
     push: {
       btn: string;
@@ -490,6 +494,7 @@ export interface TranslationDict {
     };
     git: {
       mergeIntoBranch: string;
+      branchMerged: string;
       moreActions: string;
       localMergeLabel: string;
       localMergeWarn: string;

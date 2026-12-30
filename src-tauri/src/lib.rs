@@ -211,8 +211,14 @@ fn list_pending_approvals(
 }
 
 #[tauri::command]
-fn get_attention_inbox(state: State<'_, AppState>) -> Result<AttentionInboxSnapshot, String> {
-    state.orch.get_attention_inbox().map_err(|e| e.to_string())
+async fn get_attention_inbox(
+    state: State<'_, AppState>,
+) -> Result<AttentionInboxSnapshot, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_attention_inbox())
+        .await
+        .map_err(|e| format!("查询待办收件箱线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -846,25 +852,27 @@ fn open_external_url(url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn merge_task_worktree(
+async fn merge_task_worktree(
     state: State<'_, AppState>,
     task_id: String,
 ) -> Result<MergeResult, String> {
-    state
-        .orch
-        .merge_task_worktree(&task_id)
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.merge_task_worktree(&task_id))
+        .await
+        .map_err(|e| format!("合并分支线程失败: {}", e))?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn cleanup_task_worktree(
+async fn cleanup_task_worktree(
     state: State<'_, AppState>,
     task_id: String,
     delete_branch: bool,
 ) -> Result<String, String> {
-    state
-        .orch
-        .cleanup_task_worktree(&task_id, delete_branch)
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.cleanup_task_worktree(&task_id, delete_branch))
+        .await
+        .map_err(|e| format!("清理 Worktree 线程失败: {}", e))?
         .map_err(|e| e.to_string())
 }
 

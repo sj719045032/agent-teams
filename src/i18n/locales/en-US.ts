@@ -465,6 +465,12 @@ export const enUS = {
       truncatedNotice:
         "Diff exceeds 300KB and was truncated. Open in IDE for the full diff.",
       vsBase: "vs {base}",
+      mergedBranchBadge: "Merged into {base} · Historical diff",
+      committedDirectBadge: "Committed on branch · vs baseline {base}",
+      worktreeCleanedNotice:
+        "Isolated worktree has been cleaned and archived; local diff is no longer present.",
+      noLiveChangesWithHistory:
+        "No unmerged changes remain relative to baseline (recorded history: {files} files +{add} -{del}; may have been merged, committed, or reset).",
     },
     push: {
       btn: "Push",
@@ -498,6 +504,7 @@ export const enUS = {
     },
     git: {
       mergeIntoBranch: "Merge into {branch}",
+      branchMerged: "Merged into {branch}",
       moreActions: "More actions",
       localMergeLabel: "Local merge into {branch}",
       localMergeWarn:

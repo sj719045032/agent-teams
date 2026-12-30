@@ -1033,6 +1033,7 @@ pub fn inspect_git_context(
             default_base_branch: fallback_base,
             target_branches: vec![],
             pr_state: None,
+            branch_merged: false,
         };
     }
 
@@ -1146,6 +1147,7 @@ pub fn inspect_git_context(
         default_base_branch,
         target_branches,
         pr_state,
+        branch_merged: false,
     }
 }
 
