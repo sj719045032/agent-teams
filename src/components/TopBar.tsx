@@ -21,6 +21,20 @@ import { TopBarTasksPopover } from "./topbar/TopBarTasksPopover";
 import { TopBarTeamsPopover } from "./topbar/TopBarTeamsPopover";
 import { TopBarProjectsPopover } from "./topbar/TopBarProjectsPopover";
 
+export type TopBarMenu = "tasks" | "teams" | "projects";
+
+export function resolveTopBarMenuToggle(
+  currentMenu: TopBarMenu | null,
+  targetMenu: TopBarMenu,
+  attentionDrawerOpen: boolean
+): { nextMenu: TopBarMenu | null; shouldCloseAttentionDrawer: boolean } {
+  const nextMenu = currentMenu === targetMenu ? null : targetMenu;
+  return {
+    nextMenu,
+    shouldCloseAttentionDrawer: Boolean(nextMenu && attentionDrawerOpen),
+  };
+}
+
 interface TopBarProps {
   tasks: Task[];
   projects: Project[];
@@ -30,6 +44,7 @@ interface TopBarProps {
   attentionCounts?: AttentionCounts;
   attentionDrawerOpen?: boolean;
   onToggleAttentionInbox?: () => void;
+  onCloseAttentionInbox?: () => void;
   compact: boolean;
   onToggleCompact: () => void;
   onOpenSettings: () => void;
@@ -68,6 +83,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     attentionCounts = EMPTY_ATTENTION_COUNTS,
     attentionDrawerOpen = false,
     onToggleAttentionInbox,
+    onCloseAttentionInbox,
     compact,
     onToggleCompact,
     onOpenSettings,
@@ -96,10 +112,27 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onPromptMaster,
   }) => {
     const { t, locale } = useI18n();
-    const [openMenu, setOpenMenu] = useState<
-      "tasks" | "teams" | "projects" | null
-    >(null);
+    const [openMenu, setOpenMenu] = useState<TopBarMenu | null>(null);
     const menuAreaRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+      if (attentionDrawerOpen) {
+        setOpenMenu(null);
+      }
+    }, [attentionDrawerOpen]);
+
+    const handleToggleMenu = (menu: TopBarMenu, actionName: string) => {
+      trackUiAction(actionName, "top_bar");
+      const { nextMenu, shouldCloseAttentionDrawer } = resolveTopBarMenuToggle(
+        openMenu,
+        menu,
+        attentionDrawerOpen
+      );
+      setOpenMenu(nextMenu);
+      if (shouldCloseAttentionDrawer) {
+        onCloseAttentionInbox?.();
+      }
+    };
 
     useEffect(() => {
       if (!openMenu) return;
@@ -169,10 +202,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             attentionCount={attentionCount}
             compact={compact}
             isOpen={openMenu === "tasks"}
-            onToggle={() => {
-              trackUiAction("topbar.tasks_popover", "top_bar");
-              setOpenMenu((cur) => (cur === "tasks" ? null : "tasks"));
-            }}
+            onToggle={() => handleToggleMenu("tasks", "topbar.tasks_popover")}
             onClose={() => setOpenMenu(null)}
             onInspectTask={onInspectTask}
             onStopTask={onStopTask}
@@ -191,10 +221,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             <TopBarTeamsPopover
               teams={teams}
               isOpen={openMenu === "teams"}
-              onToggle={() => {
-                trackUiAction("topbar.teams_popover", "top_bar");
-                setOpenMenu((cur) => (cur === "teams" ? null : "teams"));
-              }}
+              onToggle={() => handleToggleMenu("teams", "topbar.teams_popover")}
               onClose={() => setOpenMenu(null)}
               onOpenTeamBoard={onOpenTeamBoard}
               onInspectTask={onInspectTask}
@@ -267,10 +294,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               tasks={tasks}
               teams={teams}
               isOpen={openMenu === "projects"}
-              onToggle={() => {
-                trackUiAction("topbar.projects_popover", "top_bar");
-                setOpenMenu((cur) => (cur === "projects" ? null : "projects"));
-              }}
+              onToggle={() =>
+                handleToggleMenu("projects", "topbar.projects_popover")
+              }
               onClose={() => setOpenMenu(null)}
               onQuoteProjectToMaster={onQuoteProjectToMaster}
               onConfigureProject={onConfigureProject}
