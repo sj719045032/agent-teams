@@ -1,7 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LogicalSize, getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { trackIpcInvoke } from "./frontendTelemetry";
 import type {
   AppSettings,
   ApprovalDecisionAction,
@@ -60,6 +61,10 @@ import type {
   WorkflowRunUpdatedEvent,
   WorktreeGcReport,
 } from "../types";
+
+function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  return trackIpcInvoke(cmd, () => tauriInvoke<T>(cmd, args));
+}
 
 export const api = {
   listProjects: () => invoke<Project[]>("list_projects"),

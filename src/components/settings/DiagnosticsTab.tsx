@@ -1,6 +1,5 @@
 import React, { useMemo } from "react";
 import {
-  Activity,
   AlertTriangle,
   ArrowUpCircle,
   Download,
@@ -9,7 +8,7 @@ import {
   RotateCcw,
   RotateCw,
 } from "lucide-react";
-import type { TelemetrySummary } from "../../types";
+import type { DiagnosticExportResult, TelemetrySummary } from "../../types";
 import { useI18n } from "../../i18n";
 import {
   AppUpdateStatus,
@@ -23,38 +22,37 @@ import {
   selectStandaloneTaskCounts,
   useAppStore,
 } from "../../store/appStore";
+import { BackendObservabilitySection } from "./diagnostics/BackendObservabilitySection";
+import { DiagnosticBundlePreview } from "./diagnostics/DiagnosticBundlePreview";
+import { FrontendPerfSection } from "./diagnostics/FrontendPerfSection";
+import { TelemetryTimeWindow } from "./diagnostics/telemetryFormatters";
 
 interface DiagnosticsTabProps {
   telemetry: TelemetrySummary | null;
+  telemetryLoading?: boolean;
+  telemetryError?: string | null;
+  telemetryWindow?: TelemetryTimeWindow;
   exportingDiag: boolean;
-  lastExportPath: string | null;
+  lastExportResult?: DiagnosticExportResult | null;
+  lastExportPath?: string | null;
   logFile?: string;
+  onChangeTelemetryWindow?: (next: TelemetryTimeWindow) => void;
+  onRefreshTelemetry?: () => void;
   onExportDiagnostics: () => Promise<void>;
   onResetMaster: () => Promise<void>;
 }
 
-function formatDurationCompact(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return "0s";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
-  return `${mins}m ${rem}s`;
-}
-
-function formatTokensCompact(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "0";
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}K`;
-  return String(Math.round(tokens));
-}
-
 export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
   telemetry,
+  telemetryLoading = false,
+  telemetryError = null,
+  telemetryWindow = TelemetryTimeWindow.All,
   exportingDiag,
-  lastExportPath,
+  lastExportResult = null,
+  lastExportPath = null,
   logFile,
+  onChangeTelemetryWindow,
+  onRefreshTelemetry,
   onExportDiagnostics,
   onResetMaster,
 }) => {
@@ -157,79 +155,35 @@ export const DiagnosticsTab: React.FC<DiagnosticsTabProps> = ({
         )}
       </div>
 
-      {/* Telemetry & Diagnostics Bundle */}
-      <div className="p-4 rounded-xl bg-tint-subtle border border-line-subtle space-y-3.5">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1.5 text-[13px] font-medium text-slate-100">
-            <Activity className="w-3.5 h-3.5 text-sky-400" />
-            <span>{t("settings.diagnostics.sectionTitle")}</span>
-          </div>
-          <button
-            type="button"
-            disabled={exportingDiag}
-            onClick={onExportDiagnostics}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium text-sky-200 bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/25 cursor-pointer disabled:opacity-40 transition-colors"
-          >
-            <Download className="w-3.5 h-3.5" />
-            {exportingDiag
-              ? t("settings.diagnostics.exporting")
-              : t("settings.diagnostics.exportBtn")}
-          </button>
-        </div>
+      {/* Backend Observability (Master / Worker / MCP / Providers) */}
+      <BackendObservabilitySection
+        telemetry={telemetry}
+        loading={telemetryLoading}
+        error={telemetryError}
+        timeWindow={telemetryWindow}
+        exportingDiag={exportingDiag}
+        logFile={logFile}
+        onChangeTimeWindow={(next) => onChangeTelemetryWindow?.(next)}
+        onRefresh={() => onRefreshTelemetry?.()}
+        onExportDiagnostics={onExportDiagnostics}
+      />
 
-        {telemetry && telemetry.totalRuns > 0 ? (
-          <div className="grid grid-cols-3 gap-3">
-            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
-              <p className="text-[11px] text-slate-500">
-                {t("settings.diagnostics.totalRuns")}
-              </p>
-              <p className="text-[16px] font-semibold text-slate-100 mt-1 tabular-nums">
-                {telemetry.totalRuns}
-                <span className="text-[11px] font-normal text-slate-500 ml-1.5">
-                  ({telemetry.successRuns}✓/{telemetry.errorRuns}✗)
-                </span>
-              </p>
-            </div>
-            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
-              <p className="text-[11px] text-slate-500">
-                {t("settings.diagnostics.totalTokens")}
-              </p>
-              <p className="text-[16px] font-semibold text-indigo-200 mt-1 tabular-nums">
-                {formatTokensCompact(telemetry.totalTokens)}
-              </p>
-            </div>
-            <div className="px-3.5 py-3 rounded-xl bg-field border border-line-subtle">
-              <p className="text-[11px] text-slate-500">
-                {t("settings.diagnostics.avgDuration")}
-              </p>
-              <p className="text-[16px] font-semibold text-emerald-200 mt-1 tabular-nums">
-                {formatDurationCompact(telemetry.avgDurationMs)}
-              </p>
-            </div>
-          </div>
-        ) : (
-          <p className="text-[12px] text-slate-500 py-2">
-            {t("settings.diagnostics.noRuns")}
-          </p>
-        )}
-
-        {lastExportPath && (
+      {/* Exported Sanitized Diagnostics Bundle Snapshot */}
+      {lastExportResult ? (
+        <DiagnosticBundlePreview result={lastExportResult} />
+      ) : (
+        lastExportPath && (
           <p
-            className="text-[11px] text-emerald-300/90 font-mono truncate"
+            className="text-[11px] text-emerald-300/90 font-mono truncate px-1"
             title={lastExportPath}
           >
             {lastExportPath}
           </p>
-        )}
-        {logFile && (
-          <p
-            className="text-[11px] text-slate-500 font-mono truncate"
-            title={logFile}
-          >
-            {t("settings.diagnostics.logFile", { path: logFile })}
-          </p>
-        )}
-      </div>
+        )
+      )}
+
+      {/* Client-side Performance & Error Boundary Telemetry */}
+      <FrontendPerfSection />
 
       {/* Reset Master Session (Isolated Maintenance Card) */}
       <div className="p-4 rounded-xl bg-amber-500/[0.04] border border-amber-400/20 flex items-center justify-between gap-4 flex-wrap">

@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Activity, Cpu, Settings, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import type {
   AppSettings,
+  DiagnosticExportResult,
   ModelInfo,
   ProviderBinaryStatus,
   SystemProfile,
@@ -10,15 +11,22 @@ import type {
 import { api } from "../lib/api";
 import {
   AppUpdateStatus,
+  isTauriRuntime,
   isUpdateActionable,
   useAppUpdater,
 } from "../lib/appUpdater";
+import { frontendTelemetry } from "../lib/frontendTelemetry";
+import { useFrontendTelemetrySelector } from "../hooks/useFrontendObservability";
 import { useI18n } from "../i18n";
 import { normalizeProviderId, useProviderModels } from "../providers";
 import { EnginesModelsTab } from "./settings/EnginesModelsTab";
 import { PreferencesTab } from "./settings/PreferencesTab";
 import { SkillsTab } from "./settings/SkillsTab";
 import { DiagnosticsTab } from "./settings/DiagnosticsTab";
+import {
+  TelemetryTimeWindow,
+  computeSinceMs,
+} from "./settings/diagnostics/telemetryFormatters";
 
 interface SettingsModalProps {
   settings: AppSettings;
@@ -54,6 +62,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { t } = useI18n();
   const updater = useAppUpdater();
+  const hasFrontendErrorAttention = useFrontendTelemetrySelector(
+    (s) => s.errorCount > 0
+  );
   const hasUpdateAttention = isUpdateActionable(updater.status);
   const [activeTab, setActiveTab] = useState<SettingsTab>("engines");
   const [form, setForm] = useState<AppSettings>({
@@ -66,9 +77,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
   const [telemetry, setTelemetry] = useState<TelemetrySummary | null>(null);
+  const [telemetryLoading, setTelemetryLoading] = useState(false);
+  const [telemetryError, setTelemetryError] = useState<string | null>(null);
+  const [telemetryWindow, setTelemetryWindow] = useState<TelemetryTimeWindow>(
+    TelemetryTimeWindow.All
+  );
   const [systemProfile, setSystemProfile] = useState<SystemProfile | null>(null);
   const [exportingDiag, setExportingDiag] = useState(false);
-  const [lastExportPath, setLastExportPath] = useState<string | null>(null);
+  const [lastExportResult, setLastExportResult] =
+    useState<DiagnosticExportResult | null>(null);
+  const telemetryReqSeqRef = useRef(0);
 
   useEffect(() => {
     setForm({
@@ -86,16 +104,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const { models: workerModels, refresh: refreshWorkerModels } =
     useProviderModels(activeWorkerProvider, models);
 
+  const fetchTelemetry = useCallback(async (win: TelemetryTimeWindow) => {
+    const reqId = ++telemetryReqSeqRef.current;
+    setTelemetryLoading(true);
+    setTelemetryError(null);
+    frontendTelemetry.flush();
+    try {
+      const summary = await api.getTelemetrySummary(computeSinceMs(win));
+      if (reqId === telemetryReqSeqRef.current) {
+        setTelemetry(summary);
+      }
+    } catch (err) {
+      if (reqId === telemetryReqSeqRef.current && isTauriRuntime()) {
+        setTelemetryError(String(err));
+      }
+    } finally {
+      if (reqId === telemetryReqSeqRef.current) {
+        setTelemetryLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchTelemetry(telemetryWindow);
+    return () => {
+      telemetryReqSeqRef.current += 1;
+    };
+  }, [fetchTelemetry, telemetryWindow]);
+
   useEffect(() => {
     let active = true;
-    api
-      .getTelemetrySummary()
-      .then((summary) => {
-        if (active) setTelemetry(summary);
-      })
-      .catch(() => {
-        // Ignore in browser preview or unavailable runtime
-      });
     api
       .getSystemProfile()
       .then((profile) => {
@@ -154,7 +192,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setExportingDiag(true);
     try {
       const res = await api.exportDiagnostics();
-      setLastExportPath(res.markdownPath);
+      setLastExportResult(res);
       onToast?.(
         "success",
         t("settings.diagnostics.exportSuccess", { path: res.markdownPath })
@@ -264,15 +302,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 >
                   <Icon className="w-3.5 h-3.5" />
                   <span>{tab.label}</span>
-                  {tab.id === "diagnostics" && hasUpdateAttention && (
-                    <span
-                      className={`w-1.5 h-1.5 rounded-full ${
-                        updater.status === AppUpdateStatus.Ready
-                          ? "bg-emerald-400"
-                          : "bg-indigo-400"
-                      }`}
-                    />
-                  )}
+                  {tab.id === "diagnostics" &&
+                    (hasUpdateAttention || hasFrontendErrorAttention) && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${
+                          hasFrontendErrorAttention
+                            ? "bg-amber-400"
+                            : updater.status === AppUpdateStatus.Ready
+                            ? "bg-emerald-400"
+                            : "bg-indigo-400"
+                        }`}
+                      />
+                    )}
                 </button>
               );
             })}
@@ -309,9 +350,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {activeTab === "diagnostics" && (
             <DiagnosticsTab
               telemetry={telemetry}
+              telemetryLoading={telemetryLoading}
+              telemetryError={telemetryError}
+              telemetryWindow={telemetryWindow}
               exportingDiag={exportingDiag}
-              lastExportPath={lastExportPath}
+              lastExportResult={lastExportResult}
               logFile={logFile}
+              onChangeTelemetryWindow={setTelemetryWindow}
+              onRefreshTelemetry={() => {
+                void fetchTelemetry(telemetryWindow);
+              }}
               onExportDiagnostics={handleExportDiagnostics}
               onResetMaster={async () => {
                 await onResetMaster();
