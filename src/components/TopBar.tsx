@@ -196,7 +196,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         </div>
 
         {/* Right: Minimal Utility Icons Only */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div
+          data-tauri-drag-region="false"
+          className="flex items-center gap-1.5 shrink-0"
+        >
           <UpdateBadge />
 
           <button
