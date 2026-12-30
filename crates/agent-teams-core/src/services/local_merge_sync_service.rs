@@ -13,7 +13,7 @@
 use crate::db::Database;
 use crate::git;
 use crate::logging;
-use crate::models::{Project, Task, TaskStatus, ISOLATION_WORKTREE};
+use crate::models::{Project, Task, TaskStatus};
 use crate::services::worktree_cleanup_service::{
     build_standalone_worktree_cleanup_job, WorktreeCleanupService,
 };
@@ -93,7 +93,7 @@ impl LocalMergeSyncService {
         let mut candidates_by_base: HashMap<(String, String), Vec<Task>> = HashMap::new();
         for task in all_tasks {
             if task.team_id.is_some()
-                || task.isolation_type != ISOLATION_WORKTREE
+                || !task.owns_feature_branch_workspace()
                 || !task.is_terminal()
                 || task.has_status(TaskStatus::Error)
             {
@@ -206,16 +206,20 @@ impl LocalMergeSyncService {
                 let has_historical_diff = task.diff_files_count > 0
                     || task.diff_additions > 0
                     || task.diff_deletions > 0;
-                if !git::is_worktree_branch_locally_merged(
+                if !git::is_feature_branch_locally_merged(
                     &task.workdir,
+                    &task.isolation_type,
+                    Some(br),
                     Some(&effective_base),
                     baseline.as_ref(),
                     has_historical_diff,
                 ) {
                     continue;
                 }
-                if !git::is_worktree_safe_to_clean_local(
+                if !git::is_workspace_safe_to_clean_local(
+                    &task.isolation_type,
                     &task.workdir,
+                    Some(br),
                     Some(&effective_base),
                     task.merged_pr_head_sha.as_deref(),
                 ) {
@@ -286,7 +290,9 @@ impl LocalMergeSyncService {
 mod tests {
     use super::*;
     use crate::host::NoopHostBridge;
-    use crate::models::{DeliveryPolicy, Project, Task, TaskStatus, ISOLATION_WORKTREE_CLEANED};
+    use crate::models::{
+        DeliveryPolicy, Project, Task, TaskStatus, ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
+    };
     use crate::orchestrator::Orchestrator;
     use chrono::Utc;
     use std::process::Command;

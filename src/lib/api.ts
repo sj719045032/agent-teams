@@ -111,7 +111,6 @@ export const api = {
     projectId: string;
     title: string;
     prompt: string;
-    isolation?: string;
     mode?: string;
     model?: string;
     provider?: string;

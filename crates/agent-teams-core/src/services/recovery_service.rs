@@ -533,6 +533,82 @@ impl StartupRecoveryService {
                     },
                 }
             }
+            "main_branch" => {
+                if !Path::new(workdir).is_dir() || !git::is_git_repo(workdir) {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: format!("主目录工作空间不存在或不是有效的 Git 仓库: {}", workdir),
+                    };
+                }
+                let Some(expected_branch) = task
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: "主目录特性分支任务缺少有效的目标分支名，已按安全底线阻断自动恢复。"
+                            .to_string(),
+                    };
+                };
+                let current = git::current_branch(workdir);
+                if current.as_deref() == Some(expected_branch) {
+                    return WorktreeConsistencyOutcome::Healthy;
+                }
+                if !git::branch_exists(workdir, expected_branch) {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: format!(
+                            "主目录任务分支 {} 已不存在（当前位于 {}），已按安全底线阻断自动恢复。",
+                            expected_branch,
+                            current.as_deref().unwrap_or("HEAD")
+                        ),
+                    };
+                }
+                let occupied_by_other = self
+                    .db
+                    .list_tasks_for_project(&task.project_id)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .any(|other| {
+                        other.id != task.id
+                            && other.is_main_branch_workspace()
+                            && !git::tasks_share_workspace(&other, task)
+                    });
+                if occupied_by_other {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: format!(
+                            "主目录当前被其他特性分支任务占用（当前位于 {}），无法自动切回分支 {}。",
+                            current.as_deref().unwrap_or("HEAD"),
+                            expected_branch
+                        ),
+                    };
+                }
+                if git::is_dirty(workdir) {
+                    return WorktreeConsistencyOutcome::Blocked {
+                        reason: format!(
+                            "主目录当前处于分支 {} 且存在未提交的本地改动，无法自动切回任务分支 {}；请先处理本地改动后手动恢复。",
+                            current.as_deref().unwrap_or("HEAD"),
+                            expected_branch
+                        ),
+                    };
+                }
+                match git::checkout_existing_branch(workdir, expected_branch) {
+                    Ok(()) => WorktreeConsistencyOutcome::Repaired {
+                        detail: format!(
+                            "检测到主目录分支偏离（原为 {}），已安全切回任务分支 {}。",
+                            current.as_deref().unwrap_or("HEAD"),
+                            expected_branch
+                        ),
+                    },
+                    Err(err) => WorktreeConsistencyOutcome::Blocked {
+                        reason: format!(
+                            "主目录当前处于分支 {}，自动切回任务分支 {} 失败: {}",
+                            current.as_deref().unwrap_or("HEAD"),
+                            expected_branch,
+                            err
+                        ),
+                    },
+                }
+            }
             "shared" => {
                 if Path::new(workdir).is_dir() {
                     return WorktreeConsistencyOutcome::Healthy;
@@ -595,9 +671,9 @@ impl StartupRecoveryService {
             .filter_map(|id| self.db.get_task(id).ok().flatten())
             .collect();
 
-        // Repair worktree owners BEFORE shared-workdir dependents so dependents see repaired dirs.
+        // Repair feature-branch workspace owners BEFORE shared-workdir dependents so dependents see repaired dirs.
         tasks.sort_by_key(|t| match t.isolation_type.as_str() {
-            "worktree" => 0u8,
+            "worktree" | "main_branch" => 0u8,
             "direct" => 1u8,
             _ => 2u8,
         });
@@ -1316,6 +1392,138 @@ mod tests {
         assert_eq!(reloaded.status, WorkflowRunStatus::Paused);
         assert_eq!(reloaded.steps[0].status, WorkflowStepStatus::Passed);
         assert_eq!(reloaded.steps[1].status, WorkflowStepStatus::Pending);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_startup_recovery_main_branch_checks_branch_match_and_fail_closes_when_dirty() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-recovery-main-branch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = dir.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let repo_str = repo_dir.to_string_lossy().to_string();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        std::fs::write(repo_dir.join("README.md"), "# base\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let br = "feat/recover-main-1234";
+        git::checkout_main_branch_workspace(&repo_str, br).unwrap();
+
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let approvals = Arc::new(ApprovalBroker::new());
+        let host: Arc<dyn HostBridge> = Arc::new(NoopHostBridge);
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let project = Project {
+            id: "p-rec".into(),
+            name: "rec-repo".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let task = Task {
+            id: "t-rec-main".into(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: "Main branch recovery task".into(),
+            prompt: "recover me".into(),
+            status: TaskStatus::Running.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: crate::models::ISOLATION_MAIN_BRANCH.into(),
+            workdir: repo_str.clone(),
+            branch_name: Some(br.into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: "running".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&task).unwrap();
+
+        let svc = StartupRecoveryService::new(
+            Arc::clone(&db),
+            approvals,
+            host,
+            db.worktrees_root().to_path_buf(),
+        );
+
+        // 1. Healthy when main dir is already on task's feature branch
+        assert!(matches!(
+            svc.validate_and_repair_task_worktree(&task),
+            WorktreeConsistencyOutcome::Healthy
+        ));
+
+        // 2. Switched back to `main` WITH dirty changes -> Fail-Closed Blocked!
+        run_git(&["checkout", "main"]);
+        std::fs::write(repo_dir.join("dirty_on_main.txt"), "wip\n").unwrap();
+        let blocked = svc.validate_and_repair_task_worktree(&task);
+        assert!(
+            matches!(blocked, WorktreeConsistencyOutcome::Blocked { .. }),
+            "dirty main repo on wrong branch must fail closed, got {:?}",
+            blocked
+        );
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some("main"));
+        assert!(repo_dir.join("dirty_on_main.txt").exists());
+
+        // 3. Clean main dir on `main` and unoccupied -> safely repairs back to `br`
+        std::fs::remove_file(repo_dir.join("dirty_on_main.txt")).unwrap();
+        let repaired = svc.validate_and_repair_task_worktree(&task);
+        assert!(
+            matches!(repaired, WorktreeConsistencyOutcome::Repaired { .. }),
+            "clean unoccupied main repo should safely switch back to task branch, got {:?}",
+            repaired
+        );
+        assert_eq!(git::current_branch(&repo_str).as_deref(), Some(br));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

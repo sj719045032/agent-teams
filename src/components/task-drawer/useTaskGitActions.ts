@@ -9,7 +9,10 @@ import { api } from "../../lib/api";
 import { appStoreActions, useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { isTaskDone, isTaskRunning, isTaskStandby } from "../../utils/status";
-import { taskHasCodeDiff } from "../../utils/closureSafety";
+import {
+  isFeatureBranchIsolation,
+  taskHasCodeDiff,
+} from "../../utils/closureSafety";
 
 interface UseTaskGitActionsParams {
   task: Task;
@@ -53,7 +56,7 @@ export function useTaskGitActions({
       (m) =>
         m.id !== task.id &&
         m.accessMode !== "read_only" &&
-        m.isolationType === "worktree" &&
+        isFeatureBranchIsolation(m.isolationType) &&
         m.workdir.trim().replace(/\/+$/, "") === norm
     );
     if (sameDirOwner) return sameDirOwner;
@@ -155,15 +158,16 @@ export function useTaskGitActions({
   );
   const hasAnyChanges = targetHasDiff || (diff?.files?.length ?? 0) > 0;
   const hasUnmergedChanges = hasAnyChanges && !isBranchMerged && !isPrMerged;
+  const ownsFeatureBranch = isFeatureBranchIsolation(effectiveTask.isolationType);
   const canCreatePr =
-    effectiveTask.isolationType === "worktree" &&
+    ownsFeatureBranch &&
     !targetIsRunning &&
     !isBranchMerged &&
     !isPrMerged &&
     hasFeatureBranch &&
     (hasUnmergedChanges || targetIsDone);
   const canMerge =
-    effectiveTask.isolationType === "worktree" &&
+    ownsFeatureBranch &&
     !targetIsRunning &&
     hasUnmergedChanges;
   const canDirectPush =

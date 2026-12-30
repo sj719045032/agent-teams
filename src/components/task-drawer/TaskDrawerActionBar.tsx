@@ -22,7 +22,10 @@ import type { ProviderBinaryStatus, Task, TaskGitContext } from "../../types";
 import { api } from "../../lib/api";
 import { trackUiAction } from "../../lib/uiActionTracker";
 import { getTaskStatusFlags } from "../../utils/status";
-import { assessTaskArchiveSafety } from "../../utils/closureSafety";
+import {
+  assessTaskArchiveSafety,
+  isFeatureBranchIsolation,
+} from "../../utils/closureSafety";
 import { appStoreActions, useAppStore } from "../../store/appStore";
 import { useI18n } from "../../i18n";
 import { CopyButton } from "../CopyButton";
@@ -247,7 +250,10 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
     });
   }
 
-  if (task.isolationType === "worktree" && !isRunning) {
+  const ownsFeatureBranchWorkspace = isFeatureBranchIsolation(
+    task.isolationType
+  );
+  if (ownsFeatureBranchWorkspace && !isRunning) {
     overflowItems.push({
       id: "drawer.cleanup_worktree",
       render: ({ closeMenu, itemClassName, trackClick }) => (
@@ -510,7 +516,7 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                     <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                     {t("artifactDrawer.pr.prMerged")}
                   </span>
-                  {task.isolationType === "worktree" &&
+                  {ownsFeatureBranchWorkspace &&
                     !isRunning &&
                     !isArchived && (
                       <ConfirmPopover
@@ -578,7 +584,7 @@ export const TaskDrawerActionBar: React.FC<TaskDrawerActionBarProps> = ({
                   branch: effectiveBaseBranch,
                 })}
               </span>
-              {task.isolationType === "worktree" &&
+              {ownsFeatureBranchWorkspace &&
                 !isRunning &&
                 !isArchived && (
                   <ConfirmPopover

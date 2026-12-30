@@ -201,7 +201,7 @@ impl TeamService {
                     format!("@{}", m.member_name)
                 };
                 let mut needs_worktree_recreate = false;
-                if m.isolation_type == crate::models::ISOLATION_WORKTREE {
+                if m.is_isolated_worktree() {
                     if std::path::Path::new(&m.workdir).exists() {
                         preserved_worktrees.push(label);
                     } else {
@@ -209,7 +209,20 @@ impl TeamService {
                         missing_worktree_members.push(m);
                         cleaned_worktrees.push(label);
                     }
-                } else if m.isolation_type == crate::models::ISOLATION_WORKTREE_CLEANED {
+                } else if m.is_main_branch_workspace() {
+                    let branch_ok = m
+                        .branch_name
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|br| !br.is_empty() && git::branch_exists(&m.workdir, br));
+                    if std::path::Path::new(&m.workdir).exists() && branch_ok {
+                        preserved_worktrees.push(label);
+                    } else {
+                        needs_worktree_recreate = true;
+                        missing_worktree_members.push(m);
+                        cleaned_worktrees.push(label);
+                    }
+                } else if m.is_workspace_cleaned() {
                     needs_worktree_recreate = true;
                     cleaned_worktrees.push(label);
                 }
@@ -346,7 +359,9 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
     let mut group_idx_by_key: HashMap<String, usize> = HashMap::new();
 
     for m in members {
-        if !matches!(m.isolation_type.as_str(), "worktree" | "shared") {
+        if !m.owns_feature_branch_workspace()
+            && m.isolation_type != crate::models::ISOLATION_SHARED
+        {
             continue;
         }
         let key = git::normalize_workdir_key(&m.workdir);
@@ -360,7 +375,7 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
         };
         if let Some(&idx) = group_idx_by_key.get(&key) {
             let g = &mut worktree_groups[idx];
-            if m.isolation_type == "worktree" {
+            if m.owns_feature_branch_workspace() {
                 g.has_worktree_owner = true;
                 if !g.owner_task_ids.contains(&m.id) {
                     g.owner_task_ids.push(m.id.clone());
@@ -377,7 +392,7 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
         } else {
             let idx = worktree_groups.len();
             group_idx_by_key.insert(key, idx);
-            let owner_task_ids = if m.isolation_type == "worktree" {
+            let owner_task_ids = if m.owns_feature_branch_workspace() {
                 vec![m.id.clone()]
             } else {
                 Vec::new()
@@ -387,7 +402,7 @@ fn group_team_worktrees(members: &[Task]) -> Vec<WorktreeGroup> {
                 workdir: m.workdir.clone(),
                 branch_name: m.branch_name.clone(),
                 base_branch: m.base_branch.clone(),
-                has_worktree_owner: m.isolation_type == "worktree",
+                has_worktree_owner: m.owns_feature_branch_workspace(),
                 owner_task_ids,
                 member_ids: vec![m.id.clone()],
                 member_labels: vec![label],

@@ -50,7 +50,7 @@ export const enUS = {
       openInTerminal: "Open in Terminal",
       viewDiff: "Changes",
       mergeToMain: "Merge Locally",
-      cleanupWorktree: "Clean Up Worktree",
+      cleanupWorktree: "Clean Up Workspace",
       quoteToMaster: "Quote to Master",
     },
     time: {
@@ -72,9 +72,9 @@ export const enUS = {
       removeProjectTitle: "Remove project \"{name}\"?",
       removeProjectDesc:
         "This only removes it from Baton and will not delete local files.",
-      cleanupWorktreeTitle: "Clean up worktree and archive?",
+      cleanupWorktreeTitle: "Clean up workspace and archive?",
       cleanupWorktreeDesc:
-        "This deletes the isolated worktree and temporary branch. Make sure changes are merged or no longer needed.",
+        "This switches the main directory back to the baseline branch or removes the isolated worktree and deletes the temporary feature branch. Make sure changes are merged or no longer needed.",
       cleanupWorktreeOk: "Clean Up",
       resetMasterTitle: "Start a new chat?",
       resetMasterDesc:
@@ -138,10 +138,10 @@ export const enUS = {
       worktree: "Worktree",
       workspace: "Workspace",
       sharedTag: "Shared",
-      tooltipDirect: "Location: Main directory (direct)",
-      tooltipWorktree: "Location: Isolated Worktree branch (worktree)",
+      tooltipDirect: "Location: Main directory",
+      tooltipWorktree: "Location: Isolated Worktree (auto backoff)",
       tooltipWorkspace: "Location: General workspace",
-      tooltipSharedSuffix: " (shared workdir)",
+      tooltipSharedSuffix: " (shared workspace)",
       tooltipBranch: "Branch: {branch}",
       tooltipPath: "Workdir: {path}",
       workdirLabel: "Workdir",
@@ -256,7 +256,7 @@ export const enUS = {
     copyCode: "Copy code",
     inlineCard: {
       merge: "Merge Locally",
-      mergeConfirmDesc: "Merges this isolated worktree branch into the base branch after passing the project's verification gate.",
+      mergeConfirmDesc: "Merges this feature branch into the base branch after passing the project's verification gate and releases the workspace.",
       verifyNow: "Verify",
       verifyNowTitle: "Run project verification gate",
       standbyLabel: "Standby",
@@ -398,7 +398,7 @@ export const enUS = {
       mergedBranchBadge: "Merged into {base} · Historical diff",
       committedDirectBadge: "Committed on branch · vs baseline {base}",
       worktreeCleanedNotice:
-        "Isolated worktree has been cleaned and archived; local diff is no longer present.",
+        "Workspace has been cleaned, released, and archived; local diff is no longer present.",
       noLiveChangesWithHistory:
         "No unmerged changes remain relative to baseline (recorded history: {files} files +{add} -{del}; may have been merged, committed, or reset).",
     },
@@ -895,7 +895,7 @@ export const enUS = {
     },
     step3: {
       title: "Choose Default Permissions & Language",
-      desc: "Parallel workers isolate automatically in Git worktrees. We recommend Auto (auto-approve inside workspace) or Accept-Edits (confirm shell commands).",
+      desc: "Dev tasks automatically allocate a workspace and feature branch (reusing the clean idle main directory or backing off to an isolated worktree). We recommend Auto or Accept-Edits.",
       recommended: "Recommended",
     },
     step4: {
@@ -925,7 +925,7 @@ export const enUS = {
       step1ConnectedCount: "{count} connected",
       step1DescPrefix: "Once connected, mention ",
       step1DescToken: "@project",
-      step1DescSuffix: " to run parallel workers isolated on dedicated Git worktree branches.",
+      step1DescSuffix: " to run parallel workers on dedicated feature branches (reusing the idle main dir or auto-backing off to worktrees).",
       scanReposBtn: "AI Scan Local Repos",
       scanReposPrompt: "Scan the following folder for Git repositories and list projects I can add: ~/",
       pickFolderBtn: "Pick Local Folder",

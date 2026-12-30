@@ -514,4 +514,36 @@ describe("masterMessageTemplates & historical/new rendering parity", () => {
       )
     ).toEqual([]);
   });
+
+  it("generates fallback merge/diff action chip for completed main_branch tasks just like worktree", () => {
+    const doneMainBranch = makeTask({
+      id: "t-main-done",
+      title: "统一主目录分配",
+      status: "done",
+      isolationType: "main_branch",
+      workdir: "/repo/agent-teams",
+      branchName: "feat/unified-1234",
+      baseBranch: "main",
+      diffFilesCount: 3,
+      diffAdditions: 42,
+      diffDeletions: 8,
+    });
+    const taskMap = new Map<string, Task>([[doneMainBranch.id, doneMainBranch]]);
+    const assistantMsg: MasterMessage = {
+      id: "m-main-done",
+      role: "assistant",
+      content: "任务已完成，请验收。",
+      relatedTaskIds: [doneMainBranch.id],
+      nextActions: [],
+      createdAt: 5000,
+    };
+
+    const actions = resolveComposerNextActions(
+      [assistantMsg],
+      taskMap,
+      TEAMS,
+      "zh-CN"
+    );
+    expect(actions.map((c) => c.label)).toContain("检查 Diff 并合回主分支");
+  });
 });

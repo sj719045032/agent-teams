@@ -13,6 +13,7 @@ use crate::guardrails::GuardrailDecision;
 use crate::logging;
 use crate::models::{
     normalize_provider_id, DispatchTaskInput, Project, Task, TaskStatus, WorkspaceAccessMode,
+    ISOLATION_MAIN_BRANCH,
 };
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
@@ -391,31 +392,29 @@ impl TaskService {
         let git_lock = self.project_git_lock(&project.id);
         let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let effective_req_iso = if access_mode.is_read_only()
+        let read_only_unbranched = access_mode.is_read_only()
             && input
                 .share_workdir_from_task_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .is_none()
-        {
-            // Pure read-only members (e.g. cross-repo reviewers mounting peer worktrees) never
-            // need a disposable writable worktree of their own.
-            "direct"
-        } else {
-            req_iso
-        };
+                .is_none();
 
+        let _ = req_iso;
         let planned = self.plan_task_workspace_locked(
             project,
             task_id,
             &input.title,
             &input.prompt,
-            effective_req_iso,
+            read_only_unbranched,
             input.share_workdir_from_task_id.as_deref(),
             inherit_workdir_from.as_deref(),
             effective_init_script,
         )?;
+
+        let checked_out_main_branch = planned.isolation_type == ISOLATION_MAIN_BRANCH;
+        let main_branch_name = planned.branch_name.clone();
+        let main_base_branch = planned.base_branch.clone();
 
         let now = Utc::now().timestamp_millis();
         let initial_status = if input.start_immediately {
@@ -462,7 +461,17 @@ impl TaskService {
             updated_at: now,
         };
 
-        self.db.insert_task(&task)?;
+        if let Err(e) = self.db.insert_task(&task) {
+            if checked_out_main_branch {
+                let _ = git::cleanup_main_branch_workspace(
+                    &project.path,
+                    main_branch_name.as_deref(),
+                    main_base_branch.as_deref(),
+                    true,
+                );
+            }
+            return Err(e);
+        }
 
         let has_pending_wt = planned.pending_spec.is_some();
         if let Some(spec) = planned.pending_spec {
@@ -571,6 +580,40 @@ impl TaskService {
         Ok((depends_on, pending_deps_count, immediate_handoff))
     }
 
+    /// Inspects whether `project.path` is currently occupied by another task (either holding
+    /// `ISOLATION_MAIN_BRANCH` until merged/released, or a live task executing in `project.path`).
+    /// Must be called while holding `project_git_lock(&project.id)`.
+    pub(super) fn inspect_main_dir_occupancy_locked(
+        &self,
+        project: &Project,
+        exclude_task_id: &str,
+    ) -> (bool, Option<String>) {
+        let proj_key = git::normalize_workdir_key(&project.path);
+        let tasks = self
+            .db
+            .list_tasks_for_project(&project.id)
+            .unwrap_or_default();
+        for other in &tasks {
+            if other.id == exclude_task_id {
+                continue;
+            }
+            if other.is_main_branch_workspace() {
+                return (true, other.base_branch.clone());
+            }
+        }
+        if !proj_key.is_empty() {
+            for other in &tasks {
+                if other.id == exclude_task_id {
+                    continue;
+                }
+                if other.is_live() && git::normalize_workdir_key(&other.workdir) == proj_key {
+                    return (true, other.base_branch.clone());
+                }
+            }
+        }
+        (false, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn plan_task_workspace_locked(
         &self,
@@ -578,7 +621,7 @@ impl TaskService {
         task_id: &str,
         title: &str,
         prompt: &str,
-        req_iso: &str,
+        read_only_unbranched: bool,
         share_workdir_from_task_id: Option<&str>,
         inherit_workdir_from: Option<&str>,
         effective_init_script: Option<&str>,
@@ -606,13 +649,13 @@ impl TaskService {
                 .db
                 .get_task(inherit_tid)?
                 .ok_or_else(|| anyhow!("继承工作区的上游任务不存在: {}", inherit_tid))?;
-            let upstream_has_worktree =
-                matches!(upstream.isolation_type.as_str(), "worktree" | "shared");
+            let upstream_has_feature_ws = upstream.owns_feature_branch_workspace()
+                || upstream.isolation_type == crate::models::ISOLATION_SHARED;
             let upstream_dir_exists =
                 !upstream.workdir.trim().is_empty() && Path::new(&upstream.workdir).exists();
             let upstream_pending_wt = upstream.is_non_terminal();
-            if upstream_has_worktree && (upstream_dir_exists || upstream_pending_wt) {
-                // Seamlessly reuse upstream's live/pending worktree so committed & uncommitted
+            if upstream_has_feature_ws && (upstream_dir_exists || upstream_pending_wt) {
+                // Seamlessly reuse upstream's live/pending workspace so committed & uncommitted
                 // changes flow directly into the next pipeline stage with zero code loss.
                 let owner_id = self
                     .find_shared_workdir_owner_id(&upstream)
@@ -660,14 +703,14 @@ impl TaskService {
                     shared_owner_id: None,
                 });
             }
-            // Upstream ran in `direct` mode (e.g. read-only research): plan a normal
+            // Upstream ran without a feature branch (e.g. legacy direct/read-only): plan a normal
             // workspace for the downstream task while preserving `inherit_workdir_from` lineage.
             return self.plan_standard_project_workspace_locked(
                 project,
                 task_id,
                 title,
                 prompt,
-                req_iso,
+                read_only_unbranched,
                 effective_init_script,
             );
         }
@@ -691,7 +734,7 @@ impl TaskService {
             task_id,
             title,
             prompt,
-            req_iso,
+            read_only_unbranched,
             effective_init_script,
         )
     }
@@ -702,20 +745,51 @@ impl TaskService {
         task_id: &str,
         title: &str,
         prompt: &str,
-        req_iso: &str,
+        read_only_unbranched: bool,
         effective_init_script: Option<&str>,
     ) -> Result<PlannedTaskWorkspace> {
-        let running_count = self.db.count_running_tasks_for_project(&project.id)?;
-        let plan = git::plan_workdir_with_prompt_in_root(
+        let (main_dir_occupied, occupied_base) =
+            self.inspect_main_dir_occupancy_locked(project, task_id);
+        let mut plan = git::plan_unified_workdir_in_root(
             &project.path,
             &project.name,
             task_id,
             title,
             Some(prompt),
-            req_iso,
-            running_count,
+            main_dir_occupied,
+            occupied_base.as_deref(),
+            read_only_unbranched,
             self.worktrees_root(),
         )?;
+
+        // When allocated the main directory, atomically create & check out the feature branch
+        // right now under `project_git_lock`. If checkout fails for any reason (e.g. git lockfile),
+        // gracefully fall back to planning an isolated worktree.
+        if plan.isolation_type == ISOLATION_MAIN_BRANCH {
+            if let Some(ref br) = plan.branch_name {
+                if let Err(e) = git::checkout_main_branch_workspace(&project.path, br) {
+                    logging::warn(
+                        "workspace",
+                        &format!(
+                            "主目录切换特性分支 {} 失败，自动退避为隔离 Worktree: {}",
+                            br, e
+                        ),
+                    );
+                    plan = git::plan_unified_workdir_in_root(
+                        &project.path,
+                        &project.name,
+                        task_id,
+                        title,
+                        Some(prompt),
+                        true,
+                        plan.base_branch.as_deref(),
+                        false,
+                        self.worktrees_root(),
+                    )?;
+                }
+            }
+        }
+
         let pending_spec = if plan.needs_materialization {
             Some(PendingWorktreeSpec {
                 project_path: project.path.clone(),

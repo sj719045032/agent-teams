@@ -935,6 +935,7 @@ mod tests {
                 workdir: dir.to_string(),
                 branch_name: Some("feat/test".to_string()),
                 base_branch: Some("main".to_string()),
+                start_point: None,
                 needs_materialization: true,
             },
             init_script: None,

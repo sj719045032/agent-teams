@@ -23,13 +23,12 @@ fn team_master_tool_definitions() -> Vec<Value> {
                             "type": "object",
                             "properties": {
                                 "member_name": { "type": "string", "description": "成员角色名，如 backend-codex、reviewer-claude、frontend-agy" },
-                                "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库或 worktree 隔离时必填，或通过小队级 project / share_workdir_with 继承；仅纯无仓库通用调研可省略）" },
+                                "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库时必填，或通过小队级 project / share_workdir_with 继承；仅纯无仓库通用调研可省略）" },
                                 "title": { "type": "string", "description": "可选任务标题" },
                                 "prompt": { "type": "string", "description": "成员职责说明（提醒其在节点完成后用 team_post @队友）" },
                                 "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定该成员使用的 CLI 引擎" },
                                 "model": { "type": "string", "description": "可选模型 ID" },
-                                "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略" },
-                                "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的工作目录/Worktree（非常适合异构 Code Review 或调研-复核闭环）" },
+                                "share_workdir_with": { "type": "string", "description": "可选：共享同队前排某成员的工作空间（非常适合异构 Code Review 或调研-复核闭环）" },
                                 "access_mode": { "type": "string", "enum": ["read_write", "read_only"], "description": "可选：成员工作区访问模式（默认 read_write；设为 read_only 强制只读锁，适合跨仓或同仓 Code Reviewer）" },
                                 "mount_members": {
                                     "type": "array",
@@ -392,14 +391,13 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "dispatch_task",
-            "description": "派发一个子 Agent 任务（可绑定已接入项目，也可省略 project 派发无代码仓库的通用调研/方案任务）。权限级别严格遵循用户在界面配置的默认权限策略（auto / turbo）；若任务仅做只读调研或评审，请在 prompt 中明确要求不修改源码。",
+            "description": "派发一个子 Agent 任务（可绑定已接入项目，也可省略 project 派发无代码仓库的通用调研/方案任务）。系统统一为代码仓库任务按主目录占用自动分配工作空间并切出新特性分支（主目录空闲干净且在基线分支时直接切分支，被占用或有脏改动时自动退避为隔离 Worktree）。权限级别严格遵循用户在界面配置的默认权限策略（auto / turbo）；若任务仅做只读调研或评审，请在 prompt 中明确要求不修改源码。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库或 worktree 隔离时必填，禁止静默回退到 General；仅纯无仓库通用调研/方案任务可省略）" },
+                    "project": { "type": "string", "description": "项目 ID、名称或路径（涉及具体代码仓库时必填，禁止静默回退到 General；仅纯无仓库通用调研/方案任务可省略）" },
                     "title": { "type": "string", "description": "简短清晰的任务标题（4~16字）" },
                     "prompt": { "type": "string", "description": "给子 Agent 的完整、清晰、可执行的任务说明与验收标准" },
-                    "isolation": { "type": "string", "enum": ["auto", "direct", "worktree"], "description": "目录隔离策略，默认 auto" },
                     "native_team": { "type": "boolean", "description": "可选：设为 true 时启用目标引擎的原生多 Agent/Swarm 编排（agy 自动透传 /swarm，claude 启用原生 Agent Teams 与斜杠技能，codex 启用 multi_agent_v2）" },
                     "model": { "type": "string", "description": "可选指定子 Agent 使用的模型 ID" },
                     "provider": { "type": "string", "enum": ["agy", "codex", "claude"], "description": "可选指定子 Agent 使用的 CLI 引擎，省略则使用全局默认" },
@@ -507,7 +505,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "merge_task_worktree",
-            "description": "将一个 Worktree 隔离任务的改动安全合并回项目主分支（严格校验最新通过且树哈希匹配的 VerificationReceipt，自动检查主仓是否干净、遇冲突自动中止保护）。",
+            "description": "将任务的特性分支改动安全合并回项目基线分支（严格校验最新通过且树哈希匹配的 VerificationReceipt，遇冲突自动中止保护；主目录任务合并后自动切回基线分支并释放占用）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -518,7 +516,7 @@ pub(crate) fn tool_definitions() -> Value {
         },
         {
             "name": "cleanup_task_worktree",
-            "description": "清理指定任务的隔离 Worktree 目录和临时分支并归档（请先确认已合并或用户明确要求放弃改动；批量清理已合入工作区请优先使用 cleanup_merged_tasks）。",
+            "description": "清理/释放指定任务的工作空间和临时特性分支并归档（主目录任务自动切回基线分支并释放占用，Worktree 任务移除隔离目录；请先确认已合并或用户明确要求放弃改动；批量清理已合入工作空间请优先使用 cleanup_merged_tasks）。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -660,6 +658,24 @@ mod tests {
         assert!(names.contains(&"get_task_diff"));
         assert!(names.contains(&"dispatch_task"));
         assert!(names.contains(&"create_team"));
+
+        // Unified workspace allocation: neither `dispatch_task` nor `create_team` exposes manual `isolation`
+        let dispatch_schema = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "dispatch_task")
+            .unwrap();
+        assert!(dispatch_schema["inputSchema"]["properties"].get("isolation").is_none());
+        let team_schema = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "create_team")
+            .unwrap();
+        assert!(team_schema["inputSchema"]["properties"]["members"]["items"]["properties"]
+            .get("isolation")
+            .is_none());
     }
 
     #[test]

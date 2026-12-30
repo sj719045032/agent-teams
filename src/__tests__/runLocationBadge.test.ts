@@ -431,4 +431,37 @@ describe("RunLocationBadge UI integration", () => {
     expect(html).toContain("~/workspace/agent-teams");
     expect(html).toContain('title="/Users/alice/workspace/agent-teams"');
   });
+
+  it("resolves unified main_branch tasks and their shared peers accurately", () => {
+    const mainBranchTask = makeTask({
+      id: "main-br-1",
+      isolationType: "main_branch",
+      workdir: "/Users/alice/workspace/agent-teams",
+      branchName: "feat/unified-ws",
+      baseBranch: "main",
+    });
+    expect(resolveTaskRunLocation(mainBranchTask)).toMatchObject({
+      kind: "direct",
+      isShared: false,
+      branch: "feat/unified-ws",
+      baseBranch: "main",
+    });
+
+    const sharedOnMain = makeTask({
+      id: "shared-main-1",
+      isolationType: "shared",
+      workdir: "/Users/alice/workspace/agent-teams",
+      branchName: "feat/unified-ws",
+      baseBranch: "main",
+    });
+    expect(
+      resolveTaskRunLocation(sharedOnMain, {
+        peerTasks: [mainBranchTask, sharedOnMain],
+      })
+    ).toMatchObject({
+      kind: "direct",
+      isShared: true,
+      branch: "feat/unified-ws",
+    });
+  });
 });

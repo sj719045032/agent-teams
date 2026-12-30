@@ -9,8 +9,8 @@
 use crate::db::Database;
 use crate::git;
 use crate::models::{
-    Task, WorkspaceDeliverable, WorkspaceParticipant, WorkspaceParticipantAccess,
-    ISOLATION_DIRECT, ISOLATION_SHARED, ISOLATION_WORKTREE,
+    Task, WorkspaceDeliverable, WorkspaceParticipant, WorkspaceParticipantAccess, ISOLATION_DIRECT,
+    ISOLATION_SHARED,
 };
 use crate::services::git_service::GitService;
 use anyhow::{anyhow, Result};
@@ -23,7 +23,7 @@ use std::sync::Arc;
 /// 3. any other `read_write`
 /// 4. fallback by earliest `created_at`
 fn owner_priority_key(task: &Task) -> (u8, i64, String) {
-    let rank = if !task.access_mode.is_read_only() && task.isolation_type == ISOLATION_WORKTREE {
+    let rank = if !task.access_mode.is_read_only() && task.owns_feature_branch_workspace() {
         0
     } else if !task.access_mode.is_read_only() && task.isolation_type == ISOLATION_DIRECT {
         1
@@ -47,21 +47,29 @@ pub fn resolve_workspace_owner_task_in_db(db: &Database, task: &Task) -> Task {
     }
 
     let target_key = git::normalize_workdir_key(&task.workdir);
+    let is_standalone_direct =
+        task.team_id.is_none() && task.isolation_type == ISOLATION_DIRECT;
     let candidates: Vec<Task> = if let Some(ref tid) = task.team_id {
         db.list_tasks_for_team(tid).unwrap_or_default()
+    } else if is_standalone_direct {
+        Vec::new()
     } else {
         db.list_tasks_for_project(&task.project_id)
             .unwrap_or_default()
     };
 
-    if !target_key.is_empty() {
+    if !target_key.is_empty() && !candidates.is_empty() {
         let mut same_dir_writable: Vec<Task> = candidates
             .iter()
             .filter(|other| {
                 other.id != task.id
                     && !other.access_mode.is_read_only()
+                    && !other.is_workspace_cleaned()
                     && other.project_id == task.project_id
                     && git::normalize_workdir_key(&other.workdir) == target_key
+                    && (!other.is_main_branch_workspace()
+                        || git::tasks_share_workspace(task, other)
+                        || (task.team_id.is_some() && task.team_id == other.team_id))
             })
             .cloned()
             .collect();
@@ -199,7 +207,7 @@ impl WorkspaceDeliverableService {
                     } else {
                         let ro_dir_key = git::normalize_workdir_key(&ro.workdir);
                         (!owner_dir_key.is_empty() && ro_dir_key == owner_dir_key)
-                            || ro.isolation_type != ISOLATION_WORKTREE
+                            || !ro.owns_feature_branch_workspace()
                     }
                 })
                 .map(|t| (*t).clone())

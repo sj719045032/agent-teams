@@ -16,8 +16,8 @@ pub use cache::{
     SkippedDepLink, WorktreeCacheReport,
 };
 pub use diff::{
-    get_diff, get_diff_since_baseline, has_valid_merge_base, is_worktree_branch_locally_merged,
-    truncate_utf8_safely, TaskDiffOutcome,
+    get_diff, get_diff_since_baseline, has_valid_merge_base, is_feature_branch_locally_merged,
+    is_worktree_branch_locally_merged, truncate_utf8_safely, TaskDiffOutcome,
 };
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{
@@ -34,13 +34,18 @@ pub use remote::{
     PreparedBranchPush, RemotePrLookupError,
 };
 pub use worktree::{
-    cleanup_worktree, create_worktree_dir, evaluate_worktree_cleanup_safety,
-    evaluate_worktree_cleanup_safety_with_pr, is_commit_ancestor, is_worktree_safe_to_clean_local,
-    merge_worktree, normalize_workdir_key, plan_workdir_with_prompt,
+    checkout_existing_branch, checkout_main_branch_workspace, cleanup_main_branch_workspace,
+    cleanup_worktree, create_worktree_dir, evaluate_workspace_cleanup_safety,
+    evaluate_workspace_cleanup_safety_with_pr, evaluate_worktree_cleanup_safety,
+    evaluate_worktree_cleanup_safety_with_pr, is_commit_ancestor,
+    is_main_branch_workspace_safe_to_clean_local, is_workspace_safe_to_clean_local,
+    is_worktree_safe_to_clean_local, merge_main_branch_workspace, merge_worktree,
+    normalize_workdir_key, plan_unified_workdir_in_root, plan_workdir_with_prompt,
     plan_workdir_with_prompt_in_root, prepare_workdir, prepare_workdir_in_root,
     prepare_workdir_with_prompt, prune_worktrees, recreate_worktree_from_base_in_root,
     repair_missing_worktree, run_worktree_init_script, run_worktree_init_script_with_env,
-    worktree_has_unmerged_changes, PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
+    task_shares_cleanup_job_workspace, tasks_share_workspace, worktree_has_unmerged_changes,
+    PreparedWorkdir, WorkdirPlan, WorktreeRepairOutcome,
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -495,6 +500,46 @@ pub fn list_merged_local_branches(
         }
     }
     Ok(map)
+}
+
+/// Detects the repository's true baseline branch for occupancy-based main-directory allocation
+/// (Fail-Closed: never mistakes a user's checked-out feature branch for the repo baseline):
+/// 1. `refs/remotes/origin/HEAD` (when the corresponding local branch exists)
+/// 2. Well-known local baseline branch names (`main`, `master`, `develop`, `trunk`)
+/// 3. If the repository has exactly one local branch and it is not an auto-generated feature branch
+///    (`feat/...`, `fix/...`, etc.), returns that sole branch.
+/// 4. Otherwise returns `None` (caller backs off to an isolated worktree).
+pub fn detect_baseline_branch(repo_dir: &str) -> Option<String> {
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return None;
+    }
+    if let Ok(out) = git_cmd(repo_dir, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let stripped = raw.strip_prefix("origin/").unwrap_or(&raw).trim();
+            if !stripped.is_empty() && stripped != "HEAD" && branch_exists(repo_dir, stripped) {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    for candidate in ["main", "master", "develop", "trunk"] {
+        if branch_exists(repo_dir, candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    if let Ok(out) = git_cmd(repo_dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads"]) {
+        if out.status.success() {
+            let branches: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if branches.len() == 1 && !naming::is_auto_feature_branch(&branches[0]) {
+                return Some(branches[0].clone());
+            }
+        }
+    }
+    None
 }
 
 /// Detects the repository's real default base branch without hardcoded `"main"` assumptions:

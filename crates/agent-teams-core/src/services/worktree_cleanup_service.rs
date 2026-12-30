@@ -305,22 +305,53 @@ impl WorktreeCleanupService {
             .list_tasks_for_project(&job.project_id)
             .unwrap_or_default();
 
-        // 2. Active-task & external-reference safety checks under `project_git_lock`.
-        let any_active_in_wt = project_tasks
+        let proj_key = git::normalize_workdir_key(&project.path);
+        let is_main_branch_job = project_tasks
             .iter()
-            .any(|t| git::normalize_workdir_key(&t.workdir) == group_key && t.is_live());
+            .any(|t| owner_id_set.contains(t.id.as_str()) && t.is_main_branch_workspace())
+            || (!proj_key.is_empty() && group_key == proj_key);
+
+        // 2. Active-task & external-reference safety checks under `project_git_lock`.
+        let any_active_in_wt = project_tasks.iter().any(|t| {
+            t.is_live()
+                && git::task_shares_cleanup_job_workspace(
+                    t,
+                    is_main_branch_job,
+                    &job.project_id,
+                    &group_key,
+                    job.branch_name.as_deref(),
+                    job.team_id.as_deref(),
+                    &member_id_set,
+                )
+        });
 
         let any_external_ref = if job.team_id.is_some() {
             project_tasks.iter().any(|t| {
                 !member_id_set.contains(t.id.as_str())
-                    && git::normalize_workdir_key(&t.workdir) == group_key
+                    && git::task_shares_cleanup_job_workspace(
+                        t,
+                        is_main_branch_job,
+                        &job.project_id,
+                        &group_key,
+                        job.branch_name.as_deref(),
+                        job.team_id.as_deref(),
+                        &member_id_set,
+                    )
             })
         } else {
-            // For standalone local-merge cleanups, block if any non-terminal peer shares the worktree.
+            // For standalone local-merge cleanups, block if any non-terminal peer shares the workspace.
             project_tasks.iter().any(|t| {
                 !member_id_set.contains(t.id.as_str())
-                    && git::normalize_workdir_key(&t.workdir) == group_key
                     && !t.is_terminal()
+                    && git::task_shares_cleanup_job_workspace(
+                        t,
+                        is_main_branch_job,
+                        &job.project_id,
+                        &group_key,
+                        job.branch_name.as_deref(),
+                        job.team_id.as_deref(),
+                        &member_id_set,
+                    )
             })
         };
 
@@ -330,11 +361,16 @@ impl WorktreeCleanupService {
                 WorktreeCleanupJobStatus::Preserved,
                 Some("active_or_external_worktree_ref"),
             );
+            let preserve_reason = if is_main_branch_job {
+                "仍有活跃任务或外部任务引用该工作空间，已保留当前分支现场"
+            } else {
+                "仍有活跃任务或外部任务引用该目录，已保留其 Worktree"
+            };
             let teams_changed = self.append_team_preserved_note(
                 job.team_id.as_deref(),
                 &group_label,
                 branch_hint,
-                "仍有活跃任务或外部任务引用该目录，已保留其 Worktree",
+                preserve_reason,
             );
             return CleanupJobExecOutcome {
                 tasks_changed: false,
@@ -344,16 +380,16 @@ impl WorktreeCleanupService {
         }
 
         // For standalone (non-team) cleanups, ensure at least one non-error terminal owner task
-        // still holds `worktree` (never silently archive/remove worktrees for errored tasks).
+        // still owns a feature-branch workspace (never silently archive/remove for errored tasks).
         if job.team_id.is_none() {
-            let owner_still_worktree = project_tasks.iter().any(|t| {
+            let owner_still_active_ws = project_tasks.iter().any(|t| {
                 owner_id_set.contains(t.id.as_str())
                     && t.team_id.is_none()
-                    && t.isolation_type == crate::models::ISOLATION_WORKTREE
+                    && t.owns_feature_branch_workspace()
                     && t.is_terminal()
                     && !t.has_status(TaskStatus::Error)
             });
-            if !owner_still_worktree {
+            if !owner_still_active_ws {
                 let _ = self.db.finish_worktree_cleanup_job(
                     &job.id,
                     WorktreeCleanupJobStatus::Cancelled,
@@ -380,8 +416,15 @@ impl WorktreeCleanupService {
             });
 
         // 4. 2ms pre-delete TOCTOU gate (pure local: status --porcelain + is-ancestor / merged_pr_head_sha).
-        if !git::is_worktree_safe_to_clean_local(
+        let job_iso = if is_main_branch_job {
+            crate::models::ISOLATION_MAIN_BRANCH
+        } else {
+            crate::models::ISOLATION_WORKTREE
+        };
+        if !git::is_workspace_safe_to_clean_local(
+            job_iso,
             &job.workdir,
+            job.branch_name.as_deref(),
             job.base_branch.as_deref(),
             merged_pr_head_sha.as_deref(),
         ) {
@@ -394,7 +437,7 @@ impl WorktreeCleanupService {
                 job.team_id.as_deref(),
                 &group_label,
                 branch_hint,
-                "仍有未合并的代码改动，已保留其 Worktree，请点开成员详情先验收/合并",
+                "仍有未合并的代码改动，已保留其工作空间，请点开成员详情先验收/合并",
             );
             return CleanupJobExecOutcome {
                 tasks_changed: false,
@@ -403,23 +446,53 @@ impl WorktreeCleanupService {
             };
         }
 
-        // 5. Execute disk worktree removal & branch deletion.
-        match git::cleanup_worktree(
-            &project.path,
-            &job.workdir,
-            job.branch_name.as_deref(),
-            true,
-        ) {
+        // 5. Execute disk worktree removal or main-branch baseline checkout & branch deletion.
+        let cleanup_res = if is_main_branch_job {
+            git::cleanup_main_branch_workspace(
+                &project.path,
+                job.branch_name.as_deref(),
+                job.base_branch.as_deref(),
+                true,
+            )
+        } else {
+            git::cleanup_worktree(
+                &project.path,
+                &job.workdir,
+                job.branch_name.as_deref(),
+                true,
+            )
+        };
+        match cleanup_res {
             Ok(msg) => {
-                // Also update any archived peers sharing the exact same workdir for standalone jobs.
+                // Only update genuine workspace peers sharing the exact same workspace lineage
+                // (never mutate unrelated historical `worktree_cleaned` or `direct` tasks).
                 let peer_ids_to_update: Vec<String> = project_tasks
                     .iter()
                     .filter(|t| {
                         !member_id_set.contains(t.id.as_str())
-                            && git::normalize_workdir_key(&t.workdir) == group_key
+                            && git::task_shares_cleanup_job_workspace(
+                                t,
+                                is_main_branch_job,
+                                &job.project_id,
+                                &group_key,
+                                job.branch_name.as_deref(),
+                                job.team_id.as_deref(),
+                                &member_id_set,
+                            )
                     })
                     .map(|t| t.id.clone())
                     .collect();
+
+                let standalone_archive_step = if is_main_branch_job {
+                    "本地已合入基线分支，已切回基线分支并归档"
+                } else {
+                    "本地已合入主分支，已自动清理 Worktree 并归档"
+                };
+                let team_archive_step = if is_main_branch_job {
+                    "已切回基线分支并归档"
+                } else {
+                    "已清理 Worktree 并归档"
+                };
 
                 for tid in &job.member_task_ids {
                     let is_owner = owner_id_set.contains(tid.as_str());
@@ -445,7 +518,7 @@ impl WorktreeCleanupService {
                             tid,
                             TaskStatus::DISBAND_ARCHIVE_STATUS_STRS,
                             TaskStatus::Archived.as_str(),
-                            Some("本地已合入主分支，已自动清理 Worktree 并归档"),
+                            Some(standalone_archive_step),
                             None,
                             None,
                             None,
@@ -456,7 +529,7 @@ impl WorktreeCleanupService {
                             tid,
                             &[TaskStatus::Archived.as_str()],
                             TaskStatus::Archived.as_str(),
-                            Some("已清理 Worktree 并归档"),
+                            Some(team_archive_step),
                             None,
                             None,
                             None,
@@ -466,11 +539,11 @@ impl WorktreeCleanupService {
                 }
 
                 for pid in &peer_ids_to_update {
-                    let peer_is_wt = project_tasks
+                    let peer_is_owner = project_tasks
                         .iter()
                         .find(|t| t.id == *pid)
-                        .is_some_and(|t| t.isolation_type == crate::models::ISOLATION_WORKTREE);
-                    let next_iso = if peer_is_wt {
+                        .is_some_and(Task::owns_feature_branch_workspace);
+                    let next_iso = if peer_is_owner {
                         ISOLATION_WORKTREE_CLEANED
                     } else {
                         ISOLATION_DIRECT
@@ -491,12 +564,17 @@ impl WorktreeCleanupService {
                 );
 
                 let teams_changed = if let Some(ref tid) = job.team_id {
+                    let team_clean_msg = if is_main_branch_job {
+                        format!("已自动切回基线分支并释放主目录工作空间：{}。", group_label)
+                    } else {
+                        format!("已自动清理无改动的临时 Worktree：{}。", group_label)
+                    };
                     let _ = self.db.append_team_message(
                         tid,
                         None,
                         "system",
                         &[],
-                        &format!("已自动清理无改动的临时 Worktree：{}。", group_label),
+                        &team_clean_msg,
                         "",
                     );
                     true

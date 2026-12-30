@@ -18,8 +18,8 @@ use crate::guardrails::{
     split_command_segments, strip_command_prefixes, tokenize_shell,
 };
 use crate::models::{
-    is_builtin_workspace_id, Project, Task, ISOLATION_DIRECT, ISOLATION_WORKTREE,
-    ISOLATION_WORKTREE_CLEANED,
+    is_builtin_workspace_id, Project, Task, ISOLATION_DIRECT, ISOLATION_MAIN_BRANCH,
+    ISOLATION_WORKTREE, ISOLATION_WORKTREE_CLEANED,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -119,10 +119,21 @@ impl WorkspaceWritePolicy {
             };
         }
 
-        // 3. Detect whether this task is pointing directly at a Git main repository
-        //    (`direct` mode on a Git repo, OR `shared` pointing at a Git main repo root).
-        //    Fast-path: isolated `worktree` tasks never need subprocess `git` probes.
-        let points_to_main_git_repo = if task.isolation_type == ISOLATION_WORKTREE {
+        // 3. Detect whether this task is pointing directly at a Git main repository WITHOUT an
+        //    allocated feature branch (legacy `direct` mode on a Git repo, OR `shared` pointing at
+        //    a Git main repo root without a dedicated feature branch).
+        //    Writable `worktree` and `main_branch` tasks (and `read_write` `shared` peers on a
+        //    dedicated feature branch) are `ScopedToWorkdir` rather than `ReadOnlyLocked`.
+        let has_dedicated_feature_branch = task
+            .branch_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|br| task.base_branch.as_deref().map(str::trim) != Some(br));
+        let points_to_main_git_repo = if matches!(
+            task.isolation_type.as_str(),
+            ISOLATION_WORKTREE | ISOLATION_MAIN_BRANCH
+        ) {
             false
         } else if task.isolation_type == ISOLATION_DIRECT {
             let probe_path = project
@@ -130,6 +141,8 @@ impl WorkspaceWritePolicy {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(task.workdir.trim());
             is_git_repo_fast(probe_path)
+        } else if has_dedicated_feature_branch {
+            false
         } else {
             let bound_matches_main = project
                 .map(|p| p.path.trim())

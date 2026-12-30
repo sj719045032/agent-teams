@@ -206,24 +206,20 @@ impl TaskService {
                 .flatten()
                 .unwrap_or_else(|| task.clone());
 
-            if locked_task.isolation_type == crate::models::ISOLATION_WORKTREE {
-                let target_key = git::normalize_workdir_key(&locked_task.workdir);
+            if locked_task.owns_feature_branch_workspace() {
                 let peer_sharing = self
                     .db
                     .list_tasks_for_project(&locked_task.project_id)
                     .unwrap_or_default()
                     .into_iter()
-                    .find(|other| {
-                        other.id != locked_task.id
-                            && git::normalize_workdir_key(&other.workdir) == target_key
-                    });
+                    .find(|other| git::tasks_share_workspace(other, &locked_task));
 
                 if let Some(peer) = peer_sharing {
-                    // Preserve the worktree for remaining peer task(s) and transfer ownership
-                    if peer.isolation_type == "shared" {
+                    // Preserve the workspace for remaining peer task(s) and transfer ownership
+                    if peer.isolation_type == crate::models::ISOLATION_SHARED {
                         let _ = self.db.update_task_workdir_and_isolation(
                             &peer.id,
-                            "worktree",
+                            &locked_task.isolation_type,
                             &peer.workdir,
                             peer.branch_name.as_deref(),
                         );
@@ -238,15 +234,17 @@ impl TaskService {
                 } else {
                     // Pure 2ms local safety check (zero synchronous `gh` network calls):
                     // covers clean 0-commit, local merges, and remote PR merges persisted by `PrSyncService`.
-                    let safe_to_clean = git::is_worktree_safe_to_clean_local(
+                    let safe_to_clean = git::is_workspace_safe_to_clean_local(
+                        &locked_task.isolation_type,
                         &locked_task.workdir,
+                        locked_task.branch_name.as_deref(),
                         locked_task.base_branch.as_deref(),
                         locked_task.merged_pr_head_sha.as_deref(),
                     );
                     if !safe_to_clean {
-                        let branch_hint = locked_task.branch_name.as_deref().unwrap_or("worktree");
+                        let branch_hint = locked_task.branch_name.as_deref().unwrap_or("feature");
                         return Err(anyhow!(
-                            "该任务的 Worktree ({}) 存在未合并或未提交的代码改动，请先合并或显式清理 Worktree 后再删除任务。",
+                            "该任务的工作空间 ({}) 存在未合并或未提交的代码改动，请先合并或显式清理工作空间后再删除任务。",
                             branch_hint
                         ));
                     }
@@ -258,12 +256,21 @@ impl TaskService {
                     self.clear_queued_task_followups(task_id);
                     self.cancel_task_approvals(task_id);
                     if let Ok(Some(project)) = self.db.get_project(&locked_task.project_id) {
-                        git::cleanup_worktree(
-                            &project.path,
-                            &locked_task.workdir,
-                            locked_task.branch_name.as_deref(),
-                            true,
-                        )?;
+                        if locked_task.is_main_branch_workspace() {
+                            git::cleanup_main_branch_workspace(
+                                &project.path,
+                                locked_task.branch_name.as_deref(),
+                                locked_task.base_branch.as_deref(),
+                                true,
+                            )?;
+                        } else {
+                            git::cleanup_worktree(
+                                &project.path,
+                                &locked_task.workdir,
+                                locked_task.branch_name.as_deref(),
+                                true,
+                            )?;
+                        }
                     }
                 }
             } else {

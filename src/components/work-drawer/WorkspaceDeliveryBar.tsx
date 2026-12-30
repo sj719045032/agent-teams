@@ -17,6 +17,7 @@ import type { TaskGitContext, WorkspaceDeliverable } from "../../types";
 import { api } from "../../lib/api";
 import { appStoreActions } from "../../store/appStore";
 import { isTaskArchived, isTaskRunning } from "../../utils/status";
+import { isFeatureBranchIsolation } from "../../utils/closureSafety";
 import { useI18n } from "../../i18n";
 import { CopyButton } from "../CopyButton";
 import { VerificationReceiptBadge } from "../VerificationReceiptBadge";
@@ -109,7 +110,7 @@ export const WorkspaceDeliveryBar: React.FC<WorkspaceDeliveryBarProps> = ({
   const ownerStatusLike = { status: deliverable.ownerStatus };
   const isRunning = isTaskRunning(ownerStatusLike);
   const isArchived = isTaskArchived(ownerStatusLike);
-  const isWorktree = deliverable.isolationType === "worktree";
+  const isWorktree = isFeatureBranchIsolation(deliverable.isolationType);
   const prTitle =
     defaultPrTitle?.trim() ||
     deliverable.branchName ||
