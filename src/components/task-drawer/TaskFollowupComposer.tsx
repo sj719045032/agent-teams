@@ -1,8 +1,9 @@
-import React from "react";
+import React, { useEffect, useRef } from "react";
 import { Clock, Loader2, Paperclip, Send, X, Zap } from "lucide-react";
 import type { QueuedTaskFollowup } from "../../types";
 import { useI18n } from "../../i18n";
 import { PendingAttachmentBar } from "../AttachmentStrip";
+import { useImeEnterGuard } from "../composer/imeEnterGuard";
 import type { useImageAttachments } from "../../hooks/useImageAttachments";
 
 interface TaskFollowupComposerProps {
@@ -35,6 +36,15 @@ export const TaskFollowupComposer: React.FC<TaskFollowupComposerProps> = ({
   onCancelQueuedFollowup,
 }) => {
   const { t } = useI18n();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const imeGuard = useImeEnterGuard();
+
+  useEffect(() => {
+    const ta = textareaRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(96, Math.max(30, ta.scrollHeight))}px`;
+  }, [followupInput]);
 
   return (
     <div className="px-4 py-2.5 border-t border-line-subtle bg-panel shrink-0 space-y-2">
@@ -158,13 +168,22 @@ export const TaskFollowupComposer: React.FC<TaskFollowupComposerProps> = ({
             <Paperclip className="w-4 h-4" />
           </button>
           <textarea
+            ref={textareaRef}
             rows={1}
             value={followupInput}
             disabled={sendingFollowup}
             onChange={(e) => onFollowupInputChange(e.target.value)}
             onPaste={imageAttachments.handlePaste}
+            onCompositionStart={imeGuard.markCompositionStart}
+            onCompositionEnd={imeGuard.markCompositionEnd}
+            onKeyUp={imeGuard.handleKeyUp}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing) return;
+              const imeDecision = imeGuard.evaluateKeyDown(e);
+              if (imeDecision === "pass_to_ime") return;
+              if (imeDecision === "swallow_enter") {
+                e.preventDefault();
+                return;
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void onSendFollowup({

@@ -17,6 +17,7 @@ import { api } from "../lib/api";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
+import { useImeEnterGuard } from "./composer/imeEnterGuard";
 import { useImageAttachments } from "../hooks/useImageAttachments";
 import { useStickyAutoScroll } from "../hooks/useStickyAutoScroll";
 import { isTeamRunning, useAppStore } from "../store/appStore";
@@ -87,6 +88,7 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   );
   const drawerContainerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+  const imeGuard = useImeEnterGuard();
 
   const teamInStore = useMemo(() => {
     if (!activeTeamId) return null;
@@ -493,6 +495,15 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                           value={input}
                           onChange={(e) => setInput(e.target.value)}
                           onPaste={imageAttachments.handlePaste}
+                          onCompositionStart={imeGuard.markCompositionStart}
+                          onCompositionEnd={imeGuard.markCompositionEnd}
+                          onKeyUp={imeGuard.handleKeyUp}
+                          onKeyDown={(e) => {
+                            const imeDecision = imeGuard.evaluateKeyDown(e);
+                            if (imeDecision === "swallow_enter") {
+                              e.preventDefault();
+                            }
+                          }}
                           disabled={sending}
                           placeholder={t("team.inputPlaceholder")}
                           className="flex-1 bg-transparent px-1.5 py-1.5 text-[12.5px] text-slate-100 placeholder:text-slate-500 focus:outline-none"

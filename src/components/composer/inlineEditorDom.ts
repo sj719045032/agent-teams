@@ -172,10 +172,28 @@ function isOnlyEmptyEditorBr(root: HTMLElement): boolean {
   );
 }
 
+function isValidTrailingSentinelBr(root: HTMLElement, index: number): boolean {
+  const children = root.childNodes;
+  if (index !== children.length - 1 || index === 0) return false;
+  if (!isSentinelBr(children[index])) return false;
+  const prev = children[index - 1];
+  return prev.nodeType === 3 && (prev as Text).data.endsWith("\n");
+}
+
+function endsWithEmittedNewline(segments: ReadonlyArray<ComposerSegment>): boolean {
+  for (let i = segments.length - 1; i >= 0; i--) {
+    const seg = segments[i];
+    if (seg.kind === "mention") return false;
+    if (seg.text.length > 0) return seg.text.endsWith("\n");
+  }
+  return false;
+}
+
 /**
  * Returns true if the `contenteditable` root contains browser-inserted non-canonical DOM
  * (such as `<div>`/`<p>` block wrappers, rich-text formatting elements like `<b>`/`<i>`/`<span>`,
- * or non-sentinel `<br>` tags) that should be re-normalized to flat `[Text, Chip]` children.
+ * non-sentinel `<br>` tags, or a misplaced/stale sentinel `<br>`) that should be re-normalized
+ * to flat `[Text, Chip]` children.
  */
 export function hasNonCanonicalDomNodes(root: HTMLElement): boolean {
   const children = root.childNodes;
@@ -185,10 +203,39 @@ export function hasNonCanonicalDomNodes(root: HTMLElement): boolean {
     if (child.nodeType !== 1) return true;
     const el = child as HTMLElement;
     if (isMentionChipEl(el)) continue;
-    if (isSentinelBr(el) && i === children.length - 1) continue;
+    if (isValidTrailingSentinelBr(root, i)) continue;
     return true;
   }
   return false;
+}
+
+/**
+ * Reconciles the trailing sentinel `<br data-editor-sentinel="true">` in place
+ * without rebuilding text nodes or disturbing caret / native undo history:
+ * - Removes a stale sentinel once the preceding text no longer ends with `\n`.
+ * - Appends a sentinel if a canonical root's last text node now ends with `\n`
+ *   (e.g. after deleting the last character on line 2).
+ */
+export function reconcileTrailingSentinelBr(root: HTMLElement): void {
+  const children = root.childNodes;
+  if (children.length === 0) return;
+
+  const last = children[children.length - 1];
+  if (last.nodeType === 1 && isSentinelBr(last)) {
+    const prev = children.length >= 2 ? children[children.length - 2] : null;
+    const needsSentinel =
+      prev !== null && prev.nodeType === 3 && (prev as Text).data.endsWith("\n");
+    if (!needsSentinel) {
+      root.removeChild(last);
+    }
+    return;
+  }
+
+  if (last.nodeType === 3 && (last as Text).data.endsWith("\n")) {
+    const sentinel = root.ownerDocument.createElement("br");
+    sentinel.dataset.editorSentinel = "true";
+    root.appendChild(sentinel);
+  }
 }
 
 export interface EditorDomReadResult {
@@ -304,9 +351,13 @@ export function readEditorDomState(
         if (!isSentinelBr(el) && !isOnlyEmptyBr) {
           // Inside a block wrapper (`<div><br></div>` or trailing `<br>`), the block itself
           // carries the line break so the placeholder `<br>` does not emit an extra `\n`.
-          const isBlockPlaceholderBr =
-            container !== root && i === children.length - 1;
-          if (!isBlockPlaceholderBr) {
+          // At the `root` level, browsers also append a trailing placeholder `<br>` right
+          // after a line-breaking `<br>` or `\n` (e.g. `[Text("a"), <br>, <br>]`) so an
+          // empty trailing line stays focusable — skip that placeholder to avoid `\n\n`.
+          const isTrailingPlaceholderBr =
+            i === children.length - 1 &&
+            (container !== root || endsWithEmittedNewline(rawSegments));
+          if (!isTrailingPlaceholderBr) {
             hasEmittedBlockOrContent = true;
             pushText("\n");
           }
@@ -359,6 +410,7 @@ function resolveLinearOffsetToDomPoint(
   const isOnlyEmptyBr = isOnlyEmptyEditorBr(root);
   let pos = 0;
   let hasEmittedBlockOrContent = false;
+  let lastEmittedEndsWithNewline = false;
   let resolved: DomPoint | null = null;
   let lastValidPoint: DomPoint = { node: root, offset: 0 };
 
@@ -369,7 +421,8 @@ function resolveLinearOffsetToDomPoint(
       const child = children[i];
 
       if (child.nodeType === 3) {
-        const len = (child as Text).data.length;
+        const textData = (child as Text).data;
+        const len = textData.length;
         if (clampedTarget <= pos + len) {
           resolved = {
             node: child,
@@ -379,6 +432,7 @@ function resolveLinearOffsetToDomPoint(
         }
         if (len > 0) {
           hasEmittedBlockOrContent = true;
+          lastEmittedEndsWithNewline = textData.endsWith("\n");
         }
         pos += len;
         lastValidPoint = { node: child, offset: len };
@@ -394,6 +448,7 @@ function resolveLinearOffsetToDomPoint(
           return;
         }
         hasEmittedBlockOrContent = true;
+        lastEmittedEndsWithNewline = false;
         pos += 1;
         const next = children[i + 1];
         const afterPoint: DomPoint =
@@ -419,9 +474,10 @@ function resolveLinearOffsetToDomPoint(
           }
           continue;
         }
-        const isBlockPlaceholderBr =
-          container !== root && i === children.length - 1;
-        if (isBlockPlaceholderBr) {
+        const isTrailingPlaceholderBr =
+          i === children.length - 1 &&
+          (container !== root || lastEmittedEndsWithNewline);
+        if (isTrailingPlaceholderBr) {
           if (clampedTarget <= pos) {
             resolved = { node: container, offset: i };
             return;
@@ -434,6 +490,7 @@ function resolveLinearOffsetToDomPoint(
           return;
         }
         hasEmittedBlockOrContent = true;
+        lastEmittedEndsWithNewline = true;
         pos += 1;
         lastValidPoint = { node: container, offset: i + 1 };
         if (clampedTarget === pos) {
@@ -450,6 +507,7 @@ function resolveLinearOffsetToDomPoint(
             return;
           }
           pos += 1;
+          lastEmittedEndsWithNewline = true;
         }
         hasEmittedBlockOrContent = true;
         if (clampedTarget === pos) {
@@ -495,6 +553,65 @@ export function setEditorDomSelection(
   domSel.addRange(range);
 }
 
+function scrollSelectionIntoView(root: HTMLElement): void {
+  if (
+    typeof root.getBoundingClientRect !== "function" ||
+    root.scrollHeight <= root.clientHeight
+  ) {
+    return;
+  }
+  const win = root.ownerDocument.defaultView;
+  const domSel = win?.getSelection();
+  if (!domSel || domSel.rangeCount === 0) return;
+
+  const range = domSel.getRangeAt(0);
+  if (!root.contains(range.endContainer)) return;
+
+  const caretRange =
+    typeof range.cloneRange === "function" ? range.cloneRange() : range;
+  if (typeof caretRange.collapse === "function") {
+    caretRange.collapse(false);
+  }
+
+  let caretRect =
+    typeof caretRange.getBoundingClientRect === "function"
+      ? caretRange.getBoundingClientRect()
+      : null;
+
+  // Collapsed ranges at the end of a trailing `\n` text node can report a zero rect
+  // in WebKit/Blink; fall back to the trailing sentinel `<br>` rect when present.
+  if (
+    !caretRect ||
+    (caretRect.height === 0 && caretRect.top === 0 && caretRect.bottom === 0)
+  ) {
+    const lastChild = root.lastChild;
+    if (
+      lastChild &&
+      lastChild.nodeType === 1 &&
+      isSentinelBr(lastChild) &&
+      typeof (lastChild as HTMLElement).getBoundingClientRect === "function"
+    ) {
+      caretRect = (lastChild as HTMLElement).getBoundingClientRect();
+    }
+  }
+
+  const rootRect = root.getBoundingClientRect();
+  if (
+    !caretRect ||
+    (caretRect.height === 0 && caretRect.top === 0 && caretRect.bottom === 0)
+  ) {
+    root.scrollTop = root.scrollHeight;
+    return;
+  }
+
+  const pad = 6;
+  if (caretRect.bottom > rootRect.bottom - pad) {
+    root.scrollTop += caretRect.bottom - (rootRect.bottom - pad);
+  } else if (caretRect.top < rootRect.top + pad) {
+    root.scrollTop -= rootRect.top + pad - caretRect.top;
+  }
+}
+
 /**
  * Renders normalized `ComposerSegment[]` imperatively into `root` and optionally
  * restores DOM `Selection` at `selection`.
@@ -534,6 +651,7 @@ export function writeEditorDomState(
 
   if (selection) {
     setEditorDomSelection(root, clampSelection(normalized, selection));
+    scrollSelectionIntoView(root);
   }
 }
 
