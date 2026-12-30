@@ -138,11 +138,18 @@ impl GitService {
                 is_git_repo: git::is_git_repo(&task.workdir),
             });
         }
-        let diff = git::get_diff(
+        let baseline = self
+            .db
+            .get_task_workspace_baseline(task_id)
+            .ok()
+            .flatten();
+        let outcome = git::get_diff_since_baseline(
             &task.workdir,
             task.base_branch.as_deref(),
             &task.isolation_type,
+            baseline.as_ref(),
         )?;
+        let diff = outcome.diff;
         let _ = self.db.update_task_diff_stats(
             task_id,
             diff.files.len() as i64,

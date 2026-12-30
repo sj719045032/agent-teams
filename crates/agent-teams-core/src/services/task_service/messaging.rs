@@ -88,6 +88,7 @@ impl TaskService {
         if reset_verify_retries && prev_task.verify_retries_used > 0 {
             let _ = self.db.reset_task_verify_retries(task_id);
         }
+        let _ = self.prepare_workspace_baseline_for_followup(&prev_task, reset_verify_retries);
 
         let resolved_attachments = self.db.get_attachments_by_ids(
             &attachment_ids
@@ -267,6 +268,7 @@ impl TaskService {
         if prev.has_status(TaskStatus::Archived) {
             return Err(anyhow!("归档成员任务已封存，无法唤醒交接"));
         }
+        let _ = self.prepare_workspace_baseline_for_followup(&prev, true);
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
@@ -322,6 +324,8 @@ impl TaskService {
         let prev_task = self.ensure_worktree_for_cleaned_task(&prev_task)?;
         let is_retry_resume =
             prev_task.has_status(TaskStatus::Error) || prev_task.has_status(TaskStatus::Stopped);
+        let pre_reset_baseline =
+            self.prepare_workspace_baseline_for_followup(&prev_task, true);
 
         self.cancel_task_approvals(task_id);
         self.detach_and_stop_task_worker(task_id);
@@ -414,6 +418,7 @@ impl TaskService {
         let cli_prompt = build_resume_handoff_prompt(
             &prev_task,
             needs_handoff_context,
+            pre_reset_baseline.as_ref(),
             user_note,
             default_instruction,
         );
@@ -442,11 +447,62 @@ impl TaskService {
         }
         res
     }
+
+    /// Centralized Fail-Closed baseline transition for follow-up, team handoff, and resume runs.
+    ///
+    /// - Resets the workspace baseline ONLY when `allow_reset` is true, `prev_task` settled cleanly
+    ///   as `Done` with `0` diff counters, had a recorded baseline, and was NOT marked mutated.
+    /// - Otherwise, if `prev_task` tracks code diffs, lacks a recorded baseline, and is NOT a
+    ///   never-started `Standby`/`Queued` task (e.g. legacy pre-v19 task or first snapshot failed),
+    ///   locks `workspace_mutated = true` so the next launch never snapshots pre-existing edits as
+    ///   a clean baseline.
+    ///
+    /// Returns the pre-reset [`git::WorkspaceBaseline`] (if any) for handoff prompt inspection.
+    fn prepare_workspace_baseline_for_followup(
+        &self,
+        prev_task: &Task,
+        allow_reset: bool,
+    ) -> Option<git::WorkspaceBaseline> {
+        let existing_baseline = self
+            .db
+            .get_task_workspace_baseline(&prev_task.id)
+            .ok()
+            .flatten();
+        if !prev_task.tracks_code_diff() {
+            return existing_baseline;
+        }
+        let is_mutated = self
+            .db
+            .is_task_workspace_mutated(&prev_task.id)
+            .unwrap_or(true);
+        let has_clean_diffs = prev_task.diff_files_count == 0
+            && prev_task.diff_additions == 0
+            && prev_task.diff_deletions == 0;
+
+        if allow_reset
+            && prev_task.has_status(TaskStatus::Done)
+            && has_clean_diffs
+            && existing_baseline.is_some()
+            && !is_mutated
+        {
+            let _ = self.db.reset_task_workspace_baseline(&prev_task.id);
+        } else if existing_baseline.is_none()
+            && !matches!(
+                prev_task.status_enum(),
+                Some(TaskStatus::Standby | TaskStatus::Queued)
+            )
+        {
+            let _ = self.db.mark_task_workspace_mutated(&prev_task.id, true);
+        }
+
+        existing_baseline
+    }
 }
 
 fn build_resume_handoff_prompt(
     prev_task: &Task,
     needs_handoff_context: bool,
+    baseline: Option<&git::WorkspaceBaseline>,
     user_note: Option<String>,
     default_instruction: String,
 ) -> String {
@@ -485,26 +541,30 @@ fn build_resume_handoff_prompt(
             err.chars().take(600).collect::<String>()
         ));
     }
-    if let Ok(diff) = git::get_diff(
-        &prev_task.workdir,
-        prev_task.base_branch.as_deref(),
-        &prev_task.isolation_type,
-    ) {
-        if !diff.files.is_empty() {
-            let file_list = diff
-                .files
-                .iter()
-                .take(15)
-                .map(|f| format!("{} (+{} -{})", f.path, f.additions, f.deletions))
-                .collect::<Vec<_>>()
-                .join(", ");
-            ctx_parts.push(format!(
-                "当前工作区已有改动（{} 个文件，+{} -{}）：{}",
-                diff.files.len(),
-                diff.total_additions,
-                diff.total_deletions,
-                file_list
-            ));
+    if prev_task.tracks_code_diff() {
+        if let Ok(outcome) = git::get_diff_since_baseline(
+            &prev_task.workdir,
+            prev_task.base_branch.as_deref(),
+            &prev_task.isolation_type,
+            baseline,
+        ) {
+            let diff = outcome.diff;
+            if !diff.files.is_empty() {
+                let file_list = diff
+                    .files
+                    .iter()
+                    .take(15)
+                    .map(|f| format!("{} (+{} -{})", f.path, f.additions, f.deletions))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ctx_parts.push(format!(
+                    "当前工作区已有改动（{} 个文件，+{} -{}）：{}",
+                    diff.files.len(),
+                    diff.total_additions,
+                    diff.total_deletions,
+                    file_list
+                ));
+            }
         }
     }
     let instruction = user_note.unwrap_or(default_instruction);
@@ -656,5 +716,356 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_followup_refreshes_clean_readonly_baseline_but_preserves_mutated_stopped_and_retry_baselines() {
+        use crate::git;
+        use crate::models::{DeliveryPolicy, TaskStatus};
+        use chrono::Utc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "baton-msg-baseline-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let host = Arc::new(crate::host::NoopHostBridge);
+        let orch = Orchestrator::new(Arc::clone(&db), host, tokio::runtime::Handle::current());
+        let now = Utc::now().timestamp_millis();
+
+        db.upsert_project(&Project {
+            id: "proj-bl".into(),
+            name: "bl".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: crate::models::PROJECT_KIND_USER.into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let seed_task = |id: &str, status: &str, mutated: bool| {
+            db.insert_task(&Task {
+                id: id.into(),
+                project_id: "proj-bl".into(),
+                project_name: "bl".into(),
+                title: id.into(),
+                prompt: "inspect".into(),
+                status: status.into(),
+                mode: "auto".into(),
+                model: String::new(),
+                provider: "unsupported-custom-cli".into(),
+                isolation_type: "direct".into(),
+                workdir: dir.to_string_lossy().to_string(),
+                branch_name: None,
+                base_branch: None,
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: status.into(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: None,
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: 0,
+                diff_additions: 0,
+                diff_deletions: 0,
+                team_id: None,
+                member_name: String::new(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+            let baseline = git::WorkspaceBaseline {
+                head_commit_sha: "1111111111111111111111111111111111111111".into(),
+                worktree_tree_hash: "2222222222222222222222222222222222222222".into(),
+            };
+            db.set_task_workspace_baseline_if_absent(id, &baseline)
+                .unwrap();
+            if mutated {
+                db.mark_task_workspace_mutated(id, true).unwrap();
+            }
+            baseline
+        };
+
+        // 1. Clean read-only Done task -> user follow-up resets baseline so next launch captures fresh state
+        seed_task("t-clean-done", TaskStatus::Done.as_str(), false);
+        let _ = orch.send_to_task(
+            "t-clean-done",
+            "check another file".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        );
+        assert!(
+            db.get_task_workspace_baseline("t-clean-done")
+                .unwrap()
+                .is_none(),
+            "clean read-only Done follow-up must clear baseline for fresh capture"
+        );
+
+        // 2. Already-mutated Done task -> user follow-up MUST preserve original baseline
+        let mutated_bl = seed_task("t-mutated-done", TaskStatus::Done.as_str(), true);
+        let _ = orch.send_to_task(
+            "t-mutated-done",
+            "tweak implementation".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        );
+        assert_eq!(
+            db.get_task_workspace_baseline("t-mutated-done").unwrap(),
+            Some(mutated_bl),
+            "mutated task follow-up must preserve original baseline"
+        );
+
+        // 3. Stopped (interrupted) task -> follow-up MUST preserve original baseline (Fail-Closed)
+        let stopped_bl = seed_task("t-stopped", TaskStatus::Stopped.as_str(), false);
+        let _ = orch.send_to_task(
+            "t-stopped",
+            "continue".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        );
+        assert_eq!(
+            db.get_task_workspace_baseline("t-stopped").unwrap(),
+            Some(stopped_bl),
+            "stopped task follow-up must preserve original baseline"
+        );
+
+        // 4. Verify retry (`send_to_task_for_verify_retry`) -> MUST preserve original baseline
+        let retry_bl = seed_task("t-verify-retry", TaskStatus::Done.as_str(), false);
+        let _ = orch
+            .task_service
+            .send_to_task_for_verify_retry("t-verify-retry", "fix verify failure".into());
+        assert_eq!(
+            db.get_task_workspace_baseline("t-verify-retry").unwrap(),
+            Some(retry_bl),
+            "verify retry must never clear original baseline"
+        );
+
+        // 5. Legacy / no-baseline tasks (`Done` with diff, `Stopped`, or verify retry) MUST
+        //    lock `workspace_mutated = true` Fail-Closed so next launch cannot snapshot dirty state.
+        let seed_legacy_no_baseline = |id: &str, status: &str, diff_files: i64| {
+            db.insert_task(&Task {
+                id: id.into(),
+                project_id: "proj-bl".into(),
+                project_name: "bl".into(),
+                title: id.into(),
+                prompt: "impl".into(),
+                status: status.into(),
+                mode: "auto".into(),
+                model: String::new(),
+                provider: "unsupported-custom-cli".into(),
+                isolation_type: "direct".into(),
+                workdir: dir.to_string_lossy().to_string(),
+                branch_name: None,
+                base_branch: None,
+                pr_url: None,
+                agy_conversation_id: None,
+                latest_step_text: status.into(),
+                latest_step_kind: crate::models::default_step_kind(),
+                final_summary: None,
+                error_message: None,
+                waiting_reason: None,
+                total_tokens: 0,
+                diff_files_count: diff_files,
+                diff_additions: diff_files * 5,
+                diff_deletions: 0,
+                team_id: None,
+                member_name: String::new(),
+                verify_retries_used: 0,
+                inherit_workdir_from: None,
+                workflow_run_id: None,
+                workflow_step_id: None,
+                last_activity_at: now,
+                created_at: now,
+                updated_at: now,
+            })
+            .unwrap();
+        };
+
+        seed_legacy_no_baseline("t-legacy-done", TaskStatus::Done.as_str(), 2);
+        let _ = orch.send_to_task(
+            "t-legacy-done",
+            "follow up question".into(),
+            None,
+            None,
+            None,
+            false,
+            vec![],
+        );
+        assert!(
+            db.is_task_workspace_mutated("t-legacy-done").unwrap(),
+            "legacy Done task without baseline must fail-closed to workspace_mutated=true on follow-up"
+        );
+
+        seed_legacy_no_baseline("t-legacy-stopped", TaskStatus::Stopped.as_str(), 0);
+        let _ = orch.resume_task("t-legacy-stopped", None, None, None);
+        assert!(
+            db.is_task_workspace_mutated("t-legacy-stopped").unwrap(),
+            "legacy Stopped task without baseline must fail-closed to workspace_mutated=true on resume"
+        );
+
+        seed_legacy_no_baseline("t-legacy-retry", TaskStatus::Done.as_str(), 1);
+        let _ = orch
+            .task_service
+            .send_to_task_for_verify_retry("t-legacy-retry", "fix failing gate".into());
+        assert!(
+            db.is_task_workspace_mutated("t-legacy-retry").unwrap(),
+            "verify retry on no-baseline task must fail-closed to workspace_mutated=true"
+        );
+
+        // 6. Standby team member woken for the FIRST time MUST stay unmutated (workspace_mutated=false)
+        //    so its initial worker launch captures the real launch baseline!
+        seed_legacy_no_baseline("t-standby-first", TaskStatus::Standby.as_str(), 0);
+        let _ = orch.task_service.wake_task_for_team_handoff(
+            "t-standby-first",
+            "@member please inspect".into(),
+            "@member please inspect".into(),
+        );
+        assert!(
+            !db.is_task_workspace_mutated("t-standby-first").unwrap(),
+            "first wakeup of Standby member must remain eligible to capture initial workspace baseline"
+        );
+        assert!(db
+            .get_task_workspace_baseline("t-standby-first")
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_resume_handoff_prompt_respects_baseline_and_tracks_code_diff() {
+        use super::build_resume_handoff_prompt;
+        use crate::git;
+        use chrono::Utc;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "baton-resume-handoff-bl-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "v1\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        // Pre-existing external dirty file in main repo
+        std::fs::write(repo_dir.join("external_dirty.txt"), "wip\n").unwrap();
+        let baseline = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        let now = Utc::now().timestamp_millis();
+
+        let make_task = |iso: &str, team_id: Option<String>| Task {
+            id: "t-rh".into(),
+            project_id: "p".into(),
+            project_name: "p".into(),
+            title: "Read-only research".into(),
+            prompt: "inspect".into(),
+            status: "done".into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: iso.into(),
+            workdir: repo_dir.to_string_lossy().to_string(),
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("ok".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // 1. Direct read-only task matching baseline -> handoff prompt omits external dirty file
+        let direct_task = make_task("direct", None);
+        let prompt_clean = build_resume_handoff_prompt(
+            &direct_task,
+            true,
+            Some(&baseline),
+            None,
+            "continue".into(),
+        );
+        assert!(
+            !prompt_clean.contains("external_dirty.txt"),
+            "resume handoff for unchanged read-only task must not inject external dirty files: {}",
+            prompt_clean
+        );
+
+        // 2. Shared team reviewer (!tracks_code_diff) -> omits diff even without baseline
+        let shared_reviewer = make_task("shared", Some("team-1".into()));
+        let prompt_shared =
+            build_resume_handoff_prompt(&shared_reviewer, true, None, None, "continue".into());
+        assert!(
+            !prompt_shared.contains("external_dirty.txt"),
+            "shared team reviewer handoff must skip workspace diff injection: {}",
+            prompt_shared
+        );
+
+        // 3. Once task actually edits a file -> handoff prompt includes workspace diff
+        std::fs::write(repo_dir.join("task_edit.rs"), "pub fn x() {}\n").unwrap();
+        let prompt_mutated = build_resume_handoff_prompt(
+            &direct_task,
+            true,
+            Some(&baseline),
+            None,
+            "continue".into(),
+        );
+        assert!(
+            prompt_mutated.contains("task_edit.rs"),
+            "mutated task handoff must include workspace changes: {}",
+            prompt_mutated
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

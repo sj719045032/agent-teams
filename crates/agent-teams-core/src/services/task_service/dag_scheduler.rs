@@ -15,8 +15,12 @@ use std::path::Path;
 use uuid::Uuid;
 
 /// Collects real changed file paths and diff counts from an upstream task's workspace.
-/// Tasks that do not own workspace code diffs (e.g. shared team reviewers) return empty file lists.
-fn collect_task_changed_files(task: &Task) -> (Vec<String>, i64, i64, i64) {
+/// Tasks that do not own workspace code diffs (e.g. shared team reviewers) or match their
+/// launch baseline (read-only tasks on a dirty repo) return empty file lists.
+fn collect_task_changed_files(
+    task: &Task,
+    baseline: Option<&git::WorkspaceBaseline>,
+) -> (Vec<String>, i64, i64, i64) {
     if !task.tracks_code_diff() {
         return (
             Vec::new(),
@@ -34,8 +38,15 @@ fn collect_task_changed_files(task: &Task) -> (Vec<String>, i64, i64, i64) {
             task.diff_deletions,
         );
     }
-    match git::get_diff(workdir, task.base_branch.as_deref(), &task.isolation_type) {
-        Ok(diff) if diff.is_git_repo => {
+    match git::get_diff_since_baseline(
+        workdir,
+        task.base_branch.as_deref(),
+        &task.isolation_type,
+        baseline,
+    ) {
+        Ok(outcome) if outcome.changed_since_baseline == Some(false) => (Vec::new(), 0, 0, 0),
+        Ok(outcome) if outcome.diff.is_git_repo => {
+            let diff = outcome.diff;
             let changed_files: Vec<String> = diff.files.into_iter().map(|f| f.path).collect();
             let files_count = if !changed_files.is_empty() {
                 changed_files.len() as i64
@@ -76,8 +87,13 @@ impl TaskService {
         let mut results = Vec::new();
         for dep_id in upstream_ids {
             if let Ok(Some(t)) = self.db.get_task(dep_id) {
+                let baseline = self
+                    .db
+                    .get_task_workspace_baseline(&t.id)
+                    .ok()
+                    .flatten();
                 let (changed_files, diff_files_count, diff_additions, diff_deletions) =
-                    collect_task_changed_files(&t);
+                    collect_task_changed_files(&t, baseline.as_ref());
                 results.push(UpstreamTaskResult {
                     task_id: t.id,
                     title: t.title,

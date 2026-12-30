@@ -78,7 +78,7 @@ pub enum WorkerEvent {
         total_tokens: Option<i64>,
         denied_actions: Vec<String>,
     },
-    /// Internal follow-up emitted after non-blocking `git::get_diff` completes off the event loop.
+    /// Internal follow-up emitted after non-blocking `git::get_diff_since_baseline` completes off the event loop.
     DoneSettled {
         task_id: String,
         run_id: u64,
@@ -86,6 +86,7 @@ pub enum WorkerEvent {
         total_tokens: Option<i64>,
         denied_actions: Vec<String>,
         diff_opt: Option<crate::models::DiffResult>,
+        workspace_mutated: Option<bool>,
     },
     Error {
         task_id: String,

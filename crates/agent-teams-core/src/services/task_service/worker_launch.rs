@@ -168,7 +168,7 @@ impl TaskService {
                 &mut interactive_req,
                 run_id,
                 worktree_prep,
-                db,
+                Arc::clone(&db),
                 host,
                 git_lock,
                 Arc::clone(&workers),
@@ -179,10 +179,94 @@ impl TaskService {
             if !ready {
                 return;
             }
+            if !capture_task_workspace_baseline_if_absent(
+                &db,
+                &workers,
+                &interactive_req.task_id,
+                run_id,
+                &interactive_req.workdir,
+            )
+            .await
+            {
+                return;
+            }
             run_interactive_worker(interactive_req, tx, workers, approvals, cancel_rx).await;
         });
         Ok(())
     }
+}
+
+/// Captures a non-mutating Git workspace baseline (`HEAD` + working-tree hash) right after
+/// workspace preparation completes and before the worker CLI spawns, so post-task diffing and
+/// deterministic verification gating only fire when this task produces new workspace mutations.
+///
+/// Fail-Closed invariants (`AGENTS.md §1.2, §1.5`):
+/// - Only eligible when `task.tracks_code_diff()`, no baseline is recorded yet,
+///   `!workspace_mutated`, `diff_* == 0`, and `verify_retries_used == 0`.
+/// - If a task has no baseline yet already has prior diff/retry activity, marks it
+///   `workspace_mutated = true` without snapshotting so unverified edits can never be absorbed
+///   into a fresh baseline.
+/// - If snapshotting fails (e.g. git lock/timeout), immediately marks `workspace_mutated = true`
+///   so subsequent retries/resumes stay Fail-Closed instead of capturing a dirty baseline.
+///
+/// Returns `false` if this run was cancelled or superseded while capturing the baseline.
+async fn capture_task_workspace_baseline_if_absent(
+    db: &Arc<Database>,
+    workers: &Arc<WorkerPool>,
+    task_id: &str,
+    run_id: u64,
+    workdir: &str,
+) -> bool {
+    if !workers.is_current_run(task_id, run_id) {
+        return false;
+    }
+    let Some(task) = db.get_task(task_id).ok().flatten() else {
+        return workers.is_current_run(task_id, run_id);
+    };
+    if !task.tracks_code_diff() {
+        return workers.is_current_run(task_id, run_id);
+    }
+
+    let has_baseline = db
+        .get_task_workspace_baseline(task_id)
+        .ok()
+        .flatten()
+        .is_some();
+    if has_baseline {
+        return workers.is_current_run(task_id, run_id);
+    }
+
+    let already_mutated = db.is_task_workspace_mutated(task_id).unwrap_or(true);
+    let has_prior_activity = task.diff_files_count != 0
+        || task.diff_additions != 0
+        || task.diff_deletions != 0
+        || task.verify_retries_used > 0;
+    if already_mutated || has_prior_activity {
+        if !already_mutated {
+            let _ = db.mark_task_workspace_mutated(task_id, true);
+        }
+        return workers.is_current_run(task_id, run_id);
+    }
+
+    let workdir_owned = workdir.to_string();
+    let baseline_opt = tokio::task::spawn_blocking(move || {
+        git::snapshot_workspace_baseline(Path::new(&workdir_owned)).ok()
+    })
+    .await
+    .ok()
+    .flatten();
+
+    if !workers.is_current_run(task_id, run_id) {
+        return false;
+    }
+    if let Some(baseline) = baseline_opt {
+        let _ = db.set_task_workspace_baseline_if_absent(task_id, &baseline);
+    } else {
+        // Snapshot failed (e.g., transient git lock/timeout or non-git dir): mark Fail-Closed
+        // so later retries or follow-ups never snapshot an already-modified workspace as clean.
+        let _ = db.mark_task_workspace_mutated(task_id, true);
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,7 +560,15 @@ async fn wait_for_worktree_ready(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_effective_worker_model;
+    use super::{capture_task_workspace_baseline_if_absent, resolve_effective_worker_model};
+    use crate::db::Database;
+    use crate::git;
+    use crate::models::{DeliveryPolicy, Project, Task, TaskStatus};
+    use crate::worker::WorkerPool;
+    use std::process::Command;
+    use std::sync::Arc;
+    use tokio::sync::oneshot;
+    use uuid::Uuid;
 
     #[test]
     fn test_resolve_effective_worker_model_guards_cross_cli_mismatch() {
@@ -504,5 +596,202 @@ mod tests {
             resolve_effective_worker_model(None, "claude", "agy", "gemini-4-hydrogen-low"),
             ""
         );
+    }
+
+    #[tokio::test]
+    async fn test_capture_task_workspace_baseline_if_absent_preserves_existing_and_skips_shared_team_reviewer() {
+        let root = std::env::temp_dir().join(format!("baton-wl-baseline-{}", Uuid::new_v4()));
+        let repo_dir = root.join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo_dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.email", "test@local"]);
+        run_git(&["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("base.txt"), "v1\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+        std::fs::write(repo_dir.join("base.txt"), "v1\ndirty\n").unwrap();
+
+        let db = Arc::new(Database::open(root.join("data.db")).unwrap());
+        let workers = Arc::new(WorkerPool::new());
+        let repo_str = repo_dir.to_string_lossy().to_string();
+        db.upsert_project(&Project {
+            id: "proj-wl".into(),
+            name: "wl".into(),
+            path: repo_str.clone(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1,
+        })
+        .unwrap();
+
+        let make_task = |id: &str, iso: &str, team_id: Option<String>| Task {
+            id: id.into(),
+            project_id: "proj-wl".into(),
+            project_name: "wl".into(),
+            title: id.into(),
+            prompt: "p".into(),
+            status: TaskStatus::Running.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: iso.into(),
+            workdir: repo_str.clone(),
+            branch_name: Some("main".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            last_activity_at: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+
+        db.insert_task(&make_task("t-direct", "direct", None))
+            .unwrap();
+        db.insert_task(&make_task("t-shared-rev", "shared", Some("team-1".into())))
+            .unwrap();
+
+        // 1. Captures initial dirty baseline on first run
+        let run1 = workers.start_new_run("t-direct".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-direct", run1, &repo_str)
+                .await
+        );
+        let first_baseline = db
+            .get_task_workspace_baseline("t-direct")
+            .unwrap()
+            .expect("baseline must be persisted");
+        assert_eq!(
+            first_baseline,
+            git::snapshot_workspace_baseline(&repo_dir).unwrap()
+        );
+
+        // 2. Subsequent run after workspace edit MUST preserve the original baseline
+        std::fs::write(repo_dir.join("added.txt"), "agent edit\n").unwrap();
+        let run2 = workers.start_new_run("t-direct".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-direct", run2, &repo_str)
+                .await
+        );
+        assert_eq!(
+            db.get_task_workspace_baseline("t-direct").unwrap(),
+            Some(first_baseline)
+        );
+
+        // 3. Stale run_id returns false immediately
+        assert!(
+            !capture_task_workspace_baseline_if_absent(&db, &workers, "t-direct", run1, &repo_str)
+                .await
+        );
+
+        // 4. Shared team reviewer (!tracks_code_diff) skips baseline capture
+        let rev_run = workers.start_new_run("t-shared-rev".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(
+                &db,
+                &workers,
+                "t-shared-rev",
+                rev_run,
+                &repo_str
+            )
+            .await
+        );
+        assert!(db
+            .get_task_workspace_baseline("t-shared-rev")
+            .unwrap()
+            .is_none());
+
+        // 5. Legacy / no-baseline task with prior diff_files_count > 0 or verify_retries_used > 0
+        //    MUST NOT capture a dirty baseline and must lock workspace_mutated = true (Fail-Closed).
+        let mut legacy_diff = make_task("t-legacy-diff", "direct", None);
+        legacy_diff.diff_files_count = 1;
+        db.insert_task(&legacy_diff).unwrap();
+        let run_ld = workers.start_new_run("t-legacy-diff".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-legacy-diff", run_ld, &repo_str)
+                .await
+        );
+        assert!(db.get_task_workspace_baseline("t-legacy-diff").unwrap().is_none());
+        assert!(db.is_task_workspace_mutated("t-legacy-diff").unwrap());
+
+        let mut retry_no_bl = make_task("t-retry-no-bl", "direct", None);
+        retry_no_bl.verify_retries_used = 1;
+        db.insert_task(&retry_no_bl).unwrap();
+        let run_rt = workers.start_new_run("t-retry-no-bl".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-retry-no-bl", run_rt, &repo_str)
+                .await
+        );
+        assert!(db.get_task_workspace_baseline("t-retry-no-bl").unwrap().is_none());
+        assert!(db.is_task_workspace_mutated("t-retry-no-bl").unwrap());
+
+        // 6. Snapshot failure marks workspace_mutated = true Fail-Closed so a subsequent retry
+        //    on a valid workdir never absorbs Turn 1 edits into a fake clean baseline.
+        db.insert_task(&make_task("t-snap-fail", "direct", None))
+            .unwrap();
+        let missing_dir = root.join("does-not-exist").to_string_lossy().to_string();
+        let run_sf1 = workers.start_new_run("t-snap-fail".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-snap-fail", run_sf1, &missing_dir)
+                .await
+        );
+        assert!(db.get_task_workspace_baseline("t-snap-fail").unwrap().is_none());
+        assert!(
+            db.is_task_workspace_mutated("t-snap-fail").unwrap(),
+            "failed baseline snapshot must fail-closed by marking workspace_mutated = true"
+        );
+        // Subsequent retry with valid repo_str must STILL refuse to capture a baseline!
+        let run_sf2 = workers.start_new_run("t-snap-fail".into(), oneshot::channel().0);
+        assert!(
+            capture_task_workspace_baseline_if_absent(&db, &workers, "t-snap-fail", run_sf2, &repo_str)
+                .await
+        );
+        assert!(
+            db.get_task_workspace_baseline("t-snap-fail").unwrap().is_none(),
+            "subsequent run after snapshot failure must never capture dirty workspace as baseline"
+        );
+        // Even direct DB call refuses when workspace_mutated = 1
+        let live_bl = git::snapshot_workspace_baseline(&repo_dir).unwrap();
+        assert!(
+            !db.set_task_workspace_baseline_if_absent("t-snap-fail", &live_bl)
+                .unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

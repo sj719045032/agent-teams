@@ -6,7 +6,7 @@ mod pr;
 mod remote;
 mod worktree;
 
-pub use diff::{get_diff, truncate_utf8_safely};
+pub use diff::{get_diff, get_diff_since_baseline, truncate_utf8_safely, TaskDiffOutcome};
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{
     execute_pr_push_and_create, execute_worktree_branch_update_push, prepare_worktree_branch_update,
@@ -192,7 +192,13 @@ pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
     if !is_git_repo(&dir_str) {
         return Err(format!("目标目录不是 Git 仓库: {}", workdir.display()));
     }
+    let has_head = git_cmd(&dir_str, &["rev-parse", "--verify", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    compute_worktree_tree_hash_inner(&dir_str, has_head)
+}
 
+fn compute_worktree_tree_hash_inner(dir_str: &str, has_head: bool) -> Result<String, String> {
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
@@ -210,7 +216,7 @@ pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
     let run_with_tmp_index = |args: &[&str]| -> Result<std::process::Output, String> {
         let mut cmd = Command::new("git");
         cmd.arg("-C")
-            .arg(&dir_str)
+            .arg(dir_str)
             .args(args)
             .env("PATH", crate::shell_env::enriched_path_env_nonblocking())
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -220,9 +226,6 @@ pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
     };
 
     // Seed temporary index from HEAD if present so deletions and mode bits are tracked cleanly.
-    let has_head = git_cmd(&dir_str, &["rev-parse", "--verify", "HEAD"])
-        .map(|o| o.status.success())
-        .unwrap_or(false);
     if has_head {
         let read_out = run_with_tmp_index(&["read-tree", "HEAD"])?;
         if !read_out.status.success() {
@@ -250,6 +253,53 @@ pub fn compute_worktree_tree_hash(workdir: &Path) -> Result<String, String> {
         return Err("计算得到的工作区树哈希为空".to_string());
     }
     Ok(hash)
+}
+
+/// Non-mutating snapshot of a Git workspace's exact state (`HEAD` commit SHA + full
+/// working-tree hash covering staged, unstaged, and untracked non-ignored files)
+/// captured when a task starts running so post-task diffing and verification gating
+/// distinguish changes authored by the task from pre-existing external dirty files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceBaseline {
+    /// 40-character `HEAD` commit SHA, or empty string for an unborn repository with no commits.
+    pub head_commit_sha: String,
+    /// 40-character Git tree hash from [`compute_worktree_tree_hash`].
+    pub worktree_tree_hash: String,
+}
+
+/// Captures a non-mutating [`WorkspaceBaseline`] for `workdir` in a single pass
+/// (without duplicating `is_git_repo` / `rev-parse HEAD` subprocesses).
+pub fn snapshot_workspace_baseline(workdir: &Path) -> Result<WorkspaceBaseline, String> {
+    if !workdir.exists() {
+        return Err(format!("工作目录不存在: {}", workdir.display()));
+    }
+    let dir_str = workdir.to_string_lossy().to_string();
+    if !is_git_repo(&dir_str) {
+        return Err(format!("目标目录不是 Git 仓库: {}", workdir.display()));
+    }
+    // Single `rev-parse HEAD` determines both `head_commit_sha` and `has_head` (unborn repo -> "").
+    let head_commit_sha = head_commit_sha(workdir).unwrap_or_default();
+    let has_head = !head_commit_sha.is_empty();
+    let worktree_tree_hash = compute_worktree_tree_hash_inner(&dir_str, has_head)?;
+    Ok(WorkspaceBaseline {
+        head_commit_sha,
+        worktree_tree_hash,
+    })
+}
+
+/// Compares `workdir`'s live state against `baseline`.
+///
+/// Returns:
+/// - `Some(false)` when both `HEAD` commit SHA and working-tree hash match `baseline` exactly
+///   (proving the task introduced zero net workspace changes).
+/// - `Some(true)` when either `HEAD` or the working-tree hash differs from `baseline`.
+/// - `None` when the workspace state cannot be snapshotted (Fail-Closed fallback).
+pub fn workspace_changed_since_baseline(
+    workdir: &Path,
+    baseline: &WorkspaceBaseline,
+) -> Option<bool> {
+    let current = snapshot_workspace_baseline(workdir).ok()?;
+    Some(&current != baseline)
 }
 
 /// Detects the repository's real default base branch without hardcoded `"main"` assumptions:
@@ -417,6 +467,55 @@ mod tests {
         assert_eq!(status_before, status_after, "git status must be completely untouched");
         assert_eq!(cached_before, cached_after, "real .git/index must be completely untouched");
         assert_eq!(stash_before, stash_after, "git stash list must be completely untouched");
+
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_workspace_baseline_ignores_preexisting_dirty_and_detects_new_edits_or_commits() {
+        let repo = init_temp_repo("agent-teams-baseline");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Pre-existing external dirty changes (tracked edit + untracked file) BEFORE task starts
+        fs::write(repo.join("hello.txt"), "line1\nexternal dirty edit\n").unwrap();
+        fs::write(repo.join("external_wip.txt"), "user wip\n").unwrap();
+
+        let baseline = snapshot_workspace_baseline(&repo).unwrap();
+        assert_eq!(baseline.head_commit_sha.len(), 40);
+        assert_eq!(baseline.worktree_tree_hash.len(), 40);
+
+        // Unchanged relative to baseline: zero task diff despite dirty repo!
+        assert_eq!(workspace_changed_since_baseline(&repo, &baseline), Some(false));
+        let unchanged = get_diff_since_baseline(&repo_str, Some("main"), "direct", Some(&baseline))
+            .unwrap();
+        assert_eq!(unchanged.changed_since_baseline, Some(false));
+        assert!(unchanged.diff.files.is_empty());
+        assert_eq!(unchanged.diff.total_additions, 0);
+        assert_eq!(unchanged.diff.total_deletions, 0);
+
+        // Task edits a file -> detected as changed
+        fs::write(repo.join("task_added.rs"), "pub fn added() {}\n").unwrap();
+        assert_eq!(workspace_changed_since_baseline(&repo, &baseline), Some(true));
+        let changed = get_diff_since_baseline(&repo_str, Some("main"), "direct", Some(&baseline))
+            .unwrap();
+        assert_eq!(changed.changed_since_baseline, Some(true));
+        assert!(!changed.diff.files.is_empty());
+
+        // Reverting task's file restores exact baseline match
+        fs::remove_file(repo.join("task_added.rs")).unwrap();
+        assert_eq!(workspace_changed_since_baseline(&repo, &baseline), Some(false));
+
+        // Committing the pre-existing dirty files advances HEAD even though tree hash is identical
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "commit wip"])
+            .unwrap()
+            .status
+            .success());
+        assert_eq!(
+            workspace_changed_since_baseline(&repo, &baseline),
+            Some(true),
+            "HEAD advancement must be detected as a workspace mutation even when tree hash matches"
+        );
 
         let _ = fs::remove_dir_all(&repo);
     }

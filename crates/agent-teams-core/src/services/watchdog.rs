@@ -654,19 +654,33 @@ impl WatchdogService {
         self.stall_alerts.clear(task_id);
         self.task_service.remove_queued_launch(task_id);
 
-        // Best-effort refresh of git diff stats for writable tasks.
+        // Best-effort refresh of git diff stats for writable tasks (respecting launch baseline).
         if task.tracks_code_diff() {
-            if let Ok(diff) = crate::git::get_diff(
+            let baseline = self
+                .db
+                .get_task_workspace_baseline(task_id)
+                .ok()
+                .flatten();
+            match crate::git::get_diff_since_baseline(
                 &task.workdir,
                 task.base_branch.as_deref(),
                 &task.isolation_type,
+                baseline.as_ref(),
             ) {
-                let _ = self.db.update_task_diff_stats(
-                    task_id,
-                    diff.files.len() as i64,
-                    diff.total_additions,
-                    diff.total_deletions,
-                );
+                Ok(outcome) => {
+                    if outcome.changed_since_baseline != Some(false) {
+                        let _ = self.db.mark_task_workspace_mutated(task_id, true);
+                    }
+                    let _ = self.db.update_task_diff_stats(
+                        task_id,
+                        outcome.diff.files.len() as i64,
+                        outcome.diff.total_additions,
+                        outcome.diff.total_deletions,
+                    );
+                }
+                Err(_) => {
+                    let _ = self.db.mark_task_workspace_mutated(task_id, true);
+                }
             }
         }
 
