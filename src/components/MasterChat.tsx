@@ -88,7 +88,7 @@ interface MasterChatProps {
     overrides?: Record<string, unknown>
   ) => Promise<void>;
   onQuickMerge: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onQuoteTaskToMaster: (task: Task) => void;
   prefillInput?: string | ComposerPrefill;
   onClearPrefill?: () => void;

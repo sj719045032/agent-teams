@@ -754,6 +754,18 @@ impl MasterContinuationEngine {
             .unwrap_or_default()
     }
 
+    /// Returns a snapshot of all currently pending continuation intents across all sessions
+    /// (used by archive/disband preflight guards so session switches never bypass protection).
+    pub fn peek_all_pending_continuations(&self) -> Vec<PendingContinuation> {
+        self.state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_continuations
+            .values()
+            .flat_map(|items| items.iter().cloned())
+            .collect()
+    }
+
     /// Returns the number of autonomous hops consumed so far for `session_id`.
     pub fn hops_used(&self, session_id: &str) -> u8 {
         let key = normalize_session_key(session_id);

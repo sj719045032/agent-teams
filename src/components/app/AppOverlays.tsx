@@ -91,7 +91,10 @@ interface AppOverlaysProps {
   onChangeTaskProvider: (taskId: string, provider: string) => Promise<void>;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => Promise<void>;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (
+    taskId: string,
+    force?: boolean
+  ) => void | boolean | Promise<boolean | void>;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteTaskToMaster: (task: Task, hint?: string) => void;
@@ -101,7 +104,10 @@ interface AppOverlaysProps {
     attachmentIds?: string[]
   ) => Promise<void>;
   onResumeTeam: (teamId: string) => Promise<void> | void;
-  onDisbandTeam: (teamId: string) => Promise<void>;
+  onDisbandTeam: (
+    teamId: string,
+    force?: boolean
+  ) => Promise<boolean | void>;
   previewFile: PreviewFileTarget | null;
   editingProject: Project | null;
   onCloseEditingProject: () => void;

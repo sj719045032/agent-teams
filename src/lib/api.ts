@@ -7,6 +7,7 @@ import type {
   AppSettings,
   ApprovalDecisionAction,
   ApprovalResolvedEvent,
+  ArchiveTaskOutcome,
   AttachContinuationResult,
   Attachment,
   AttentionInboxSnapshot,
@@ -14,6 +15,8 @@ import type {
   BacklogItem,
   BacklogPriority,
   BacklogStatus,
+  BatchArchiveReport,
+  BatchDisbandTeamsReport,
   ContinuationUpdateMode,
   CreatePrResult,
   DeliveryAction,
@@ -21,6 +24,7 @@ import type {
   DeliveryPolicy,
   DiagnosticExportResult,
   DiffResult,
+  DisbandTeamOutcome,
   HealthStatus,
   LocalFilePreview,
   MasterBusyEvent,
@@ -47,6 +51,7 @@ import type {
   StartupRecoveryState,
   SystemProfile,
   Task,
+  TaskArchivePreflight,
   TaskCiState,
   TaskCiUpdatedEvent,
   TaskEvent,
@@ -56,6 +61,7 @@ import type {
   TaskVerificationUpdatedEvent,
   Team,
   TeamDetail,
+  TeamDisbandPreflight,
   TeamMessage,
   TelemetrySummary,
   UiActionEvent,
@@ -193,6 +199,21 @@ export const api = {
     }),
   disbandTeam: (teamId: string) =>
     invoke<Team>("disband_team", { teamId }),
+  preflightDisbandTeam: (teamId: string) =>
+    invoke<TeamDisbandPreflight>("preflight_disband_team", { teamId }),
+  disbandTeamSafe: (teamId: string, force?: boolean) =>
+    invoke<DisbandTeamOutcome>("disband_team_safe", {
+      teamId,
+      force: force ?? false,
+    }),
+  disbandCompletedTeams: (options?: {
+    teamIds?: string[] | null;
+    project?: string | null;
+  }) =>
+    invoke<BatchDisbandTeamsReport>("disband_completed_teams", {
+      teamIds: options?.teamIds ?? null,
+      project: options?.project ?? null,
+    }),
   resumeTeam: (teamId: string) =>
     invoke<TeamDetail>("resume_team", { teamId }),
   getStartupRecovery: () =>
@@ -301,6 +322,23 @@ export const api = {
     }),
   stopTask: (taskId: string) => invoke<void>("stop_task", { taskId }),
   archiveTask: (taskId: string) => invoke<void>("archive_task", { taskId }),
+  preflightArchiveTask: (taskId: string) =>
+    invoke<TaskArchivePreflight>("preflight_archive_task", { taskId }),
+  archiveTaskSafe: (taskId: string, force?: boolean) =>
+    invoke<ArchiveTaskOutcome>("archive_task_safe", {
+      taskId,
+      force: force ?? false,
+    }),
+  archiveCompletedTasks: (options?: {
+    taskIds?: string[] | null;
+    project?: string | null;
+    includeUnmerged?: boolean;
+  }) =>
+    invoke<BatchArchiveReport>("archive_completed_tasks", {
+      taskIds: options?.taskIds ?? null,
+      project: options?.project ?? null,
+      includeUnmerged: options?.includeUnmerged ?? false,
+    }),
   unarchiveTask: (taskId: string) => invoke<void>("unarchive_task", { taskId }),
   deleteTask: (taskId: string) => invoke<void>("delete_task", { taskId }),
   getTaskDiff: (taskId: string) =>

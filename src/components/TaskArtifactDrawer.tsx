@@ -54,7 +54,10 @@ interface TaskArtifactDrawerProps {
   onOpenTeamBoard?: (teamId: string) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => Promise<void> | void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (
+    taskId: string,
+    force?: boolean
+  ) => void | boolean | Promise<boolean | void>;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
   onQuoteToMaster: (task: Task, hint?: string) => void;

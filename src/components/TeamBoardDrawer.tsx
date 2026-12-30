@@ -13,13 +13,12 @@ import {
 } from "lucide-react";
 import type { TeamDetail } from "../types";
 import type { ArtifactTab } from "./TaskArtifactDrawer";
-import { ConfirmPopover } from "./ConfirmPopover";
 import { ContinuationBanner } from "./ContinuationBanner";
 import { SlideDrawer } from "./SlideDrawer";
 import { PendingAttachmentBar } from "./AttachmentStrip";
 import { useImageAttachments } from "../hooks/useImageAttachments";
 import { useStickyAutoScroll } from "../hooks/useStickyAutoScroll";
-import { isTeamRunning } from "../store/appStore";
+import { isTeamRunning, useAppStore } from "../store/appStore";
 import {
   TeamStatus,
   isTaskStoppedOrError,
@@ -27,7 +26,10 @@ import {
   isTeamNotDisbanded,
   isTeamPaused,
 } from "../utils/status";
+import { assessTeamDisbandSafety } from "../utils/closureSafety";
 import { useI18n } from "../i18n";
+import { TeamClosureBadge } from "./ClosureSafetyBadge";
+import { TeamDisbandAction } from "./SafeArchiveAction";
 import { TeamRosterStrip } from "./team-board/TeamRosterStrip";
 import { TeamMessageList } from "./team-board/TeamMessageList";
 
@@ -48,7 +50,10 @@ interface TeamBoardDrawerProps {
     attachmentIds?: string[]
   ) => Promise<void>;
   onResumeTeam?: (teamId: string) => Promise<void> | void;
-  onDisbandTeam: (teamId: string) => Promise<void>;
+  onDisbandTeam: (
+    teamId: string,
+    force?: boolean
+  ) => Promise<boolean | void>;
 }
 
 export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
@@ -66,6 +71,9 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
   onDisbandTeam,
 }) => {
   const { t } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -80,6 +88,18 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
     }
     return teams[0];
   }, [teams, activeTeamId]);
+
+  const currentDisbandPreflight = useMemo(
+    () =>
+      current
+        ? assessTeamDisbandSafety(current, {
+            workflowRuns,
+            pendingContinuations,
+            pendingApprovals,
+          })
+        : null,
+    [current, workflowRuns, pendingContinuations, pendingApprovals]
+  );
 
   const canPost = Boolean(current && isTeamNotDisbanded(current));
   const imageAttachments = useImageAttachments({
@@ -210,6 +230,12 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                   >
                     {statusBadge(current.team.status).label}
                   </span>
+                  {currentDisbandPreflight && (
+                    <TeamClosureBadge
+                      preflight={currentDisbandPreflight}
+                      compact
+                    />
+                  )}
                   <span className="px-1.5 py-0.2 rounded bg-tint text-[10.5px] font-mono text-slate-400 shrink-0">
                     {t("team.rounds", {
                       used: current.team.handoffRoundsUsed,
@@ -236,23 +262,25 @@ export const TeamBoardDrawer: React.FC<TeamBoardDrawerProps> = ({
                     <span>{t("team.resume")}</span>
                   </button>
                 )}
-              {current && isTeamNotDisbanded(current) && (
-                <ConfirmPopover
-                  title={t("team.disbandConfirmTitle")}
-                  description={t("team.disbandConfirmDesc")}
-                  okText={t("team.disband")}
-                  cancelText={t("common.actions.cancel")}
-                  onConfirm={() => onDisbandTeam(current.team.id)}
-                >
-                  <button
-                    type="button"
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 transition-colors cursor-pointer"
+              {current &&
+                currentDisbandPreflight &&
+                isTeamNotDisbanded(current) && (
+                  <TeamDisbandAction
+                    preflight={currentDisbandPreflight}
+                    onConfirmDisband={(force) =>
+                      onDisbandTeam(current.team.id, force)
+                    }
                   >
-                    <Power className="w-3 h-3" />
-                    <span>{t("team.disband")}</span>
-                  </button>
-                </ConfirmPopover>
-              )}
+                    <button
+                      type="button"
+                      data-testid="team-drawer-disband-btn"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-rose-300 bg-rose-500/12 hover:bg-rose-500/22 border border-rose-500/25 transition-colors cursor-pointer"
+                    >
+                      <Power className="w-3 h-3" />
+                      <span>{t("team.disband")}</span>
+                    </button>
+                  </TeamDisbandAction>
+                )}
               {onTogglePin && (
                 <button
                   type="button"

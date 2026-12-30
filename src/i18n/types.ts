@@ -1026,6 +1026,8 @@ export interface TranslationDict {
     disband: string;
     disbandConfirmTitle: string;
     disbandConfirmDesc: string;
+    cleanupCompleted: string;
+    cleanupCompletedTitle: string;
     mentionHint: string;
     openBoard: string;
     resume: string;
@@ -1235,6 +1237,54 @@ export interface TranslationDict {
     collapseDetails: string;
     pinDrawerTitle: string;
     unpinDrawerTitle: string;
+  };
+
+  archiveSafety: {
+    badges: {
+      activeWorkflow: string;
+      pendingContinuation: string;
+      unmergedWorktree: string;
+      openPr: string;
+      pendingAcceptance: string;
+    };
+    taskReasons: {
+      activeWorkflow: string;
+      pendingContinuation: string;
+      waitingInput: string;
+      standby: string;
+      runningOrQueued: string;
+      unmergedWorktree: string;
+      openPr: string;
+      unreviewedChanges: string;
+    };
+    teamReasons: {
+      activeWorkflow: string;
+      pendingContinuation: string;
+      activeMembers: string;
+      waitingInputMembers: string;
+      standbyMembers: string;
+      unmergedWorktree: string;
+      openPr: string;
+      unreviewedChanges: string;
+    };
+    singleTaskConfirmTitleProtected: string;
+    singleTaskConfirmTitleHighRisk: string;
+    singleTaskConfirmDesc: string;
+    singleTaskConfirmOk: string;
+    singleTaskBlockedToast: string;
+    batchTaskSkippedToast: string;
+    batchTaskAllSkippedToast: string;
+    batchTaskBtnWithSkipped: string;
+    batchTaskProtectedHint: string;
+    singleTeamConfirmTitleHighRisk: string;
+    singleTeamConfirmDesc: string;
+    singleTeamConfirmOk: string;
+    singleTeamBlockedToast: string;
+    batchTeamCleanedToast: string;
+    batchTeamSkippedToast: string;
+    batchTeamAllSkippedToast: string;
+    batchTeamBtnWithSkipped: string;
+    batchTeamProtectedHint: string;
   };
 }
 

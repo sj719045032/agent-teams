@@ -936,7 +936,7 @@ impl Task {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Team {
     pub id: String,
@@ -1890,6 +1890,263 @@ pub struct AttentionCounts {
 pub struct AttentionInboxSnapshot {
     pub counts: AttentionCounts,
     pub items: Vec<AttentionItem>,
+}
+
+// ============================================================================
+// Orthogonal Task / Team Business-Closure & Archive/Disband Safety Models
+// ============================================================================
+
+/// Orthogonal business-closure stage distinct from execution-turn `TaskStatus` (`AGENTS.md §1.2`).
+///
+/// `TaskStatus::Done` strictly preserves execution convergence ("current worker turn finished").
+/// `TaskClosureStage` indicates whether the broader business matter (active long-horizon
+/// workflow, pending continuation goal, or unmerged worktree / open PR acceptance) is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskClosureStage {
+    /// Execution turn is still live or awaiting wake-up (`queued | running | waiting_input | standby`).
+    InProgress,
+    /// Bound to a non-terminal long-horizon `WorkflowRun` or an unconsumed `PendingContinuation`.
+    OrchestrationActive,
+    /// Execution turn converged (`done`), but code changes / worktree / PR remain unmerged or pending acceptance.
+    PendingAcceptance,
+    /// Execution turn stopped or errored without active orchestration bindings.
+    NeedsAttention,
+    /// Execution converged (`done`) with no active planning or unmerged delivery blockers.
+    Closed,
+    /// Already archived (`TaskStatus::Archived`).
+    Archived,
+}
+
+/// Orthogonal business-closure stage for a collaboration `Team`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamClosureStage {
+    /// Team still has live, waiting-input, or standby members.
+    InProgress,
+    /// Team or a member is bound to a non-terminal `WorkflowRun` or an unconsumed `PendingContinuation`.
+    OrchestrationActive,
+    /// Team execution converged (`completed`), but one or more member worktrees / PRs / diffs remain unmerged.
+    PendingAcceptance,
+    /// Team is paused or has errored/stopped members requiring review.
+    NeedsAttention,
+    /// Team completed with no active planning bindings and no unmerged worktree / pending acceptance.
+    Closed,
+    /// Already disbanded (`TeamStatus::Disbanded`).
+    Disbanded,
+}
+
+/// Shared risk tier for task archival and team disbandment preflight evaluations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveRiskLevel {
+    /// Safe for silent / one-click archival or batch cleanup.
+    Safe,
+    /// Unmerged code / open PR / pending acceptance: auto-skipped by default in batch cleanup,
+    /// requires explicit confirmation on single-item action.
+    HighRisk,
+    /// Hard-protected active execution or long-horizon planning binding (`ActiveWorkflow`,
+    /// `PendingContinuation`, `WaitingInput`, `Standby`, `RunningOrQueued`): unconditionally
+    /// skipped in batch cleanup and requires explicit high-risk confirmation on single-item action.
+    Protected,
+}
+
+/// Structured reason why archiving a task carries risk or is auto-protected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskArchiveRiskReason {
+    ActiveWorkflow,
+    PendingContinuation,
+    WaitingInput,
+    Standby,
+    RunningOrQueued,
+    UnmergedWorktree,
+    OpenPr,
+    UnreviewedChanges,
+}
+
+impl TaskArchiveRiskReason {
+    /// Hard-protected reasons unconditionally auto-skipped during batch "Archive Done" operations.
+    pub const fn is_hard_protected(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveWorkflow
+                | Self::PendingContinuation
+                | Self::WaitingInput
+                | Self::Standby
+                | Self::RunningOrQueued
+        )
+    }
+
+    pub const fn is_delivery_pending(self) -> bool {
+        matches!(
+            self,
+            Self::UnmergedWorktree | Self::OpenPr | Self::UnreviewedChanges
+        )
+    }
+}
+
+/// Preflight assessment for archiving a single task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskArchivePreflight {
+    pub task_id: String,
+    pub task_title: String,
+    pub status: String,
+    pub closure_stage: TaskClosureStage,
+    pub risk_level: ArchiveRiskLevel,
+    /// True when this task is eligible for automatic batch archival ("归档已完成").
+    pub safe_for_batch_archive: bool,
+    /// True when single-task archiving should prompt for explicit user confirmation.
+    pub requires_confirmation: bool,
+    pub reasons: Vec<TaskArchiveRiskReason>,
+    #[serde(default)]
+    pub active_workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_continuation_ids: Vec<String>,
+    pub detail: String,
+}
+
+/// Structured outcome of `archive_task_safe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveTaskOutcome {
+    pub archived: bool,
+    pub forced: bool,
+    pub preflight: TaskArchivePreflight,
+}
+
+/// Single skipped task entry reported by `archive_completed_tasks`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedArchiveTaskItem {
+    pub task_id: String,
+    pub project: String,
+    pub title: String,
+    pub status: String,
+    pub closure_stage: TaskClosureStage,
+    pub risk_level: ArchiveRiskLevel,
+    pub reasons: Vec<TaskArchiveRiskReason>,
+    pub detail: String,
+}
+
+/// Structured report returned by safe batch archiving (`archive_completed_tasks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchArchiveReport {
+    pub archived_count: usize,
+    pub skipped_count: usize,
+    pub protected_skipped_count: usize,
+    pub unmerged_skipped_count: usize,
+    pub archived_ids: Vec<String>,
+    pub skipped: Vec<SkippedArchiveTaskItem>,
+}
+
+/// Structured reason why disbanding a collaboration team carries risk or blocks silent cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamDisbandRiskReason {
+    ActiveWorkflow,
+    PendingContinuation,
+    ActiveMembers,
+    WaitingInputMembers,
+    StandbyMembers,
+    UnmergedWorktree,
+    OpenPr,
+    UnreviewedChanges,
+}
+
+impl TeamDisbandRiskReason {
+    pub const fn is_hard_protected(self) -> bool {
+        matches!(
+            self,
+            Self::ActiveWorkflow
+                | Self::PendingContinuation
+                | Self::ActiveMembers
+                | Self::WaitingInputMembers
+                | Self::StandbyMembers
+        )
+    }
+
+    pub const fn is_delivery_pending(self) -> bool {
+        matches!(
+            self,
+            Self::UnmergedWorktree | Self::OpenPr | Self::UnreviewedChanges
+        )
+    }
+}
+
+/// Per-member risk summary attached to `TeamDisbandPreflight`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDisbandMemberRisk {
+    pub task_id: String,
+    pub member_name: String,
+    pub status: String,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    #[serde(default)]
+    pub pr_url: Option<String>,
+    pub reasons: Vec<TaskArchiveRiskReason>,
+}
+
+/// Preflight assessment for disbanding a collaboration team.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamDisbandPreflight {
+    pub team_id: String,
+    pub team_title: String,
+    pub status: String,
+    pub closure_stage: TeamClosureStage,
+    pub risk_level: ArchiveRiskLevel,
+    /// True only when this completed team can be safely auto-disbanded without confirmation.
+    pub safe_for_batch_cleanup: bool,
+    /// True when disbanding should surface a high-risk warning confirmation.
+    pub requires_high_risk_confirmation: bool,
+    pub reasons: Vec<TeamDisbandRiskReason>,
+    #[serde(default)]
+    pub active_workflow_ids: Vec<String>,
+    #[serde(default)]
+    pub pending_continuation_ids: Vec<String>,
+    #[serde(default)]
+    pub affected_members: Vec<TeamDisbandMemberRisk>,
+    pub detail: String,
+}
+
+/// Structured outcome of `disband_team_safe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisbandTeamOutcome {
+    pub disbanded: bool,
+    pub forced: bool,
+    #[serde(default)]
+    pub team: Option<Team>,
+    pub preflight: TeamDisbandPreflight,
+}
+
+/// Single skipped team entry reported by `disband_completed_teams`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedDisbandTeamItem {
+    pub team_id: String,
+    pub title: String,
+    pub status: String,
+    pub closure_stage: TeamClosureStage,
+    pub risk_level: ArchiveRiskLevel,
+    pub reasons: Vec<TeamDisbandRiskReason>,
+    pub detail: String,
+}
+
+/// Structured report returned by safe batch cleanup of completed teams (`disband_completed_teams`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchDisbandTeamsReport {
+    pub disbanded_count: usize,
+    pub skipped_count: usize,
+    pub protected_skipped_count: usize,
+    pub unmerged_skipped_count: usize,
+    pub disbanded_ids: Vec<String>,
+    pub skipped: Vec<SkippedDisbandTeamItem>,
 }
 
 #[cfg(test)]

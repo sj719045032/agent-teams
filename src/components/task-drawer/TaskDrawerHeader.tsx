@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo } from "react";
 import {
   AlertTriangle,
   Archive,
@@ -14,8 +14,14 @@ import {
 } from "lucide-react";
 import type { Task } from "../../types";
 import { getTaskStatusFlags } from "../../utils/status";
-import { formatTaskProjectLabel, isWorkspaceTask } from "../../store/appStore";
+import { assessTaskArchiveSafety } from "../../utils/closureSafety";
+import {
+  formatTaskProjectLabel,
+  isWorkspaceTask,
+  useAppStore,
+} from "../../store/appStore";
 import { useI18n } from "../../i18n";
+import { TaskClosureBadge } from "../ClosureSafetyBadge";
 
 interface TaskDrawerHeaderProps {
   task: Task;
@@ -59,6 +65,18 @@ export const TaskDrawerHeader: React.FC<TaskDrawerHeaderProps> = ({
   onRequestClose,
 }) => {
   const { t } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
+  const preflight = useMemo(
+    () =>
+      assessTaskArchiveSafety(task, {
+        workflowRuns,
+        pendingContinuations,
+        pendingApprovals,
+      }),
+    [task, workflowRuns, pendingContinuations, pendingApprovals]
+  );
   const { isRunning, isWaiting, isError, isDone, isStopped, isArchived } =
     getTaskStatusFlags(task);
 
@@ -155,6 +173,7 @@ export const TaskDrawerHeader: React.FC<TaskDrawerHeaderProps> = ({
             >
               <Pencil className="w-3 h-3" />
             </button>
+            <TaskClosureBadge preflight={preflight} compact />
           </div>
         )}
       </div>

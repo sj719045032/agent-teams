@@ -12,6 +12,7 @@ import {
   Play,
   Radar,
   Search,
+  ShieldAlert,
   ShieldCheck,
   Square,
   Trash2,
@@ -26,14 +27,24 @@ import {
   isTaskDone,
   isTaskUnarchived,
 } from "../../utils/status";
+import {
+  assessTaskArchiveSafety,
+  partitionBatchArchiveCandidates,
+} from "../../utils/closureSafety";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
+import { TaskClosureBadge } from "../ClosureSafetyBadge";
+import { TaskArchiveAction } from "../SafeArchiveAction";
 import type { ArtifactTab } from "../TaskArtifactDrawer";
 import { ProviderBadge } from "../ProviderBadge";
 import { RunLocationBadge } from "../RunLocationBadge";
 import { StepActivityText } from "../StepActivityText";
-import { formatTaskProjectLabel, isWorkspaceTask } from "../../store/appStore";
+import {
+  formatTaskProjectLabel,
+  isWorkspaceTask,
+  useAppStore,
+} from "../../store/appStore";
 
 interface TopBarTasksPopoverProps {
   standaloneTasks: Task[];
@@ -48,7 +59,7 @@ interface TopBarTasksPopoverProps {
   onResumeTask: (task: Task) => void;
   onQuickApprove: (taskId: string) => void;
   onQuickMerge: (taskId: string) => void;
-  onArchiveTask: (taskId: string) => void;
+  onArchiveTask: (taskId: string, force?: boolean) => void;
   onArchiveAllDone: (doneTasks: Task[]) => void;
   onUnarchiveTask: (taskId: string) => void;
   onDeleteTask: (taskId: string) => void;
@@ -75,9 +86,17 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
   onQuoteTaskToMaster,
 }) => {
   const { t, formatRelativeTime } = useI18n();
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
+  const pendingContinuations = useAppStore((s) => s.pendingContinuations);
+  const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const [taskFilter, setTaskFilter] = useState<"active" | "archived">("active");
   const [taskSearch, setTaskSearch] = useState("");
   const [nowTs, setNowTs] = useState(() => Date.now());
+
+  const safetyCtx = useMemo(
+    () => ({ workflowRuns, pendingContinuations, pendingApprovals }),
+    [workflowRuns, pendingContinuations, pendingApprovals]
+  );
 
   useEffect(() => {
     if (!isOpen || runningCount === 0) return;
@@ -97,6 +116,13 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
     () => activeTasks.filter(isTaskDone),
     [activeTasks]
   );
+  const doneBatchPartition = useMemo(
+    () => partitionBatchArchiveCandidates(doneTasks, safetyCtx),
+    [doneTasks, safetyCtx]
+  );
+  const skippedDoneCount =
+    doneBatchPartition.protectedSkipped.length +
+    doneBatchPartition.unmergedSkipped.length;
 
   const visibleTasks = useMemo(() => {
     const base = taskFilter === "active" ? activeTasks : archivedTasks;
@@ -203,11 +229,32 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
               {taskFilter === "active" && doneTasks.length > 0 && (
                 <button
                   type="button"
+                  data-testid="topbar-archive-all-done-btn"
                   onClick={() => onArchiveAllDone(doneTasks)}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] text-slate-400 hover:text-slate-100 hover:bg-tint cursor-pointer"
+                  title={
+                    doneBatchPartition.safeToArchive.length === 0
+                      ? t("archiveSafety.batchTaskProtectedHint")
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] cursor-pointer transition-colors ${
+                    doneBatchPartition.safeToArchive.length === 0
+                      ? "text-amber-300/90 hover:text-amber-200 hover:bg-amber-500/15"
+                      : "text-slate-400 hover:text-slate-100 hover:bg-tint"
+                  }`}
                 >
-                  <Archive className="w-3 h-3" />
-                  {t("topBar.tasks.archiveAllDone")}
+                  {doneBatchPartition.safeToArchive.length === 0 ? (
+                    <ShieldAlert className="w-3 h-3 shrink-0" />
+                  ) : (
+                    <Archive className="w-3 h-3 shrink-0" />
+                  )}
+                  <span>
+                    {skippedDoneCount > 0
+                      ? t("archiveSafety.batchTaskBtnWithSkipped", {
+                          safe: doneBatchPartition.safeToArchive.length,
+                          skipped: skippedDoneCount,
+                        })
+                      : t("topBar.tasks.archiveAllDone")}
+                  </span>
                 </button>
               )}
             </div>
@@ -250,6 +297,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                   task.diffFilesCount > 0 ||
                   task.diffAdditions > 0 ||
                   task.diffDeletions > 0;
+                const preflight = assessTaskArchiveSafety(task, safetyCtx);
 
                 return (
                   <div
@@ -291,6 +339,7 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                         <span className="text-[12.5px] font-medium text-slate-100 truncate">
                           {task.title}
                         </span>
+                        <TaskClosureBadge preflight={preflight} compact />
                       </div>
 
                       <span className="text-[10.5px] text-slate-500 tabular-nums shrink-0">
@@ -410,13 +459,25 @@ export const TopBarTasksPopover: React.FC<TopBarTasksPopoverProps> = ({
                             <ArchiveRestore className="w-3.5 h-3.5" />
                           </button>
                         ) : !isRun ? (
-                          <button
-                            onClick={() => onArchiveTask(task.id)}
-                            title={t("topBar.tasks.archiveTitle")}
-                            className="p-1 rounded text-slate-500 hover:text-slate-200 hover:bg-tint-strong cursor-pointer"
+                          <TaskArchiveAction
+                            preflight={preflight}
+                            onConfirmArchive={(force) =>
+                              onArchiveTask(task.id, force)
+                            }
                           >
-                            <Archive className="w-3.5 h-3.5" />
-                          </button>
+                            <button
+                              type="button"
+                              data-testid={`topbar-archive-task-${task.id}`}
+                              title={t("topBar.tasks.archiveTitle")}
+                              className={`p-1 rounded cursor-pointer ${
+                                preflight.requiresConfirmation
+                                  ? "text-amber-400/80 hover:text-amber-200 hover:bg-amber-500/15"
+                                  : "text-slate-500 hover:text-slate-200 hover:bg-tint-strong"
+                              }`}
+                            >
+                              <Archive className="w-3.5 h-3.5" />
+                            </button>
+                          </TaskArchiveAction>
                         ) : null}
                         {isArch && (
                           <ConfirmPopover

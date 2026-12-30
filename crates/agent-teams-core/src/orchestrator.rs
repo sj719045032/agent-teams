@@ -22,13 +22,14 @@ use crate::master::{
 };
 use crate::migrations::{MasterSession, TelemetrySummary};
 use crate::models::{
-    AppSettings, AttachContinuationResult, Attachment, AttentionInboxSnapshot, AutonomyLevel,
-    BacklogItem, BacklogStatus, CleanupMergedWorktreesReport, ContinuationUpdateMode,
-    CreatePrResult, CreateTeamInput, DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult,
+    AppSettings, ArchiveTaskOutcome, AttachContinuationResult, Attachment, AttentionInboxSnapshot,
+    AutonomyLevel, BacklogItem, BacklogStatus, BatchArchiveReport, BatchDisbandTeamsReport,
+    CleanupMergedWorktreesReport, ContinuationUpdateMode, CreatePrResult, CreateTeamInput,
+    DeliveryAction, DeliveryOutcome, DeliveryPolicy, DiffResult, DisbandTeamOutcome,
     DispatchTaskInput, HealthStatus, MasterMessage, MergeResult, ModelInfo, PendingContinuation,
-    Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup, Task, TaskCiState, TaskEvent,
-    TaskGitContext, Team, TeamDetail, TeamMessage, UiActionEvent, VerificationReceipt,
-    WorkflowGateDecision, WorkflowRun,
+    Project, ProjectRunbook, PushBranchResult, QueuedTaskFollowup, Task, TaskArchivePreflight,
+    TaskCiState, TaskEvent, TaskGitContext, Team, TeamDetail, TeamDisbandPreflight, TeamMessage,
+    UiActionEvent, VerificationReceipt, WorkflowGateDecision, WorkflowRun,
 };
 use crate::recovery::WorktreeGcReport;
 use crate::scheduler::{SchedulerConfig, SchedulerSnapshot, TaskScheduler};
@@ -238,6 +239,7 @@ impl Orchestrator {
             workers: Arc::clone(&workers),
             approvals: Arc::clone(&approvals),
             scheduler: Arc::clone(&scheduler),
+            continuation: Arc::clone(&continuation),
             provider_registry: Arc::clone(&provider_registry),
             stall_alerts: Arc::clone(&stall_alerts),
             project_git_locks: Arc::clone(&project_git_locks),
@@ -1228,6 +1230,24 @@ impl Orchestrator {
         self.task_service.archive_task(task_id)
     }
 
+    pub fn preflight_archive_task(&self, task_id: &str) -> Result<TaskArchivePreflight> {
+        self.task_service.preflight_archive_task(task_id)
+    }
+
+    pub fn archive_task_safe(&self, task_id: &str, force: bool) -> Result<ArchiveTaskOutcome> {
+        self.task_service.archive_task_safe(task_id, force)
+    }
+
+    pub fn archive_completed_tasks(
+        &self,
+        task_ids: Option<&[String]>,
+        project_filter: Option<&str>,
+        include_unmerged: bool,
+    ) -> Result<BatchArchiveReport> {
+        self.task_service
+            .archive_completed_tasks(task_ids, project_filter, include_unmerged)
+    }
+
     pub fn unarchive_task(&self, task_id: &str) -> Result<()> {
         self.task_service.unarchive_task(task_id)
     }
@@ -1302,6 +1322,23 @@ impl Orchestrator {
 
     pub fn disband_team(&self, team_id: &str) -> Result<Team> {
         self.team_service.disband_team(team_id)
+    }
+
+    pub fn preflight_disband_team(&self, team_id: &str) -> Result<TeamDisbandPreflight> {
+        self.team_service.preflight_disband_team(team_id)
+    }
+
+    pub fn disband_team_safe(&self, team_id: &str, force: bool) -> Result<DisbandTeamOutcome> {
+        self.team_service.disband_team_safe(team_id, force)
+    }
+
+    pub fn disband_completed_teams(
+        &self,
+        team_ids: Option<&[String]>,
+        project_filter: Option<&str>,
+    ) -> Result<BatchDisbandTeamsReport> {
+        self.team_service
+            .disband_completed_teams(team_ids, project_filter)
     }
 
     pub fn resume_team(&self, team_id: &str) -> Result<TeamDetail> {

@@ -482,9 +482,28 @@ pub(super) fn execute(
                 .get("task_id")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 task_id"))?;
+            let force = args
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let task_id = resolve_task_id(orch, raw_id)?;
-            orch.archive_task(&task_id)?;
-            Ok(ToolExecResult::mutation(format!("任务 {} 已归档。", task_id)))
+            let outcome = orch.archive_task_safe(&task_id, force)?;
+            if !outcome.archived {
+                return Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
+                    "archived": false,
+                    "blocked": true,
+                    "task_id": task_id,
+                    "preflight": outcome.preflight,
+                    "message": format!("已拦截高风险归档：{}。如需强行归档，请先与用户确认后再显式传 force: true。", outcome.preflight.detail)
+                }))?));
+            }
+            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
+                "archived": true,
+                "forced": outcome.forced,
+                "task_id": task_id,
+                "preflight": outcome.preflight,
+                "message": format!("任务 {} 已归档。", task_id)
+            }))?))
         }
         "unarchive_task" => {
             let raw_id = args
@@ -500,25 +519,24 @@ pub(super) fn execute(
         }
         "archive_completed_tasks" => {
             let project_filter = args.get("project").and_then(|v| v.as_str());
-            let tasks = orch.db.list_tasks(false)?;
-            let mut archived_ids = Vec::new();
-            for t in tasks {
-                if t.team_id.is_some() || !t.has_status(TaskStatus::Done) {
-                    continue;
-                }
-                if let Some(pf) = project_filter {
-                    if !task_matches_project_filter(&t.project_id, &t.project_name, pf) {
-                        continue;
-                    }
-                }
-                if orch.archive_task(&t.id).is_ok() {
-                    archived_ids.push(t.id);
-                }
+            let include_unmerged = args
+                .get("include_unmerged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let report = orch.archive_completed_tasks(None, project_filter, include_unmerged)?;
+            let payload = serde_json::to_string_pretty(&json!({
+                "archived_count": report.archived_count,
+                "skipped_count": report.skipped_count,
+                "protected_skipped_count": report.protected_skipped_count,
+                "unmerged_skipped_count": report.unmerged_skipped_count,
+                "task_ids": report.archived_ids,
+                "skipped": report.skipped
+            }))?;
+            if report.archived_count == 0 {
+                Ok(ToolExecResult::query(payload))
+            } else {
+                Ok(ToolExecResult::mutation(payload))
             }
-            Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
-                "archived_count": archived_ids.len(),
-                "task_ids": archived_ids
-            }))?))
         }
         "delete_task" => {
             let raw_id = args

@@ -1,6 +1,7 @@
 //! Core task lifecycle, DAG promotion, queued follow-up, and async worktree materialization
 //! service (`TaskService`).
 
+mod archive_guard;
 mod dag_scheduler;
 mod dispatch;
 mod followups;
@@ -9,6 +10,9 @@ mod messaging;
 mod worker_launch;
 mod worktree_prep;
 
+pub use archive_guard::{
+    evaluate_task_archive_preflight, format_task_risk_reason_label, TaskArchiveEvalContext,
+};
 pub use dispatch::TaskDispatchOptions;
 pub use lifecycle::{normalize_task_title, MAX_TASK_TITLE_CHARS};
 #[allow(unused_imports)]
@@ -21,6 +25,7 @@ use crate::models::QueuedTaskFollowup;
 use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
 use crate::services::callback_service::CallbackDispatchService;
+use crate::services::continuation_service::MasterContinuationEngine;
 use crate::services::diagnostics_service::DiagnosticsService;
 use crate::services::settings_service::SettingsService;
 use crate::services::team_service::{derive_team_mcp_url, emit_teams_changed_for_db};
@@ -60,6 +65,7 @@ pub struct TaskServiceDeps {
     pub workers: Arc<WorkerPool>,
     pub approvals: Arc<ApprovalBroker>,
     pub scheduler: Arc<TaskScheduler>,
+    pub continuation: Arc<MasterContinuationEngine>,
     pub provider_registry: Arc<ProviderRegistry>,
     pub stall_alerts: Arc<StallAlertTracker>,
     pub project_git_locks: Arc<KeyedLockMap>,
@@ -84,6 +90,7 @@ pub struct TaskService {
     workers: Arc<WorkerPool>,
     approvals: Arc<ApprovalBroker>,
     scheduler: Arc<TaskScheduler>,
+    continuation: Arc<MasterContinuationEngine>,
     provider_registry: Arc<ProviderRegistry>,
     stall_alerts: Arc<StallAlertTracker>,
     project_git_locks: Arc<KeyedLockMap>,
@@ -112,6 +119,7 @@ impl TaskService {
             workers: deps.workers,
             approvals: deps.approvals,
             scheduler: deps.scheduler,
+            continuation: deps.continuation,
             provider_registry: deps.provider_registry,
             stall_alerts: deps.stall_alerts,
             project_git_locks: deps.project_git_locks,
