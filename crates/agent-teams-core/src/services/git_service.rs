@@ -5,13 +5,16 @@ use crate::master::TaskStreamEvent;
 use crate::models::{
     CleanedWorktreeItem, CleanupMergedWorktreesReport, CreatePrResult, DiffResult, DiffScope,
     MergeResult, Project, PushBranchResult, SkippedWorktreeCleanupItem, Task, TaskGitContext,
-    TaskStatus, WorktreeCleanupBlockReason, WorktreeCleanupSafeReason, WorktreeCleanupSafety,
-    ISOLATION_DIRECT, ISOLATION_WORKTREE_CLEANED,
+    TaskStatus, TeamConclusionSource, WorktreeCleanupBlockReason, WorktreeCleanupSafeReason,
+    WorktreeCleanupSafety, ISOLATION_DIRECT, ISOLATION_WORKTREE_CLEANED,
 };
 use crate::recovery::{self, WorktreeGcReport};
 use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
 use crate::services::backlog_service::BacklogService;
+use crate::services::pr_content::{
+    synthesize_pr_body, synthesize_pr_title, PrContentContext, PrTeamContext, PrVerificationSummary,
+};
 use crate::services::pr_discovery::{
     discover_and_backfill_task_pr_url, discover_and_backfill_task_pr_url_with_prober,
     DiscoveredPr, RemotePrBackoffState,
@@ -305,6 +308,152 @@ impl GitService {
         Ok(outcome.diff)
     }
 
+    fn load_pr_team_context(&self, task: &Task) -> Option<PrTeamContext> {
+        let team_id = task
+            .team_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let team = self.db.get_team(team_id).ok().flatten()?;
+
+        let mut conclusion_markdown = team.conclusion_markdown.trim().to_string();
+        let mut conclusion_source = team.conclusion_source;
+        let mut conclusion_author = team.conclusion_author.trim().to_string();
+
+        if conclusion_markdown.is_empty() {
+            if let Ok(msgs) = self.db.list_team_messages(team_id, None, 60) {
+                if let Some(explicit_msg) = msgs
+                    .iter()
+                    .rev()
+                    .find(|m| m.is_conclusion && !m.content.trim().is_empty())
+                {
+                    conclusion_markdown = explicit_msg.content.trim().to_string();
+                    conclusion_source = TeamConclusionSource::ExplicitBoard;
+                    conclusion_author = explicit_msg.sender_name.trim().to_string();
+                }
+            }
+        }
+
+        let mut member_summaries = Vec::new();
+        if conclusion_markdown.is_empty() {
+            let owner_summary = task.final_summary.as_deref().map(str::trim);
+            if let Ok(members) = self.db.list_tasks_for_team(team_id) {
+                for m in members {
+                    if !m.is_completed_or_archived() {
+                        continue;
+                    }
+                    let Some(summary) = m
+                        .final_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if owner_summary == Some(summary) {
+                        continue;
+                    }
+                    let name = if m.member_name.trim().is_empty() {
+                        m.title.trim().to_string()
+                    } else {
+                        m.member_name.trim().to_string()
+                    };
+                    member_summaries.push((name, summary.to_string()));
+                }
+            }
+        }
+
+        Some(PrTeamContext {
+            title: team.title,
+            goal: team.goal,
+            conclusion_markdown,
+            conclusion_source,
+            conclusion_author,
+            member_summaries,
+        })
+    }
+
+    /// Runs the fast local preparation phase for PR creation under `project_git_lock`:
+    /// verifies gate (for Ready PR), synthesizes title from pre-commit commits/diff/team context,
+    /// commits dirty worktree changes if any, and synthesizes the detailed structured PR body
+    /// from the final committed branch snapshot, verification receipt, and team conclusion.
+    pub(crate) fn prepare_task_pr_payload(
+        &self,
+        task: &Task,
+        project: &Project,
+        branch: &str,
+        base: &str,
+        title: Option<&str>,
+        body: Option<&str>,
+        draft: bool,
+    ) -> Result<(git::PreparedPrPush, String)> {
+        let team_ctx = self.load_pr_team_context(task);
+
+        let git_lock = self.project_git_locks.get(&task.project_id);
+        let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let verification_summary = if !draft {
+            match self
+                .verification_service
+                .enforce_verification_gate(&task.id, project)
+            {
+                Ok(receipt) => Some(PrVerificationSummary::from_receipt(&receipt, true)),
+                Err(reason) => {
+                    let _ = self.db.record_audit_log(
+                        Some(&task.id),
+                        "task_pr",
+                        branch,
+                        "rejected",
+                        &reason,
+                    );
+                    return Err(anyhow!("{}", reason));
+                }
+            }
+        } else {
+            self.verification_service
+                .check_verification_freshness(&task.id)
+                .ok()
+                .and_then(|(is_fresh, receipt_opt, _)| {
+                    receipt_opt.map(|r| PrVerificationSummary::from_receipt(&r, is_fresh))
+                })
+        };
+
+        let pre_snapshot = git::collect_pr_branch_snapshot(&task.workdir, base, true);
+        let resolved_title = synthesize_pr_title(&PrContentContext {
+            explicit_title: title,
+            explicit_body: body,
+            task_title: &task.title,
+            task_prompt: &task.prompt,
+            task_final_summary: task.final_summary.as_deref(),
+            branch_name: branch,
+            base_branch: base,
+            draft,
+            team: team_ctx.as_ref(),
+            snapshot: &pre_snapshot,
+            verification: verification_summary.as_ref(),
+        });
+
+        let prepared =
+            git::prepare_worktree_for_pr(&task.workdir, base, branch, &resolved_title)?;
+
+        let final_snapshot = git::collect_pr_branch_snapshot(&task.workdir, base, false);
+        let resolved_body = synthesize_pr_body(&PrContentContext {
+            explicit_title: title,
+            explicit_body: body,
+            task_title: &task.title,
+            task_prompt: &task.prompt,
+            task_final_summary: task.final_summary.as_deref(),
+            branch_name: branch,
+            base_branch: base,
+            draft,
+            team: team_ctx.as_ref(),
+            snapshot: &final_snapshot,
+            verification: verification_summary.as_ref(),
+        });
+
+        Ok((prepared, resolved_body))
+    }
+
     pub fn create_task_pr(
         &self,
         task_id: &str,
@@ -345,57 +494,24 @@ impl GitService {
             })
             .unwrap_or_else(|| git::detect_default_base_branch(&project.path));
 
-        let resolved_title = title
+        let existing_pr_url = task
+            .pr_url
+            .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| task.title.trim());
-        let resolved_title = if resolved_title.is_empty() {
-            branch
-        } else {
-            resolved_title
-        };
-
-        let resolved_body = match body.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(custom) => custom.to_string(),
-            None => match task
-                .final_summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(summary) => {
-                    format!("## Summary\n\n{}\n\n---\n_Created via Baton_", summary)
-                }
-                None => format!(
-                    "## Summary\n\n{}\n\n---\n_Created via Baton_",
-                    resolved_title
-                ),
-            },
-        };
+            .filter(|u| git::is_existing_pr_or_mr_url(u))
+            .map(str::to_string);
 
         // Hold project_git_lock ONLY during fast local verification + worktree commit/validation;
         // release BEFORE slow network `git push` / `gh pr create`.
-        let prepared = {
-            let git_lock = self.project_git_locks.get(&task.project_id);
-            let _guard = git_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if !draft {
-                if let Err(reason) = self
-                    .verification_service
-                    .enforce_verification_gate(task_id, &project)
-                {
-                    let _ = self.db.record_audit_log(
-                        Some(task_id),
-                        "task_pr",
-                        branch,
-                        "rejected",
-                        &reason,
-                    );
-                    return Err(anyhow!("{}", reason));
-                }
-            }
-            git::prepare_worktree_for_pr(&task.workdir, &base, branch, resolved_title)?
-        };
-        let res = git::execute_pr_push_and_create(&task.workdir, prepared, &resolved_body, draft)?;
+        let (prepared, resolved_body) =
+            self.prepare_task_pr_payload(&task, &project, branch, &base, title, body, draft)?;
+        let res = git::execute_pr_push_and_create_with_existing(
+            &task.workdir,
+            prepared,
+            &resolved_body,
+            draft,
+            existing_pr_url.as_deref(),
+        )?;
         if !res.used_fallback_url
             && (res.pr_url.starts_with("https://") || res.pr_url.starts_with("http://"))
         {
@@ -2273,7 +2389,7 @@ mod tests {
             project_name: project.name.clone(),
             title: "TOCTOU test".into(),
             prompt: "test".into(),
-            status: TaskStatus::Done.as_str().into(),
+            status: crate::models::TaskStatus::Done.as_str().into(),
             mode: "turbo".into(),
             model: String::new(),
             provider: "agy".into(),
@@ -3049,6 +3165,204 @@ mod tests {
         assert!(!git::branch_exists(&repo_str, &br_team));
         assert_historical_intact("after disband_team");
 
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_task_pr_payload_uses_commits_diff_verification_and_team_conclusion() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "baton-pr-payload-int-{}",
+            Uuid::new_v4()
+        ));
+        let repo_dir = base_dir.join("repo");
+        let bare_dir = base_dir.join("origin.git");
+        let db_dir = base_dir.join("db");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        std::fs::create_dir_all(&db_dir).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&bare_dir, &["init", "--bare"]);
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.email", "test@local"]);
+        run_git(&repo_dir, &["config", "user.name", "Test"]);
+        std::fs::write(repo_dir.join("README.md"), "init\n").unwrap();
+        run_git(&repo_dir, &["add", "-A"]);
+        run_git(&repo_dir, &["commit", "-m", "initial"]);
+        run_git(
+            &repo_dir,
+            &["remote", "add", "origin", &bare_dir.to_string_lossy()],
+        );
+        run_git(&repo_dir, &["push", "-u", "origin", "main"]);
+
+        let db = Arc::new(Database::open(db_dir.join("data.db")).unwrap());
+        let orch = crate::orchestrator::Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        let project = Project {
+            id: "proj-pr-payload".into(),
+            name: "demo-repo".into(),
+            path: repo_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: Some("true".into()),
+            delivery_policy: crate::models::DeliveryPolicy::CreateDraftPr,
+            autonomy_override: None,
+            created_at: now,
+        };
+        db.upsert_project(&project).unwrap();
+
+        let team = crate::models::Team {
+            id: "team-pr-payload".into(),
+            title: "优化自动创建 PR 标题与正文生成写审小队".into(),
+            goal: "结合 commit、变更文件、验证凭证和小队结论生成高质量 PR".into(),
+            status: crate::models::TeamStatus::Completed.as_str().into(),
+            max_handoff_rounds: 6,
+            handoff_rounds_used: 1,
+            conclusion_markdown: "### 审查结论\n\n代码结构清晰，全部验证门禁通过，建议合入。".into(),
+            conclusion_source: crate::models::TeamConclusionSource::ExplicitBoard,
+            conclusion_author: "reviewer".into(),
+            conclusion_updated_at: Some(now),
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_team(&team).unwrap();
+
+        let wt_root = base_dir.join("worktrees");
+        let wt = git::prepare_workdir_in_root(
+            &project.path,
+            &project.name,
+            "task-pr-1",
+            "优化 PR",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        // Make 2 real commits inside worktree
+        std::fs::write(
+            Path::new(&wt.workdir).join("pr_content.rs"),
+            "pub fn synthesize() {}\n",
+        )
+        .unwrap();
+        run_git(Path::new(&wt.workdir), &["add", "-A"]);
+        run_git(
+            Path::new(&wt.workdir),
+            &["commit", "-m", "feat(pr): add PR content synthesizer"],
+        );
+        std::fs::write(
+            Path::new(&wt.workdir).join("pr_test.rs"),
+            "#[test] fn ok() {}\n",
+        )
+        .unwrap();
+        run_git(Path::new(&wt.workdir), &["add", "-A"]);
+        run_git(
+            Path::new(&wt.workdir),
+            &["commit", "-m", "test(pr): add synthesis unit tests"],
+        );
+
+        let task = Task {
+            id: "task-pr-1".into(),
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            title: "coder".into(),
+            prompt: "实现 PR 优化".into(),
+            status: crate::models::TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: wt.workdir.clone(),
+            branch_name: Some(br.clone()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: Some("已完成 PR 标题和正文生成逻辑改造。".into()),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 2,
+            diff_additions: 2,
+            diff_deletions: 0,
+            team_id: Some(team.id.clone()),
+            member_name: "coder".into(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+        db.insert_task(&task).unwrap();
+
+        // Run real deterministic verification to create a fresh VerificationReceipt
+        let receipt = orch.run_task_verification(&task.id).await.unwrap();
+        assert!(receipt.passed);
+
+        // 1. Auto-delivery path (title=None, body=None, draft=true) generates structured title & body
+        let (prepared, body) = orch
+            .git_service
+            .prepare_task_pr_payload(&task, &project, &br, "main", None, None, true)
+            .unwrap();
+
+        assert_eq!(
+            prepared.resolved_title,
+            "feat(pr): 优化自动创建 PR 标题与正文生成"
+        );
+        assert!(body.contains("## Summary"));
+        assert!(body.contains("已完成 PR 标题和正文生成逻辑改造。"));
+        assert!(body.contains("## Team Conclusion"));
+        assert!(body.contains("_Conclusion by @reviewer_"));
+        assert!(body.contains("代码结构清晰，全部验证门禁通过，建议合入。"));
+        assert!(body.contains("## Changes"));
+        assert!(body.contains("`pr_content.rs`"));
+        assert!(body.contains("`pr_test.rs`"));
+        assert!(body.contains("## Commits"));
+        assert!(body.contains("feat(pr): add PR content synthesizer"));
+        assert!(body.contains("test(pr): add synthesis unit tests"));
+        assert!(body.contains("## Verification"));
+        assert!(body.contains("Passed (verified against current worktree tree)"));
+        assert!(body.contains("`true`"));
+
+        // 2. If sub-agent already created a PR (`task.pr_url` set), `create_task_pr` pushes and reuses it
+        let existing_pr = "https://github.com/acme/demo-repo/pull/77";
+        db.update_task_pr_url(&task.id, Some(existing_pr)).unwrap();
+        let pr_res = orch
+            .create_task_pr(&task.id, None, None, true, Some("main"))
+            .unwrap();
+        assert_eq!(pr_res.pr_url, existing_pr);
+        assert!(!pr_res.created);
+        assert!(!pr_res.used_fallback_url);
+
+        let _ = git::cleanup_worktree(&project.path, &wt.workdir, Some(&br), true);
         let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

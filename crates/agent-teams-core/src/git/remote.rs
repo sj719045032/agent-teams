@@ -470,6 +470,54 @@ pub fn is_valid_pr_url(raw: &str) -> bool {
         && !trimmed.chars().any(char::is_whitespace)
 }
 
+/// Strict Fail-Closed check verifying `raw` points to an already-created PR/MR resource
+/// (e.g. `/pull/<id>`, `/pulls/<id>`, `/merge_requests/<id>`, `/pull-requests/<id>`,
+/// `/pullrequest/<id>`), explicitly rejecting compare/new-PR fallback URLs, credentialed URLs,
+/// and non-PR pages such as `/issues/<id>`.
+pub fn is_existing_pr_or_mr_url(raw: &str) -> bool {
+    if !is_valid_pr_url(raw) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let Some((authority, path_raw)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let path_clean = path_raw.split(['?', '#']).next().unwrap_or(path_raw);
+    let segments: Vec<&str> = path_clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    // Need at least `<owner>/<repo>/<pr_kind>/<id>` (4 segments)
+    if segments.len() < 4 {
+        return false;
+    }
+    // Explicitly reject compare / new-PR creation links anywhere in the path
+    if segments.iter().any(|s| s.eq_ignore_ascii_case("compare")) {
+        return false;
+    }
+    for win in segments.windows(2) {
+        let kind = win[0];
+        let id = win[1];
+        let is_pr_kind = kind.eq_ignore_ascii_case("pull")
+            || kind.eq_ignore_ascii_case("pulls")
+            || kind.eq_ignore_ascii_case("merge_requests")
+            || kind.eq_ignore_ascii_case("pull-requests")
+            || kind.eq_ignore_ascii_case("pullrequest");
+        if is_pr_kind && id.parse::<u64>().ok().is_some_and(|n| n > 0) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pure local Git lookup returning the configured `origin` remote URL, if any.
 pub fn get_origin_remote_url(repo_dir: &str) -> Option<String> {
     if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
@@ -2410,5 +2458,43 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_is_existing_pr_or_mr_url_accepts_real_prs_and_rejects_compare_and_new_links() {
+        for valid in [
+            "https://github.com/acme/repo/pull/42",
+            "https://github.corp.example/org/app/pull/7/files",
+            "https://gitlab.com/org/sub/service/-/merge_requests/19",
+            "https://gitlab.internal:8443/team/api/merge_requests/3",
+            "https://bitbucket.org/workspace/proj/pull-requests/15",
+            "https://codeberg.org/org/repo/pulls/8",
+            "https://dev.azure.com/org/proj/_git/repo/pullrequest/12",
+        ] {
+            assert!(
+                is_existing_pr_or_mr_url(valid),
+                "expected {:?} to be recognized as an existing PR/MR URL",
+                valid
+            );
+        }
+
+        for rejected in [
+            "",
+            "https://github.com/acme/repo/compare/main...feat/x?expand=1",
+            "https://github.com/acme/repo/compare",
+            "https://gitlab.com/acme/repo/-/merge_requests/new?merge_request[source_branch]=feat",
+            "https://bitbucket.org/acme/repo/pull-requests/new?source=feat",
+            "https://github.com/acme/repo/issues/42",
+            "https://github.com/acme/repo/pulls",
+            "https://github.com/acme/repo/pull/0",
+            "https://user:secret@github.com/acme/repo/pull/42",
+            "ftp://github.com/acme/repo/pull/42",
+        ] {
+            assert!(
+                !is_existing_pr_or_mr_url(rejected),
+                "expected {:?} to be rejected as a non-existing PR/MR URL",
+                rejected
+            );
+        }
     }
 }
