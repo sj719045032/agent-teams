@@ -511,6 +511,7 @@ impl WorkerEventService {
                 waiting_reason.as_deref(),
             )
             .unwrap_or(false);
+        let mut settled_event_id: Option<i64> = None;
         if status_updated {
             if let Ok(ev) = self.db.append_task_event(
                 &task_id,
@@ -523,6 +524,7 @@ impl WorkerEventService {
                     &response
                 },
             ) {
+                settled_event_id = Some(ev.id);
                 emit_serialized(self.host.as_ref(), "task-event", &ev);
             }
         }
@@ -557,6 +559,7 @@ impl WorkerEventService {
                     &format!("任务 {} 完结后物化完整输出文件失败: {}", task_id, e),
                 );
             }
+            self.spawn_post_turn_pr_discovery(orch, settled, &response, settled_event_id);
         }
         let promoted_downstream = orch.on_task_terminal_state(
             updated_task.as_ref().or(task_opt.as_ref()),
@@ -646,6 +649,72 @@ impl WorkerEventService {
                     .with_auto_promoted_downstream(promoted_downstream),
             );
         }
+    }
+
+    /// Spawns a non-blocking background probe after a worker turn settles so manually created
+    /// PRs/MRs (e.g. `gh pr create` run directly by a sub-agent) are backfilled into `tasks.pr_url`
+    /// without stalling the worker event loop or bypassing `VerificationReceipt` invariants.
+    fn spawn_post_turn_pr_discovery(
+        &self,
+        orch: &Arc<Orchestrator>,
+        settled: &crate::models::Task,
+        response: &str,
+        settled_event_id: Option<i64>,
+    ) {
+        if settled.access_mode.is_read_only() || settled.is_workspace_cleaned() {
+            return;
+        }
+        let is_shared_team_member = settled.team_id.is_some()
+            && settled.isolation_type == crate::models::ISOLATION_SHARED;
+        if settled.owns_feature_branch_workspace() {
+            if settled
+                .pr_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some()
+                || settled
+                    .branch_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return;
+            }
+        } else if !is_shared_team_member {
+            return;
+        }
+
+        let db = Arc::clone(&self.db);
+        let git_service = Arc::clone(&orch.git_service);
+        let shutting_down = Arc::clone(&orch.shutting_down);
+        let task_id = settled.id.clone();
+        let response_owned = response.to_string();
+
+        orch.runtime.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                if shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                let hints = crate::services::pr_discovery::collect_current_turn_hint_texts(
+                    &db,
+                    &task_id,
+                    &response_owned,
+                    settled_event_id,
+                );
+                let hint_refs: Vec<&str> = hints.iter().map(String::as_str).collect();
+                if let Err(e) = git_service.discover_and_backfill_task_pr_url(&task_id, &hint_refs)
+                {
+                    logging::debug_fields(
+                        "pr-discovery",
+                        "post_turn_pr_backfill_error",
+                        &[("task_id", &task_id), ("error", &e.to_string())],
+                    );
+                }
+            })
+            .await;
+        });
     }
 
     fn handle_error(&self, orch: &Arc<Orchestrator>, task_id: &str, run_id: u64, message: String) {

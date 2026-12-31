@@ -50,6 +50,7 @@ use crate::services::local_merge_sync_service::{
 };
 use crate::services::master_session_service::MasterSessionService;
 use crate::services::native_swarm::{NativeMultiAgentSnapshot, NativeSwarmService};
+use crate::services::pr_discovery::RemotePrBackoffState;
 use crate::services::pr_sync_service::{PrMergeSyncReport, PrSyncService, PrSyncServiceDeps};
 use crate::services::project_service::ProjectService;
 use crate::services::settings_service::SettingsService;
@@ -174,6 +175,7 @@ impl Orchestrator {
         let team_mcp_secret = Arc::new(Mutex::new(String::new()));
         let project_git_locks = Arc::new(KeyedLockMap::new());
         let team_locks = Arc::new(KeyedLockMap::new());
+        let pr_backoff = Arc::new(RemotePrBackoffState::new());
 
         // Layer-1: Leaf domain services
         let recovery = Arc::new(StartupRecoveryService::new(
@@ -234,6 +236,7 @@ impl Orchestrator {
             Arc::clone(&backlog_service),
             Arc::clone(&verification_service),
             Arc::clone(&project_git_locks),
+            Arc::clone(&pr_backoff),
             worktrees_root.clone(),
         ));
         let workspace_deliverable_service = Arc::new(WorkspaceDeliverableService::new(
@@ -331,6 +334,7 @@ impl Orchestrator {
             task_service: Arc::clone(&task_service),
             team_service: Arc::clone(&team_service),
             continuation_service: Arc::clone(&continuation_service),
+            pr_backoff: Arc::clone(&pr_backoff),
             shutting_down: Arc::clone(&shutting_down),
         }));
         let watchdog_service = Arc::new(WatchdogService::new(WatchdogServiceDeps {
