@@ -2,6 +2,23 @@
 
 All notable changes to **Baton (Agent Teams)** are documented in this file.
 
+## [v0.1.7] - 2026-12-31
+
+### 核心更新
+
+- **PR 链接自动发现与幂等回填（`pr_discovery`）**
+  - 新增独立服务 `pr_discovery`，当子 Agent 或用户在外部终端手动执行 `git push` 与 `gh pr create` / `glab mr create` 时，自动识别并幂等回填任务 `pr_url`。
+  - GitHub 远端以 `gh pr view` 为唯一权威来源，GitLab/Bitbucket 远端执行远端分支预检与同源仓库校验，结合共享限流/离线退避器避免重复子进程开销，并自动解析小队共享工作区归属任务后广播状态更新。
+- **自动创建 PR 标题与正文结构化生成（`pr_content`）**
+  - 新增确定性 PR 标题与正文合成服务 `pr_content`，综合分支提交记录、Diff 文件统计、确定性验证凭证（`VerificationReceipt`）与小队结论，自动生成规范的 Conventional Commit 标题与结构化 PR 描述（过滤低信号小队后缀与内部噪声）。
+- **工作流步骤点击跳转与关联绑定增强**
+  - 完善工作流步骤与关联任务/小队的双向持久化绑定与解析，`WorkflowRunCard` 与顶栏工作流弹层支持点击步骤直达对应任务抽屉或小队协作板，并补齐前端单测。
+- **解散小队与小队操作耗时优化**
+  - 将 `get_team_detail`、`resume_team`、`restore_team` 等 Tauri 命令迁至 `tokio::task::spawn_blocking` 异步执行，避免阻塞主线程。
+  - 优化 Worktree 清理入队、解散保护与前端命令流，显著降低解散小队操作耗时。
+
+Full Changelog: https://github.com/sj719045032/agent-teams/compare/v0.1.6...v0.1.7
+
 ## [v0.1.6] - 2026-12-31
 
 ### 核心更新

@@ -1,6 +1,6 @@
 [package]
 name = "agent-teams"
-version = "0.1.6"
+version = "0.1.7"
 description = "Thin Tauri v2 desktop shell for Agent Teams"
 authors = ["tinystone"]
 edition = "2021"
