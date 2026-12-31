@@ -13,11 +13,17 @@ import {
   summarizeWorkflowRunProgress,
 } from "../store/appStore";
 import { TopBar } from "../components/TopBar";
+import { WorkflowRunCard } from "../components/WorkflowRunCard";
 import {
   TopBarWorkflowsPopover,
+  createWorkflowPopoverNavigationHandlers,
   resolveDefaultWorkflowPopoverTab,
   resolveWorkflowPopoverOpenTransition,
 } from "../components/topbar/TopBarWorkflowsPopover";
+import {
+  dispatchWorkflowStepNavigation,
+  resolveWorkflowStepTarget,
+} from "../utils/workflowDisplay";
 import { TopBarProjectsPopover } from "../components/topbar/TopBarProjectsPopover";
 import { ProjectsWidget } from "../components/widgets/ProjectsWidget";
 import type { WidgetContext } from "../components/widgets/WidgetRegistry";
@@ -651,5 +657,257 @@ describe("TopBarWorkflowsPopover multi-workflow & cross-project presentation", (
         terminalCount: 0,
       })
     ).toEqual({ clearSearch: true });
+  });
+});
+
+describe("Workflow popover step click navigation (current step capsule & expanded steps list)", () => {
+  it("resolves linked team, linked task, fallback workflowStepId, and unlinked steps deterministically", () => {
+    const project = makeProject({ id: "p1", name: "agent-teams" });
+    const standaloneTask = makeTask({
+      id: "task-impl-1",
+      title: "实现点击跳转",
+      workflowRunId: "wf-nav",
+      workflowStepId: "step-fallback-task",
+    });
+    const teamMember = makeTask({
+      id: "task-member-1",
+      teamId: "team-review-1",
+      memberName: "reviewer",
+      workflowRunId: "wf-nav",
+      workflowStepId: "step-fallback-team",
+    });
+    const team = makeTeam("team-review-1", [teamMember]);
+    const lookup = createWorkflowProjectLookup(
+      [project],
+      [standaloneTask],
+      [team]
+    );
+
+    const teamStep = makeStep("wf-nav", 0, {
+      id: "step-explicit-team",
+      linkedTeamId: "team-review-1",
+      linkedTaskId: "task-impl-1",
+    });
+    expect(
+      resolveWorkflowStepTarget(teamStep, {
+        hasTeamHandler: true,
+        hasTaskHandler: true,
+        lookup,
+      })
+    ).toEqual({
+      kind: "team",
+      teamId: "team-review-1",
+      title: "Team team-review-1",
+    });
+
+    const taskStep = makeStep("wf-nav", 1, {
+      id: "step-explicit-task",
+      linkedTaskId: "task-impl-1",
+      linkedTeamId: null,
+    });
+    expect(
+      resolveWorkflowStepTarget(taskStep, {
+        hasTeamHandler: true,
+        hasTaskHandler: true,
+        lookup,
+      })
+    ).toEqual({
+      kind: "task",
+      taskId: "task-impl-1",
+      title: "实现点击跳转",
+    });
+
+    // Fallback resolution via task.workflowStepId when step DTO has not yet received linked_* fields
+    const fallbackTaskStep = makeStep("wf-nav", 2, {
+      id: "step-fallback-task",
+      linkedTaskId: null,
+      linkedTeamId: null,
+    });
+    expect(
+      resolveWorkflowStepTarget(fallbackTaskStep, {
+        hasTeamHandler: true,
+        hasTaskHandler: true,
+        lookup,
+      })
+    ).toEqual({
+      kind: "task",
+      taskId: "task-impl-1",
+      title: "实现点击跳转",
+    });
+
+    const fallbackTeamStep = makeStep("wf-nav", 3, {
+      id: "step-fallback-team",
+      linkedTaskId: null,
+      linkedTeamId: null,
+    });
+    expect(
+      resolveWorkflowStepTarget(fallbackTeamStep, {
+        hasTeamHandler: true,
+        hasTaskHandler: true,
+        lookup,
+      })
+    ).toEqual({
+      kind: "team",
+      teamId: "team-review-1",
+      title: "Team team-review-1",
+    });
+
+    const unlinkedStep = makeStep("wf-nav", 4, {
+      id: "step-unlinked",
+      linkedTaskId: null,
+      linkedTeamId: null,
+    });
+    expect(
+      resolveWorkflowStepTarget(unlinkedStep, {
+        hasTeamHandler: true,
+        hasTaskHandler: true,
+        lookup,
+      })
+    ).toBeNull();
+  });
+
+  it("closes popover before opening linked task or team drawer on step click", () => {
+    const events: string[] = [];
+    const handlers = createWorkflowPopoverNavigationHandlers({
+      onClose: () => events.push("close"),
+      onInspectTask: (taskId) => events.push(`task:${taskId}`),
+      onOpenTeamBoard: (teamId) => events.push(`team:${teamId}`),
+    });
+
+    expect(
+      dispatchWorkflowStepNavigation(
+        { kind: "task", taskId: "task-42", title: "调研任务" },
+        handlers
+      )
+    ).toBe(true);
+    expect(events).toEqual(["close", "task:task-42"]);
+
+    events.length = 0;
+    expect(
+      dispatchWorkflowStepNavigation(
+        { kind: "team", teamId: "team-7", title: "写审小队" },
+        handlers
+      )
+    ).toBe(true);
+    expect(events).toEqual(["close", "team:team-7"]);
+
+    events.length = 0;
+    expect(dispatchWorkflowStepNavigation(null, handlers)).toBe(false);
+    expect(events).toEqual([]);
+  });
+
+  it("renders interactive clickable affordances, hover styles, and tooltips on current step capsule and expanded steps list", () => {
+    const project = makeProject({ id: "p1", name: "agent-teams" });
+    const linkedTask = makeTask({ id: "task-pr-1", title: "实现基础能力" });
+    const linkedTeam = makeTeam("team-pr-4", [
+      makeTask({
+        id: "m-coder",
+        teamId: "team-pr-4",
+        memberName: "coder",
+      }),
+    ]);
+    const lookup = createWorkflowProjectLookup(
+      [project],
+      [linkedTask],
+      [linkedTeam]
+    );
+
+    const eightSteps = Array.from({ length: 8 }, (_, idx) =>
+      makeStep("wf-click", idx, {
+        id: `wf-click-step-${idx}`,
+        name: `Step ${idx + 1}`,
+        status: idx < 3 ? "passed" : idx === 3 ? "running" : "pending",
+        linkedTaskId: idx === 0 ? "task-pr-1" : null,
+        linkedTeamId: idx === 3 ? "team-pr-4" : null,
+      })
+    );
+    const run = makeWorkflowRun({
+      id: "wf-click",
+      projectId: "p1",
+      goal: "长程 8 步工作流",
+      status: "running",
+      currentStepIndex: 3,
+      steps: eightSteps,
+    });
+
+    const summary = resolveWorkflowRunProjects(run, lookup, "通用");
+
+    const htmlZh = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "zh-CN",
+        children: React.createElement(WorkflowRunCard, {
+          run,
+          projectSummary: summary,
+          stepTargetLookup: lookup,
+          density: "popover",
+          defaultStepsExpanded: true,
+          onControl: () => {},
+          onInspectTask: () => {},
+          onOpenTeamBoard: () => {},
+        }),
+      })
+    );
+
+    // Current-step capsule is clickable (linked to team-pr-4)
+    expect(htmlZh).toContain('data-testid="workflow-current-step-wf-click"');
+    const currentStepBtnMatch = htmlZh.match(
+      /<button[^>]*data-testid="workflow-current-step-wf-click"[^>]*>/
+    );
+    expect(currentStepBtnMatch).not.toBeNull();
+    expect(currentStepBtnMatch![0]).toContain('data-step-clickable="true"');
+    expect(currentStepBtnMatch![0]).toContain('data-step-link-kind="team"');
+    expect(currentStepBtnMatch![0]).not.toContain("disabled");
+    expect(currentStepBtnMatch![0]).toContain("cursor-pointer");
+    expect(currentStepBtnMatch![0]).toContain("hover:border-indigo-300/60");
+    expect(currentStepBtnMatch![0]).toContain("打开协作小队 · Team team-pr-4");
+
+    // Expanded steps list renders all 8 steps with accurate clickable vs disabled state
+    expect(htmlZh).toContain('data-testid="workflow-steps-list-wf-click"');
+
+    const taskStepBtn = htmlZh.match(
+      /<button[^>]*data-testid="workflow-step-wf-click-step-0"[^>]*>/
+    );
+    expect(taskStepBtn).not.toBeNull();
+    expect(taskStepBtn![0]).toContain('data-step-clickable="true"');
+    expect(taskStepBtn![0]).toContain('data-step-link-kind="task"');
+    expect(taskStepBtn![0]).not.toContain("disabled");
+    expect(taskStepBtn![0]).toContain("cursor-pointer");
+    expect(taskStepBtn![0]).toContain("查看关联任务 · 实现基础能力");
+
+    const teamStepBtn = htmlZh.match(
+      /<button[^>]*data-testid="workflow-step-wf-click-step-3"[^>]*>/
+    );
+    expect(teamStepBtn).not.toBeNull();
+    expect(teamStepBtn![0]).toContain('data-step-clickable="true"');
+    expect(teamStepBtn![0]).toContain('data-step-link-kind="team"');
+    expect(teamStepBtn![0]).not.toContain("disabled");
+
+    const unlinkedStepBtn = htmlZh.match(
+      /<button[^>]*data-testid="workflow-step-wf-click-step-5"[^>]*>/
+    );
+    expect(unlinkedStepBtn).not.toBeNull();
+    expect(unlinkedStepBtn![0]).toContain('data-step-clickable="false"');
+    expect(unlinkedStepBtn![0]).toContain('data-step-link-kind="none"');
+    expect(unlinkedStepBtn![0]).toContain("disabled");
+    expect(unlinkedStepBtn![0]).toContain("cursor-default");
+
+    // English tooltips also match
+    const htmlEn = renderToStaticMarkup(
+      React.createElement(I18nProvider, {
+        initialLocale: "en-US",
+        children: React.createElement(WorkflowRunCard, {
+          run,
+          projectSummary: summary,
+          stepTargetLookup: lookup,
+          density: "popover",
+          defaultStepsExpanded: true,
+          onControl: () => {},
+          onInspectTask: () => {},
+          onOpenTeamBoard: () => {},
+        }),
+      })
+    );
+    expect(htmlEn).toContain("Open linked team board · Team team-pr-4");
+    expect(htmlEn).toContain("Inspect linked task · 实现基础能力");
   });
 });

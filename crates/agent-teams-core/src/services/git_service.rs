@@ -2936,6 +2936,8 @@ mod tests {
                 max_handoff_rounds: None,
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".into(),
                     project: project.id.clone(),

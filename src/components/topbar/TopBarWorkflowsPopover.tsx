@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   PauseCircle,
@@ -59,6 +59,33 @@ export function resolveWorkflowPopoverOpenTransition(params: {
     return { clearSearch: true };
   }
   return { clearSearch: false };
+}
+
+/**
+ * Creates the close-popover-first navigation handlers passed from `TopBarWorkflowsPopover`
+ * into `WorkflowRunCard`, ensuring clicking any linked step closes the popover before
+ * opening the target Task or Team drawer.
+ */
+export function createWorkflowPopoverNavigationHandlers(params: {
+  onClose: () => void;
+  onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard?: (teamId?: string) => void;
+}): {
+  onInspectTask: (taskId: string, tab?: ArtifactTab) => void;
+  onOpenTeamBoard?: (teamId: string) => void;
+} {
+  return {
+    onInspectTask: (taskId: string, tab?: ArtifactTab) => {
+      params.onClose();
+      params.onInspectTask(taskId, tab);
+    },
+    onOpenTeamBoard: params.onOpenTeamBoard
+      ? (teamId: string) => {
+          params.onClose();
+          params.onOpenTeamBoard?.(teamId);
+        }
+      : undefined,
+  };
 }
 
 interface TopBarWorkflowsPopoverProps {
@@ -171,23 +198,14 @@ export const TopBarWorkflowsPopover: React.FC<TopBarWorkflowsPopoverProps> = ({
     t,
   ]);
 
-  const handleInspectTaskFromPopover = useCallback(
-    (taskId: string, tab?: ArtifactTab) => {
-      onClose();
-      onInspectTask(taskId, tab);
-    },
-    [onClose, onInspectTask]
-  );
-
-  const handleOpenTeamBoardFromPopover = useMemo(
+  const popoverNavHandlers = useMemo(
     () =>
-      onOpenTeamBoard
-        ? (teamId: string) => {
-            onClose();
-            onOpenTeamBoard(teamId);
-          }
-        : undefined,
-    [onClose, onOpenTeamBoard]
+      createWorkflowPopoverNavigationHandlers({
+        onClose,
+        onInspectTask,
+        onOpenTeamBoard,
+      }),
+    [onClose, onInspectTask, onOpenTeamBoard]
   );
 
   const showSearch =
@@ -329,11 +347,12 @@ export const TopBarWorkflowsPopover: React.FC<TopBarWorkflowsPopoverProps> = ({
                       generalWorkspaceLabel
                     )
                   }
+                  stepTargetLookup={projectLookup}
                   density="popover"
                   busy={isRunBusy(run.id)}
                   onControl={handleControl}
-                  onInspectTask={handleInspectTaskFromPopover}
-                  onOpenTeamBoard={handleOpenTeamBoardFromPopover}
+                  onInspectTask={popoverNavHandlers.onInspectTask}
+                  onOpenTeamBoard={popoverNavHandlers.onOpenTeamBoard}
                 />
               ))
             )}

@@ -187,7 +187,77 @@ impl Database {
              ORDER BY step_index ASC, created_at ASC",
         )?;
         let rows = stmt.query_map(params![workflow_run_id], Self::map_workflow_step_row)?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let mut steps = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Hydrate missing linked_task_id / linked_team_id from persisted task workflow links
+        // (e.g. legacy runs or tasks bound via tasks.workflow_step_id) so DTOs always surface
+        // clickable step targets without requiring manual backfill.
+        let needs_link_hydration = steps.iter().any(|s| {
+            s.linked_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .is_none()
+                && s.linked_team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .is_none()
+        });
+        if needs_link_hydration {
+            let mut task_stmt = conn.prepare(
+                "SELECT id, team_id, workflow_step_id
+                 FROM tasks
+                 WHERE workflow_run_id = ?1
+                   AND workflow_step_id IS NOT NULL
+                   AND TRIM(workflow_step_id) != ''
+                 ORDER BY created_at DESC, rowid DESC",
+            )?;
+            let mut fallback_by_step: HashMap<String, (Option<String>, Option<String>)> =
+                HashMap::new();
+            let task_rows = task_stmt.query_map(params![workflow_run_id], |row| {
+                let task_id: String = row.get(0)?;
+                let team_id: Option<String> = row.get(1)?;
+                let step_id: String = row.get(2)?;
+                Ok((step_id, task_id, team_id))
+            })?;
+            for row in task_rows {
+                let (step_id, task_id, team_id) = row?;
+                let step_id = step_id.trim().to_string();
+                let normalized_team = team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                fallback_by_step.entry(step_id).or_insert_with(|| {
+                    if let Some(tid) = normalized_team {
+                        (None, Some(tid))
+                    } else {
+                        (Some(task_id), None)
+                    }
+                });
+            }
+            for step in &mut steps {
+                let has_task = step
+                    .linked_task_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                let has_team = step
+                    .linked_team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                if !has_task && !has_team {
+                    if let Some((fallback_task, fallback_team)) = fallback_by_step.get(&step.id) {
+                        step.linked_task_id = fallback_task.clone();
+                        step.linked_team_id = fallback_team.clone();
+                    }
+                }
+            }
+        }
+
+        Ok(steps)
     }
 
     fn insert_workflow_step_with_conn(conn: &Connection, step: &WorkflowStep) -> Result<()> {
@@ -775,6 +845,158 @@ mod tests {
         let revoked_rb = db.get_project_runbook("rb-release").unwrap().unwrap();
         assert!(!revoked_rb.authorized_by_user);
         assert!(revoked_rb.authorized_at.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workflow_step_links_hydrated_from_bound_tasks_on_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-teams-db-wf-hydrate-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = Database::open(dir.join("data.db")).unwrap();
+
+        let proj = Project {
+            id: "proj-hydrate".to_string(),
+            name: "hydrate-demo".to_string(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".to_string(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: PROJECT_KIND_USER.to_string(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: 1000,
+        };
+        db.upsert_project(&proj).unwrap();
+
+        // Create a workflow run whose steps initially lack linked_task_id / linked_team_id
+        let run = WorkflowRun {
+            id: "wf-hydrate".to_string(),
+            project_id: proj.id.clone(),
+            session_id: None,
+            goal: "Hydrate legacy step links".to_string(),
+            autonomy_level: AutonomyLevel::Milestone,
+            status: WorkflowRunStatus::Running,
+            current_step_index: 1,
+            max_hops: 5,
+            hops_used: 0,
+            checkpoint_policy: "milestone".to_string(),
+            runbook_id: None,
+            created_at: 1000,
+            updated_at: 1000,
+            steps: vec![
+                WorkflowStep {
+                    id: "step-task".to_string(),
+                    workflow_run_id: "wf-hydrate".to_string(),
+                    step_index: 0,
+                    name: "Research".to_string(),
+                    kind: WorkflowStepKind::Research,
+                    status: WorkflowStepStatus::Passed,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    verification_receipt_id: None,
+                    on_failure: WorkflowFailurePolicy::Pause,
+                    retries_used: 0,
+                    max_retries: 0,
+                    command: None,
+                    irreversible: false,
+                    summary: None,
+                    created_at: 1000,
+                    updated_at: 1000,
+                },
+                WorkflowStep {
+                    id: "step-team".to_string(),
+                    workflow_run_id: "wf-hydrate".to_string(),
+                    step_index: 1,
+                    name: "Team Review".to_string(),
+                    kind: WorkflowStepKind::TeamReview,
+                    status: WorkflowStepStatus::Running,
+                    linked_task_id: None,
+                    linked_team_id: None,
+                    verification_receipt_id: None,
+                    on_failure: WorkflowFailurePolicy::Pause,
+                    retries_used: 0,
+                    max_retries: 0,
+                    command: None,
+                    irreversible: false,
+                    summary: None,
+                    created_at: 1001,
+                    updated_at: 1001,
+                },
+            ],
+        };
+        db.create_workflow_run(&run).unwrap();
+
+        let make_task = |id: &str, team_id: Option<&str>, step_id: &str| Task {
+            id: id.to_string(),
+            project_id: proj.id.clone(),
+            project_name: proj.name.clone(),
+            title: id.to_string(),
+            prompt: "work".to_string(),
+            status: crate::models::TaskStatus::Done.as_str().to_string(),
+            mode: "auto".to_string(),
+            model: String::new(),
+            provider: "agy".to_string(),
+            isolation_type: "direct".to_string(),
+            workdir: dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: String::new(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: team_id.map(str::to_string),
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: Some("wf-hydrate".to_string()),
+            workflow_step_id: Some(step_id.to_string()),
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: 1000,
+            created_at: 1000,
+            updated_at: 1000,
+        };
+
+        db.insert_task(&make_task("task-bound-0", None, "step-task"))
+            .unwrap();
+        db.insert_task(&make_task("task-member-1", Some("team-bound-1"), "step-team"))
+            .unwrap();
+
+        let fetched = db.get_workflow_run("wf-hydrate").unwrap().unwrap();
+        assert_eq!(
+            fetched.steps[0].linked_task_id.as_deref(),
+            Some("task-bound-0")
+        );
+        assert_eq!(fetched.steps[0].linked_team_id, None);
+        assert_eq!(fetched.steps[1].linked_task_id, None);
+        assert_eq!(
+            fetched.steps[1].linked_team_id.as_deref(),
+            Some("team-bound-1")
+        );
+
+        let listed = db.list_workflow_runs(Some(&proj.id)).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].steps[0].linked_task_id.as_deref(),
+            Some("task-bound-0")
+        );
+        assert_eq!(
+            listed[0].steps[1].linked_team_id.as_deref(),
+            Some("team-bound-1")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -156,6 +156,18 @@ pub(super) fn execute(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let workflow_run_id = args
+                .get("workflow_run_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let workflow_step_id = args
+                .get("workflow_step_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let (backlog_item_id, backlog_project_id) = match args
                 .get("backlog_item_id")
                 .and_then(|v| v.as_str())
@@ -173,8 +185,16 @@ pub(super) fn execute(
                 }
                 None => (None, None),
             };
-            let team_project = match (raw_team_project, backlog_project_id) {
-                (Some(explicit), Some(bl_proj))
+            let workflow_project_id = match workflow_run_id.as_deref() {
+                Some(wf_id) => orch
+                    .db
+                    .get_workflow_run(wf_id)?
+                    .map(|r| r.project_id)
+                    .filter(|p| !p.trim().is_empty()),
+                None => None,
+            };
+            let team_project = match (raw_team_project, backlog_project_id, workflow_project_id) {
+                (Some(explicit), Some(bl_proj), _)
                     if crate::db::Database::is_explicit_general_workspace_alias(&explicit)
                         && !crate::models::is_builtin_workspace_id(&bl_proj) =>
                 {
@@ -182,9 +202,10 @@ pub(super) fn execute(
                         "关联待办项属于具体代码仓库项目，禁止将小队绑定到 General 通用工作区"
                     ));
                 }
-                (Some(explicit), _) => Some(explicit),
-                (None, Some(bl_proj)) => Some(bl_proj),
-                (None, None) => None,
+                (Some(explicit), _, _) => Some(explicit),
+                (None, Some(bl_proj), _) => Some(bl_proj),
+                (None, None, Some(wf_proj)) => Some(wf_proj),
+                (None, None, None) => None,
             };
             let detail = orch.create_team(CreateTeamInput {
                 title,
@@ -193,13 +214,20 @@ pub(super) fn execute(
                 max_handoff_rounds,
                 context_from_task_ids: team_context_from_task_ids.clone(),
                 depends_on: team_depends_on.clone(),
+                workflow_run_id: workflow_run_id.clone(),
+                workflow_step_id,
                 members,
             })?;
             let team_entity_id = format!("team:{}", detail.team.id);
             let linked_backlog_item_id = if let Some(ref bl_id) = backlog_item_id {
                 Some(
                     orch.backlog_service
-                        .link_execution_and_start(bl_id, None, Some(&detail.team.id), None)?
+                        .link_execution_and_start(
+                            bl_id,
+                            None,
+                            Some(&detail.team.id),
+                            workflow_run_id.as_deref(),
+                        )?
                         .id,
                 )
             } else {

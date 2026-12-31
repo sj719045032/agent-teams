@@ -114,6 +114,8 @@ impl ContinuationService {
                         step_idx,
                         WorkflowStepOutcome::Failed {
                             error: err_brief,
+                            linked_task_id: ev.team_id.is_none().then(|| ev.task_id.clone()),
+                            linked_team_id: ev.team_id.clone(),
                             verification_receipt_id: receipt_id,
                         },
                     );

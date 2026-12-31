@@ -516,6 +516,34 @@ pub struct WorkflowStep {
     pub updated_at: i64,
 }
 
+impl WorkflowStep {
+    /// Binds this workflow step exclusively to a standalone task, clearing any previous team link.
+    pub fn bind_task(&mut self, task_id: impl Into<String>) {
+        self.linked_task_id = Some(task_id.into());
+        self.linked_team_id = None;
+    }
+
+    /// Binds this workflow step exclusively to a collaboration team, clearing any previous task link.
+    pub fn bind_team(&mut self, team_id: impl Into<String>) {
+        self.linked_team_id = Some(team_id.into());
+        self.linked_task_id = None;
+    }
+
+    /// Applies an optional link override while keeping `linked_task_id` and `linked_team_id`
+    /// mutually exclusive (matching frontend navigation priority where team supersedes task).
+    pub fn apply_link_override(
+        &mut self,
+        linked_task_id: Option<&str>,
+        linked_team_id: Option<&str>,
+    ) {
+        if let Some(team_id) = linked_team_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bind_team(team_id);
+        } else if let Some(task_id) = linked_task_id.map(str::trim).filter(|s| !s.is_empty()) {
+            self.bind_task(task_id);
+        }
+    }
+}
+
 /// First-class persisted multi-stage goal pipeline (`WorkflowRun`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -551,6 +579,36 @@ fn default_workflow_max_hops() -> i64 {
 
 fn default_checkpoint_policy() -> String {
     "milestone".to_string()
+}
+
+impl WorkflowRun {
+    /// Resolves a target step ID within this workflow run:
+    /// - If `requested_step_id` matches an existing step's `id`, returns that step's `id`.
+    /// - If `requested_step_id` is empty or `None`, falls back to the active step at
+    ///   `current_step_index` (exact `step_index` match, or clamped to valid bounds).
+    pub fn resolve_step_id(&self, requested_step_id: Option<&str>) -> Option<String> {
+        if let Some(req) = requested_step_id.map(str::trim).filter(|s| !s.is_empty()) {
+            return self
+                .steps
+                .iter()
+                .find(|s| s.id == req)
+                .map(|s| s.id.clone());
+        }
+        if self.steps.is_empty() {
+            return None;
+        }
+        if let Some(step) = self
+            .steps
+            .iter()
+            .find(|s| s.step_index == self.current_step_index)
+        {
+            return Some(step.id.clone());
+        }
+        let clamped = self
+            .current_step_index
+            .clamp(0, (self.steps.len() - 1) as i64) as usize;
+        self.steps.get(clamped).map(|s| s.id.clone())
+    }
 }
 
 /// Reversible preparation step inside a `ProjectRunbook` (auto-executed before the gate).
@@ -1326,6 +1384,13 @@ pub struct CreateTeamInput {
     /// immediate members start executing (also auto-injecting their conclusions).
     #[serde(default)]
     pub depends_on: Vec<String>,
+    /// Optional parent `WorkflowRun` ID when this team executes a step of a persisted workflow.
+    #[serde(default)]
+    pub workflow_run_id: Option<String>,
+    /// Optional parent `WorkflowStep` ID inside `workflow_run_id` (defaults to the run's current
+    /// step when `workflow_run_id` is provided without `workflow_step_id`).
+    #[serde(default)]
+    pub workflow_step_id: Option<String>,
     pub members: Vec<CreateTeamMemberInput>,
 }
 

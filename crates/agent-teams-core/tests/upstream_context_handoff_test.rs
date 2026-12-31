@@ -410,6 +410,8 @@ done
             max_handoff_rounds: Some(4),
             context_from_task_ids: vec![live_research.id.clone()],
             depends_on: vec![],
+            workflow_run_id: None,
+            workflow_step_id: None,
             members: vec![CreateTeamMemberInput {
                 member_name: "coder".into(),
                 project: String::new(),
@@ -441,6 +443,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![shared_research.id.clone()],
                 depends_on: vec![live_research.id.clone()],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),

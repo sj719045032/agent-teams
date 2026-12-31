@@ -71,6 +71,10 @@ pub enum WorkflowStepOutcome {
     Failed {
         error: String,
         #[serde(default)]
+        linked_task_id: Option<String>,
+        #[serde(default)]
+        linked_team_id: Option<String>,
+        #[serde(default)]
         verification_receipt_id: Option<String>,
     },
     Skipped {
@@ -109,6 +113,16 @@ pub(crate) fn truncate_tail_utf8(raw: &str, max_bytes: usize) -> String {
         start += 1;
     }
     raw[start..].to_string()
+}
+
+pub(crate) fn emit_workflow_run_updated_for_db(
+    db: &Database,
+    host: &dyn HostBridge,
+    workflow_run_id: &str,
+) {
+    if let Ok(Some(run)) = db.get_workflow_run(workflow_run_id) {
+        emit_serialized(host, "workflow-run-updated", &json!({ "workflowRun": run }));
+    }
 }
 
 pub struct WorkflowService {

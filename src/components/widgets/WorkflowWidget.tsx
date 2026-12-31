@@ -87,6 +87,7 @@ export const WorkflowWidget: WidgetRenderer = ({ card, ctx }) => {
                   generalWorkspaceLabel
                 )
               }
+              stepTargetLookup={projectLookup}
               density="inline"
               busy={isRunBusy(run.id)}
               onControl={handleControl}

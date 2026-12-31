@@ -275,6 +275,8 @@ impl WorkflowService {
                         idx,
                         WorkflowStepOutcome::Failed {
                             error: err_msg,
+                            linked_task_id: None,
+                            linked_team_id: None,
                             verification_receipt_id: None,
                         },
                     )?;
@@ -286,6 +288,8 @@ impl WorkflowService {
                         idx,
                         WorkflowStepOutcome::Failed {
                             error: format!("预演步骤「{}」执行异常: {}", step_name, err_msg),
+                            linked_task_id: None,
+                            linked_team_id: None,
                             verification_receipt_id: None,
                         },
                     )?;
@@ -532,6 +536,8 @@ impl WorkflowService {
                     step_idx,
                     WorkflowStepOutcome::Failed {
                         error: err_msg.clone(),
+                        linked_task_id: None,
+                        linked_team_id: None,
                         verification_receipt_id: None,
                     },
                 )?;
@@ -550,6 +556,8 @@ impl WorkflowService {
                     step_idx,
                     WorkflowStepOutcome::Failed {
                         error: format!("提交步骤执行异常: {}", err_msg),
+                        linked_task_id: None,
+                        linked_team_id: None,
                         verification_receipt_id: None,
                     },
                 )?;

@@ -28,6 +28,7 @@ import {
   isWorkflowRunTerminal,
 } from "../utils/status";
 import type { AppState, EqualityFn } from "./appStoreTypes";
+import type { WorkflowStepNavigationTarget } from "../utils/workflowDisplay";
 
 /**
  * Shallow equality check for selector snapshots (primitives, arrays, plain objects).
@@ -301,6 +302,7 @@ export interface WorkflowProjectLookup {
   projectNameById: Map<string, string>;
   taskById: Map<string, Task>;
   teamById: Map<string, TeamDetail>;
+  fallbackByStepId: Map<string, WorkflowStepNavigationTarget>;
 }
 
 export interface WorkflowRunProjectsSummary {
@@ -376,8 +378,37 @@ export function createWorkflowProjectLookup(
   const teamById = new Map<string, TeamDetail>();
   for (const team of teams) {
     if (team.team.id) teamById.set(team.team.id, team);
+    for (const member of team.members) {
+      if (member.id && !taskById.has(member.id)) {
+        taskById.set(member.id, member);
+      }
+    }
   }
-  return { projectNameById, taskById, teamById };
+  const fallbackByStepId = new Map<string, WorkflowStepNavigationTarget>();
+  const fallbackCreatedAt = new Map<string, number>();
+  for (const task of taskById.values()) {
+    const stepId = task.workflowStepId?.trim();
+    if (!stepId) continue;
+    const prevCreatedAt = fallbackCreatedAt.get(stepId) ?? -Infinity;
+    if (task.createdAt < prevCreatedAt) continue;
+    fallbackCreatedAt.set(stepId, task.createdAt);
+    const teamId = task.teamId?.trim();
+    if (teamId) {
+      const teamTitle = teamById.get(teamId)?.team.title?.trim() || undefined;
+      fallbackByStepId.set(stepId, {
+        kind: "team",
+        teamId,
+        title: teamTitle,
+      });
+    } else {
+      fallbackByStepId.set(stepId, {
+        kind: "task",
+        taskId: task.id,
+        title: task.title?.trim() || undefined,
+      });
+    }
+  }
+  return { projectNameById, taskById, teamById, fallbackByStepId };
 }
 
 /**
