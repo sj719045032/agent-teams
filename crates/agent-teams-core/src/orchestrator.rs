@@ -53,6 +53,7 @@ use crate::services::native_swarm::{NativeMultiAgentSnapshot, NativeSwarmService
 use crate::services::pr_sync_service::{PrMergeSyncReport, PrSyncService, PrSyncServiceDeps};
 use crate::services::project_service::ProjectService;
 use crate::services::settings_service::SettingsService;
+use crate::services::task_context_service::TaskContextService;
 use crate::services::task_service::{TaskDispatchOptions, TaskService, TaskServiceDeps};
 use crate::services::team_service::{TeamService, TeamServiceDeps};
 use crate::services::verification_service::VerificationService;
@@ -107,6 +108,7 @@ pub struct Orchestrator {
     pub native_swarm_service: Arc<NativeSwarmService>,
     pub verification_service: Arc<VerificationService>,
     pub settings_service: Arc<SettingsService>,
+    pub task_context_service: Arc<TaskContextService>,
     pub diagnostics_service: Arc<DiagnosticsService>,
     pub workflow_service: Arc<WorkflowService>,
     pub git_service: Arc<GitService>,
@@ -197,6 +199,7 @@ impl Orchestrator {
         let native_swarm_service = Arc::new(NativeSwarmService::new(Arc::clone(&db)));
         let verification_service =
             Arc::new(VerificationService::new(Arc::clone(&db), Arc::clone(&host)));
+        let task_context_service = Arc::new(TaskContextService::new(Arc::clone(&db)));
         let settings_service = Arc::new(SettingsService::new(
             Arc::clone(&db),
             Arc::clone(&host),
@@ -261,6 +264,7 @@ impl Orchestrator {
             verification_service: Arc::clone(&verification_service),
             diagnostics_service: Arc::clone(&diagnostics_service),
             git_service: Arc::clone(&git_service),
+            task_context_service: Arc::clone(&task_context_service),
         }));
         let project_service = Arc::new(ProjectService::new(
             Arc::clone(&db),
@@ -318,6 +322,7 @@ impl Orchestrator {
             git_service: Arc::clone(&git_service),
             continuation_service: Arc::clone(&continuation_service),
             worktree_cleanup_service: Arc::clone(&worktree_cleanup_service),
+            task_context_service: Arc::clone(&task_context_service),
         }));
         let pr_sync_service = Arc::new(PrSyncService::new(PrSyncServiceDeps {
             db: Arc::clone(&db),
@@ -347,6 +352,7 @@ impl Orchestrator {
             Arc::clone(&stall_alerts),
             Arc::clone(&approval_service),
             Arc::clone(&callback_service),
+            Arc::clone(&task_context_service),
             worker_event_tx.clone(),
         ));
 
@@ -368,6 +374,7 @@ impl Orchestrator {
             native_swarm_service,
             verification_service,
             settings_service,
+            task_context_service,
             diagnostics_service,
             workflow_service,
             git_service,

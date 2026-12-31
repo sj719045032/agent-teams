@@ -4,6 +4,7 @@ use super::Database;
 use crate::diagnostics::{self, DiagnosticExportResult};
 use crate::guardrails::{self, AuditEntry};
 use crate::migrations::{self, McpToolCallTelemetry, TelemetryRun, TelemetrySummary};
+use crate::models::{ContextSourceKind, ContextSourceRef};
 use crate::recovery::{self, RecoveryReport};
 use anyhow::Result;
 use chrono::Utc;
@@ -81,6 +82,68 @@ impl Database {
         let rows =
             stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_task_dependency_ids(&self, task_id: &str) -> Result<Vec<String>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT depends_on_task_id
+             FROM task_dependencies
+             WHERE task_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn add_task_context_refs(
+        &self,
+        task_id: &str,
+        refs: &[ContextSourceRef],
+    ) -> Result<()> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn();
+        let now = Utc::now().timestamp_millis();
+        let mut stmt = conn.prepare(
+            "INSERT OR IGNORE INTO task_context_refs (task_id, source_kind, source_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for src in refs {
+            let trimmed = src.id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if src.kind == ContextSourceKind::Task && trimmed == task_id {
+                continue;
+            }
+            stmt.execute(params![task_id, src.kind.as_str(), trimmed, now])?;
+        }
+        Ok(())
+    }
+
+    pub fn list_task_context_refs(&self, task_id: &str) -> Result<Vec<ContextSourceRef>> {
+        let conn = self.lock_conn();
+        let mut stmt = conn.prepare(
+            "SELECT source_kind, source_id
+             FROM task_context_refs
+             WHERE task_id = ?1
+             ORDER BY created_at ASC, rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![task_id], |row| {
+            let kind_raw: String = row.get(0)?;
+            let id: String = row.get(1)?;
+            Ok((kind_raw, id))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (kind_raw, id) = row?;
+            if let Some(kind) = ContextSourceKind::from_str_opt(&kind_raw) {
+                out.push(ContextSourceRef { kind, id });
+            }
+        }
+        Ok(out)
     }
 
     pub fn list_task_status_map(&self) -> Result<HashMap<String, String>> {

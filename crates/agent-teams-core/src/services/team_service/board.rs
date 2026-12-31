@@ -126,6 +126,7 @@ impl TeamService {
                     TeamConclusionSource::ExplicitBoard,
                     sender_name,
                 );
+                let _ = self.task_context_service.materialize_team_output(team_id);
             }
             if let Some(tid) = sender_task_id {
                 let _ = self.db.update_task_last_read_team_seq(tid, msg.seq);

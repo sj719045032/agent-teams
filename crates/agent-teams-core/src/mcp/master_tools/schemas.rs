@@ -14,6 +14,16 @@ fn team_master_tool_definitions() -> Vec<Value> {
                     "goal": { "type": "string", "description": "小队共同目标与验收标准" },
                     "project": { "type": "string", "description": "可选：小队默认绑定的项目 ID/名称/路径（当涉及具体代码仓库时必须显式提供小队级或成员级 project，禁止静默回退到 General 通用工作区）" },
                     "max_handoff_rounds": { "type": "integer", "description": "最大自动互唤轮次上限（默认 8，范围 1~30）" },
+                    "context_from_task_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：小队全体成员共享的前序已完成任务 ID 列表（支持 >=6 位唯一前缀或 \"team:<team_id>\"），系统会自动提取摘要与完整只读产物文件路径透传给所有成员（含待命审查者），无需手动复制全文进 prompt"
+                    },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：小队级外部前置依赖任务 ID 列表（所有前置任务 done 后自动启动小队首批成员并透传其结论与产物路径）"
+                    },
                     "continuation_goal": { "type": "string", "description": "可选：小队收敛后仍需总控自动衔接的后续目标（例如合并、清理并构建新包）" },
                     "backlog_item_id": { "type": "string", "description": "可选：关联的项目待办项 ID（创建小队后自动标记该待办进入 in_progress 并绑定小队）" },
                     "members": {
@@ -41,6 +51,11 @@ fn team_master_tool_definitions() -> Vec<Value> {
                                     "type": "array",
                                     "items": { "type": "string" },
                                     "description": "可选：前置依赖的同队成员名列表"
+                                },
+                                "context_from_task_ids": {
+                                    "type": "array",
+                                    "items": { "type": "string" },
+                                    "description": "可选：该成员额外关联的前序任务 ID 列表（支持 >=6 位前缀或 \"team:<team_id>\"，与小队级自动合并去重）"
                                 }
                             },
                             "required": ["member_name", "prompt"]
@@ -409,7 +424,12 @@ pub(crate) fn tool_definitions() -> Value {
                     "depends_on": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行）"
+                        "description": "可选：前置依赖任务 ID 列表（DAG 编排，所有前置任务 done 后自动接力执行并自动透传其结论摘要与完整产物路径）"
+                    },
+                    "context_from_task_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "可选：显式关联的前序已完成任务 ID 列表（支持 >=6 位唯一前缀或 \"team:<team_id>\"，不阻塞调度，系统自动注入摘要与完整只读产物文件路径，无需手动复制调研结论进 prompt）"
                     },
                     "inherit_workdir_from": {
                         "type": "string",

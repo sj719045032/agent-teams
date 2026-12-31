@@ -17,6 +17,7 @@ use crate::orchestrator::Orchestrator;
 use crate::services::approval_service::ApprovalService;
 use crate::services::callback_service::CallbackDispatchService;
 use crate::services::report_batch::SystemCallbackEvent;
+use crate::services::task_context_service::TaskContextService;
 use crate::services::watchdog::StallAlertTracker;
 use crate::worker::{WorkerEvent, WorkerPool};
 use std::sync::Arc;
@@ -29,10 +30,12 @@ pub struct WorkerEventService {
     stall_alerts: Arc<StallAlertTracker>,
     approval_service: Arc<ApprovalService>,
     callback_service: Arc<CallbackDispatchService>,
+    task_context_service: Arc<TaskContextService>,
     worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
 }
 
 impl WorkerEventService {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Arc<Database>,
         workers: Arc<WorkerPool>,
@@ -40,6 +43,7 @@ impl WorkerEventService {
         stall_alerts: Arc<StallAlertTracker>,
         approval_service: Arc<ApprovalService>,
         callback_service: Arc<CallbackDispatchService>,
+        task_context_service: Arc<TaskContextService>,
         worker_event_tx: mpsc::UnboundedSender<WorkerEvent>,
     ) -> Self {
         Self {
@@ -49,6 +53,7 @@ impl WorkerEventService {
             stall_alerts,
             approval_service,
             callback_service,
+            task_context_service,
             worker_event_tx,
         }
     }
@@ -545,6 +550,14 @@ impl WorkerEventService {
         orch.emit_tasks_changed();
 
         let updated_task = self.db.get_task(&task_id).ok().flatten();
+        if let Some(ref settled) = updated_task {
+            if let Err(e) = self.task_context_service.materialize_task_output(settled) {
+                logging::warn(
+                    "context",
+                    &format!("任务 {} 完结后物化完整输出文件失败: {}", task_id, e),
+                );
+            }
+        }
         let promoted_downstream = orch.on_task_terminal_state(
             updated_task.as_ref().or(task_opt.as_ref()),
             &task_id,

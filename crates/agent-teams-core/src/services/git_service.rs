@@ -2934,6 +2934,8 @@ mod tests {
                 goal: "Test clean disband".into(),
                 project: Some(project.id.clone()),
                 max_handoff_rounds: None,
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".into(),
                     project: project.id.clone(),
@@ -2946,6 +2948,7 @@ mod tests {
                     access_mode: WorkspaceAccessMode::ReadWrite,
                     mount_members: vec![],
                     depends_on_members: vec![],
+                    context_from_task_ids: vec![],
                     start_immediately: false,
                     native_team: false,
                 }],

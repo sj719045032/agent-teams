@@ -600,6 +600,7 @@ fn collect_db_stats(conn: &Connection) -> Result<DbDiagnosticStats> {
         "attachments",
         "app_settings",
         "task_dependencies",
+        "task_context_refs",
         "audit_logs",
         "telemetry_runs",
         "telemetry_tool_calls",

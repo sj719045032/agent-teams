@@ -248,6 +248,20 @@ impl WorkspaceWritePolicy {
         matches!(self.mode, WorkspaceWriteMode::ReadOnlyLocked { .. })
     }
 
+    /// Explicitly marks an additional mounted directory (such as read-only upstream task
+    /// artifacts under `task-outputs/`) as write-protected so workers can read it via
+    /// `--add-dir` while any file-write or shell redirection targeting it is unconditionally
+    /// rejected (even when running under `/tmp` or `Turbo` mode).
+    pub fn protect_read_only_dir(&mut self, dir: impl AsRef<Path>) {
+        let resolved = resolve_path_best_effort(dir.as_ref());
+        if !resolved.as_os_str().is_empty()
+            && resolved != self.allowed_write_root
+            && !self.protected_repo_roots.contains(&resolved)
+        {
+            self.protected_repo_roots.push(resolved);
+        }
+    }
+
     /// Updates `allowed_write_root` after async Git worktree materialization finalizes the
     /// directory on disk (ensuring canonicalized path matching).
     ///

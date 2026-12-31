@@ -5,10 +5,11 @@ use super::{
 };
 use crate::git;
 use crate::models::{
-    CreateTeamInput, DispatchTaskInput, Project, Task, Team, TeamConclusionSource, TeamDetail,
-    TeamStatus,
+    ContextSourceRef, CreateTeamInput, DispatchTaskInput, Project, Task, Team,
+    TeamConclusionSource, TeamDetail, TeamStatus,
 };
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
+use crate::services::task_context_service::{ResolvedContextRef, MAX_CONTEXT_SOURCES};
 use crate::services::task_service::TaskDispatchOptions;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -31,8 +32,13 @@ impl TeamService {
             ));
         }
 
-        let (normalized_names, resolved_projects) =
-            self.normalize_and_validate_team_members(&input)?;
+        let (
+            normalized_names,
+            resolved_projects,
+            team_context_refs,
+            team_external_depends_on,
+            member_extra_context_refs,
+        ) = self.normalize_and_validate_team_members(&input)?;
 
         let now = Utc::now().timestamp_millis();
         let team = Team {
@@ -63,13 +69,34 @@ impl TeamService {
                 format!("@{} ({})", name, prov)
             })
             .collect();
+        let mut upstream_notes: Vec<String> = Vec::new();
+        for dep_id in &team_external_depends_on {
+            let short: String = dep_id.chars().take(8).collect();
+            let title_label = self
+                .db
+                .get_task(dep_id)
+                .ok()
+                .flatten()
+                .map(|t| format!("《{}》({})", t.title, short))
+                .unwrap_or(short);
+            upstream_notes.push(format!("依赖 {}", title_label));
+        }
+        for ctx in &team_context_refs {
+            let short: String = ctx.reference.id.chars().take(8).collect();
+            upstream_notes.push(format!("参考《{}》({})", ctx.title, short));
+        }
+        let upstream_line = if upstream_notes.is_empty() {
+            String::new()
+        } else {
+            format!("\n前序上下文：{}", upstream_notes.join("、"))
+        };
         let _ = self.db.append_team_message(
             &team.id,
             None,
             "system",
             &[],
             &format!(
-                "小队「{}」已成立（互唤上限 {} 轮）\n成员：{}\n目标：{}",
+                "小队「{}」已成立（互唤上限 {} 轮）\n成员：{}\n目标：{}{}",
                 team.title,
                 team.max_handoff_rounds,
                 roster_summary.join("、"),
@@ -77,29 +104,54 @@ impl TeamService {
                     &team.title
                 } else {
                     &team.goal
-                }
+                },
+                upstream_line
             ),
             "",
         );
 
+        let team_context_tokens: Vec<String> = team_context_refs
+            .iter()
+            .map(|r| r.reference.canonical_token())
+            .collect();
+        let team_dep_context_refs: Vec<ContextSourceRef> = team_external_depends_on
+            .iter()
+            .cloned()
+            .map(ContextSourceRef::task)
+            .collect();
+
         let mut name_to_task_id: HashMap<String, String> = HashMap::new();
         let mut created_tasks: Vec<Task> = Vec::with_capacity(input.members.len());
 
-        for ((member, norm_name), resolved_project) in input
+        for (((member, norm_name), resolved_project), member_ctx_refs) in input
             .members
             .into_iter()
             .zip(normalized_names)
             .zip(resolved_projects)
+            .zip(member_extra_context_refs)
         {
             let share_task_id = member.share_workdir_with.as_deref().and_then(|target| {
                 let key = sanitize_member_name(target);
                 name_to_task_id.get(&key).cloned()
             });
             let mut dep_ids = Vec::new();
+            // Apply team-level external `depends_on` as blocking DAG edges ONLY on immediate
+            // members; `start_immediately: false` members stay in `standby` (never prematurely
+            // promoted by DAG) while inheriting those upstreams via `inherited_context_refs` so
+            // they receive the completed report on first `@mention` wakeup.
+            if member.start_immediately {
+                for ext_dep in &team_external_depends_on {
+                    if !dep_ids.contains(ext_dep) {
+                        dep_ids.push(ext_dep.clone());
+                    }
+                }
+            }
             for dep_name in &member.depends_on_members {
                 let key = sanitize_member_name(dep_name);
                 if let Some(tid) = name_to_task_id.get(&key) {
-                    dep_ids.push(tid.clone());
+                    if !dep_ids.contains(tid) {
+                        dep_ids.push(tid.clone());
+                    }
                 }
             }
             let mut mounted_task_ids = Vec::new();
@@ -114,6 +166,19 @@ impl TeamService {
                     }
                 }
             }
+
+            let mut combined_context_tokens = team_context_tokens.clone();
+            for mref in member_ctx_refs {
+                let tok = mref.reference.canonical_token();
+                if !combined_context_tokens.contains(&tok) {
+                    combined_context_tokens.push(tok);
+                }
+            }
+            let inherited_context_refs = if member.start_immediately {
+                Vec::new()
+            } else {
+                team_dep_context_refs.clone()
+            };
 
             let task_title = member
                 .title
@@ -145,6 +210,8 @@ impl TeamService {
                 TaskDispatchOptions {
                     access_mode: member.access_mode,
                     mounted_task_ids,
+                    context_from_task_ids: combined_context_tokens,
+                    inherited_context_refs,
                     ..TaskDispatchOptions::default()
                 },
             ) {
@@ -168,11 +235,27 @@ impl TeamService {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn normalize_and_validate_team_members(
         &self,
         input: &CreateTeamInput,
-    ) -> Result<(Vec<String>, Vec<Project>)> {
+    ) -> Result<(
+        Vec<String>,
+        Vec<Project>,
+        Vec<ResolvedContextRef>,
+        Vec<String>,
+        Vec<Vec<ResolvedContextRef>>,
+    )> {
+        let team_context_refs = self
+            .task_context_service
+            .resolve_and_validate_context_refs(&input.context_from_task_ids, None)?;
+        let team_external_depends_on = self
+            .task_context_service
+            .resolve_and_validate_depends_on_ids(&input.depends_on)?;
+
         let members = &input.members;
+        let mut member_extra_context_refs: Vec<Vec<ResolvedContextRef>> =
+            Vec::with_capacity(members.len());
         // Deduplicate member names while preserving order
         let mut used_names: HashSet<String> = HashSet::new();
         let mut normalized_names: Vec<String> = Vec::with_capacity(members.len());
@@ -328,6 +411,32 @@ impl TeamService {
                 implicit_general_members.push(norm_name.clone());
             }
 
+            let member_refs = self
+                .task_context_service
+                .resolve_and_validate_context_refs(&m.context_from_task_ids, None)
+                .map_err(|e| anyhow!("成员 @{} 前序上下文校验失败: {}", norm_name, e))?;
+            let mut merged_unique: HashSet<ContextSourceRef> = team_context_refs
+                .iter()
+                .map(|r| r.reference.clone())
+                .collect();
+            for r in &member_refs {
+                merged_unique.insert(r.reference.clone());
+            }
+            if !m.start_immediately {
+                for dep in &team_external_depends_on {
+                    merged_unique.insert(ContextSourceRef::task(dep.clone()));
+                }
+            }
+            if merged_unique.len() > MAX_CONTEXT_SOURCES {
+                return Err(anyhow!(
+                    "成员 @{} 合并小队级与成员级前序上下文后共 {} 个，超过上限 {}，请精简后重试",
+                    norm_name,
+                    merged_unique.len(),
+                    MAX_CONTEXT_SOURCES
+                ));
+            }
+            member_extra_context_refs.push(member_refs);
+
             seen_prior_names.insert(norm_name.clone());
             resolved_by_name.insert(norm_name.clone(), project.clone());
             resolved_projects.push(project);
@@ -350,7 +459,13 @@ impl TeamService {
             ));
         }
 
-        Ok((normalized_names, resolved_projects))
+        Ok((
+            normalized_names,
+            resolved_projects,
+            team_context_refs,
+            team_external_depends_on,
+            member_extra_context_refs,
+        ))
     }
 
     /// Rolls back all already-created member tasks & the team row so no orphan state remains,
@@ -395,6 +510,7 @@ impl TeamService {
             }
             let _ = self.db.delete_task(&created.id);
         }
+        self.task_context_service.delete_team_output(team_id);
         let _ = self.db.delete_team(team_id);
         for promoted_id in promoted_other {
             self.task_service.launch_promoted_task(&promoted_id);
@@ -525,6 +641,8 @@ done
                 goal: "验证共享工作区等待与同步".into(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "dev".into(),
@@ -540,6 +658,7 @@ done
                         native_team: false,
                         start_immediately: true,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "live-peer".into(),
@@ -555,6 +674,7 @@ done
                         native_team: false,
                         start_immediately: true,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "standby-reviewer".into(),
@@ -570,6 +690,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                 ],
             })
@@ -751,6 +872,8 @@ done
             goal: "Should fail before insert".to_string(),
             project: None,
             max_handoff_rounds: Some(4),
+            context_from_task_ids: vec![],
+            depends_on: vec![],
             members: vec![
                 CreateTeamMemberInput {
                     member_name: "coder".to_string(),
@@ -765,6 +888,7 @@ done
                     access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
                     mount_members: vec![],
                     depends_on_members: vec![],
+                    context_from_task_ids: vec![],
                     start_immediately: false,
                 },
                 CreateTeamMemberInput {
@@ -780,6 +904,7 @@ done
                     access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
                     mount_members: vec![],
                     depends_on_members: vec![],
+                    context_from_task_ids: vec![],
                     start_immediately: false,
                 },
             ],
@@ -795,6 +920,8 @@ done
                 goal: "Verify disband".to_string(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".to_string(),
                     project: "proj-e2e".to_string(),
@@ -808,6 +935,7 @@ done
                     access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
                     mount_members: vec![],
                     depends_on_members: vec![],
+                    context_from_task_ids: vec![],
                     start_immediately: false,
                 }],
             })
@@ -921,6 +1049,8 @@ done
                 goal: "防止成员静默落入 General".into(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),
@@ -936,6 +1066,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "tester".into(),
@@ -951,6 +1082,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                 ],
             })
@@ -964,6 +1096,8 @@ done
                 goal: "修改 baton-core 小队派发".into(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".into(),
                     project: String::new(),
@@ -978,6 +1112,7 @@ done
                     native_team: false,
                     start_immediately: false,
                     depends_on_members: vec![],
+                    context_from_task_ids: vec![],
                 }],
             })
             .is_err());
@@ -990,6 +1125,8 @@ done
                 goal: "实现并只读审查".into(),
                 project: Some("baton-core".into()),
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),
@@ -1005,6 +1142,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "reviewer".into(),
@@ -1020,6 +1158,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                 ],
             })
@@ -1038,6 +1177,8 @@ done
                 goal: "拒绝共享工作区绑定 General".into(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),
@@ -1053,6 +1194,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "reviewer".into(),
@@ -1068,6 +1210,7 @@ done
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                 ],
             })
