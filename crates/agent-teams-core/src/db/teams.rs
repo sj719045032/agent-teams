@@ -304,6 +304,10 @@ impl Database {
 
     pub fn delete_team(&self, team_id: &str) -> Result<()> {
         let conn = self.lock_conn();
+        let _ = conn.execute(
+            "DELETE FROM task_context_refs WHERE source_kind = 'team' AND source_id = ?1",
+            params![team_id],
+        );
         conn.execute("DELETE FROM team_messages WHERE team_id = ?1", params![team_id])?;
         conn.execute("DELETE FROM teams WHERE id = ?1", params![team_id])?;
         Ok(())

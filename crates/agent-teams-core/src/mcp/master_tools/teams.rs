@@ -33,6 +33,26 @@ pub(super) fn execute(
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let max_handoff_rounds = args.get("max_handoff_rounds").and_then(|v| v.as_i64());
+            let team_context_from_task_ids: Vec<String> = args
+                .get("context_from_task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let team_depends_on: Vec<String> = args
+                .get("depends_on")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let raw_members = args
                 .get("members")
                 .and_then(|v| v.as_array())
@@ -101,6 +121,16 @@ pub(super) fn execute(
                             .collect()
                     })
                     .unwrap_or_default();
+                let member_context_from_task_ids: Vec<String> = item
+                    .get("context_from_task_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
 
                 members.push(CreateTeamMemberInput {
                     member_name,
@@ -116,6 +146,7 @@ pub(super) fn execute(
                     native_team,
                     start_immediately,
                     depends_on_members,
+                    context_from_task_ids: member_context_from_task_ids,
                 });
             }
 
@@ -160,6 +191,8 @@ pub(super) fn execute(
                 goal,
                 project: team_project,
                 max_handoff_rounds,
+                context_from_task_ids: team_context_from_task_ids.clone(),
+                depends_on: team_depends_on.clone(),
                 members,
             })?;
             let team_entity_id = format!("team:{}", detail.team.id);
@@ -187,6 +220,8 @@ pub(super) fn execute(
                 "status": detail.team.status,
                 "max_handoff_rounds": detail.team.max_handoff_rounds,
                 "linked_backlog_item_id": linked_backlog_item_id,
+                "context_from_task_ids": team_context_from_task_ids,
+                "depends_on": team_depends_on,
                 "members": detail.members.iter().map(|m| json!({
                     "task_id": m.id,
                     "member_name": m.member_name,

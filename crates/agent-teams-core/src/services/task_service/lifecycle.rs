@@ -309,6 +309,7 @@ impl TaskService {
                 }
             }
             self.worktree_prep.cleanup_task(task_id);
+            self.task_context_service.delete_task_output(task_id);
             self.db.delete_task(task_id)?;
         } else {
             self.detach_and_stop_task_worker(task_id);
@@ -318,6 +319,7 @@ impl TaskService {
                 .remove(task_id);
             self.cancel_task_approvals(task_id);
             self.worktree_prep.cleanup_task(task_id);
+            self.task_context_service.delete_task_output(task_id);
             self.db.delete_task(task_id)?;
         }
 

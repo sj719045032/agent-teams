@@ -2,77 +2,19 @@
 //! terminal-state telemetry recording, and queued task promotion.
 
 use super::{QueuedLaunchSpec, TaskService};
-use crate::dag::{self, TaskDag, UpstreamTaskResult};
-use crate::git;
+use crate::dag::TaskDag;
+#[cfg(test)]
+use crate::dag::UpstreamTaskResult;
 use crate::logging;
 use crate::migrations::{TelemetryRun, TelemetryRunKind};
 use crate::models::{Task, TaskStatus};
 use crate::scheduler::{ScheduleDecision, TaskPriority};
+#[cfg(test)]
+use crate::services::task_context_service::collect_task_changed_files;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::HashSet;
-use std::path::Path;
 use uuid::Uuid;
-
-/// Collects real changed file paths and diff counts from an upstream task's workspace.
-/// Tasks that do not own workspace code diffs (e.g. shared team reviewers) or match their
-/// launch baseline (read-only tasks on a dirty repo) return empty file lists.
-fn collect_task_changed_files(
-    task: &Task,
-    baseline: Option<&git::WorkspaceBaseline>,
-) -> (Vec<String>, i64, i64, i64) {
-    if !task.tracks_code_diff() {
-        return (
-            Vec::new(),
-            task.diff_files_count,
-            task.diff_additions,
-            task.diff_deletions,
-        );
-    }
-    let workdir = task.workdir.trim();
-    if workdir.is_empty() || !Path::new(workdir).exists() {
-        return (
-            Vec::new(),
-            task.diff_files_count,
-            task.diff_additions,
-            task.diff_deletions,
-        );
-    }
-    match git::get_diff_since_baseline(
-        workdir,
-        task.base_branch.as_deref(),
-        &task.isolation_type,
-        baseline,
-    ) {
-        Ok(outcome) if outcome.changed_since_baseline == Some(false) => (Vec::new(), 0, 0, 0),
-        Ok(outcome) if outcome.diff.is_git_repo => {
-            let diff = outcome.diff;
-            let changed_files: Vec<String> = diff.files.into_iter().map(|f| f.path).collect();
-            let files_count = if !changed_files.is_empty() {
-                changed_files.len() as i64
-            } else {
-                task.diff_files_count
-            };
-            let additions = if diff.total_additions > 0 || !changed_files.is_empty() {
-                diff.total_additions
-            } else {
-                task.diff_additions
-            };
-            let deletions = if diff.total_deletions > 0 || !changed_files.is_empty() {
-                diff.total_deletions
-            } else {
-                task.diff_deletions
-            };
-            (changed_files, files_count, additions, deletions)
-        }
-        _ => (
-            Vec::new(),
-            task.diff_files_count,
-            task.diff_additions,
-            task.diff_deletions,
-        ),
-    }
-}
 
 impl TaskService {
     pub(super) fn build_dag_from_db(&self) -> Result<TaskDag> {
@@ -83,6 +25,7 @@ impl TaskService {
         Ok(dag)
     }
 
+    #[cfg(test)]
     pub(super) fn build_upstream_results(&self, upstream_ids: &[String]) -> Vec<UpstreamTaskResult> {
         let mut results = Vec::new();
         for dep_id in upstream_ids {
@@ -358,33 +301,18 @@ impl TaskService {
             let _ = self.sync_shared_workdir_from_owner(&downstream_id);
 
             let upstream_ids = dag.dependencies_of(&downstream_id);
-            let upstreams = self.build_upstream_results(&upstream_ids);
-            let handoff = dag::build_handoff_context(&upstreams);
-
-            if !handoff.is_empty() {
-                let mut launches = self
-                    .queued_launches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let entry = launches
-                    .entry(downstream_id.clone())
-                    .or_insert_with(|| QueuedLaunchSpec {
-                        prompt: downstream_task.prompt.clone(),
-                        force_skip_permissions: false,
-                        attachment_paths: vec![],
-                        native_team: false,
-                    });
-                if !entry.prompt.contains("<UPSTREAM_HANDOFF>") {
-                    entry.prompt = format!("{}\n\n{}", handoff, entry.prompt);
-                }
+            if !upstream_ids.is_empty() {
+                // Transient `<UPSTREAM_HANDOFF>` + read-only artifact `extra_dirs` are assembled
+                // dynamically at CLI cold launch in `spawn_worker_run` (`Events != Prompts`),
+                // so here we only record the clean domain event.
                 let _ = self.db.append_task_event(
                     &downstream_id,
                     "dag_handoff",
                     None,
                     Some("dag"),
                     &format!(
-                        "前置依赖全部完成，已注入 {} 个上游任务交接上下文",
-                        upstreams.len()
+                        "前置依赖全部完成，启动时将自动注入 {} 个上游任务交接上下文",
+                        upstream_ids.len()
                     ),
                 );
             }

@@ -657,6 +657,7 @@ impl TeamService {
                 TeamConclusionSource::AutoSynthesized,
                 "system",
             );
+            let _ = self.task_context_service.materialize_team_output(team_id);
         }
 
         let join_names = |list: &[&Task]| -> String {

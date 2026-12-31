@@ -76,6 +76,16 @@ pub(super) fn execute(
             for raw_dep in raw_deps {
                 depends_on.push(resolve_task_id(orch, &raw_dep)?);
             }
+            let context_from_task_ids: Vec<String> = args
+                .get("context_from_task_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let inherit_workdir_from = match args
                 .get("inherit_workdir_from")
                 .and_then(|v| v.as_str())
@@ -149,6 +159,7 @@ pub(super) fn execute(
                         .as_ref()
                         .map(|_| "backlog_item_id".to_string()),
                     transient_handoff_prefix: None,
+                    context_from_task_ids,
                     ..TaskDispatchOptions::default()
                 },
             )?;
@@ -176,6 +187,13 @@ pub(super) fn execute(
                 );
                 orch.emit_continuations_changed();
             }
+            let attached_context_refs: Vec<String> = orch
+                .db
+                .list_task_context_refs(&task_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| r.canonical_token())
+                .collect();
             Ok(ToolExecResult::mutation(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -187,7 +205,8 @@ pub(super) fn execute(
                 "pr_url": task.pr_url,
                 "workdir": task.workdir,
                 "mode": task.mode,
-                "linked_backlog_item_id": linked_backlog_item_id
+                "linked_backlog_item_id": linked_backlog_item_id,
+                "context_from_task_ids": attached_context_refs
             }))?)
             .with_dispatched_task(task_id))
         }
@@ -337,6 +356,13 @@ pub(super) fn execute(
                 .final_summary
                 .as_deref()
                 .map(|s| truncate_task_detail_summary(s, TASK_DETAIL_SUMMARY_MAX_CHARS));
+            let output_artifact_path = if !task.is_live() {
+                orch.task_context_service
+                    .ensure_task_output_file(&task)
+                    .map(|p| p.to_string_lossy().to_string())
+            } else {
+                None
+            };
             Ok(ToolExecResult::query(serde_json::to_string_pretty(&json!({
                 "task_id": task.id,
                 "project": task.project_name,
@@ -353,6 +379,7 @@ pub(super) fn execute(
                 "waiting_reason": task.waiting_reason,
                 "error_message": task.error_message,
                 "final_summary": final_summary,
+                "output_artifact_path": output_artifact_path,
                 "recent_steps": recent_steps
             }))?)
             .with_touched_task(task_id))
@@ -859,6 +886,8 @@ mod tests {
                 goal: "对比方案并复核".to_string(),
                 project: None,
                 max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "researcher".to_string(),
@@ -874,6 +903,7 @@ mod tests {
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                     CreateTeamMemberInput {
                         member_name: "reviewer".to_string(),
@@ -889,6 +919,7 @@ mod tests {
                         native_team: false,
                         start_immediately: false,
                         depends_on_members: vec![],
+                        context_from_task_ids: vec![],
                     },
                 ],
             })
@@ -1062,6 +1093,164 @@ mod tests {
             updated.isolation_type,
             crate::models::ISOLATION_WORKTREE_CLEANED
         );
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[tokio::test]
+    async fn test_mcp_dispatch_and_create_team_context_from_task_ids_and_output_artifact_path() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "agent-teams-mcp-ctx-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let db = Arc::new(Database::open(base_dir.join("test.db")).unwrap());
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            Arc::new(crate::host::NoopHostBridge),
+            tokio::runtime::Handle::current(),
+        );
+        let now = chrono::Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-mcp-ctx".into(),
+            name: "ctx-demo".into(),
+            path: base_dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: crate::models::DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let mk_task = |id: &str, title: &str, status: &str, summary: Option<&str>| Task {
+            id: id.into(),
+            project_id: "proj-mcp-ctx".into(),
+            project_name: "ctx-demo".into(),
+            title: title.into(),
+            prompt: "调研".into(),
+            status: status.into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "direct".into(),
+            workdir: base_dir.to_string_lossy().to_string(),
+            branch_name: None,
+            base_branch: None,
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: status.into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: summary.map(str::to_string),
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 0,
+            diff_additions: 0,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.insert_task(&mk_task(
+            "res-done-00001",
+            "前序调研",
+            "done",
+            Some("MCP 调研结论全文"),
+        ))
+        .unwrap();
+        db.insert_task(&mk_task("res-live-00002", "进行中调研", "running", None))
+            .unwrap();
+
+        // 1. Schema exposes `context_from_task_ids` on dispatch_task and `context_from_task_ids`/`depends_on` on create_team
+        let defs = crate::mcp::master_tools::tool_definitions();
+        let dispatch_props = &defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "dispatch_task")
+            .unwrap()["inputSchema"]["properties"];
+        assert!(dispatch_props.get("context_from_task_ids").is_some());
+
+        let team_props = &defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "create_team")
+            .unwrap()["inputSchema"]["properties"];
+        assert!(team_props.get("context_from_task_ids").is_some());
+        assert!(team_props.get("depends_on").is_some());
+        assert!(team_props["members"]["items"]["properties"]
+            .get("context_from_task_ids")
+            .is_some());
+
+        // 2. get_task_detail returns materialized `output_artifact_path` for completed task
+        let detail = execute_tool_structured(
+            &orch,
+            "get_task_detail",
+            &json!({ "task_id": "res-done" }),
+        )
+        .unwrap();
+        let detail_json: serde_json::Value = serde_json::from_str(&detail.text).unwrap();
+        let art = detail_json["output_artifact_path"].as_str().unwrap();
+        assert!(std::path::Path::new(art).is_file());
+
+        // 3. Fail-Fast: create_team with running task in `context_from_task_ids` fails cleanly
+        let bad = execute_tool_structured(
+            &orch,
+            "create_team",
+            &json!({
+                "title": "应拒绝的小队",
+                "project": "proj-mcp-ctx",
+                "context_from_task_ids": ["res-live-00002"],
+                "members": [{ "member_name": "coder", "prompt": "work", "start_immediately": false }]
+            }),
+        );
+        assert!(bad.is_err());
+        assert!(bad.unwrap_err().to_string().contains("depends_on"));
+        assert!(db.list_teams(10).unwrap().is_empty());
+
+        // 4. create_team with completed `context_from_task_ids` + running `depends_on` succeeds
+        let team_out = execute_tool_structured(
+            &orch,
+            "create_team",
+            &json!({
+                "title": "关联小队",
+                "project": "proj-mcp-ctx",
+                "context_from_task_ids": ["res-done"],
+                "depends_on": ["res-live-00002"],
+                "members": [
+                    { "member_name": "coder", "prompt": "code", "start_immediately": true },
+                    { "member_name": "reviewer", "prompt": "review", "share_workdir_with": "coder", "start_immediately": false }
+                ]
+            }),
+        )
+        .unwrap();
+        let team_json: serde_json::Value = serde_json::from_str(&team_out.text).unwrap();
+        let coder_id = team_json["members"][0]["task_id"].as_str().unwrap();
+        let reviewer_id = team_json["members"][1]["task_id"].as_str().unwrap();
+        assert_eq!(db.get_task(coder_id).unwrap().unwrap().status, "queued");
+        assert_eq!(db.get_task(reviewer_id).unwrap().unwrap().status, "standby");
+        assert_eq!(
+            db.list_task_dependency_ids(coder_id).unwrap(),
+            vec!["res-live-00002".to_string()]
+        );
+        assert!(db.list_task_dependency_ids(reviewer_id).unwrap().is_empty());
+        assert_eq!(db.list_task_context_refs(reviewer_id).unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&base_dir);
     }

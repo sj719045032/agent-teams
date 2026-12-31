@@ -29,6 +29,7 @@ use crate::services::approval_service::ApprovalService;
 use crate::services::continuation_service::{ContinuationService, MasterContinuationEngine};
 use crate::services::git_service::GitService;
 use crate::services::report_batch::CallbackSignal;
+use crate::services::task_context_service::TaskContextService;
 use crate::services::task_service::TaskService;
 use crate::services::worktree_cleanup_service::WorktreeCleanupService;
 use crate::services::KeyedLockMap;
@@ -55,6 +56,7 @@ pub struct TeamServiceDeps {
     pub git_service: Arc<GitService>,
     pub continuation_service: Arc<ContinuationService>,
     pub worktree_cleanup_service: Arc<WorktreeCleanupService>,
+    pub task_context_service: Arc<TaskContextService>,
 }
 
 /// Multi-agent team collaboration bus, `@mention` wakeup, lifecycle convergence, and safe
@@ -76,6 +78,7 @@ pub struct TeamService {
     git_service: Arc<GitService>,
     continuation_service: Arc<ContinuationService>,
     worktree_cleanup_service: Arc<WorktreeCleanupService>,
+    task_context_service: Arc<TaskContextService>,
 }
 
 impl TeamService {
@@ -97,6 +100,7 @@ impl TeamService {
             git_service: deps.git_service,
             continuation_service: deps.continuation_service,
             worktree_cleanup_service: deps.worktree_cleanup_service,
+            task_context_service: deps.task_context_service,
         }
     }
 

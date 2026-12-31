@@ -20,6 +20,7 @@ pub mod project_service;
 pub mod recovery_service;
 pub mod report_batch;
 pub mod settings_service;
+pub mod task_context_service;
 pub mod task_service;
 pub mod team_service;
 pub mod verification_service;

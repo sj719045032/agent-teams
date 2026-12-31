@@ -10,6 +10,7 @@ use crate::db::Database;
 use crate::git;
 use crate::host::{emit_serialized, HostBridge};
 use crate::models::{normalize_provider_id, AppSettings, Task};
+use crate::services::task_context_service::inject_transient_block_preserving_slash;
 use crate::services::team_service::{
     build_team_peer_extra_dirs_for_db, refresh_transient_team_context_in_prompt,
 };
@@ -115,7 +116,7 @@ impl TaskService {
 
         let workspace_prep = self.claim_workspace_prep(task, run_id);
 
-        let (team_mcp_url, team_extra_dirs) = if let Some(ref tid) = task.team_id {
+        let (team_mcp_url, mut extra_dirs) = if let Some(ref tid) = task.team_id {
             (
                 self.team_mcp_url_for_task(tid, &task.id),
                 build_team_peer_extra_dirs_for_db(&self.db, tid, &task.id, &task.workdir),
@@ -124,21 +125,47 @@ impl TaskService {
             (None, vec![])
         };
 
+        // Single authoritative runtime injection point for `<UPSTREAM_HANDOFF>` (`Events != Prompts`):
+        // runs on every cold launch (`agy_conversation_id.is_none()`), covering standalone tasks,
+        // promoted DAG dependents, restarted queued tasks, standby team members woken by `@mention`,
+        // and cross-engine cold restarts — without ever polluting persisted `tasks.prompt` or `task_events`.
+        let mut context_extra_dirs: Vec<String> = Vec::new();
+        let prompt_with_upstream =
+            if task.agy_conversation_id.is_none() && !prompt.contains("<UPSTREAM_HANDOFF>") {
+                if let Some(injection) = self
+                    .task_context_service
+                    .build_transient_handoff_for_task(&task.id)
+                {
+                    for dir in injection.extra_read_only_dirs {
+                        if !context_extra_dirs.contains(&dir) {
+                            context_extra_dirs.push(dir.clone());
+                        }
+                        if !extra_dirs.contains(&dir) {
+                            extra_dirs.push(dir);
+                        }
+                    }
+                    inject_transient_block_preserving_slash(&prompt, &injection.handoff_block)
+                } else {
+                    prompt
+                }
+            } else {
+                prompt
+            };
+
         let bound_project = self.db.get_project(&task.project_id).ok().flatten();
         let registered_projects = self.db.list_projects().unwrap_or_default();
-        let write_policy = WorkspaceWritePolicy::for_task(
+        let mut write_policy = WorkspaceWritePolicy::for_task(
             task,
             bound_project.as_ref(),
             &registered_projects,
         );
+        for ro_dir in &context_extra_dirs {
+            write_policy.protect_read_only_dir(ro_dir);
+        }
         let runtime_prompt = if let Some(guidance) = write_policy.transient_runtime_guidance() {
-            if prompt.trim_start().starts_with('/') {
-                format!("{}\n\n{}", prompt, guidance)
-            } else {
-                format!("{}\n\n{}", guidance, prompt)
-            }
+            inject_transient_block_preserving_slash(&prompt_with_upstream, &guidance)
         } else {
-            prompt
+            prompt_with_upstream
         };
 
         let mut interactive_req = InteractiveWorkerRequest {
@@ -154,7 +181,7 @@ impl TaskService {
             model: effective_model,
             session_id: task.agy_conversation_id.clone(),
             attachment_paths,
-            extra_dirs: team_extra_dirs,
+            extra_dirs,
             mcp_url: team_mcp_url,
             native_team,
             write_policy,
@@ -204,12 +231,18 @@ impl TaskService {
                     return;
                 }
                 if let Some(ref tid) = team_id_owned {
-                    interactive_req.extra_dirs = build_team_peer_extra_dirs_for_db(
+                    let mut refreshed_extra_dirs = build_team_peer_extra_dirs_for_db(
                         &db,
                         tid,
                         &interactive_req.task_id,
                         &interactive_req.workdir,
                     );
+                    for dir in &context_extra_dirs {
+                        if !refreshed_extra_dirs.contains(dir) {
+                            refreshed_extra_dirs.push(dir.clone());
+                        }
+                    }
+                    interactive_req.extra_dirs = refreshed_extra_dirs;
                     interactive_req.prompt = refresh_transient_team_context_in_prompt(
                         &interactive_req.prompt,
                         &db,

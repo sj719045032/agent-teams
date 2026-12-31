@@ -1185,6 +1185,84 @@ pub struct TeamPage {
     pub has_more: bool,
 }
 
+/// Strongly-typed kind for a persisted upstream context source (`task_context_refs`, schema v24).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSourceKind {
+    Task,
+    Team,
+}
+
+impl ContextSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Task => "task",
+            Self::Team => "team",
+        }
+    }
+
+    pub fn from_str_opt(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "task" => Some(Self::Task),
+            "team" => Some(Self::Team),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted reference linking a downstream task to an upstream task or team conclusion.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSourceRef {
+    pub kind: ContextSourceKind,
+    pub id: String,
+}
+
+impl ContextSourceRef {
+    pub fn task(id: impl Into<String>) -> Self {
+        Self {
+            kind: ContextSourceKind::Task,
+            id: id.into(),
+        }
+    }
+
+    pub fn team(id: impl Into<String>) -> Self {
+        Self {
+            kind: ContextSourceKind::Team,
+            id: id.into(),
+        }
+    }
+
+    /// Formats a canonical reference token (`<task_id>` or `team:<team_id>`).
+    pub fn canonical_token(&self) -> String {
+        match self.kind {
+            ContextSourceKind::Task => self.id.clone(),
+            ContextSourceKind::Team => format!("team:{}", self.id),
+        }
+    }
+
+    /// Parses a raw token into `(ContextSourceKind, raw_id)` (supports `"team:<id>"` prefix).
+    pub fn parse_raw(raw: &str) -> Option<(ContextSourceKind, String)> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("team:")
+            .or_else(|| trimmed.strip_prefix("TEAM:"))
+        {
+            let id = rest.trim();
+            if id.is_empty() {
+                None
+            } else {
+                Some((ContextSourceKind::Team, id.to_string()))
+            }
+        } else {
+            Some((ContextSourceKind::Task, trimmed.to_string()))
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTeamMemberInput {
@@ -1218,6 +1296,10 @@ pub struct CreateTeamMemberInput {
     pub start_immediately: bool,
     #[serde(default)]
     pub depends_on_members: Vec<String>,
+    /// Optional member-specific upstream task IDs (or `"team:<team_id>"`) whose conclusions
+    /// are automatically injected into this member's cold-start prompt.
+    #[serde(default)]
+    pub context_from_task_ids: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -1236,6 +1318,14 @@ pub struct CreateTeamInput {
     pub project: Option<String>,
     #[serde(default)]
     pub max_handoff_rounds: Option<i64>,
+    /// Optional team-wide upstream task IDs (or `"team:<team_id>"`) whose conclusions and
+    /// full output artifact paths are automatically inherited by every member.
+    #[serde(default)]
+    pub context_from_task_ids: Vec<String>,
+    /// Optional external upstream task IDs that must finish (`done`) before the team's
+    /// immediate members start executing (also auto-injecting their conclusions).
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub members: Vec<CreateTeamMemberInput>,
 }
 

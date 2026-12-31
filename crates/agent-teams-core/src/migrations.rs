@@ -4,7 +4,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const LATEST_SCHEMA_VERSION: u32 = 23;
+pub const LATEST_SCHEMA_VERSION: u32 = 24;
 
 /// A single versioned, idempotent database schema migration.
 #[derive(Debug, Clone, Copy)]
@@ -351,6 +351,11 @@ static MIGRATIONS: &[Migration] = &[
         version: 23,
         name: "worktree_cleanup_queue_and_merged_pr_sha",
         up: migrate_v23_worktree_cleanup_queue_and_merged_pr_sha,
+    },
+    Migration {
+        version: 24,
+        name: "task_context_refs",
+        up: migrate_v24_task_context_refs,
     },
 ];
 
@@ -1344,6 +1349,26 @@ fn migrate_v23_worktree_cleanup_queue_and_merged_pr_sha(conn: &Connection) -> Re
             ON pending_worktree_cleanups(status, created_at);
         CREATE INDEX IF NOT EXISTS idx_pending_wt_cleanups_team_id
             ON pending_worktree_cleanups(team_id);
+        ",
+    )?;
+    Ok(())
+}
+
+fn migrate_v24_task_context_refs(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS task_context_refs (
+            task_id TEXT NOT NULL,
+            source_kind TEXT NOT NULL DEFAULT 'task',
+            source_id TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (task_id, source_kind, source_id),
+            CHECK (source_kind IN ('task', 'team')),
+            CHECK (NOT (source_kind = 'task' AND task_id = source_id)),
+            FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_task_context_refs_source
+            ON task_context_refs(source_kind, source_id);
         ",
     )?;
     Ok(())
@@ -2617,6 +2642,37 @@ mod tests {
             assert!(
                 column_exists(&conn, "pending_worktree_cleanups", col).unwrap(),
                 "expected pending_worktree_cleanups.{col}"
+            );
+        }
+
+        let second = run_migrations(&conn).unwrap();
+        assert!(second.applied_versions.is_empty());
+    }
+
+    #[test]
+    fn test_v24_task_context_refs_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        let up_to_v23: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|m| m.version <= 23)
+            .collect();
+        run_migration_list(&conn, &up_to_v23).unwrap();
+        assert_eq!(current_schema_version(&conn).unwrap(), 23);
+
+        let report = run_migrations(&conn).unwrap();
+        assert_eq!(report.from_version, 23);
+        assert_eq!(report.to_version, LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            report.applied_versions,
+            (24..=LATEST_SCHEMA_VERSION).collect::<Vec<_>>()
+        );
+
+        assert!(table_exists(&conn, "task_context_refs").unwrap());
+        for col in ["task_id", "source_kind", "source_id", "created_at"] {
+            assert!(
+                column_exists(&conn, "task_context_refs", col).unwrap(),
+                "expected task_context_refs.{col}"
             );
         }
 

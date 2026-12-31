@@ -7,16 +7,18 @@ use super::worktree_prep::{
 };
 use super::{QueuedLaunchSpec, TaskService};
 use crate::attachments;
-use crate::dag;
 use crate::git;
 use crate::guardrails::GuardrailDecision;
 use crate::logging;
 use crate::models::{
-    normalize_provider_id, DispatchTaskInput, Project, Task, TaskStatus, WorkspaceAccessMode,
-    ISOLATION_MAIN_BRANCH,
+    normalize_provider_id, ContextSourceRef, DispatchTaskInput, Project, Task, TaskStatus,
+    WorkspaceAccessMode, ISOLATION_MAIN_BRANCH,
 };
 use crate::scheduler::{ScheduleDecision, TaskPriority};
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
+use crate::services::task_context_service::{
+    inject_transient_block_preserving_slash, MAX_CONTEXT_SOURCES,
+};
 use crate::services::team_service::build_team_member_preamble_for_db;
 use crate::worker::permission::PermissionPolicy;
 use anyhow::{anyhow, Result};
@@ -47,6 +49,12 @@ pub struct TaskDispatchOptions {
     pub access_mode: WorkspaceAccessMode,
     /// Optional peer task IDs whose materialized worktrees should be mounted read-only.
     pub mounted_task_ids: Vec<String>,
+    /// Optional upstream task IDs (or `"team:<team_id>"`) whose conclusions and full artifact
+    /// paths are persisted as non-blocking context refs and injected on cold launch.
+    pub context_from_task_ids: Vec<String>,
+    /// Internal pre-validated context refs (e.g. team-level `depends_on` forwarded to standby
+    /// members so they receive the upstream report once woken without prematurely triggering DAG).
+    pub inherited_context_refs: Vec<ContextSourceRef>,
 }
 
 struct PlannedTaskWorkspace {
@@ -244,9 +252,36 @@ impl TaskService {
         let (effective_init_script, guardrail_warning) =
             self.validate_project_init_script(&task_id, &project)?;
 
-        // 2. Validate DAG dependencies (cycle detection & upstream existence)
-        let (depends_on, pending_deps_count, immediate_handoff) =
+        // 2. Validate DAG dependencies (cycle detection & upstream existence) and explicit context refs
+        let (depends_on, pending_deps_count) =
             self.validate_and_resolve_dag_deps(&task_id, &input.depends_on)?;
+        let resolved_context_refs = self
+            .task_context_service
+            .resolve_and_validate_context_refs(&options.context_from_task_ids, Some(&task_id))?;
+
+        let mut persisted_context_refs: Vec<ContextSourceRef> = Vec::new();
+        let mut seen_ctx: std::collections::HashSet<ContextSourceRef> =
+            std::collections::HashSet::new();
+        let mut context_labels: Vec<String> = Vec::new();
+        for item in resolved_context_refs {
+            if seen_ctx.insert(item.reference.clone()) {
+                let short: String = item.reference.id.chars().take(8).collect();
+                context_labels.push(format!("《{}》({})", item.title, short));
+                persisted_context_refs.push(item.reference);
+            }
+        }
+        for inherited in options.inherited_context_refs {
+            if seen_ctx.insert(inherited.clone()) {
+                persisted_context_refs.push(inherited);
+            }
+        }
+        if persisted_context_refs.len() > MAX_CONTEXT_SOURCES {
+            return Err(anyhow!(
+                "单次最多关联 {} 个前序上下文来源（当前 {} 个），请精简后重试",
+                MAX_CONTEXT_SOURCES,
+                persisted_context_refs.len()
+            ));
+        }
 
         let access_mode = options.access_mode;
         let mounted_task_ids: Vec<String> = options
@@ -256,7 +291,7 @@ impl TaskService {
             .filter(|id| !id.is_empty())
             .collect();
 
-        // 3. Persist task in initial `queued`/`standby` state + dependencies BEFORE
+        // 3. Persist task in initial `queued`/`standby` state + dependencies + context refs BEFORE
         //    entering TaskScheduler to eliminate any enqueue/promotion race condition.
         let (mut task, needs_async_worktree) = self.persist_dispatched_task_locked(
             &project,
@@ -273,6 +308,7 @@ impl TaskService {
             mounted_task_ids,
             effective_init_script.as_deref(),
             &depends_on,
+            &persisted_context_refs,
             pending_deps_count,
         )?;
 
@@ -281,14 +317,19 @@ impl TaskService {
         } else {
             format!("\n前置依赖：{}", depends_on.join(", "))
         };
+        let ctx_note = if context_labels.is_empty() {
+            String::new()
+        } else {
+            format!("\n前序上下文：{}", context_labels.join("、"))
+        };
         let _ = self.db.append_task_event_with_attachments(
             &task.id,
             "dispatch",
             None,
             Some("user_input"),
             &format!(
-                "派发任务到 {} [{} | {}]{}\n指令：{}",
-                task.workdir, task.isolation_type, task.mode, dep_note, task.prompt
+                "派发任务到 {} [{} | {}]{}{}\n指令：{}",
+                task.workdir, task.isolation_type, task.mode, dep_note, ctx_note, task.prompt
             ),
             &resolved_attachments,
         );
@@ -305,7 +346,6 @@ impl TaskService {
         let effective_prompt = self.build_dispatch_effective_prompt(
             &project,
             &task,
-            &immediate_handoff,
             transient_handoff_prefix.as_deref(),
         );
 
@@ -362,6 +402,7 @@ impl TaskService {
         mounted_task_ids: Vec<String>,
         effective_init_script: Option<&str>,
         depends_on: &[String],
+        context_refs: &[ContextSourceRef],
         pending_deps_count: usize,
     ) -> Result<(Task, bool)> {
         let initial_step_text = if !input.start_immediately {
@@ -487,6 +528,11 @@ impl TaskService {
                 logging::warn("dag", &format!("持久化任务依赖关系失败: {}", e));
             }
         }
+        if !context_refs.is_empty() {
+            if let Err(e) = self.db.add_task_context_refs(&task.id, context_refs) {
+                logging::warn("context", &format!("持久化前序上下文关联失败: {}", e));
+            }
+        }
         if let (Some(ref wf_run_id), Some(ref wf_step_id)) = (&workflow_run_id, &workflow_step_id) {
             if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
                 if let Some(mut step) = run.steps.into_iter().find(|s| s.id == *wf_step_id) {
@@ -549,7 +595,7 @@ impl TaskService {
         &self,
         task_id: &str,
         raw_depends_on: &[String],
-    ) -> Result<(Vec<String>, usize, String)> {
+    ) -> Result<(Vec<String>, usize)> {
         let mut depends_on: Vec<String> = Vec::new();
         for raw_dep in raw_depends_on {
             let dep = raw_dep.trim().to_string();
@@ -559,7 +605,6 @@ impl TaskService {
         }
 
         let mut pending_deps_count = 0usize;
-        let mut immediate_handoff = String::new();
         if !depends_on.is_empty() {
             let mut dag = self.build_dag_from_db()?;
             for dep_id in &depends_on {
@@ -572,12 +617,8 @@ impl TaskService {
                     pending_deps_count += 1;
                 }
             }
-            if pending_deps_count == 0 {
-                let upstreams = self.build_upstream_results(&depends_on);
-                immediate_handoff = dag::build_handoff_context(&upstreams);
-            }
         }
-        Ok((depends_on, pending_deps_count, immediate_handoff))
+        Ok((depends_on, pending_deps_count))
     }
 
     /// Inspects whether `project.path` is currently occupied by another task (either holding
@@ -816,7 +857,6 @@ impl TaskService {
         &self,
         project: &Project,
         task: &Task,
-        immediate_handoff: &str,
         transient_handoff_prefix: Option<&str>,
     ) -> String {
         let mut effective_prompt = if project.default_instructions.trim().is_empty() {
@@ -828,33 +868,19 @@ impl TaskService {
                 project.default_instructions.trim()
             )
         };
-        if !immediate_handoff.is_empty() {
-            // Preserve leading native slash command (e.g. `/swarm`, `/batch`) at position 0
-            if effective_prompt.trim_start().starts_with('/') {
-                effective_prompt = format!("{}\n\n{}", effective_prompt, immediate_handoff);
-            } else {
-                effective_prompt = format!("{}\n\n{}", immediate_handoff, effective_prompt);
-            }
-        }
         if let Some(handoff_prefix) = transient_handoff_prefix
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if effective_prompt.trim_start().starts_with('/') {
-                effective_prompt = format!("{}\n\n{}", effective_prompt, handoff_prefix);
-            } else {
-                effective_prompt = format!("{}\n\n{}", handoff_prefix, effective_prompt);
-            }
+            effective_prompt =
+                inject_transient_block_preserving_slash(&effective_prompt, handoff_prefix);
         }
         if let Some(ref tid) = task.team_id {
             let preamble =
                 build_team_member_preamble_for_db(&self.db, tid, &task.id, &task.member_name);
             if !preamble.is_empty() {
-                if effective_prompt.trim_start().starts_with('/') {
-                    effective_prompt = format!("{}\n\n{}", effective_prompt, preamble);
-                } else {
-                    effective_prompt = format!("{}\n\n{}", preamble, effective_prompt);
-                }
+                effective_prompt =
+                    inject_transient_block_preserving_slash(&effective_prompt, &preamble);
             }
         }
         effective_prompt
@@ -1150,6 +1176,7 @@ mod tests {
                     inherited_project_id: None,
                     inherited_project_source: None,
                     transient_handoff_prefix: None,
+                    ..TaskDispatchOptions::default()
                 },
             )
             .unwrap();
@@ -1217,6 +1244,7 @@ mod tests {
                     inherited_project_id: None,
                     inherited_project_source: None,
                     transient_handoff_prefix: None,
+                    ..TaskDispatchOptions::default()
                 },
             )
             .unwrap();
