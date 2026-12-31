@@ -10,6 +10,7 @@ import { mergeTeamDisbandPreflight } from "../components/SafeArchiveAction";
 import useAppCommandsSource from "../hooks/useAppCommands.ts?raw";
 import useDisbandedTeamsQuerySource from "../components/topbar/useDisbandedTeamsQuery.ts?raw";
 import safeArchiveActionSource from "../components/SafeArchiveAction.tsx?raw";
+import tauriLibSource from "../../src-tauri/src/lib.rs?raw";
 import type { TeamDisbandPreflight } from "../types";
 
 function makePreflight(
@@ -81,24 +82,48 @@ describe("P0/P1/P2 frontend disband & focus optimization invariants", () => {
     expect(safeArchiveActionSource).toContain("inFlightDisbandingTeamIds");
   });
 
-  it("handleDisbandTeam and handleDisbandCompletedTeams do not trigger redundant listTeams/listTasks IPC after backend broadcast", () => {
+  it("handleDisbandTeam, handleDisbandCompletedTeams, handleResumeTeam, and handleRestoreTeam do not trigger redundant listTeams/listTasks IPC after backend broadcast", () => {
     const disbandStart = useAppCommandsSource.indexOf(
       "const handleDisbandTeam = useCallback("
     );
-    const resumeStart = useAppCommandsSource.indexOf(
-      "const handleResumeTeam = useCallback("
+    const resumeTaskStart = useAppCommandsSource.indexOf(
+      "const handleResumeTask = useCallback("
     );
     expect(disbandStart).toBeGreaterThan(-1);
-    expect(resumeStart).toBeGreaterThan(disbandStart);
+    expect(resumeTaskStart).toBeGreaterThan(disbandStart);
 
-    const disbandSection = useAppCommandsSource.slice(
+    const teamLifecycleSection = useAppCommandsSource.slice(
       disbandStart,
-      resumeStart
+      resumeTaskStart
     );
-    expect(disbandSection).not.toContain("api.listTeams()");
-    expect(disbandSection).not.toContain("api.listTasks(");
-    expect(disbandSection).toContain("api.disbandTeamSafe");
-    expect(disbandSection).toContain("api.disbandCompletedTeams");
+    expect(teamLifecycleSection).not.toContain("api.listTeams()");
+    expect(teamLifecycleSection).not.toContain("api.listTasks(");
+    expect(teamLifecycleSection).toContain("api.disbandTeamSafe");
+    expect(teamLifecycleSection).toContain("api.disbandCompletedTeams");
+    expect(teamLifecycleSection).toContain("api.resumeTeam");
+    expect(teamLifecycleSection).toContain("api.restoreTeam");
+  });
+
+  it("lifecycle and query Tauri commands are async spawn_blocking (never block IPC thread)", () => {
+    for (const cmd of [
+      "list_tasks",
+      "list_teams",
+      "list_disbanded_teams",
+      "get_team_detail",
+      "disband_team",
+      "disband_team_safe",
+      "disband_completed_teams",
+      "resume_team",
+      "restore_team",
+      "archive_task",
+      "unarchive_task",
+      "delete_task",
+    ]) {
+      expect(
+        tauriLibSource,
+        `expected Tauri command '${cmd}' to be async fn`
+      ).toContain(`async fn ${cmd}(`);
+    }
   });
 
   it("useDisbandedTeamsQuery skips backend page fetches while on active tab", () => {

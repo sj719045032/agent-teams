@@ -256,13 +256,14 @@ async fn list_disbanded_teams(
 }
 
 #[tauri::command]
-fn get_team_detail(
+async fn get_team_detail(
     state: State<'_, AppState>,
     team_id: String,
 ) -> Result<models::TeamDetail, String> {
-    state
-        .orch
-        .get_team_detail(&team_id)
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.get_team_detail(&team_id))
+        .await
+        .map_err(|e| format!("查询小队详情线程失败: {}", e))?
         .map_err(|e| e.to_string())
 }
 
@@ -367,13 +368,27 @@ async fn disband_completed_teams(
 }
 
 #[tauri::command]
-fn resume_team(state: State<'_, AppState>, team_id: String) -> Result<models::TeamDetail, String> {
-    state.orch.resume_team(&team_id).map_err(|e| e.to_string())
+async fn resume_team(
+    state: State<'_, AppState>,
+    team_id: String,
+) -> Result<models::TeamDetail, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.resume_team(&team_id))
+        .await
+        .map_err(|e| format!("恢复小队协作线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn restore_team(state: State<'_, AppState>, team_id: String) -> Result<models::TeamDetail, String> {
-    state.orch.restore_team(&team_id).map_err(|e| e.to_string())
+async fn restore_team(
+    state: State<'_, AppState>,
+    team_id: String,
+) -> Result<models::TeamDetail, String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.restore_team(&team_id))
+        .await
+        .map_err(|e| format!("撤销解散小队线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -682,8 +697,12 @@ fn stop_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> 
 }
 
 #[tauri::command]
-fn archive_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.orch.archive_task(&task_id).map_err(|e| e.to_string())
+async fn archive_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.archive_task(&task_id))
+        .await
+        .map_err(|e| format!("归档任务线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -744,16 +763,21 @@ async fn archive_completed_tasks(
 }
 
 #[tauri::command]
-fn unarchive_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state
-        .orch
-        .unarchive_task(&task_id)
+async fn unarchive_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.unarchive_task(&task_id))
+        .await
+        .map_err(|e| format!("取消归档任务线程失败: {}", e))?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
-    state.orch.delete_task(&task_id).map_err(|e| e.to_string())
+async fn delete_task(state: State<'_, AppState>, task_id: String) -> Result<(), String> {
+    let orch = Arc::clone(&state.orch);
+    tokio::task::spawn_blocking(move || orch.delete_task(&task_id))
+        .await
+        .map_err(|e| format!("删除任务线程失败: {}", e))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

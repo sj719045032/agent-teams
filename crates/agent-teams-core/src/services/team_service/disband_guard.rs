@@ -345,26 +345,34 @@ impl TeamService {
             .filter(|ids| !ids.is_empty())
             .map(|ids| ids.iter().map(String::as_str).collect());
 
+        let candidate_teams: Vec<Team> = teams
+            .into_iter()
+            .filter(|team| {
+                if team.is_disbanded() {
+                    return false;
+                }
+                let explicitly_requested = target_id_set
+                    .as_ref()
+                    .map(|set| set.contains(team.id.as_str()));
+                if explicitly_requested == Some(false) {
+                    return false;
+                }
+                explicitly_requested.is_some() || team.has_status(TeamStatus::Completed)
+            })
+            .collect();
+
+        // Batch-fetch members for all candidate teams in a single SQLite query (zero N+1, Fail-Closed).
+        let candidate_team_ids: Vec<String> =
+            candidate_teams.iter().map(|t| t.id.clone()).collect();
+        let mut members_by_team = self.db.list_tasks_for_teams(&candidate_team_ids)?;
+
         let mut disbanded_ids = Vec::new();
         let mut skipped = Vec::new();
         let mut protected_skipped_count = 0usize;
         let mut unmerged_skipped_count = 0usize;
 
-        for team in teams {
-            if team.is_disbanded() {
-                continue;
-            }
-            let explicitly_requested = target_id_set
-                .as_ref()
-                .map(|set| set.contains(team.id.as_str()));
-            if explicitly_requested == Some(false) {
-                continue;
-            }
-            if explicitly_requested.is_none() && !team.has_status(TeamStatus::Completed) {
-                continue;
-            }
-
-            let members = self.db.list_tasks_for_team(&team.id).unwrap_or_default();
+        for team in candidate_teams {
+            let members = members_by_team.remove(&team.id).unwrap_or_default();
             if let Some(pf) = project_filter {
                 if !team_matches_project_filter(&members, pf) {
                     continue;
