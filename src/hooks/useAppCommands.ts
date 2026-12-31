@@ -315,40 +315,44 @@ export function useAppCommands({
     [showToast]
   );
 
+  const upsertLocalTeamDetail = useCallback((detail: TeamDetail) => {
+    const currentTeams = appStore.getState().teams;
+    const exists = currentTeams.some((item) => item.team.id === detail.team.id);
+    appStoreActions.setTeams(
+      exists
+        ? currentTeams.map((item) =>
+            item.team.id === detail.team.id ? detail : item
+          )
+        : [detail, ...currentTeams]
+    );
+  }, []);
+
   const handleResumeTeam = useCallback(
     async (teamId: string) => {
       try {
-        await api.resumeTeam(teamId);
-        const [refreshedTeams, refreshedTasks] = await Promise.all([
-          api.listTeams(),
-          api.listTasks(true),
-        ]);
-        appStoreActions.setTeams(refreshedTeams);
-        appStoreActions.setTasks(refreshedTasks);
+        const resumed = await api.resumeTeam(teamId);
+        // Patch store immediately from returned detail while backend broadcasts `teams-updated` / `tasks-updated`.
+        upsertLocalTeamDetail(resumed);
         showToast("success", tRef.current("team.resumedToast"));
       } catch (e) {
         showToast("error", String(e));
       }
     },
-    [showToast]
+    [showToast, upsertLocalTeamDetail]
   );
 
   const handleRestoreTeam = useCallback(
     async (teamId: string) => {
       try {
-        await api.restoreTeam(teamId);
-        const [refreshedTeams, refreshedTasks] = await Promise.all([
-          api.listTeams(),
-          api.listTasks(true),
-        ]);
-        appStoreActions.setTeams(refreshedTeams);
-        appStoreActions.setTasks(refreshedTasks);
+        const restored = await api.restoreTeam(teamId);
+        // Patch store immediately from returned detail while backend broadcasts `teams-updated` / `tasks-updated`.
+        upsertLocalTeamDetail(restored);
         showToast("success", tRef.current("team.restoredToast"));
       } catch (e) {
         showToast("error", String(e));
       }
     },
-    [showToast]
+    [showToast, upsertLocalTeamDetail]
   );
 
   const handleResumeTask = useCallback(
