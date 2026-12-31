@@ -21,15 +21,18 @@ pub use diff::{
 };
 pub use naming::{build_feature_branch_name, build_workspace_subdir_name, infer_branch_prefix};
 pub use pr::{
-    execute_pr_push_and_create, execute_worktree_branch_update_push, prepare_worktree_branch_update,
-    prepare_worktree_for_pr, push_branch_and_create_pr, push_worktree_branch_update,
+    collect_pr_branch_snapshot, execute_pr_push_and_create,
+    execute_pr_push_and_create_with_existing, execute_worktree_branch_update_push,
+    prepare_worktree_branch_update, prepare_worktree_for_pr, push_branch_and_create_pr,
+    push_worktree_branch_update, PrBranchCommit, PrBranchSnapshot, PrChangedFileStat,
     PreparedPrPush, PreparedWorktreeUpdate,
 };
 pub use remote::{
     build_web_pr_url, execute_current_branch_push, extract_github_actions_run_id,
     extract_same_origin_pr_url_from_text, fetch_github_run_failed_log, format_ci_failure_summary,
     get_origin_remote_url, has_remote_tracking_branch, inspect_git_context, inspect_github_pr_info,
-    is_valid_pr_url, parse_gh_pr_checks_json, parse_git_remote, parse_github_pr_url,
+    is_existing_pr_or_mr_url, is_valid_pr_url, parse_gh_pr_checks_json, parse_git_remote,
+    parse_github_pr_url,
     parse_github_prs_batch_graphql_json, prepare_current_branch_push, probe_github_pr_checks,
     probe_github_pr_info, probe_github_prs_batch, push_current_branch, strip_ansi_escape_codes,
     text_hints_pr_creation, GitHostKind, ParsedGitRemote, PreparedBranchPush, RemotePrLookupError,

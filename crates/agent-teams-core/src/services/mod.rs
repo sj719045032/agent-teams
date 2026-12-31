@@ -14,6 +14,7 @@ pub mod git_service;
 pub mod local_merge_sync_service;
 pub mod master_session_service;
 pub mod native_swarm;
+pub mod pr_content;
 pub mod pr_discovery;
 pub mod pr_sync_service;
 pub mod project_binding;

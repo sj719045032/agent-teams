@@ -2,13 +2,372 @@
 
 use super::remote::{
     build_web_pr_url, count_commits_ahead, extract_http_url_from_text, git_push_with_auto_auth,
-    parse_git_remote, resolve_github_token_for_remote, run_gh_cmd, sanitize_remote_for_display,
-    GitHostKind,
+    is_existing_pr_or_mr_url, parse_git_remote, resolve_github_token_for_remote, run_gh_cmd,
+    sanitize_remote_for_display, GitHostKind,
 };
 use super::{current_branch, git_cmd, is_dirty, is_git_repo};
 use crate::models::{CreatePrResult, PushBranchResult};
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
 use std::path::Path;
+
+const MAX_SNAPSHOT_COMMITS: usize = 50;
+
+/// Single commit ahead of the PR base branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrBranchCommit {
+    pub short_sha: String,
+    pub subject: String,
+    pub body: String,
+}
+
+/// Single changed file entry with status and line churn stats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrChangedFileStat {
+    pub path: String,
+    pub status: String,
+    pub additions: i64,
+    pub deletions: i64,
+    pub is_binary: bool,
+}
+
+/// Structured git snapshot of a feature branch relative to its base branch for PR synthesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrBranchSnapshot {
+    pub commits: Vec<PrBranchCommit>,
+    pub total_commits: usize,
+    pub files: Vec<PrChangedFileStat>,
+    pub total_additions: i64,
+    pub total_deletions: i64,
+}
+
+fn parse_pr_commits_output(stdout: &[u8]) -> Vec<PrBranchCommit> {
+    let raw = String::from_utf8_lossy(stdout);
+    let mut commits = Vec::new();
+    for record in raw.split('\x1e') {
+        let trimmed_rec = record.trim_matches(|c| c == '\n' || c == '\r');
+        if trimmed_rec.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed_rec.splitn(3, '\x1f');
+        let Some(sha) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(subject) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let body = parts.next().map(str::trim).unwrap_or("").to_string();
+        commits.push(PrBranchCommit {
+            short_sha: sha.to_string(),
+            subject: subject.to_string(),
+            body,
+        });
+    }
+    commits
+}
+
+fn normalize_git_status_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('R') {
+        "R".to_string()
+    } else if trimmed.starts_with('C') {
+        "C".to_string()
+    } else if trimmed.is_empty() {
+        "M".to_string()
+    } else {
+        trimmed.chars().take(1).collect()
+    }
+}
+
+fn parse_name_status_z(stdout: &[u8]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let tokens: Vec<String> = stdout
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let status_raw = tokens[i].trim();
+        if status_raw.is_empty() {
+            i += 1;
+            continue;
+        }
+        let code = normalize_git_status_code(status_raw);
+        if code == "R" || code == "C" {
+            if i + 2 < tokens.len() {
+                let old_path = tokens[i + 1].trim();
+                let new_path = tokens[i + 2].trim();
+                if !old_path.is_empty() && !new_path.is_empty() {
+                    let display = format!("{} -> {}", old_path, new_path);
+                    map.insert(display, code.clone());
+                    map.insert(new_path.to_string(), code);
+                }
+            }
+            i += 3;
+        } else {
+            if i + 1 < tokens.len() {
+                let path = tokens[i + 1].trim();
+                if !path.is_empty() {
+                    map.insert(path.to_string(), code);
+                }
+            }
+            i += 2;
+        }
+    }
+    map
+}
+
+fn parse_numstat_z(
+    stdout: &[u8],
+    status_map: &HashMap<String, String>,
+) -> (Vec<PrChangedFileStat>, i64, i64) {
+    let mut files = Vec::new();
+    let mut total_additions: i64 = 0;
+    let mut total_deletions: i64 = 0;
+    let tokens: Vec<String> = stdout
+        .split(|&b| b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        let entry = tokens[i].as_str();
+        if entry.is_empty() {
+            i += 1;
+            continue;
+        }
+        let mut parts = entry.splitn(3, '\t');
+        let (Some(add_raw), Some(del_raw), Some(path_part)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
+            i += 1;
+            continue;
+        };
+
+        let is_binary = add_raw.trim() == "-" || del_raw.trim() == "-";
+        let additions = if is_binary {
+            0
+        } else {
+            add_raw.trim().parse::<i64>().unwrap_or(0)
+        };
+        let deletions = if is_binary {
+            0
+        } else {
+            del_raw.trim().parse::<i64>().unwrap_or(0)
+        };
+
+        let (display_path, lookup_fallback) = if path_part.is_empty() && i + 2 < tokens.len() {
+            let old_path = tokens[i + 1].trim();
+            let new_path = tokens[i + 2].trim();
+            i += 3;
+            if old_path.is_empty() && new_path.is_empty() {
+                continue;
+            }
+            let display = if old_path.is_empty() {
+                new_path.to_string()
+            } else if new_path.is_empty() {
+                old_path.to_string()
+            } else {
+                format!("{} -> {}", old_path, new_path)
+            };
+            (display, Some(new_path.to_string()))
+        } else {
+            i += 1;
+            let trimmed = path_part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            (trimmed.to_string(), None)
+        };
+
+        let status = status_map
+            .get(&display_path)
+            .or_else(|| lookup_fallback.as_deref().and_then(|k| status_map.get(k)))
+            .cloned()
+            .unwrap_or_else(|| {
+                if lookup_fallback.is_some() {
+                    "R".to_string()
+                } else {
+                    "M".to_string()
+                }
+            });
+
+        total_additions += additions;
+        total_deletions += deletions;
+        files.push(PrChangedFileStat {
+            path: display_path,
+            status,
+            additions,
+            deletions,
+            is_binary,
+        });
+    }
+
+    (files, total_additions, total_deletions)
+}
+
+fn resolve_base_ref(worktree_dir: &str, base: &str) -> Option<String> {
+    let candidates = [base.to_string(), format!("origin/{}", base)];
+    for candidate in candidates {
+        let verify_target = format!("{}^{{commit}}", candidate);
+        if git_cmd(
+            worktree_dir,
+            &["rev-parse", "--verify", "--quiet", &verify_target],
+        )
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn collect_branch_commits(worktree_dir: &str, base_ref: &str) -> (Vec<PrBranchCommit>, usize) {
+    let range = format!("{}..HEAD", base_ref);
+    let non_merge_count = git_cmd(worktree_dir, &["rev-list", "--count", "--no-merges", &range])
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+    let max_arg = MAX_SNAPSHOT_COMMITS.to_string();
+    let (total_commits, use_no_merges) = if non_merge_count > 0 {
+        (non_merge_count, true)
+    } else {
+        let all_count = git_cmd(worktree_dir, &["rev-list", "--count", &range])
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        (all_count, false)
+    };
+
+    if total_commits == 0 {
+        return (Vec::new(), 0);
+    }
+
+    let mut args = vec![
+        "log",
+        "-n",
+        &max_arg,
+        "--reverse",
+        "--format=%h%x1f%s%x1f%b%x1e",
+    ];
+    if use_no_merges {
+        args.push("--no-merges");
+    }
+    args.push(&range);
+
+    let commits = git_cmd(worktree_dir, &args)
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_pr_commits_output(&o.stdout))
+        .unwrap_or_default();
+
+    let total = total_commits.max(commits.len());
+    (commits, total)
+}
+
+/// Collects structured branch commits (`<base_ref>..HEAD`) and changed-file stats
+/// (`merge-base(<base_ref>, HEAD)..HEAD` or working tree when `include_working_tree` is true)
+/// for synthesizing accurate PR titles and bodies. Resolves `<base>` with `origin/<base>` fallback.
+pub fn collect_pr_branch_snapshot(
+    worktree_dir: &str,
+    base_branch: &str,
+    include_working_tree: bool,
+) -> PrBranchSnapshot {
+    let base = base_branch.trim();
+    if worktree_dir.trim().is_empty()
+        || base.is_empty()
+        || base.starts_with('-')
+        || !Path::new(worktree_dir).exists()
+        || !is_git_repo(worktree_dir)
+    {
+        return PrBranchSnapshot::default();
+    }
+
+    let Some(base_ref) = resolve_base_ref(worktree_dir, base) else {
+        return PrBranchSnapshot::default();
+    };
+
+    let (commits, total_commits) = collect_branch_commits(worktree_dir, &base_ref);
+
+    let from_ref = git_cmd(worktree_dir, &["merge-base", &base_ref, "HEAD"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base_ref);
+
+    let name_status_out = if include_working_tree {
+        git_cmd(worktree_dir, &["diff", "--name-status", "-M", "-z", &from_ref])
+    } else {
+        git_cmd(
+            worktree_dir,
+            &["diff", "--name-status", "-M", "-z", &from_ref, "HEAD"],
+        )
+    };
+    let status_map = name_status_out
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_name_status_z(&o.stdout))
+        .unwrap_or_default();
+
+    let numstat_out = if include_working_tree {
+        git_cmd(worktree_dir, &["diff", "--numstat", "-M", "-z", &from_ref])
+    } else {
+        git_cmd(
+            worktree_dir,
+            &["diff", "--numstat", "-M", "-z", &from_ref, "HEAD"],
+        )
+    };
+    let (mut files, mut total_additions, total_deletions) = numstat_out
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_numstat_z(&o.stdout, &status_map))
+        .unwrap_or_default();
+
+    if include_working_tree {
+        if let Ok(untracked) =
+            git_cmd(worktree_dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+        {
+            if untracked.status.success() {
+                for raw in untracked.stdout.split(|&b| b == 0) {
+                    let rel = String::from_utf8_lossy(raw).trim().to_string();
+                    if rel.is_empty() {
+                        continue;
+                    }
+                    let full_path = Path::new(worktree_dir).join(&rel);
+                    let (additions, is_binary) = match std::fs::read(&full_path) {
+                        Ok(bytes) if bytes.len() <= 200_000 && !bytes.contains(&0) => {
+                            let lines = String::from_utf8_lossy(&bytes).lines().count() as i64;
+                            (lines, false)
+                        }
+                        Ok(_) => (0, true),
+                        Err(_) => (0, false),
+                    };
+                    total_additions += additions;
+                    files.push(PrChangedFileStat {
+                        path: rel,
+                        status: "A".to_string(),
+                        additions,
+                        deletions: 0,
+                        is_binary,
+                    });
+                }
+            }
+        }
+    }
+
+    PrBranchSnapshot {
+        commits,
+        total_commits,
+        files,
+        total_additions,
+        total_deletions,
+    }
+}
 
 /// Prepared local state for pushing a worktree branch update (network push runs lock-free).
 pub struct PreparedWorktreeUpdate {
@@ -273,6 +632,19 @@ pub fn execute_pr_push_and_create(
     body: &str,
     draft: bool,
 ) -> Result<CreatePrResult> {
+    execute_pr_push_and_create_with_existing(worktree_dir, prepared, body, draft, None)
+}
+
+/// Network push + `gh` PR creation step that preserves any pre-existing PR/MR created by a
+/// sub-agent (never overwriting its title/body) across both GitHub (`gh pr view`) and
+/// non-GitHub / fallback hosts (`existing_pr_url`).
+pub fn execute_pr_push_and_create_with_existing(
+    worktree_dir: &str,
+    prepared: PreparedPrPush,
+    body: &str,
+    draft: bool,
+    existing_pr_url: Option<&str>,
+) -> Result<CreatePrResult> {
     let PreparedPrPush {
         branch,
         base,
@@ -377,6 +749,23 @@ pub fn execute_pr_push_and_create(
                 gh_fallback_note = Some("gh CLI 不可用".to_string());
             }
         }
+    }
+
+    // 5.5 Preserve any valid pre-existing PR/MR URL recorded on the task (e.g., created by a
+    // sub-agent on GitLab/Bitbucket or when `gh` is temporarily unavailable) without overwriting,
+    // strictly rejecting compare/new-PR fallback links.
+    if let Some(existing_url) = existing_pr_url
+        .map(str::trim)
+        .filter(|u| is_existing_pr_or_mr_url(u))
+    {
+        return Ok(CreatePrResult {
+            pr_url: existing_url.to_string(),
+            branch_name: branch.to_string(),
+            base_branch: base.to_string(),
+            created: false,
+            used_fallback_url: false,
+            message: format!("分支 {} 已推送更新，复用已存在的 PR。", branch),
+        });
     }
 
     // 6. Graceful fallback to Web Compare / New PR URL
@@ -598,6 +987,228 @@ mod tests {
 
         let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
         let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_collect_pr_branch_snapshot_captures_commits_renames_binary_and_untracked() {
+        let repo = init_temp_repo("agent-teams-pr-snap-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        // Add a baseline file to rename later
+        fs::write(repo.join("old_name.txt"), "line1\nline2\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["commit", "-m", "chore: add baseline file"])
+            .unwrap()
+            .status
+            .success());
+
+        let wt_root = repo.with_extension("worktrees");
+        let wt = prepare_workdir_in_root(
+            &repo_str,
+            "demo",
+            "snap1111-pr",
+            "snapshot feature",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        // Commit 1: rename + new text file + binary file with commit body
+        assert!(git_cmd(&wt.workdir, &["mv", "old_name.txt", "new_name.txt"])
+            .unwrap()
+            .status
+            .success());
+        fs::write(Path::new(&wt.workdir).join("added.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        fs::write(Path::new(&wt.workdir).join("logo.bin"), [0_u8, 1, 2, 3, 0, 9]).unwrap();
+        assert!(git_cmd(&wt.workdir, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(
+            &wt.workdir,
+            &[
+                "commit",
+                "-m",
+                "feat(pr): collect git snapshot",
+                "-m",
+                "Captures commits, renames, and binary files accurately."
+            ]
+        )
+        .unwrap()
+        .status
+        .success());
+
+        // Commit 2: second commit
+        fs::write(Path::new(&wt.workdir).join("added.rs"), "fn a() {}\nfn b() {}\nfn c() {}\n")
+            .unwrap();
+        assert!(git_cmd(&wt.workdir, &["add", "-A"]).unwrap().status.success());
+        assert!(git_cmd(&wt.workdir, &["commit", "-m", "test(pr): add snapshot test"])
+            .unwrap()
+            .status
+            .success());
+
+        // Untracked working tree file
+        fs::write(Path::new(&wt.workdir).join("draft_note.md"), "hello\nworld\n").unwrap();
+
+        let committed_only = collect_pr_branch_snapshot(&wt.workdir, "main", false);
+        assert_eq!(committed_only.total_commits, 2);
+        assert_eq!(committed_only.commits.len(), 2);
+        assert_eq!(committed_only.commits[0].subject, "feat(pr): collect git snapshot");
+        assert!(committed_only.commits[0]
+            .body
+            .contains("Captures commits, renames, and binary files accurately."));
+        assert_eq!(committed_only.commits[1].subject, "test(pr): add snapshot test");
+        assert!(committed_only
+            .files
+            .iter()
+            .any(|f| f.status == "R" && f.path == "old_name.txt -> new_name.txt"));
+        assert!(committed_only
+            .files
+            .iter()
+            .any(|f| f.path == "added.rs" && f.status == "A" && f.additions == 3));
+        assert!(committed_only
+            .files
+            .iter()
+            .any(|f| f.path == "logo.bin" && f.is_binary));
+        assert!(!committed_only
+            .files
+            .iter()
+            .any(|f| f.path == "draft_note.md"));
+
+        let with_workdir = collect_pr_branch_snapshot(&wt.workdir, "main", true);
+        assert!(with_workdir
+            .files
+            .iter()
+            .any(|f| f.path == "draft_note.md" && f.status == "A" && f.additions == 2));
+
+        let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn test_execute_pr_push_and_create_preserves_existing_pr_url_without_overwrite() {
+        let repo = init_temp_repo("agent-teams-pr-reuse-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-pr-reuse-bare-{}.git",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["push", "-u", "origin", "main"])
+            .unwrap()
+            .status
+            .success());
+
+        let wt_root = repo.with_extension("worktrees");
+        let wt = prepare_workdir_in_root(
+            &repo_str,
+            "demo",
+            "reuse2222-pr",
+            "existing pr feature",
+            "worktree",
+            0,
+            None,
+            &wt_root,
+        )
+        .unwrap();
+        let br = wt.branch_name.clone().unwrap();
+
+        fs::write(Path::new(&wt.workdir).join("change.txt"), "update\n").unwrap();
+        let prepared =
+            prepare_worktree_for_pr(&wt.workdir, "main", &br, "feat: update change").unwrap();
+        let existing_url = "https://github.com/acme/demo/pull/99";
+        let res = execute_pr_push_and_create_with_existing(
+            &wt.workdir,
+            prepared,
+            "## Summary\n\nShould not overwrite existing PR",
+            true,
+            Some(existing_url),
+        )
+        .unwrap();
+
+        assert_eq!(res.pr_url, existing_url);
+        assert!(!res.created);
+        assert!(!res.used_fallback_url);
+        assert!(res.message.contains("复用已存在的 PR"));
+
+        // Compare / new-PR fallback URLs MUST NOT be treated as an existing PR
+        let prepared2 =
+            prepare_worktree_for_pr(&wt.workdir, "main", &br, "feat: update change").unwrap();
+        let compare_err = execute_pr_push_and_create_with_existing(
+            &wt.workdir,
+            prepared2,
+            "## Summary\n\nBody",
+            true,
+            Some("https://github.com/acme/demo/compare/main...feat/x?expand=1"),
+        )
+        .expect_err("compare URL must not be reused as an existing PR");
+        assert!(compare_err.to_string().contains("已推送至 origin"));
+
+        let _ = cleanup_worktree(&repo_str, &wt.workdir, Some(&br), true);
+        let _ = fs::remove_dir_all(&wt_root);
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn test_collect_pr_branch_snapshot_falls_back_to_origin_base_when_local_base_missing() {
+        let repo = init_temp_repo("agent-teams-pr-origin-base-test");
+        let repo_str = repo.to_string_lossy().to_string();
+
+        let bare = std::env::temp_dir().join(format!(
+            "agent-teams-pr-origin-base-bare-{}.git",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&bare).unwrap();
+        let bare_str = bare.to_string_lossy().to_string();
+        assert!(git_cmd(&bare_str, &["init", "--bare"]).unwrap().status.success());
+        assert!(git_cmd(&repo_str, &["remote", "add", "origin", &bare_str])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["push", "-u", "origin", "main"])
+            .unwrap()
+            .status
+            .success());
+
+        // Switch onto a feature branch and delete local `main` so only `origin/main` remains
+        assert!(git_cmd(&repo_str, &["checkout", "-b", "feat/origin-only"])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(&repo_str, &["branch", "-D", "main"])
+            .unwrap()
+            .status
+            .success());
+
+        fs::write(repo.join("only_origin.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+        assert!(git_cmd(&repo_str, &["add", "-A"]).unwrap().status.success());
+        assert!(
+            git_cmd(&repo_str, &["commit", "-m", "feat(git): resolve origin base ref"])
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let snap = collect_pr_branch_snapshot(&repo_str, "main", false);
+        assert_eq!(snap.total_commits, 1);
+        assert_eq!(snap.commits.len(), 1);
+        assert_eq!(snap.commits[0].subject, "feat(git): resolve origin base ref");
+        assert_eq!(snap.files.len(), 1);
+        assert_eq!(snap.files[0].path, "only_origin.rs");
+        assert_eq!(snap.files[0].status, "A");
+        assert_eq!(snap.total_additions, 1);
+
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&bare);
     }

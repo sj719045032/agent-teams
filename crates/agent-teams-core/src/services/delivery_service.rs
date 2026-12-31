@@ -379,18 +379,46 @@ impl DeliveryService {
         } else {
             Some(pr_res.pr_url.clone())
         };
-        if let Some(ref url) = pr_url {
-            if url.starts_with("https://") || url.starts_with("http://") {
-                let _ = self.db.update_task_pr_url(task_id, Some(url));
+        if !pr_res.used_fallback_url {
+            if let Some(ref url) = pr_url {
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = self.db.update_task_pr_url(task_id, Some(url));
+                }
             }
         }
 
         let label = if draft { "Draft PR" } else { "Ready PR" };
-        let event_text = format!(
-            "已创建 {}：{}",
-            label,
-            pr_url.as_deref().unwrap_or(&pr_res.message)
-        );
+        let (event_text, audit_outcome) = if pr_res.used_fallback_url {
+            (
+                format!(
+                    "已推送分支并生成 {} 创建链接：{}",
+                    label,
+                    pr_url.as_deref().unwrap_or(&pr_res.message)
+                ),
+                "generated_pr_fallback_url",
+            )
+        } else if !pr_res.created {
+            (
+                format!(
+                    "已推送更新并复用已有 PR：{}",
+                    pr_url.as_deref().unwrap_or(&pr_res.message)
+                ),
+                "reused_existing_pr",
+            )
+        } else {
+            (
+                format!(
+                    "已创建 {}：{}",
+                    label,
+                    pr_url.as_deref().unwrap_or(&pr_res.message)
+                ),
+                if draft {
+                    "created_draft_pr"
+                } else {
+                    "created_ready_pr"
+                },
+            )
+        };
         if let Ok(ev) = self.db.append_task_event(
             task_id,
             "delivery",
@@ -404,11 +432,7 @@ impl DeliveryService {
             Some(task_id),
             "task_delivery",
             action.as_str(),
-            if draft {
-                "created_draft_pr"
-            } else {
-                "created_ready_pr"
-            },
+            audit_outcome,
             &format!("receipt={:?} pr_url={:?}", receipt_id, pr_url),
         );
         let dur_str = started.elapsed().as_millis().to_string();
@@ -1397,5 +1421,166 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&direct_repo);
+    }
+
+    #[tokio::test]
+    async fn test_deliver_pull_request_preserves_existing_pr_and_skips_persisting_fallback_url() {
+        struct PrMockRuntime {
+            result: CreatePrResult,
+        }
+
+        impl DeliveryRuntime for PrMockRuntime {
+            fn enforce_verification_gate(
+                &self,
+                _task_id: &str,
+                _project: &Project,
+            ) -> Result<VerificationReceipt, String> {
+                Err("unused".into())
+            }
+            fn check_verification_freshness(
+                &self,
+                _task_id: &str,
+            ) -> Result<(bool, Option<VerificationReceipt>, Option<String>), String> {
+                Ok((false, None, None))
+            }
+            fn merge_task_worktree(&self, _task_id: &str) -> anyhow::Result<MergeResult> {
+                unreachable!()
+            }
+            fn cleanup_task_worktree(
+                &self,
+                _task_id: &str,
+                _delete_branch: bool,
+            ) -> anyhow::Result<String> {
+                unreachable!()
+            }
+            fn archive_task(&self, _task_id: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn disband_team(&self, _team_id: &str) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn create_task_pr(
+                &self,
+                _task_id: &str,
+                _draft: bool,
+            ) -> anyhow::Result<CreatePrResult> {
+                Ok(self.result.clone())
+            }
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "baton-delivery-pr-fallback-{}.db",
+            Uuid::new_v4()
+        ));
+        let db = Arc::new(Database::open(db_path.clone()).unwrap());
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-pr".into(),
+            name: "pr-repo".into(),
+            path: std::env::temp_dir().to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::CreateDraftPr,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+        db.insert_task(&Task {
+            id: "task-pr".into(),
+            project_id: "proj-pr".into(),
+            project_name: "pr-repo".into(),
+            title: "Draft PR test".into(),
+            prompt: "test".into(),
+            status: TaskStatus::Done.as_str().into(),
+            mode: "auto".into(),
+            model: String::new(),
+            provider: "agy".into(),
+            isolation_type: "worktree".into(),
+            workdir: std::env::temp_dir().to_string_lossy().to_string(),
+            branch_name: Some("feat/pr-test".into()),
+            base_branch: Some("main".into()),
+            pr_url: None,
+            merged_pr_head_sha: None,
+            agy_conversation_id: None,
+            latest_step_text: "done".into(),
+            latest_step_kind: crate::models::default_step_kind(),
+            final_summary: None,
+            error_message: None,
+            waiting_reason: None,
+            total_tokens: 0,
+            diff_files_count: 1,
+            diff_additions: 1,
+            diff_deletions: 0,
+            team_id: None,
+            member_name: String::new(),
+            verify_retries_used: 0,
+            inherit_workdir_from: None,
+            workflow_run_id: None,
+            workflow_step_id: None,
+            access_mode: crate::models::WorkspaceAccessMode::ReadWrite,
+            mounted_task_ids: vec![],
+            last_activity_at: now,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+        let svc = DeliveryService::new(Arc::clone(&db), Arc::new(NoopHost));
+
+        // 1. Fallback compare URL must NOT be persisted into tasks.pr_url
+        let fallback_rt = PrMockRuntime {
+            result: CreatePrResult {
+                pr_url: "https://github.com/org/repo/compare/main...feat/pr-test?expand=1".into(),
+                branch_name: "feat/pr-test".into(),
+                base_branch: "main".into(),
+                created: false,
+                used_fallback_url: true,
+                message: "fallback".into(),
+            },
+        };
+        let out_fallback = svc
+            .deliver_task(&fallback_rt, "task-pr", DeliveryAction::CreateDraftPr, false)
+            .await
+            .unwrap();
+        assert!(out_fallback.pr_url.is_some());
+        assert_eq!(db.get_task("task-pr").unwrap().unwrap().pr_url, None);
+        let fallback_events = db.list_task_events("task-pr", 10).unwrap();
+        assert!(fallback_events
+            .iter()
+            .any(|e| e.content.contains("生成 Draft PR 创建链接") && !e.content.contains("已创建")));
+
+        // 2. Reused existing PR (created=false, used_fallback_url=false) persists URL and records reuse event
+        let reuse_rt = PrMockRuntime {
+            result: CreatePrResult {
+                pr_url: "https://github.com/org/repo/pull/88".into(),
+                branch_name: "feat/pr-test".into(),
+                base_branch: "main".into(),
+                created: false,
+                used_fallback_url: false,
+                message: "分支 feat/pr-test 已推送更新，复用已存在的 PR。".into(),
+            },
+        };
+        let out_reuse = svc
+            .deliver_task(&reuse_rt, "task-pr", DeliveryAction::CreateDraftPr, false)
+            .await
+            .unwrap();
+        assert_eq!(
+            out_reuse.pr_url.as_deref(),
+            Some("https://github.com/org/repo/pull/88")
+        );
+        assert_eq!(
+            db.get_task("task-pr").unwrap().unwrap().pr_url.as_deref(),
+            Some("https://github.com/org/repo/pull/88")
+        );
+        let events = db.list_task_events("task-pr", 10).unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.content.contains("复用已有 PR") && e.content.contains("/pull/88")));
+
+        let _ = std::fs::remove_file(&db_path);
     }
 }
