@@ -12,6 +12,10 @@ use crate::recovery::{self, WorktreeGcReport};
 use crate::scheduler::TaskScheduler;
 use crate::services::approval_service::ApprovalService;
 use crate::services::backlog_service::BacklogService;
+use crate::services::pr_discovery::{
+    discover_and_backfill_task_pr_url, discover_and_backfill_task_pr_url_with_prober,
+    DiscoveredPr, RemotePrBackoffState,
+};
 use crate::services::verification_service::VerificationService;
 use crate::services::workspace_deliverable_service::resolve_workspace_owner_task_in_db;
 use crate::services::KeyedLockMap;
@@ -19,6 +23,7 @@ use crate::worker::WorkerPool;
 use anyhow::{anyhow, Result};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 pub(crate) enum VerifiedWorktreeCleanupOutcome {
     Cleaned(CleanedWorktreeItem),
@@ -36,6 +41,7 @@ pub struct GitService {
     backlog_service: Arc<BacklogService>,
     verification_service: Arc<VerificationService>,
     project_git_locks: Arc<KeyedLockMap>,
+    pr_backoff: Arc<RemotePrBackoffState>,
     worktrees_root: PathBuf,
 }
 
@@ -50,6 +56,7 @@ impl GitService {
         backlog_service: Arc<BacklogService>,
         verification_service: Arc<VerificationService>,
         project_git_locks: Arc<KeyedLockMap>,
+        pr_backoff: Arc<RemotePrBackoffState>,
         worktrees_root: PathBuf,
     ) -> Self {
         Self {
@@ -61,6 +68,7 @@ impl GitService {
             backlog_service,
             verification_service,
             project_git_locks,
+            pr_backoff,
             worktrees_root,
         }
     }
@@ -94,7 +102,62 @@ impl GitService {
         &self.worktrees_root
     }
 
+    pub fn discover_and_backfill_task_pr_url(
+        &self,
+        task_id: &str,
+        hint_texts: &[&str],
+    ) -> Result<Option<DiscoveredPr>> {
+        discover_and_backfill_task_pr_url(
+            &self.db,
+            self.host.as_ref(),
+            &self.pr_backoff,
+            task_id,
+            hint_texts,
+        )
+    }
+
+    pub(crate) fn discover_and_backfill_task_pr_url_with_prober<P>(
+        &self,
+        task_id: &str,
+        hint_texts: &[&str],
+        now: Instant,
+        prober: P,
+    ) -> Result<Option<DiscoveredPr>>
+    where
+        P: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<crate::models::RemotePrInfo, git::RemotePrLookupError>,
+    {
+        discover_and_backfill_task_pr_url_with_prober(
+            &self.db,
+            self.host.as_ref(),
+            &self.pr_backoff,
+            task_id,
+            hint_texts,
+            now,
+            prober,
+        )
+    }
+
     pub fn get_task_git_context(&self, task_id: &str) -> Result<TaskGitContext> {
+        self.get_task_git_context_with_prober(task_id, Instant::now(), git::probe_github_pr_info)
+    }
+
+    pub(crate) fn get_task_git_context_with_prober<P>(
+        &self,
+        task_id: &str,
+        now: Instant,
+        prober: P,
+    ) -> Result<TaskGitContext>
+    where
+        P: Fn(
+            &str,
+            Option<&str>,
+            Option<&str>,
+        ) -> std::result::Result<crate::models::RemotePrInfo, git::RemotePrLookupError>,
+    {
         let raw_task = self
             .db
             .get_task(task_id)?
@@ -113,12 +176,34 @@ impl GitService {
             task.workdir.as_str()
         };
 
+        let existing_pr_url = task
+            .pr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let discovered_pr = if existing_pr_url.is_none()
+            && task.owns_feature_branch_workspace()
+            && !project.is_builtin_workspace()
+        {
+            self.discover_and_backfill_task_pr_url_with_prober(&task.id, &[], now, &prober)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
         let mut ctx = git::inspect_git_context(
             repo_dir,
             task.branch_name.as_deref(),
             task.base_branch.as_deref(),
-            task.pr_url.as_deref(),
+            existing_pr_url,
         );
+        if ctx.pr_state.is_none() {
+            if let Some(ref discovered) = discovered_pr {
+                ctx.pr_state = discovered.state.clone();
+            }
+        }
         if task.owns_feature_branch_workspace() {
             let baseline = self
                 .db

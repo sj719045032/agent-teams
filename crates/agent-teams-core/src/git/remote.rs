@@ -35,7 +35,7 @@ pub(crate) fn invalidate_github_token_cache(host: &str, owner: &str) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum GitHostKind {
+pub enum GitHostKind {
     GitHub,
     GitLab,
     Bitbucket,
@@ -43,12 +43,12 @@ pub(super) enum GitHostKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ParsedGitRemote {
-    pub(super) scheme: String,
-    pub(super) host: String,
-    pub(super) authority: String,
-    pub(super) repo_path: String,
-    pub(super) kind: GitHostKind,
+pub struct ParsedGitRemote {
+    pub scheme: String,
+    pub host: String,
+    pub authority: String,
+    pub repo_path: String,
+    pub kind: GitHostKind,
 }
 
 fn classify_git_host(host: &str) -> GitHostKind {
@@ -89,7 +89,7 @@ fn normalize_repo_path(raw_path: &str) -> Option<String> {
     Some(segments.join("/"))
 }
 
-pub(super) fn parse_git_remote(remote_url: &str) -> Option<ParsedGitRemote> {
+pub fn parse_git_remote(remote_url: &str) -> Option<ParsedGitRemote> {
     let trimmed = remote_url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
@@ -457,6 +457,283 @@ pub fn execute_current_branch_push(
 pub fn push_current_branch(repo_dir: &str) -> Result<PushBranchResult> {
     let prepared = prepare_current_branch_push(repo_dir)?;
     execute_current_branch_push(repo_dir, prepared)
+}
+
+/// Validates a persisted or discovered HTTP(S) PR/MR URL (Fail-Closed: rejects whitespace,
+/// control characters, or non-HTTP(S) schemes).
+pub fn is_valid_pr_url(raw: &str) -> bool {
+    if raw.chars().any(char::is_control) {
+        return false;
+    }
+    let trimmed = raw.trim();
+    (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        && !trimmed.chars().any(char::is_whitespace)
+}
+
+/// Pure local Git lookup returning the configured `origin` remote URL, if any.
+pub fn get_origin_remote_url(repo_dir: &str) -> Option<String> {
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return None;
+    }
+    git_cmd(repo_dir, &["remote", "get-url", "origin"])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Pure local (~1ms) Git check determining whether `branch_name` has a local remote-tracking ref
+/// (`refs/remotes/origin/<branch>` or a configured `<branch>@{upstream}` on any remote).
+pub fn has_remote_tracking_branch(repo_dir: &str, branch_name: &str) -> bool {
+    let branch = branch_name.trim();
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    if !Path::new(repo_dir).exists() || !is_git_repo(repo_dir) {
+        return false;
+    }
+    let origin_ref = format!("refs/remotes/origin/{}", branch);
+    if git_cmd(repo_dir, &["show-ref", "--verify", "--quiet", &origin_ref])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let upstream_ref = format!("{}@{{upstream}}", branch);
+    git_cmd(repo_dir, &["rev-parse", "--verify", "--quiet", &upstream_ref])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn extract_http_url_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &text[i..];
+        let prefix_len = if rest.starts_with("https://") {
+            8
+        } else if rest.starts_with("http://") {
+            7
+        } else {
+            let step = rest.chars().next().map_or(1, char::len_utf8);
+            i += step;
+            continue;
+        };
+
+        let mut end = i + prefix_len;
+        for (offset, ch) in text[i + prefix_len..].char_indices() {
+            if !ch.is_ascii()
+                || ch.is_ascii_whitespace()
+                || ch.is_ascii_control()
+                || matches!(
+                    ch,
+                    ')' | ']' | '>' | '"' | '\'' | '`' | '<' | '[' | '(' | '{' | '}' | '\\'
+                )
+            {
+                end = i + prefix_len + offset;
+                break;
+            }
+            end = i + prefix_len + offset + ch.len_utf8();
+        }
+        let raw_token = text[i..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if raw_token.len() > prefix_len {
+            tokens.push(raw_token);
+        }
+        i = end.max(i + prefix_len);
+    }
+    tokens
+}
+
+fn looks_like_any_pr_or_mr_url(token: &str) -> bool {
+    if parse_github_pr_url(token).is_some() {
+        return true;
+    }
+    let Some(rest) = token
+        .strip_prefix("https://")
+        .or_else(|| token.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let Some((_, path_raw)) = rest.split_once('/') else {
+        return false;
+    };
+    let path_clean = path_raw.split(['?', '#']).next().unwrap_or(path_raw);
+    let segments: Vec<&str> = path_clean
+        .trim_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    // GitLab: <group...>/<repo>/-/merge_requests/<positive_int>
+    if let Some(pos) = segments.windows(2).position(|w| w == ["-", "merge_requests"]) {
+        if pos >= 2 {
+            if let Some(num) = segments.get(pos + 2).and_then(|s| s.parse::<u64>().ok()) {
+                if num > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Bitbucket: <workspace>/<repo>/pull-requests/<positive_int>
+    if let Some(pos) = segments.iter().position(|s| *s == "pull-requests") {
+        if pos >= 2 {
+            if let Some(num) = segments.get(pos + 1).and_then(|s| s.parse::<u64>().ok()) {
+                if num > 0 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Lightweight signal detector used ONLY to decide whether a finished worker turn may have
+/// created a PR/MR (e.g., `gh pr create`, `glab mr create`, or a PR/MR URL in output/reply).
+/// Never writes to DB on its own without authoritative verification or strict same-origin matching.
+pub fn text_hints_pr_creation(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("gh pr create") || lower.contains("glab mr create") {
+        return true;
+    }
+    extract_http_url_tokens(text)
+        .into_iter()
+        .any(looks_like_any_pr_or_mr_url)
+}
+
+/// Extracts and canonicalizes the latest PR/MR URL from `text` ONLY when its host, optional port,
+/// repository path, and PR/MR path structure strictly match `remote_url`.
+///
+/// Rejects embedded credentials, `/compare/...`, `/new`, `/issues/...`, and cross-repo URLs.
+pub fn extract_same_origin_pr_url_from_text(text: &str, remote_url: &str) -> Option<String> {
+    let remote = parse_git_remote(remote_url)?;
+    if remote.kind == GitHostKind::Other {
+        return None;
+    }
+    let repo_segments: Vec<&str> = remote.repo_path.split('/').collect();
+    if repo_segments.len() < 2 {
+        return None;
+    }
+    let remote_has_port = remote.authority.contains(':');
+    let trimmed_remote = remote_url.trim();
+    let remote_is_http =
+        trimmed_remote.starts_with("https://") || trimmed_remote.starts_with("http://");
+
+    for token in extract_http_url_tokens(text).into_iter().rev() {
+        if !is_valid_pr_url(token) {
+            continue;
+        }
+        let (scheme, rest) = if let Some(r) = token.strip_prefix("https://") {
+            ("https", r)
+        } else if let Some(r) = token.strip_prefix("http://") {
+            ("http", r)
+        } else {
+            continue;
+        };
+        let Some((authority, path_raw)) = rest.split_once('/') else {
+            continue;
+        };
+        // Reject credentialed URLs (`user:pass@host`) so secrets are never persisted.
+        if authority.is_empty() || authority.contains('@') {
+            continue;
+        }
+        let (cand_host, cand_port_opt) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.is_empty()
+                    || !p.bytes().all(|b| b.is_ascii_digit())
+                    || p.parse::<u16>().ok().is_none_or(|n| n == 0)
+                {
+                    continue;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        if cand_host.is_empty() || !cand_host.eq_ignore_ascii_case(&remote.host) {
+            continue;
+        }
+        if remote_has_port {
+            if !authority.eq_ignore_ascii_case(&remote.authority) {
+                continue;
+            }
+        } else if remote_is_http && cand_port_opt.is_some() {
+            // Explicit HTTP(S) remote without a custom port uses the default port;
+            // reject cross-origin explicit ports (e.g. `:9999`).
+            continue;
+        }
+
+        let path_clean = path_raw.split(['?', '#']).next().unwrap_or(path_raw);
+        let segments: Vec<&str> = path_clean
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.len() <= repo_segments.len() {
+            continue;
+        }
+        let prefix_matches = segments
+            .iter()
+            .zip(repo_segments.iter())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if !prefix_matches {
+            continue;
+        }
+        let suffix = &segments[repo_segments.len()..];
+        let matched_repo_path = segments[..repo_segments.len()].join("/");
+
+        let canonical_suffix = match remote.kind {
+            GitHostKind::GitHub => {
+                if suffix.len() >= 2 && suffix[0] == "pull" {
+                    suffix[1]
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .map(|n| format!("pull/{}", n))
+                } else {
+                    None
+                }
+            }
+            GitHostKind::GitLab => {
+                if suffix.len() >= 3 && suffix[0] == "-" && suffix[1] == "merge_requests" {
+                    suffix[2]
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .map(|n| format!("-/merge_requests/{}", n))
+                } else {
+                    None
+                }
+            }
+            GitHostKind::Bitbucket => {
+                if suffix.len() >= 2 && suffix[0] == "pull-requests" {
+                    suffix[1]
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .map(|n| format!("pull-requests/{}", n))
+                } else {
+                    None
+                }
+            }
+            GitHostKind::Other => None,
+        };
+
+        if let Some(canon_suffix) = canonical_suffix {
+            return Some(format!(
+                "{}://{}/{}/{}",
+                scheme, authority, matched_repo_path, canon_suffix
+            ));
+        }
+    }
+
+    None
 }
 
 pub(super) fn extract_http_url_from_text(text: &str) -> Option<String> {
@@ -1919,5 +2196,219 @@ mod tests {
             Some("2026-12-30T10:00:00Z")
         );
         assert_eq!(parsed["task-closed"].state, "closed");
+    }
+
+    #[test]
+    fn test_has_remote_tracking_branch_origin_and_custom_upstream() {
+        let dir = init_temp_repo("remote-tracking-check");
+        let dir_str = dir.to_string_lossy().to_string();
+
+        // Create local feature branches
+        assert!(git_cmd(&dir_str, &["checkout", "-b", "feat/local-only"])
+            .unwrap()
+            .status
+            .success());
+        assert!(!has_remote_tracking_branch(&dir_str, "feat/local-only"));
+
+        // Simulate pushed branch on `origin` via local remote-tracking ref
+        assert!(git_cmd(
+            &dir_str,
+            &["update-ref", "refs/remotes/origin/feat/origin-pushed", "HEAD"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(has_remote_tracking_branch(&dir_str, "feat/origin-pushed"));
+
+        // Simulate pushed branch on non-`origin` upstream remote (`fork`)
+        assert!(git_cmd(&dir_str, &["checkout", "-b", "feat/fork-pushed"])
+            .unwrap()
+            .status
+            .success());
+        assert!(git_cmd(
+            &dir_str,
+            &["remote", "add", "fork", "https://github.com/fork-user/repo.git"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(git_cmd(
+            &dir_str,
+            &["update-ref", "refs/remotes/fork/feat/fork-pushed", "HEAD"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(git_cmd(
+            &dir_str,
+            &["config", "branch.feat/fork-pushed.remote", "fork"]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(git_cmd(
+            &dir_str,
+            &[
+                "config",
+                "branch.feat/fork-pushed.merge",
+                "refs/heads/feat/fork-pushed"
+            ]
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(has_remote_tracking_branch(&dir_str, "feat/fork-pushed"));
+
+        // Fail-Closed on invalid/flag-like branch names
+        for invalid in ["", "   ", "--verify", "feat bad", "feat\nbar"] {
+            assert!(!has_remote_tracking_branch(&dir_str, invalid));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_text_hints_pr_creation_and_same_origin_url_extraction() {
+        assert!(text_hints_pr_creation("已执行 gh pr create --fill 创建 PR"));
+        assert!(text_hints_pr_creation("ran `glab mr create --yes`"));
+        assert!(text_hints_pr_creation(
+            "已创建 PR：https://github.com/acme/repo/pull/42，请查收。"
+        ));
+        assert!(text_hints_pr_creation(
+            "MR link: [MR !7](https://gitlab.com/org/sub/service/-/merge_requests/7)"
+        ));
+        assert!(text_hints_pr_creation(
+            "Opened https://bitbucket.org/team/app/pull-requests/15/diff"
+        ));
+
+        assert!(!text_hints_pr_creation(""));
+        assert!(!text_hints_pr_creation("已完成代码修改并通过全部单测。"));
+        assert!(!text_hints_pr_creation(
+            "See https://github.com/acme/repo/issues/12 and https://github.com/acme/repo/compare/main...feat"
+        ));
+        assert!(!text_hints_pr_creation(
+            "Create manually at https://gitlab.com/org/sub/service/-/merge_requests/new"
+        ));
+
+        // GitHub same-origin extraction: canonicalizes query/fragment/trailing punctuation, picks latest
+        let gh_remote = "git@github.com:acme/agent-teams.git";
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "旧参考 https://github.com/acme/agent-teams/pull/10；新 PR：https://github.com/acme/agent-teams/pull/88/files?w=1#diff，请审阅。",
+                gh_remote
+            )
+            .as_deref(),
+            Some("https://github.com/acme/agent-teams/pull/88")
+        );
+        // Rejects cross-repo, cross-host, compare, issues, zero PR, and credentialed URLs
+        for rejected in [
+            "https://github.com/other/agent-teams/pull/88",
+            "https://evil.github.com/acme/agent-teams/pull/88",
+            "https://github.com/acme/agent-teams/compare/main...feat/x",
+            "https://github.com/acme/agent-teams/issues/88",
+            "https://github.com/acme/agent-teams/pull/0",
+            "https://user:secret@github.com/acme/agent-teams/pull/88",
+        ] {
+            assert_eq!(
+                extract_same_origin_pr_url_from_text(rejected, gh_remote),
+                None,
+                "should reject {:?}",
+                rejected
+            );
+        }
+
+        // GitLab nested group & custom port validation
+        let gl_remote = "git@gitlab.com:org/sub/service.git";
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "已创建 [MR](https://gitlab.com/org/sub/service/-/merge_requests/42/diffs)。",
+                gl_remote
+            )
+            .as_deref(),
+            Some("https://gitlab.com/org/sub/service/-/merge_requests/42")
+        );
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "https://gitlab.com/org/sub/service/-/merge_requests/new",
+                gl_remote
+            ),
+            None
+        );
+
+        let gl_port_remote = "https://gitlab.corp.internal:8443/team/api.git";
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "MR: https://gitlab.corp.internal:8443/team/api/-/merge_requests/9",
+                gl_port_remote
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal:8443/team/api/-/merge_requests/9")
+        );
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "MR: https://gitlab.corp.internal:9999/team/api/-/merge_requests/9",
+                gl_port_remote
+            ),
+            None
+        );
+
+        // Malformed ports MUST be rejected on both HTTP(S) and SSH remotes
+        let gl_https_default = "https://gitlab.com/org/sub/service.git";
+        for bad_port in [
+            "https://gitlab.com:evil/org/sub/service/-/merge_requests/1",
+            "https://gitlab.com:/org/sub/service/-/merge_requests/1",
+            "https://gitlab.com:0/org/sub/service/-/merge_requests/1",
+            "https://gitlab.com:80:90/org/sub/service/-/merge_requests/1",
+            "https://gitlab.com:+443/org/sub/service/-/merge_requests/1",
+            "https://gitlab.com:99999/org/sub/service/-/merge_requests/1",
+        ] {
+            assert_eq!(
+                extract_same_origin_pr_url_from_text(bad_port, gl_remote),
+                None,
+                "SSH remote must reject malformed port URL {:?}",
+                bad_port
+            );
+            assert_eq!(
+                extract_same_origin_pr_url_from_text(bad_port, gl_https_default),
+                None,
+                "HTTPS remote must reject malformed port URL {:?}",
+                bad_port
+            );
+        }
+        // Explicit HTTPS default-port remote rejects cross-origin custom port `:9999`
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "https://gitlab.com:9999/org/sub/service/-/merge_requests/1",
+                gl_https_default
+            ),
+            None
+        );
+        // SSH remote allows a valid numeric web port (since SSH port != HTTPS web port)
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "MR: https://gitlab.corp.internal:8443/team/api/-/merge_requests/9",
+                "git@gitlab.corp.internal:team/api.git"
+            )
+            .as_deref(),
+            Some("https://gitlab.corp.internal:8443/team/api/-/merge_requests/9")
+        );
+
+        // Bitbucket
+        let bb_remote = "git@bitbucket.org:workspace/proj.git";
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "PR: https://bitbucket.org/workspace/proj/pull-requests/15",
+                bb_remote
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/workspace/proj/pull-requests/15")
+        );
+        assert_eq!(
+            extract_same_origin_pr_url_from_text(
+                "https://bitbucket.org/workspace/proj/pull-requests/new",
+                bb_remote
+            ),
+            None
+        );
     }
 }

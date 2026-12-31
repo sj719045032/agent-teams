@@ -27,6 +27,11 @@ use crate::services::continuation_service::{
     CiSelfHealBlockReason, CiSelfHealOutcome, ContinuationService,
 };
 use crate::services::git_service::{GitService, VerifiedWorktreeCleanupOutcome};
+use crate::services::pr_discovery::RemotePrBackoffState;
+pub(crate) use crate::services::pr_discovery::{
+    PR_SYNC_AUTH_BACKOFF, PR_SYNC_CLI_UNAVAILABLE_BACKOFF, PR_SYNC_NETWORK_BACKOFF,
+    PR_SYNC_RATE_LIMIT_BACKOFF,
+};
 use crate::services::send_native_notification_if_enabled;
 use crate::services::task_service::TaskService;
 use crate::services::team_service::TeamService;
@@ -45,14 +50,6 @@ const PR_SYNC_INITIAL_DELAY: Duration = Duration::from_secs(30);
 const PR_SYNC_INTERVAL: Duration = Duration::from_secs(120);
 /// Minimum cooldown between focus-triggered background PR sync wakeups.
 const PR_SYNC_FOCUS_COOLDOWN: Duration = Duration::from_secs(20);
-/// Cooldown applied when GitHub API reports primary or secondary rate limiting.
-pub(crate) const PR_SYNC_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(15 * 60);
-/// Cooldown applied when `gh` CLI binary is not installed on the host.
-pub(crate) const PR_SYNC_CLI_UNAVAILABLE_BACKOFF: Duration = Duration::from_secs(10 * 60);
-/// Cooldown applied when the host is offline or `gh` times out.
-pub(crate) const PR_SYNC_NETWORK_BACKOFF: Duration = Duration::from_secs(5 * 60);
-/// Per-host cooldown applied when `gh` is not authenticated for a GitHub host.
-pub(crate) const PR_SYNC_AUTH_BACKOFF: Duration = Duration::from_secs(10 * 60);
 
 /// Structured summary of a single PR-merge & CI sensing pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -80,6 +77,7 @@ pub struct PrSyncServiceDeps {
     pub task_service: Arc<TaskService>,
     pub team_service: Arc<TeamService>,
     pub continuation_service: Arc<ContinuationService>,
+    pub pr_backoff: Arc<RemotePrBackoffState>,
     pub shutting_down: Arc<AtomicBool>,
 }
 
@@ -213,8 +211,7 @@ pub struct PrSyncService {
     team_service: Arc<TeamService>,
     continuation_service: Arc<ContinuationService>,
     shutting_down: Arc<AtomicBool>,
-    backoff_until: Mutex<Option<Instant>>,
-    auth_backoff_by_host: Mutex<HashMap<String, Instant>>,
+    pr_backoff: Arc<RemotePrBackoffState>,
     sync_lock: Mutex<()>,
     wakeup_notify: Arc<Notify>,
     last_focus_wakeup: Mutex<Option<Instant>>,
@@ -230,8 +227,7 @@ impl PrSyncService {
             team_service: deps.team_service,
             continuation_service: deps.continuation_service,
             shutting_down: deps.shutting_down,
-            backoff_until: Mutex::new(None),
-            auth_backoff_by_host: Mutex::new(HashMap::new()),
+            pr_backoff: deps.pr_backoff,
             sync_lock: Mutex::new(()),
             wakeup_notify: Arc::new(Notify::new()),
             last_focus_wakeup: Mutex::new(None),
@@ -362,36 +358,19 @@ impl PrSyncService {
     }
 
     fn set_backoff(&self, until: Instant) {
-        let mut guard = self.backoff_until.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(until);
+        self.pr_backoff.set_global_backoff(until);
     }
 
     fn is_in_backoff(&self, now: Instant) -> bool {
-        let guard = self.backoff_until.lock().unwrap_or_else(|e| e.into_inner());
-        guard.is_some_and(|until| now < until)
+        self.pr_backoff.is_in_global_backoff(now)
     }
 
     fn set_host_auth_backoff(&self, host: String, until: Instant) {
-        let mut guard = self
-            .auth_backoff_by_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        guard.insert(host, until);
+        self.pr_backoff.set_host_auth_backoff(&host, until);
     }
 
     fn is_host_in_auth_backoff(&self, host: &str, now: Instant) -> bool {
-        let mut guard = self
-            .auth_backoff_by_host
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match guard.get(host).copied() {
-            Some(until) if now < until => true,
-            Some(_) => {
-                guard.remove(host);
-                false
-            }
-            None => false,
-        }
+        self.pr_backoff.is_host_in_auth_backoff(host, now)
     }
 
     fn handle_remote_lookup_error(

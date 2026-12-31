@@ -234,6 +234,21 @@ impl WorkspaceDeliverableService {
             .unwrap_or_else(|| owner.workdir.clone());
 
         let git_context = self.git_service.get_task_git_context(&owner.id).ok();
+        let resolved_pr_url = owner
+            .pr_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.db
+                    .get_task(&owner.id)
+                    .ok()
+                    .flatten()
+                    .and_then(|t| t.pr_url)
+                    .map(|u| u.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
         let latest_verification = self
             .db
             .get_latest_verification_receipt(&owner.id)
@@ -324,7 +339,7 @@ impl WorkspaceDeliverableService {
             workdir: owner.workdir.clone(),
             branch_name: owner.branch_name.clone(),
             base_branch: owner.base_branch.clone(),
-            pr_url: owner.pr_url.clone(),
+            pr_url: resolved_pr_url,
             diff_files_count,
             diff_additions,
             diff_deletions,
