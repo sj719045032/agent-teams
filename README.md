@@ -82,7 +82,7 @@ Baton 是面向多仓库研发与技术调研的 AI 编程编排桌面工作台�
 
 ### 5. 并发调度、DAG 依赖、异步 Worktree 与崩溃恢复
 - **硬件感知并发调度**：默认按本机 CPU 核数与物理内存自动计算推荐并发度（`4~12`，支持一键切换自定义 `1~24`），超出并发上限自动排队并在空闲后拉起；高并发下通过异步非阻塞 `git diff` 结算与 SQLite WAL `synchronous = NORMAL` 保持流畅响应。
-- **DAG 依赖编排**：派发任务支持 `depends_on` 声明前置依赖并内置 DFS 环路检测；上游全部完成后自动注入 `<UPSTREAM_HANDOFF>` 接力启动下游。
+- **DAG 依赖编排与前序结论自动透传**：派发任务与创建小队支持 `depends_on` 声明前置依赖（内置 DFS 环路检测）以及 `context_from_task_ids` 显式引用前序任务或小队（支持完整/前缀 ID 与 `team:<team_id>`，Fail-Fast 校验未完成上游）；`TaskContextService` 自动将前序完整产出原子物化为 `~/.baton/task-outputs/` 只读 Markdown 文件，并在子 Agent 冷启动瞬间按预算动态拼装有界 `<UPSTREAM_HANDOFF>` 摘要与只读产物路径，零污染落库指令与事件流。
 - **异步 Git Worktree 隔离**：支持 `auto` / `direct` / `worktree` 三种策略；Worktree 创建与 `init_script` 异步非阻塞执行，自动按任务语义生成规范分支名（`feat/`、`fix/`、`docs/`、`refactor/`、`test/`、`chore/`），支持孤儿 Worktree 安全 GC。
 - **看门狗、桌面通知与自动恢复**：后台静默超时看门狗（默认 8 分钟，Swarm 等待态放宽 3 倍）主动告警，配合带系统提示音的原生桌面通知与 Dock 提醒；应用重启后自动巡检中断任务/小队并支持一键或自动恢复。
 
@@ -130,7 +130,7 @@ agent-teams/
 │       ├── orchestrator.rs              # 薄协调门面
 │       ├── host.rs                      # HostBridge trait（解耦宿主壳）
 │       ├── directives.rs                # 总控 <ui_cards>/<next_actions> 单点解析器
-│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v13）
+│       ├── db.rs / migrations.rs        # SQLite 持久化与幂等 Schema 迁移（v1~v24）
 │       ├── master.rs                    # 总控会话管理、压缩与 AGY ACP 预热
 │       ├── dag.rs / scheduler.rs        # DAG 依赖检测与优先级并发调度池
 │       ├── git.rs / recovery.rs         # Worktree 管理、PR 推送与孤儿 GC
@@ -143,7 +143,7 @@ agent-teams/
 │       ├── skills/                      # 内置 + 自定义 `/` 技能注册表与 Playbook 注入
 │       │   ├── mod.rs / loader.rs       # SkillRegistry、自定义目录扫描与解析器
 │       │   └── builtin.rs               # 5 个内置旗舰技能定义
-│       ├── services/                    # 领域服务层（task/team/git/project/settings/
+│       ├── services/                    # 领域服务层（task/task_context/team/git/project/settings/
 │       │                                # native_swarm/file_preview/report_batch/watchdog/diagnostics）
 │       └── worker/                      # 多 CLI 引擎适配与统一权限中心
 │           ├── registry.rs / provider.rs / {agy,claude,codex}_provider.rs

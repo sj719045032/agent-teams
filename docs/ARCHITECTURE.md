@@ -56,6 +56,7 @@ flowchart TB
         Facade["Orchestrator 薄协调门面"]
         subgraph Services["领域服务层 services/*"]
             TaskSvc["TaskService + ReportBatch + Watchdog"]
+            TaskCtxSvc["TaskContextService (前序产物物化 + UPSTREAM_HANDOFF)"]
             TeamSvc["TeamService (生命周期 + 安全解散)"]
             MasterSvc["MasterService"]
             GitSvc["GitService"]
@@ -241,7 +242,7 @@ stateDiagram-v2
 
 ## 5. Events ≠ Prompts 与无缝接力时序
 
-数据库只持久化**纯净领域事件**（`team_handoff`、`engine_handoff`），给模型看的协议标签（`<TEAM_BOARD_UPDATE>`、`<TEAM_COLLABORATION_CONTEXT>`、`<RESUME_HANDOFF_CONTEXT>`）**仅在发送到 CLI 进程的那一刻动态组装**，前端零 XML 正则剥壳。
+数据库只持久化**纯净领域事件**（`team_handoff`、`engine_handoff`），给模型看的协议标签（`<TEAM_BOARD_UPDATE>`、`<TEAM_COLLABORATION_CONTEXT>`、`<RESUME_HANDOFF_CONTEXT>`、`<UPSTREAM_HANDOFF>`）**仅在发送到 CLI 进程的那一刻动态组装**，前端零 XML 正则剥壳。其中前序任务/小队结论由 `TaskContextService` 原子物化为 `~/.baton/task-outputs/` 下的只读 Markdown 产物，下游冷启动时按总字符预算（注水分配 + 标题大纲/首尾智能摘录）动态拼装 `<UPSTREAM_HANDOFF>` 并自动挂载只读目录权限。
 
 ```mermaid
 sequenceDiagram
