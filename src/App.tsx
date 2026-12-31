@@ -57,6 +57,7 @@ function AppWorkspace({
   const projects = useAppStore((s) => s.projects);
   const tasks = useAppStore((s) => s.tasks);
   const teams = useAppStore((s) => s.teams);
+  const workflowRuns = useAppStore((s) => s.workflowRuns);
   const pendingApprovals = useAppStore((s) => s.pendingApprovals);
   const messages = useAppStore((s) => s.masterMessages);
   const settings = useAppStore((s) => s.settings);
@@ -491,6 +492,7 @@ function AppWorkspace({
         tasks={tasks}
         projects={projects}
         teams={teams}
+        workflowRuns={workflowRuns}
         runningCount={runningCount}
         attentionCount={attentionCount}
         compact={compact}

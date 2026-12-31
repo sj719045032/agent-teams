@@ -116,9 +116,10 @@ flowchart TB
 
 ## 3. 核心领域模型与范围边界（ER 图）
 
-`Task` 实体通过 `team_id` 明确划分两个互不污染的作用域：
+`Task` 实体通过 `team_id` 明确划分两个互不污染的作用域，并与顶栏执行面/资源面一一对应：
 - `team_id IS NULL` → **独立任务（Standalone Task，含原生 Swarm）**，由顶栏「任务」胶囊与 `selectStandaloneTasks` 管理；
-- `team_id IS NOT NULL` → **异构小队成员（Team Member）**，由顶栏「小队」胶囊、`TeamBoardDrawer` 与 `selectActiveTeams` 管理，点选成员复用通用 `TaskArtifactDrawer`。
+- `team_id IS NOT NULL` → **异构小队成员（Team Member）**，由顶栏「小队」胶囊、`TeamBoardDrawer` 与 `selectActiveTeams` 管理，点选成员复用通用 `TaskArtifactDrawer`；
+- `WorkflowRun` → **多阶段长程工作流**，由顶栏渐进显露的独立「工作流」胶囊（`TopBarWorkflowsPopover`）与内联 `WorkflowWidget` 复用单一共享组件 `WorkflowRunCard` 管理，点击步骤直接下钻关联任务或小队，不再寄生在纯资源视图的「项目」胶囊与项目卡片中。
 
 ```mermaid
 erDiagram

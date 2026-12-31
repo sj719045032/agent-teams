@@ -188,20 +188,29 @@ export const enUS = {
       activeBreakdownBoth: "{tasks} standalone · {teams} teams",
       activeBreakdownTasks: "{count} active standalone tasks",
       activeBreakdownTeams: "{count} active teams",
-      activeWorkflowTooltip:
-        "Active workflow ({status}) · Step {progress}: {step} · {goal}",
-      activeWorkflowTooltipMulti:
-        "Active workflow ({status}) · Step {progress}: {step} · {goal} (+{extra} more active)",
-      activeWorkflowCapsuleTooltip:
-        "{project} · Active workflow ({status}) · Step {progress}: {step}",
-      activeWorkflowCapsuleTooltipMulti:
-        "{project} · Active workflow ({status}) · Step {progress}: {step} ({total} active workflows)",
       scanRepos: "Scan Local Repos",
       pickFolder: "Pick Folder",
       openIde: "Open in IDE",
       openTerminal: "Open in Terminal",
       configureProject: "Verification & Delivery Settings",
       removeProject: "Remove project",
+    },
+    workflows: {
+      idle: "Workflows",
+      active: "Workflows ({count})",
+      awaitingGate: "Workflows · {count} gate",
+      paused: "Workflows ({count} paused)",
+      tabActive: "Active ({count})",
+      tabHistory: "History ({count})",
+      searchPlaceholder: "Filter workflows by goal, project, or step...",
+      clearSearch: "Clear filter",
+      emptyActive: "No active workflows right now.",
+      emptyHistory: "No completed or cancelled workflows yet.",
+      emptySearch: "No matching workflows found.",
+      crossProjectBadge: "Cross-repo",
+      stepProgress: "Step {current}/{total}",
+      expandSteps: "Show all {count} steps",
+      collapseSteps: "Hide steps",
     },
     compact: {
       expand: "Expand",

@@ -6,6 +6,8 @@ export type UiActionSurface =
   | "composer"
   | "inline_task_card"
   | "topbar_tasks_popover"
+  | "topbar_workflows_popover"
+  | "workflow_widget"
   | "team_summary_row"
   | "topbar_projects_popover"
   | "projects_widget"
