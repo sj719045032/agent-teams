@@ -11,6 +11,7 @@ use crate::models::{
 use crate::services::project_binding::{resolve_project_binding, ProjectBindingRequest};
 use crate::services::task_context_service::{ResolvedContextRef, MAX_CONTEXT_SOURCES};
 use crate::services::task_service::TaskDispatchOptions;
+use crate::services::workflow_service::emit_workflow_run_updated_for_db;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -39,6 +40,29 @@ impl TeamService {
             team_external_depends_on,
             member_extra_context_refs,
         ) = self.normalize_and_validate_team_members(&input)?;
+
+        let workflow_run_id = input
+            .workflow_run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let raw_workflow_step_id = input
+            .workflow_step_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let workflow_step_id = if let Some(ref wf_run_id) = workflow_run_id {
+            if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
+                run.resolve_step_id(raw_workflow_step_id.as_deref())
+                    .or(raw_workflow_step_id)
+            } else {
+                raw_workflow_step_id
+            }
+        } else {
+            raw_workflow_step_id
+        };
 
         let now = Utc::now().timestamp_millis();
         let team = Team {
@@ -208,6 +232,8 @@ impl TeamService {
                     start_immediately: member.start_immediately,
                 },
                 TaskDispatchOptions {
+                    workflow_run_id: workflow_run_id.clone(),
+                    workflow_step_id: workflow_step_id.clone(),
                     access_mode: member.access_mode,
                     mounted_task_ids,
                     context_from_task_ids: combined_context_tokens,
@@ -222,6 +248,20 @@ impl TeamService {
                 Err(e) => {
                     self.rollback_failed_team_creation(&team.id, &created_tasks);
                     return Err(anyhow!("创建协作小队失败（已回滚已建成员）: {}", e));
+                }
+            }
+        }
+
+        if let (Some(ref wf_run_id), Some(ref wf_step_id)) =
+            (&workflow_run_id, &workflow_step_id)
+        {
+            if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
+                if let Some(mut step) = run.steps.into_iter().find(|s| s.id == *wf_step_id) {
+                    step.bind_team(team.id.clone());
+                    step.updated_at = Utc::now().timestamp_millis();
+                    if self.db.update_workflow_step(&step).unwrap_or(false) {
+                        emit_workflow_run_updated_for_db(&self.db, self.host.as_ref(), wf_run_id);
+                    }
                 }
             }
         }
@@ -643,6 +683,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "dev".into(),
@@ -874,6 +916,8 @@ done
             max_handoff_rounds: Some(4),
             context_from_task_ids: vec![],
             depends_on: vec![],
+            workflow_run_id: None,
+            workflow_step_id: None,
             members: vec![
                 CreateTeamMemberInput {
                     member_name: "coder".to_string(),
@@ -922,6 +966,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".to_string(),
                     project: "proj-e2e".to_string(),
@@ -1051,6 +1097,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),
@@ -1098,6 +1146,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![CreateTeamMemberInput {
                     member_name: "coder".into(),
                     project: String::new(),
@@ -1127,6 +1177,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),
@@ -1179,6 +1231,8 @@ done
                 max_handoff_rounds: Some(4),
                 context_from_task_ids: vec![],
                 depends_on: vec![],
+                workflow_run_id: None,
+                workflow_step_id: None,
                 members: vec![
                     CreateTeamMemberInput {
                         member_name: "coder".into(),

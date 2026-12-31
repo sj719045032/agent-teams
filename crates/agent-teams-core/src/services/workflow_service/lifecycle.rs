@@ -71,15 +71,15 @@ impl WorkflowService {
                 WorkflowStepStatus::Pending
             };
             let max_retries = spec.max_retries.unwrap_or(default_retries).max(0);
-            built_steps.push(WorkflowStep {
+            let mut step = WorkflowStep {
                 id: Uuid::new_v4().to_string(),
                 workflow_run_id: run_id.clone(),
                 step_index: idx as i64,
                 name,
                 kind: spec.kind,
                 status,
-                linked_task_id: spec.linked_task_id,
-                linked_team_id: spec.linked_team_id,
+                linked_task_id: None,
+                linked_team_id: None,
                 verification_receipt_id: None,
                 on_failure: spec.on_failure,
                 retries_used: 0,
@@ -92,7 +92,12 @@ impl WorkflowService {
                 summary: spec.summary,
                 created_at: now,
                 updated_at: now,
-            });
+            };
+            step.apply_link_override(
+                spec.linked_task_id.as_deref(),
+                spec.linked_team_id.as_deref(),
+            );
+            built_steps.push(step);
         }
 
         let initial_status = active_run_status_for_step(&built_steps[0]);
@@ -422,9 +427,19 @@ impl WorkflowService {
             }
             WorkflowStepOutcome::Failed {
                 error,
+                linked_task_id,
+                linked_team_id,
                 verification_receipt_id,
             } => {
-                self.apply_step_failed(&mut run, step_index, error, verification_receipt_id, now)?;
+                self.apply_step_failed(
+                    &mut run,
+                    step_index,
+                    error,
+                    linked_task_id,
+                    linked_team_id,
+                    verification_receipt_id,
+                    now,
+                )?;
                 None
             }
         };
@@ -454,12 +469,7 @@ impl WorkflowService {
         if let Some(s) = summary {
             step.summary = Some(s);
         }
-        if let Some(tid) = linked_task_id {
-            step.linked_task_id = Some(tid);
-        }
-        if let Some(team_id) = linked_team_id {
-            step.linked_team_id = Some(team_id);
-        }
+        step.apply_link_override(linked_task_id.as_deref(), linked_team_id.as_deref());
         if let Some(rid) = verification_receipt_id {
             step.verification_receipt_id = Some(rid);
         }
@@ -549,16 +559,20 @@ impl WorkflowService {
         Ok(gate_idx)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_step_failed(
         &self,
         run: &mut WorkflowRun,
         step_index: usize,
         error: String,
+        linked_task_id: Option<String>,
+        linked_team_id: Option<String>,
         verification_receipt_id: Option<String>,
         now: i64,
     ) -> Result<(), String> {
         let step = &mut run.steps[step_index];
         step.summary = Some(error.clone());
+        step.apply_link_override(linked_task_id.as_deref(), linked_team_id.as_deref());
         if let Some(rid) = verification_receipt_id {
             step.verification_receipt_id = Some(rid);
         }
@@ -768,6 +782,8 @@ mod tests {
                 1,
                 WorkflowStepOutcome::Failed {
                     error: "test failed #1".into(),
+                    linked_task_id: None,
+                    linked_team_id: None,
                     verification_receipt_id: Some("rec-1".into()),
                 },
             )
@@ -782,6 +798,8 @@ mod tests {
                 1,
                 WorkflowStepOutcome::Failed {
                     error: "test failed #2".into(),
+                    linked_task_id: None,
+                    linked_team_id: None,
                     verification_receipt_id: Some("rec-2".into()),
                 },
             )
@@ -796,6 +814,8 @@ mod tests {
                 1,
                 WorkflowStepOutcome::Failed {
                     error: "test failed #3".into(),
+                    linked_task_id: None,
+                    linked_team_id: None,
                     verification_receipt_id: Some("rec-3".into()),
                 },
             )

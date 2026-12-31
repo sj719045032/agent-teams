@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -27,8 +28,12 @@ import {
   isWorkflowRunTerminal,
 } from "../utils/status";
 import {
+  dispatchWorkflowStepNavigation,
   getWorkflowRunStatusKey,
   getWorkflowStepKindKey,
+  resolveWorkflowStepTarget,
+  type WorkflowStepNavigationTarget,
+  type WorkflowStepTargetLookup,
 } from "../utils/workflowDisplay";
 import { useI18n } from "../i18n";
 import { getAutonomyLevelLabelKey } from "./settings/AutonomySettingsSection";
@@ -123,7 +128,9 @@ const StepStatusIcon: React.FC<{ status: WorkflowStepStatus }> = ({
 export interface WorkflowRunCardProps {
   run: WorkflowRun;
   projectSummary: WorkflowRunProjectsSummary;
+  stepTargetLookup?: WorkflowStepTargetLookup;
   density?: "popover" | "inline";
+  defaultStepsExpanded?: boolean;
   busy?: boolean;
   onControl: (
     run: WorkflowRun,
@@ -142,14 +149,16 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
   ({
     run,
     projectSummary,
+    stepTargetLookup,
     density = "inline",
+    defaultStepsExpanded = false,
     busy = false,
     onControl,
     onInspectTask,
     onOpenTeamBoard,
   }) => {
     const { t, formatRelativeTime } = useI18n();
-    const [stepsExpanded, setStepsExpanded] = useState(false);
+    const [stepsExpanded, setStepsExpanded] = useState(defaultStepsExpanded);
 
     const sortedSteps = useMemo(
       () => [...run.steps].sort((a, b) => a.stepIndex - b.stepIndex),
@@ -171,19 +180,37 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
         t(getWorkflowStepKindKey(progress.currentStep.kind))
       : null;
 
-    const handleStepClick = (step: WorkflowStep) => {
-      if (step.linkedTeamId && onOpenTeamBoard) {
-        onOpenTeamBoard(step.linkedTeamId);
-      } else if (step.linkedTaskId && onInspectTask) {
-        onInspectTask(step.linkedTaskId);
-      }
+    const getStepTarget = (
+      step: WorkflowStep
+    ): WorkflowStepNavigationTarget | null =>
+      resolveWorkflowStepTarget(step, {
+        hasTeamHandler: Boolean(onOpenTeamBoard),
+        hasTaskHandler: Boolean(onInspectTask),
+        lookup: stepTargetLookup,
+      });
+
+    const getStepTooltip = (
+      target: WorkflowStepNavigationTarget | null
+    ): string | undefined => {
+      if (!target) return undefined;
+      const base =
+        target.kind === "team"
+          ? t("widgets.workflow.openLinkedTeam")
+          : t("widgets.workflow.openLinkedTask");
+      return target.title ? `${base} · ${target.title}` : base;
     };
 
-    const isStepClickable = (step: WorkflowStep): boolean =>
-      Boolean(
-        (step.linkedTeamId && onOpenTeamBoard) ||
-          (step.linkedTaskId && onInspectTask)
-      );
+    const handleStepClick = (target: WorkflowStepNavigationTarget | null) => {
+      dispatchWorkflowStepNavigation(target, {
+        onInspectTask,
+        onOpenTeamBoard,
+      });
+    };
+
+    const currentStepTarget = progress.currentStep
+      ? getStepTarget(progress.currentStep)
+      : null;
+    const currentStepTooltip = getStepTooltip(currentStepTarget);
 
     return (
       <div
@@ -329,20 +356,22 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <button
               type="button"
-              disabled={!isStepClickable(progress.currentStep)}
-              title={
-                progress.currentStep.linkedTeamId
-                  ? t("widgets.workflow.openLinkedTeam")
-                  : progress.currentStep.linkedTaskId
-                  ? t("widgets.workflow.openLinkedTask")
+              data-testid={`workflow-current-step-${run.id}`}
+              data-step-clickable={currentStepTarget ? "true" : "false"}
+              data-step-link-kind={currentStepTarget?.kind ?? "none"}
+              disabled={!currentStepTarget}
+              title={currentStepTooltip}
+              aria-label={
+                currentStepTooltip
+                  ? `${currentStepLabel} — ${currentStepTooltip}`
                   : undefined
               }
-              onClick={() => handleStepClick(progress.currentStep!)}
-              className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium border min-w-0 max-w-full transition-colors ${getStepChipStyle(
+              onClick={() => handleStepClick(currentStepTarget)}
+              className={`group inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] font-medium border min-w-0 max-w-full transition-all ${getStepChipStyle(
                 progress.currentStep
               )} ${
-                isStepClickable(progress.currentStep)
-                  ? "cursor-pointer hover:brightness-115"
+                currentStepTarget
+                  ? "cursor-pointer hover:brightness-115 hover:border-indigo-300/60 hover:ring-1 hover:ring-indigo-400/35 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/70"
                   : "cursor-default"
               }`}
             >
@@ -351,8 +380,11 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
                 {progress.currentStepNumber}/{progress.totalSteps}
               </span>
               <span className="truncate">{currentStepLabel}</span>
-              {progress.currentStep.linkedTeamId && (
-                <GitBranch className="w-2.5 h-2.5 opacity-70 shrink-0" />
+              {currentStepTarget?.kind === "team" && (
+                <GitBranch className="w-2.5 h-2.5 opacity-75 group-hover:opacity-100 shrink-0 transition-opacity" />
+              )}
+              {currentStepTarget && (
+                <ArrowUpRight className="w-3 h-3 opacity-65 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0 transition-all" />
               )}
             </button>
 
@@ -380,16 +412,16 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
 
         {/* Row 5: Interactive Step Chips (CI-Pipeline style) */}
         {sortedSteps.length > 0 && showAllStepChips && (
-          <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+          <div
+            data-testid={`workflow-steps-list-${run.id}`}
+            className="flex items-center gap-1.5 flex-wrap pt-0.5"
+          >
             {sortedSteps.map((step, idx) => {
-              const clickable = isStepClickable(step);
+              const target = getStepTarget(step);
+              const clickable = Boolean(target);
               const label =
                 step.name.trim() || t(getWorkflowStepKindKey(step.kind));
-              const chipTitle = step.linkedTeamId
-                ? t("widgets.workflow.openLinkedTeam")
-                : step.linkedTaskId
-                ? t("widgets.workflow.openLinkedTask")
-                : undefined;
+              const chipTitle = getStepTooltip(target);
 
               return (
                 <React.Fragment key={step.id}>
@@ -398,21 +430,30 @@ export const WorkflowRunCard: React.FC<WorkflowRunCardProps> = React.memo(
                   )}
                   <button
                     type="button"
+                    data-testid={`workflow-step-${step.id}`}
+                    data-step-clickable={clickable ? "true" : "false"}
+                    data-step-link-kind={target?.kind ?? "none"}
                     disabled={!clickable}
                     title={chipTitle}
-                    onClick={() => handleStepClick(step)}
-                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${getStepChipStyle(
+                    aria-label={
+                      chipTitle ? `${label} — ${chipTitle}` : undefined
+                    }
+                    onClick={() => handleStepClick(target)}
+                    className={`group inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[11px] font-medium border min-w-0 max-w-full transition-all ${getStepChipStyle(
                       step
                     )} ${
                       clickable
-                        ? "cursor-pointer hover:brightness-115"
+                        ? "cursor-pointer hover:brightness-115 hover:border-indigo-300/60 hover:ring-1 hover:ring-indigo-400/35 active:scale-[0.99] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-indigo-400/70"
                         : "cursor-default"
                     }`}
                   >
                     <StepStatusIcon status={step.status} />
-                    <span>{label}</span>
-                    {step.linkedTeamId && (
-                      <GitBranch className="w-2.5 h-2.5 opacity-70 shrink-0" />
+                    <span className="truncate">{label}</span>
+                    {target?.kind === "team" && (
+                      <GitBranch className="w-2.5 h-2.5 opacity-75 group-hover:opacity-100 shrink-0 transition-opacity" />
+                    )}
+                    {clickable && (
+                      <ArrowUpRight className="w-3 h-3 opacity-65 group-hover:opacity-100 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 shrink-0 transition-all" />
                     )}
                   </button>
                 </React.Fragment>

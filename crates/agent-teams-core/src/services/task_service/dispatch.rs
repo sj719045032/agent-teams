@@ -20,6 +20,7 @@ use crate::services::task_context_service::{
     inject_transient_block_preserving_slash, MAX_CONTEXT_SOURCES,
 };
 use crate::services::team_service::build_team_member_preamble_for_db;
+use crate::services::workflow_service::emit_workflow_run_updated_for_db;
 use crate::worker::permission::PermissionPolicy;
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -87,23 +88,45 @@ impl TaskService {
         workflow_run_id: Option<&str>,
         workflow_step_id: Option<&str>,
     ) -> Result<Task> {
-        let _ = self
+        let existing_task = self
             .db
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
         let wf_run = workflow_run_id.map(str::trim).filter(|s| !s.is_empty());
-        let wf_step = workflow_step_id.map(str::trim).filter(|s| !s.is_empty());
-        self.db.update_task_workflow_link(task_id, wf_run, wf_step)?;
+        let raw_wf_step = workflow_step_id.map(str::trim).filter(|s| !s.is_empty());
 
-        // Keep WorkflowStep.linked_task_id bidirectionally synchronized when step exists.
-        if let (Some(run_id), Some(step_id)) = (wf_run, wf_step) {
-            if let Ok(Some(run)) = self.db.get_workflow_run(run_id) {
-                if let Some(mut step) = run.steps.into_iter().find(|s| s.id == step_id) {
-                    if step.linked_task_id.as_deref() != Some(task_id) {
-                        step.linked_task_id = Some(task_id.to_string());
-                        step.updated_at = Utc::now().timestamp_millis();
-                        let _ = self.db.update_workflow_step(&step);
-                    }
+        let pre_run = wf_run.and_then(|run_id| self.db.get_workflow_run(run_id).ok().flatten());
+        let resolved_step_id = match (&pre_run, raw_wf_step) {
+            (Some(run), _) => run
+                .resolve_step_id(raw_wf_step)
+                .or_else(|| raw_wf_step.map(str::to_string)),
+            (None, raw) => raw.map(str::to_string),
+        };
+
+        self.db
+            .update_task_workflow_link(task_id, wf_run, resolved_step_id.as_deref())?;
+
+        // Keep WorkflowStep.linked_task_id / linked_team_id bidirectionally synchronized and
+        // mutually exclusive, reusing `pre_run` loaded before `update_task_workflow_link` so
+        // read-time link hydration cannot shadow persistence or suppress `workflow-run-updated`.
+        let mut updated_workflow_run_id: Option<String> = None;
+        if let (Some(run_id), Some(step_id), Some(run)) =
+            (wf_run, resolved_step_id.as_deref(), pre_run)
+        {
+            if let Some(mut step) = run.steps.into_iter().find(|s| s.id == step_id) {
+                if let Some(tid) = existing_task
+                    .team_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    step.bind_team(tid);
+                } else {
+                    step.bind_task(task_id);
+                }
+                step.updated_at = Utc::now().timestamp_millis();
+                if self.db.update_workflow_step(&step).unwrap_or(false) {
+                    updated_workflow_run_id = Some(run_id.to_string());
                 }
             }
         }
@@ -113,6 +136,9 @@ impl TaskService {
             .get_task(task_id)?
             .ok_or_else(|| anyhow!("找不到任务: {}", task_id))?;
         self.emit_task_updated(task_id);
+        if let Some(run_id) = updated_workflow_run_id {
+            emit_workflow_run_updated_for_db(&self.db, self.host.as_ref(), &run_id);
+        }
         Ok(updated)
     }
 
@@ -134,12 +160,22 @@ impl TaskService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let workflow_step_id = options
+        let raw_workflow_step_id = options
             .workflow_step_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        let workflow_step_id = if let Some(ref wf_id) = workflow_run_id {
+            if let Ok(Some(run)) = self.db.get_workflow_run(wf_id) {
+                run.resolve_step_id(raw_workflow_step_id.as_deref())
+                    .or(raw_workflow_step_id)
+            } else {
+                raw_workflow_step_id
+            }
+        } else {
+            raw_workflow_step_id
+        };
 
         // Derive any concrete inherited project binding from shared workdir, upstream workdir
         // inheritance, linked workflow run, or caller-supplied inherited project (e.g. backlog item).
@@ -293,24 +329,29 @@ impl TaskService {
 
         // 3. Persist task in initial `queued`/`standby` state + dependencies + context refs BEFORE
         //    entering TaskScheduler to eliminate any enqueue/promotion race condition.
-        let (mut task, needs_async_worktree) = self.persist_dispatched_task_locked(
-            &project,
-            &task_id,
-            &input,
-            mode,
-            model,
-            &provider,
-            req_iso,
-            inherit_workdir_from,
-            workflow_run_id,
-            workflow_step_id,
-            access_mode,
-            mounted_task_ids,
-            effective_init_script.as_deref(),
-            &depends_on,
-            &persisted_context_refs,
-            pending_deps_count,
-        )?;
+        let (mut task, needs_async_worktree, linked_workflow_run_id) =
+            self.persist_dispatched_task_locked(
+                &project,
+                &task_id,
+                &input,
+                mode,
+                model,
+                &provider,
+                req_iso,
+                inherit_workdir_from,
+                workflow_run_id,
+                workflow_step_id,
+                access_mode,
+                mounted_task_ids,
+                effective_init_script.as_deref(),
+                &depends_on,
+                &persisted_context_refs,
+                pending_deps_count,
+            )?;
+
+        if let Some(ref wf_run_id) = linked_workflow_run_id {
+            emit_workflow_run_updated_for_db(&self.db, self.host.as_ref(), wf_run_id);
+        }
 
         let dep_note = if depends_on.is_empty() {
             String::new()
@@ -404,7 +445,7 @@ impl TaskService {
         depends_on: &[String],
         context_refs: &[ContextSourceRef],
         pending_deps_count: usize,
-    ) -> Result<(Task, bool)> {
+    ) -> Result<(Task, bool, Option<String>)> {
         let initial_step_text = if !input.start_immediately {
             "休眠待命中（被 @提及时自动唤醒）".to_string()
         } else if pending_deps_count > 0 {
@@ -533,16 +574,23 @@ impl TaskService {
                 logging::warn("context", &format!("持久化前序上下文关联失败: {}", e));
             }
         }
-        if let (Some(ref wf_run_id), Some(ref wf_step_id)) = (&workflow_run_id, &workflow_step_id) {
-            if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
-                if let Some(mut step) = run.steps.into_iter().find(|s| s.id == *wf_step_id) {
-                    step.linked_task_id = Some(task.id.clone());
-                    step.updated_at = Utc::now().timestamp_millis();
-                    let _ = self.db.update_workflow_step(&step);
+        let mut linked_workflow_run_id: Option<String> = None;
+        if task.team_id.is_none() {
+            if let (Some(ref wf_run_id), Some(ref wf_step_id)) =
+                (&workflow_run_id, &workflow_step_id)
+            {
+                if let Ok(Some(run)) = self.db.get_workflow_run(wf_run_id) {
+                    if let Some(mut step) = run.steps.into_iter().find(|s| s.id == *wf_step_id) {
+                        step.bind_task(task.id.clone());
+                        step.updated_at = Utc::now().timestamp_millis();
+                        if self.db.update_workflow_step(&step).unwrap_or(false) {
+                            linked_workflow_run_id = Some(wf_run_id.clone());
+                        }
+                    }
                 }
             }
         }
-        Ok((task, has_pending_wt))
+        Ok((task, has_pending_wt, linked_workflow_run_id))
     }
 
     fn validate_project_init_script(

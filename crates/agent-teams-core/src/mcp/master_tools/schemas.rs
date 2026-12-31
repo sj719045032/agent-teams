@@ -26,6 +26,8 @@ fn team_master_tool_definitions() -> Vec<Value> {
                     },
                     "continuation_goal": { "type": "string", "description": "可选：小队收敛后仍需总控自动衔接的后续目标（例如合并、清理并构建新包）" },
                     "backlog_item_id": { "type": "string", "description": "可选：关联的项目待办项 ID（创建小队后自动标记该待办进入 in_progress 并绑定小队）" },
+                    "workflow_run_id": { "type": "string", "description": "可选：关联的持久化工作流 ID（创建小队后自动绑定至对应步骤的 linkedTeamId 并同步工作流状态）" },
+                    "workflow_step_id": { "type": "string", "description": "可选：关联的工作流步骤 ID（传了 workflow_run_id 但省略本字段时，默认绑定到该工作流的当前步骤）" },
                     "members": {
                         "type": "array",
                         "description": "小队成员列表（1~8 人，按顺序创建，后排成员可用 share_workdir_with 引用前排成员的 Worktree）",
@@ -134,6 +136,8 @@ fn workflow_and_delivery_tool_definitions() -> Vec<Value> {
                             "properties": {
                                 "name": { "type": "string" },
                                 "kind": { "type": "string", "enum": ["research", "implement", "team_review", "verify_gate", "deliver", "release_checkpoint"] },
+                                "linked_task_id": { "type": "string", "description": "可选：该步骤已关联的任务 ID（支持 >=6 位唯一前缀）" },
+                                "linked_team_id": { "type": "string", "description": "可选：该步骤已关联的协作小队 ID" },
                                 "on_failure": { "type": "string", "enum": ["retry", "escalate", "pause"] },
                                 "irreversible": { "type": "boolean" }
                             },

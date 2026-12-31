@@ -91,11 +91,23 @@ pub(super) fn execute(
                     .get("irreversible")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let linked_task_id = item
+                    .get("linked_task_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| resolve_task_id(orch, raw).unwrap_or_else(|_| raw.to_string()));
+                let linked_team_id = item
+                    .get("linked_team_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 specs.push(WorkflowStepSpec {
                     name,
                     kind,
-                    linked_task_id: None,
-                    linked_team_id: None,
+                    linked_task_id,
+                    linked_team_id,
                     on_failure,
                     max_retries: None,
                     command: None,
@@ -145,17 +157,23 @@ pub(super) fn execute(
                 .get("outcome")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("缺少 outcome"))?;
+            let linked_task_id = args
+                .get("linked_task_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|raw| resolve_task_id(orch, raw).unwrap_or_else(|_| raw.to_string()));
+            let linked_team_id = args
+                .get("linked_team_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let outcome = match outcome_raw.trim().to_ascii_lowercase().as_str() {
                 "passed" => WorkflowStepOutcome::Passed {
                     summary: args.get("summary").and_then(|v| v.as_str()).map(str::to_string),
-                    linked_task_id: args
-                        .get("linked_task_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
-                    linked_team_id: args
-                        .get("linked_team_id")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string),
+                    linked_task_id,
+                    linked_team_id,
                     verification_receipt_id: None,
                 },
                 "failed" => WorkflowStepOutcome::Failed {
@@ -165,6 +183,8 @@ pub(super) fn execute(
                         .and_then(|v| v.as_str())
                         .unwrap_or("步骤执行失败")
                         .to_string(),
+                    linked_task_id,
+                    linked_team_id,
                     verification_receipt_id: None,
                 },
                 "skipped" => WorkflowStepOutcome::Skipped {
@@ -354,6 +374,460 @@ mod tests {
         .await
         .unwrap_err();
         assert!(deliv_err.to_string().contains("verify_command"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_workflow_step_linking_across_start_dispatch_team_and_failed_advance() {
+        use crate::host::HostBridge;
+        use crate::models::{CreateTeamInput, CreateTeamMemberInput, DispatchTaskInput};
+        use crate::services::task_service::TaskDispatchOptions;
+        use std::sync::Mutex;
+
+        struct EventCaptureHost(Mutex<Vec<(String, Value)>>);
+        impl HostBridge for EventCaptureHost {
+            fn emit_event(&self, event: &str, payload: Value) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("baton-wf-links-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let host = Arc::new(EventCaptureHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            host.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-wf-links".into(),
+            name: "links-demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        // 1. start_workflow_run accepts initial linked_task_id / linked_team_id on steps
+        let started_raw = execute_tool(
+            &orch,
+            "start_workflow_run",
+            &json!({
+                "project": "links-demo",
+                "goal": "端到端步骤跳转链路",
+                "steps": [
+                    { "name": "调研", "kind": "research", "linked_task_id": "prelinked-task-0" },
+                    { "name": "编码", "kind": "implement" },
+                    { "name": "写审小队", "kind": "team_review" },
+                    { "name": "失败验证", "kind": "verify_gate", "on_failure": "pause" }
+                ]
+            }),
+        )
+        .unwrap();
+        let started: Value = serde_json::from_str(&started_raw).unwrap();
+        let run_id = started["id"].as_str().unwrap().to_string();
+        assert_eq!(started["steps"][0]["linkedTaskId"], "prelinked-task-0");
+
+        // Advance step 0 -> current step becomes step 1 (implement)
+        execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 0,
+                "outcome": "passed"
+            }),
+        )
+        .unwrap();
+
+        // 2. Dispatching a task with workflow_run_id (omitting workflow_step_id) binds to current
+        //    step 1 and emits workflow-run-updated with linkedTaskId populated.
+        host.0.lock().unwrap().clear();
+        let impl_task = orch
+            .dispatch_task_with_options(
+                DispatchTaskInput {
+                    project_id: "proj-wf-links".into(),
+                    title: "实现跳转".into(),
+                    prompt: "implement".into(),
+                    isolation: Some("direct".into()),
+                    mode: Some("auto".into()),
+                    model: None,
+                    provider: Some("agy".into()),
+                    attachment_ids: vec![],
+                    depends_on: vec![],
+                    allow_mode_escalation: false,
+                    native_team: false,
+                    team_id: None,
+                    member_name: None,
+                    share_workdir_from_task_id: None,
+                    extra_dirs: vec![],
+                    start_immediately: false,
+                },
+                TaskDispatchOptions {
+                    workflow_run_id: Some(run_id.clone()),
+                    workflow_step_id: None,
+                    ..TaskDispatchOptions::default()
+                },
+            )
+            .unwrap();
+        let after_task = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            after_task.steps[1].linked_task_id.as_deref(),
+            Some(impl_task.id.as_str())
+        );
+        assert_eq!(
+            impl_task.workflow_step_id.as_deref(),
+            Some(after_task.steps[1].id.as_str())
+        );
+        assert!(
+            host.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(evt, payload)| evt == "workflow-run-updated"
+                    && payload["workflowRun"]["steps"][1]["linkedTaskId"] == impl_task.id),
+            "dispatching task with workflow_run_id must emit workflow-run-updated with linkedTaskId"
+        );
+
+        // Advance step 1 -> current step becomes step 2 (team_review)
+        execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 1,
+                "outcome": "passed"
+            }),
+        )
+        .unwrap();
+
+        // 3. Creating a team with workflow_run_id (omitting workflow_step_id) binds step 2's
+        //    linkedTeamId (not individual member task ID) and emits workflow-run-updated.
+        host.0.lock().unwrap().clear();
+        let team = orch
+            .create_team(CreateTeamInput {
+                title: "写审小队".into(),
+                goal: "审查改动".into(),
+                project: Some("proj-wf-links".into()),
+                max_handoff_rounds: Some(4),
+                context_from_task_ids: vec![],
+                depends_on: vec![],
+                workflow_run_id: Some(run_id.clone()),
+                workflow_step_id: None,
+                members: vec![CreateTeamMemberInput {
+                    member_name: "reviewer".into(),
+                    project: String::new(),
+                    title: None,
+                    prompt: "review".into(),
+                    provider: Some("agy".into()),
+                    model: None,
+                    isolation: Some("direct".into()),
+                    share_workdir_with: None,
+                    access_mode: crate::models::WorkspaceAccessMode::ReadOnly,
+                    mount_members: vec![],
+                    native_team: false,
+                    start_immediately: false,
+                    depends_on_members: vec![],
+                    context_from_task_ids: vec![],
+                }],
+            })
+            .unwrap();
+        let after_team = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(after_team.steps[2].linked_task_id, None);
+        assert_eq!(
+            after_team.steps[2].linked_team_id.as_deref(),
+            Some(team.team.id.as_str())
+        );
+        assert_eq!(
+            team.members[0].workflow_run_id.as_deref(),
+            Some(run_id.as_str())
+        );
+        assert_eq!(
+            team.members[0].workflow_step_id.as_deref(),
+            Some(after_team.steps[2].id.as_str())
+        );
+        assert!(
+            host.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(evt, payload)| evt == "workflow-run-updated"
+                    && payload["workflowRun"]["steps"][2]["linkedTeamId"] == team.team.id),
+            "creating team with workflow_run_id must emit workflow-run-updated with linkedTeamId"
+        );
+
+        // Advance step 2 -> step 3, then fail step 3 with linked_task_id -> preserves link on failure
+        execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 2,
+                "outcome": "passed"
+            }),
+        )
+        .unwrap();
+        let failed_raw = execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 3,
+                "outcome": "failed",
+                "error": "lint failed",
+                "linked_task_id": impl_task.id
+            }),
+        )
+        .unwrap();
+        let failed_wf: Value = serde_json::from_str(&failed_raw).unwrap();
+        assert_eq!(failed_wf["steps"][3]["linkedTaskId"], impl_task.id);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_link_task_to_workflow_persists_broadcasts_and_clears_opposite_link_on_rebind() {
+        use crate::host::HostBridge;
+        use crate::models::DispatchTaskInput;
+        use crate::services::task_service::TaskDispatchOptions;
+        use std::sync::Mutex;
+
+        struct EventCaptureHost(Mutex<Vec<(String, Value)>>);
+        impl HostBridge for EventCaptureHost {
+            fn emit_event(&self, event: &str, payload: Value) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.to_string(), payload));
+            }
+            fn notify(&self, _title: &str, _body: &str) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("baton-wf-rebind-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Arc::new(Database::open(dir.join("data.db")).unwrap());
+        let host = Arc::new(EventCaptureHost(Mutex::new(Vec::new())));
+        let orch = Orchestrator::new(
+            Arc::clone(&db),
+            host.clone(),
+            tokio::runtime::Handle::current(),
+        );
+        let now = Utc::now().timestamp_millis();
+        db.upsert_project(&Project {
+            id: "proj-wf-rebind".into(),
+            name: "rebind-demo".into(),
+            path: dir.to_string_lossy().to_string(),
+            description: String::new(),
+            default_mode: "auto".into(),
+            init_script: None,
+            default_instructions: String::new(),
+            kind: "user".into(),
+            verify_command: None,
+            delivery_policy: DeliveryPolicy::KeepWorktreeForReview,
+            autonomy_override: None,
+            created_at: now,
+        })
+        .unwrap();
+
+        let started_raw = execute_tool(
+            &orch,
+            "start_workflow_run",
+            &json!({
+                "project": "rebind-demo",
+                "goal": "验证补绑落库与跨类型重绑互斥",
+                "steps": [
+                    { "name": "核心执行", "kind": "implement" },
+                    { "name": "收尾", "kind": "verify_gate" }
+                ]
+            }),
+        )
+        .unwrap();
+        let started: Value = serde_json::from_str(&started_raw).unwrap();
+        let run_id = started["id"].as_str().unwrap().to_string();
+        let step0_id = started["steps"][0]["id"].as_str().unwrap().to_string();
+        assert!(started["steps"][0]["linkedTaskId"].is_null());
+        assert!(started["steps"][0]["linkedTeamId"].is_null());
+
+        let make_input = |title: &str| DispatchTaskInput {
+            project_id: "proj-wf-rebind".into(),
+            title: title.into(),
+            prompt: title.into(),
+            isolation: Some("direct".into()),
+            mode: Some("auto".into()),
+            model: None,
+            provider: Some("agy".into()),
+            attachment_ids: vec![],
+            depends_on: vec![],
+            allow_mode_escalation: false,
+            native_team: false,
+            team_id: None,
+            member_name: None,
+            share_workdir_from_task_id: None,
+            extra_dirs: vec![],
+            start_immediately: false,
+        };
+
+        // 1. Linking an existing standalone task to an unlinked step must persist into
+        //    `workflow_steps` AND broadcast `workflow-run-updated` (never shadowed by read hydration).
+        let unlinked_task = orch
+            .dispatch_task_with_options(make_input("补绑任务A"), TaskDispatchOptions::default())
+            .unwrap();
+        host.0.lock().unwrap().clear();
+        let linked = orch
+            .link_task_to_workflow(&unlinked_task.id, Some(&run_id), None)
+            .unwrap();
+        assert_eq!(linked.workflow_run_id.as_deref(), Some(run_id.as_str()));
+        assert_eq!(linked.workflow_step_id.as_deref(), Some(step0_id.as_str()));
+        assert!(
+            host.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(evt, payload)| evt == "workflow-run-updated"
+                    && payload["workflowRun"]["steps"][0]["linkedTaskId"] == unlinked_task.id
+                    && payload["workflowRun"]["steps"][0]["linkedTeamId"].is_null()),
+            "link_task_to_workflow must broadcast workflow-run-updated for previously unlinked step"
+        );
+        // Clear `tasks.workflow_step_id` directly to prove `workflow_steps.linked_task_id` itself
+        // was persisted rather than hydrated on read.
+        db.update_task_workflow_link(&unlinked_task.id, None, None)
+            .unwrap();
+        let persisted = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            persisted.steps[0].linked_task_id.as_deref(),
+            Some(unlinked_task.id.as_str())
+        );
+        assert_eq!(persisted.steps[0].linked_team_id, None);
+
+        // 2. Rebinding a task-linked step to a team via MCP `create_team` (omitting `project`
+        //    to also verify inheritance from `workflow_run.project_id`) must set `linked_team_id`
+        //    and clear the stale `linked_task_id`.
+        host.0.lock().unwrap().clear();
+        let team_raw = crate::mcp::master_tools::execute_tool(
+            &orch,
+            "create_team",
+            &json!({
+                "title": "重绑写审小队",
+                "goal": "接管步骤0",
+                "workflow_run_id": run_id,
+                "workflow_step_id": step0_id,
+                "members": [
+                    {
+                        "member_name": "coder",
+                        "prompt": "do work",
+                        "isolation": "direct",
+                        "start_immediately": false
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        let team_val: Value = serde_json::from_str(&team_raw).unwrap();
+        let team_id = team_val["team_id"].as_str().unwrap().to_string();
+        let member_task_id = team_val["members"][0]["task_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(team_val["members"][0]["project"], "rebind-demo");
+        let after_team_rebind = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            after_team_rebind.steps[0].linked_team_id.as_deref(),
+            Some(team_id.as_str())
+        );
+        assert_eq!(after_team_rebind.steps[0].linked_task_id, None);
+        assert!(
+            host.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(evt, payload)| evt == "workflow-run-updated"
+                    && payload["workflowRun"]["steps"][0]["linkedTeamId"] == team_id
+                    && payload["workflowRun"]["steps"][0]["linkedTaskId"].is_null()),
+            "rebinding step from task to team must broadcast cleared linkedTaskId"
+        );
+
+        // 3. Rebinding that team-linked step back to a standalone task via `link_task_to_workflow`
+        //    must clear the stale `linked_team_id`.
+        let replacement_task = orch
+            .dispatch_task_with_options(make_input("替代独立任务B"), TaskDispatchOptions::default())
+            .unwrap();
+        host.0.lock().unwrap().clear();
+        orch.link_task_to_workflow(&replacement_task.id, Some(&run_id), Some(&step0_id))
+            .unwrap();
+        let after_task_rebind = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            after_task_rebind.steps[0].linked_task_id.as_deref(),
+            Some(replacement_task.id.as_str())
+        );
+        assert_eq!(after_task_rebind.steps[0].linked_team_id, None);
+        assert!(
+            host.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(evt, payload)| evt == "workflow-run-updated"
+                    && payload["workflowRun"]["steps"][0]["linkedTaskId"] == replacement_task.id
+                    && payload["workflowRun"]["steps"][0]["linkedTeamId"].is_null()),
+            "rebinding step from team to task via link_task_to_workflow must clear linkedTeamId"
+        );
+
+        // 4. Rebinding via team-member `link_task_to_workflow` restores team & clears task,
+        //    then dispatching a new standalone task directly onto the same step clears team again.
+        orch.link_task_to_workflow(&member_task_id, Some(&run_id), Some(&step0_id))
+            .unwrap();
+        let after_member_rebind = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            after_member_rebind.steps[0].linked_team_id.as_deref(),
+            Some(team_id.as_str())
+        );
+        assert_eq!(after_member_rebind.steps[0].linked_task_id, None);
+
+        let direct_retry_task = orch
+            .dispatch_task_with_options(
+                make_input("重试独立任务C"),
+                TaskDispatchOptions {
+                    workflow_run_id: Some(run_id.clone()),
+                    workflow_step_id: Some(step0_id.clone()),
+                    ..TaskDispatchOptions::default()
+                },
+            )
+            .unwrap();
+        let after_dispatch_rebind = orch.get_workflow_run(&run_id).unwrap().unwrap();
+        assert_eq!(
+            after_dispatch_rebind.steps[0].linked_task_id.as_deref(),
+            Some(direct_retry_task.id.as_str())
+        );
+        assert_eq!(after_dispatch_rebind.steps[0].linked_team_id, None);
+
+        // 5. Advancing the task-linked step with an explicit `linked_team_id` clears `linked_task_id`.
+        let advanced_raw = execute_tool(
+            &orch,
+            "advance_workflow_step",
+            &json!({
+                "workflow_run_id": run_id,
+                "step_index": 0,
+                "outcome": "passed",
+                "linked_team_id": team_id
+            }),
+        )
+        .unwrap();
+        let advanced_wf: Value = serde_json::from_str(&advanced_raw).unwrap();
+        assert_eq!(advanced_wf["steps"][0]["linkedTeamId"], team_id);
+        assert!(advanced_wf["steps"][0]["linkedTaskId"].is_null());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
