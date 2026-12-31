@@ -1,11 +1,11 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   HelpCircle,
   Maximize2,
   Minimize2,
   Settings,
 } from "lucide-react";
-import type { Project, Task, TeamDetail } from "../types";
+import type { Project, Task, TeamDetail, WorkflowRun } from "../types";
 import { useI18n } from "../i18n";
 import { trackUiAction } from "../lib/uiActionTracker";
 import { UpdateBadge } from "./UpdateBadge";
@@ -14,14 +14,16 @@ import { BatonLogo } from "./BatonLogo";
 import { selectStandaloneTasks } from "../store/appStore";
 import { TopBarTasksPopover } from "./topbar/TopBarTasksPopover";
 import { TopBarTeamsPopover } from "./topbar/TopBarTeamsPopover";
+import { TopBarWorkflowsPopover } from "./topbar/TopBarWorkflowsPopover";
 import { TopBarProjectsPopover } from "./topbar/TopBarProjectsPopover";
 
-export type TopBarMenu = "tasks" | "teams" | "projects";
+export type TopBarMenu = "tasks" | "teams" | "workflows" | "projects";
 
 interface TopBarProps {
   tasks: Task[];
   projects: Project[];
   teams?: TeamDetail[];
+  workflowRuns?: WorkflowRun[];
   runningCount: number;
   attentionCount: number;
   compact: boolean;
@@ -57,6 +59,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     tasks,
     projects,
     teams = [],
+    workflowRuns = [],
     runningCount,
     attentionCount,
     compact,
@@ -90,10 +93,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     const [openMenu, setOpenMenu] = useState<TopBarMenu | null>(null);
     const menuAreaRef = useRef<HTMLDivElement>(null);
 
-    const handleToggleMenu = (menu: TopBarMenu, actionName: string) => {
-      trackUiAction(actionName, "top_bar");
-      setOpenMenu((cur) => (cur === menu ? null : menu));
-    };
+    const handleToggleMenu = useCallback(
+      (menu: TopBarMenu, actionName: string) => {
+        trackUiAction(actionName, "top_bar");
+        setOpenMenu((cur) => (cur === menu ? null : menu));
+      },
+      []
+    );
+    const handleCloseMenu = useCallback(() => setOpenMenu(null), []);
 
     useEffect(() => {
       if (!openMenu) return;
@@ -181,6 +188,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onRestoreTeam={onRestoreTeam}
               onDisbandTeam={onDisbandTeam}
               onDisbandCompletedTeams={onDisbandCompletedTeams}
+            />
+          )}
+
+          {!compact && workflowRuns.length > 0 && (
+            <TopBarWorkflowsPopover
+              workflowRuns={workflowRuns}
+              projects={projects}
+              tasks={tasks}
+              teams={teams}
+              isOpen={openMenu === "workflows"}
+              onToggle={() =>
+                handleToggleMenu("workflows", "topbar.workflows_popover")
+              }
+              onClose={handleCloseMenu}
+              onInspectTask={onInspectTask}
+              onOpenTeamBoard={onOpenTeamBoard}
             />
           )}
 

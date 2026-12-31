@@ -9,7 +9,6 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  Workflow,
   X,
 } from "lucide-react";
 import type { Project, Task, TeamDetail } from "../../types";
@@ -17,25 +16,13 @@ import { api } from "../../lib/api";
 import { trackUiAction } from "../../lib/uiActionTracker";
 import {
   appStoreActions,
-  selectPrimaryActiveWorkflow,
   selectProjectActiveWorkMap,
-  selectProjectActiveWorkflowMap,
-  useAppStore,
 } from "../../store/appStore";
 import { filterProjects } from "../../utils/projectFilter";
-import {
-  isWorkflowRunAwaitingGate,
-  isWorkflowRunPaused,
-} from "../../utils/status";
-import {
-  getWorkflowRunStatusKey,
-  getWorkflowStepKindKey,
-} from "../../utils/workflowDisplay";
 import { useI18n } from "../../i18n";
 import { ONBOARDING_TARGETS } from "../onboarding";
 import { ConfirmPopover } from "../ConfirmPopover";
 import { ProjectActiveBadge } from "../ProjectActiveBadge";
-import { ProjectWorkflowBadge } from "../ProjectWorkflowBadge";
 import {
   RowOverflowMenu,
   type RowOverflowMenuItem,
@@ -67,7 +54,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
   onPromptMaster,
 }) => {
   const { t, locale } = useI18n();
-  const workflowRuns = useAppStore((s) => s.workflowRuns);
   const [projectSearch, setProjectSearch] = useState("");
 
   useEffect(() => {
@@ -85,53 +71,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
     () => selectProjectActiveWorkMap(tasks, teams),
     [tasks, teams]
   );
-
-  const activeWorkflowByProject = useMemo(
-    () => selectProjectActiveWorkflowMap(workflowRuns),
-    [workflowRuns]
-  );
-
-  const primaryActiveWorkflow = useMemo(() => {
-    const projectIds = new Set(projects.map((p) => p.id));
-    return selectPrimaryActiveWorkflow(workflowRuns, projectIds);
-  }, [workflowRuns, projects]);
-
-  const primaryWorkflowMeta = useMemo(() => {
-    if (!primaryActiveWorkflow) return null;
-    const { run, currentStepNumber, totalSteps, currentStep, activeWorkflowCount } =
-      primaryActiveWorkflow;
-    const projectName =
-      projects.find((p) => p.id === run.projectId)?.name ?? run.projectId;
-    const progressText =
-      totalSteps > 0 ? `${currentStepNumber}/${totalSteps}` : "";
-    const stepLabel = currentStep
-      ? currentStep.name.trim() || t(getWorkflowStepKindKey(currentStep.kind))
-      : run.goal;
-    const statusLabel = t(getWorkflowRunStatusKey(run.status));
-    const tooltip =
-      activeWorkflowCount > 1
-        ? t("topBar.projects.activeWorkflowCapsuleTooltipMulti", {
-            project: projectName,
-            status: statusLabel,
-            progress: progressText || "0/0",
-            step: stepLabel,
-            total: activeWorkflowCount,
-          })
-        : t("topBar.projects.activeWorkflowCapsuleTooltip", {
-            project: projectName,
-            status: statusLabel,
-            progress: progressText || "0/0",
-            step: stepLabel,
-          });
-    return {
-      progressText,
-      stepLabel,
-      tooltip,
-      awaitingGate: isWorkflowRunAwaitingGate(run),
-      paused: isWorkflowRunPaused(run),
-      extraCount: Math.max(0, activeWorkflowCount - 1),
-    };
-  }, [primaryActiveWorkflow, projects, t]);
 
   const handlePickFolderToMaster = async () => {
     const dir = await api.pickDirectory();
@@ -152,14 +91,9 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
       <button
         type="button"
         onClick={onToggle}
-        title={primaryWorkflowMeta?.tooltip}
         className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium border transition-colors cursor-pointer ${
           isOpen
             ? "bg-indigo-500/20 text-indigo-100 border-indigo-400/40"
-            : primaryWorkflowMeta?.awaitingGate
-            ? "bg-amber-500/12 text-amber-200 border-amber-400/35 hover:bg-amber-500/20"
-            : primaryWorkflowMeta
-            ? "bg-indigo-500/12 text-indigo-100 border-indigo-400/30 hover:bg-indigo-500/20"
             : "bg-tint text-slate-300 border-line hover:bg-tint-strong"
         }`}
       >
@@ -169,36 +103,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
             ? t("topBar.projects.count", { count: projects.length })
             : t("topBar.projects.connect")}
         </span>
-        {primaryWorkflowMeta && (
-          <span
-            data-testid="topbar-projects-workflow-pill"
-            data-workflow-progress={primaryWorkflowMeta.progressText}
-            className={`inline-flex items-center gap-1 pl-1.5 ml-0.5 border-l text-[10.5px] max-w-[160px] ${
-              primaryWorkflowMeta.awaitingGate
-                ? "border-amber-400/35 text-amber-200"
-                : primaryWorkflowMeta.paused
-                ? "border-amber-400/25 text-amber-200/90"
-                : "border-indigo-400/30 text-indigo-200"
-            }`}
-          >
-            <Workflow className="w-2.5 h-2.5 shrink-0" />
-            {primaryWorkflowMeta.progressText && (
-              <span className="font-mono tabular-nums shrink-0">
-                {primaryWorkflowMeta.progressText}
-              </span>
-            )}
-            {primaryWorkflowMeta.stepLabel && (
-              <span className="truncate max-w-[84px] opacity-90">
-                {primaryWorkflowMeta.stepLabel}
-              </span>
-            )}
-            {primaryWorkflowMeta.extraCount > 0 && (
-              <span className="font-mono text-[9.5px] opacity-75 shrink-0">
-                +{primaryWorkflowMeta.extraCount}
-              </span>
-            )}
-          </span>
-        )}
         <ChevronDown
           className={`w-3 h-3 opacity-70 transition-transform shrink-0 ${
             isOpen ? "rotate-180" : ""
@@ -257,7 +161,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
             ) : (
               visibleProjects.map((p) => {
                 const activeWork = activeWorkByProject.get(p.id);
-                const activeWorkflow = activeWorkflowByProject.get(p.id);
                 const hasCustomPolicy = Boolean(
                   p.verifyCommand?.trim() ||
                     p.autonomyOverride ||
@@ -398,7 +301,6 @@ export const TopBarProjectsPopover: React.FC<TopBarProjectsPopoverProps> = ({
                         {p.description}
                       </p>
                     )}
-                    <ProjectWorkflowBadge summary={activeWorkflow} />
                   </div>
                 );
               })

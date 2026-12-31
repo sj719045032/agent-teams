@@ -197,16 +197,29 @@ export interface TranslationDict {
       activeBreakdownBoth: string;
       activeBreakdownTasks: string;
       activeBreakdownTeams: string;
-      activeWorkflowTooltip: string;
-      activeWorkflowTooltipMulti: string;
-      activeWorkflowCapsuleTooltip: string;
-      activeWorkflowCapsuleTooltipMulti: string;
       scanRepos: string;
       pickFolder: string;
       openIde: string;
       openTerminal: string;
       configureProject: string;
       removeProject: string;
+    };
+    workflows: {
+      idle: string;
+      active: string;
+      awaitingGate: string;
+      paused: string;
+      tabActive: string;
+      tabHistory: string;
+      searchPlaceholder: string;
+      clearSearch: string;
+      emptyActive: string;
+      emptyHistory: string;
+      emptySearch: string;
+      crossProjectBadge: string;
+      stepProgress: string;
+      expandSteps: string;
+      collapseSteps: string;
     };
     compact: {
       expand: string;

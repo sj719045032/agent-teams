@@ -1,6 +1,7 @@
 import type {
   BacklogItem,
   PendingContinuation,
+  Project,
   Task,
   TaskCiState,
   TeamDetail,
@@ -262,6 +263,12 @@ export function selectWorkflowRuns(
 export function selectActiveWorkflowRuns(runs: WorkflowRun[]): WorkflowRun[] {
   return runs
     .filter((r) => !isWorkflowRunTerminal(r))
+    .sort(compareActiveWorkflowRuns);
+}
+
+export function selectTerminalWorkflowRuns(runs: WorkflowRun[]): WorkflowRun[] {
+  return runs
+    .filter((r) => isWorkflowRunTerminal(r))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
@@ -281,11 +288,28 @@ export interface WorkflowRunProgress {
   currentStep: WorkflowStep | null;
 }
 
-export interface ProjectActiveWorkflowSummary extends WorkflowRunProgress {
-  /** Highest-priority active (non-terminal) workflow run for the project. */
-  run: WorkflowRun;
-  /** Total number of active (non-terminal) workflow runs on the project. */
-  activeWorkflowCount: number;
+export interface WorkflowRunCounts {
+  totalCount: number;
+  activeCount: number;
+  awaitingGateCount: number;
+  runningCount: number;
+  pausedCount: number;
+  terminalCount: number;
+}
+
+export interface WorkflowProjectLookup {
+  projectNameById: Map<string, string>;
+  taskById: Map<string, Task>;
+  teamById: Map<string, TeamDetail>;
+}
+
+export interface WorkflowRunProjectsSummary {
+  /** Deduplicated project display labels touched by this workflow (primary project first). */
+  labels: string[];
+  /** True when the workflow spans 2 or more distinct concrete repositories/projects. */
+  isCrossProject: boolean;
+  /** True when the workflow belongs solely to the built-in general workspace (`__workspace__`). */
+  isGeneralWorkspace: boolean;
 }
 
 function getActiveWorkflowPriorityRank(run: WorkflowRun): number {
@@ -300,6 +324,139 @@ function compareActiveWorkflowRuns(a: WorkflowRun, b: WorkflowRun): number {
     getActiveWorkflowPriorityRank(a) - getActiveWorkflowPriorityRank(b);
   if (rankDiff !== 0) return rankDiff;
   return b.updatedAt - a.updatedAt;
+}
+
+/**
+ * Canonical aggregate counts for workflow runs (Single Source of Truth for TopBar capsule — `AGENTS.md` §1.6).
+ */
+export function selectWorkflowRunCounts(runs: WorkflowRun[]): WorkflowRunCounts {
+  let awaitingGateCount = 0;
+  let runningCount = 0;
+  let pausedCount = 0;
+  let terminalCount = 0;
+
+  for (const run of runs) {
+    if (isWorkflowRunTerminal(run)) {
+      terminalCount += 1;
+    } else if (isWorkflowRunAwaitingGate(run)) {
+      awaitingGateCount += 1;
+    } else if (isWorkflowRunActive(run)) {
+      runningCount += 1;
+    } else if (isWorkflowRunPaused(run)) {
+      pausedCount += 1;
+    }
+  }
+
+  return {
+    totalCount: runs.length,
+    activeCount: runs.length - terminalCount,
+    awaitingGateCount,
+    runningCount,
+    pausedCount,
+    terminalCount,
+  };
+}
+
+/**
+ * Builds O(1) lookup indices for resolving workflow project attribution across linked tasks and teams.
+ */
+export function createWorkflowProjectLookup(
+  projects: Project[],
+  tasks: Task[],
+  teams: TeamDetail[]
+): WorkflowProjectLookup {
+  const projectNameById = new Map<string, string>();
+  for (const p of projects) {
+    if (p.id) projectNameById.set(p.id, p.name);
+  }
+  const taskById = new Map<string, Task>();
+  for (const task of tasks) {
+    if (task.id) taskById.set(task.id, task);
+  }
+  const teamById = new Map<string, TeamDetail>();
+  for (const team of teams) {
+    if (team.team.id) teamById.set(team.team.id, team);
+  }
+  return { projectNameById, taskById, teamById };
+}
+
+/**
+ * Resolves all distinct project labels associated with a `WorkflowRun` (primary project +
+ * linked task / team member projects), cleanly supporting single-repo, cross-repo, and
+ * built-in general workspace (`__workspace__`) workflows without dropping any run.
+ */
+export function resolveWorkflowRunProjects(
+  run: WorkflowRun,
+  lookup: WorkflowProjectLookup,
+  generalWorkspaceLabel: string
+): WorkflowRunProjectsSummary {
+  const seen = new Set<string>();
+  const labels: string[] = [];
+
+  const addConcreteProject = (
+    projectId: string | null | undefined,
+    fallbackName?: string | null
+  ) => {
+    const trimmedId = (projectId ?? "").trim();
+    if (!trimmedId || trimmedId === BUILTIN_WORKSPACE_PROJECT_ID) return;
+    const resolved =
+      lookup.projectNameById.get(trimmedId) ||
+      (fallbackName ?? "").trim() ||
+      trimmedId;
+    if (resolved && !seen.has(resolved)) {
+      seen.add(resolved);
+      labels.push(resolved);
+    }
+  };
+
+  if (run.projectId && run.projectId !== BUILTIN_WORKSPACE_PROJECT_ID) {
+    const knownPrimary = lookup.projectNameById.get(run.projectId);
+    if (knownPrimary) {
+      addConcreteProject(run.projectId, knownPrimary);
+    }
+  }
+
+  const sortedSteps = [...run.steps].sort((a, b) => a.stepIndex - b.stepIndex);
+  for (const step of sortedSteps) {
+    if (step.linkedTaskId) {
+      const linkedTask = lookup.taskById.get(step.linkedTaskId);
+      if (linkedTask && !isWorkspaceTask(linkedTask)) {
+        addConcreteProject(linkedTask.projectId, linkedTask.projectName);
+      }
+    }
+    if (step.linkedTeamId) {
+      const linkedTeam = lookup.teamById.get(step.linkedTeamId);
+      if (linkedTeam) {
+        for (const member of linkedTeam.members) {
+          if (!isWorkspaceTask(member)) {
+            addConcreteProject(member.projectId, member.projectName);
+          }
+        }
+      }
+    }
+  }
+
+  if (labels.length === 0) {
+    const primaryId = (run.projectId ?? "").trim();
+    if (!primaryId || primaryId === BUILTIN_WORKSPACE_PROJECT_ID) {
+      return {
+        labels: [generalWorkspaceLabel],
+        isCrossProject: false,
+        isGeneralWorkspace: true,
+      };
+    }
+    return {
+      labels: [primaryId],
+      isCrossProject: false,
+      isGeneralWorkspace: false,
+    };
+  }
+
+  return {
+    labels,
+    isCrossProject: labels.length > 1,
+    isGeneralWorkspace: false,
+  };
 }
 
 /**
@@ -328,59 +485,6 @@ export function summarizeWorkflowRunProgress(
     currentStepNumber: clampedPos + 1,
     totalSteps: sortedSteps.length,
     currentStep: sortedSteps[clampedPos] ?? null,
-  };
-}
-
-/**
- * Canonical per-project active workflow progress selector (`AGENTS.md` §1.6).
- *
- * Includes only non-terminal runs (`!isWorkflowRunTerminal`), prioritizes
- * `awaiting_gate < running/verifying/delivering < paused` (then `updatedAt DESC`),
- * and keeps the top run per `projectId` along with total active workflow count.
- */
-export function selectProjectActiveWorkflowMap(
-  runs: WorkflowRun[]
-): Map<string, ProjectActiveWorkflowSummary> {
-  const activeRuns = selectActiveWorkflowRuns(runs).sort(
-    compareActiveWorkflowRuns
-  );
-  const map = new Map<string, ProjectActiveWorkflowSummary>();
-
-  for (const run of activeRuns) {
-    if (!run.projectId) continue;
-    const existing = map.get(run.projectId);
-    if (existing) {
-      existing.activeWorkflowCount += 1;
-      continue;
-    }
-    const progress = summarizeWorkflowRunProgress(run);
-    map.set(run.projectId, {
-      run,
-      ...progress,
-      activeWorkflowCount: 1,
-    });
-  }
-
-  return map;
-}
-
-/**
- * Picks the single highest-priority active workflow across the specified project IDs
- * (or across all projects when `projectIds` is omitted), for compact header summaries.
- */
-export function selectPrimaryActiveWorkflow(
-  runs: WorkflowRun[],
-  projectIds?: ReadonlySet<string>
-): ProjectActiveWorkflowSummary | null {
-  const activeRuns = selectActiveWorkflowRuns(runs)
-    .filter((r) => Boolean(r.projectId) && (!projectIds || projectIds.has(r.projectId)))
-    .sort(compareActiveWorkflowRuns);
-  if (activeRuns.length === 0) return null;
-  const primary = activeRuns[0];
-  return {
-    run: primary,
-    ...summarizeWorkflowRunProgress(primary),
-    activeWorkflowCount: activeRuns.length,
   };
 }
 

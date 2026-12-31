@@ -3,7 +3,7 @@ import { WorkflowRunStatus } from "./status";
 
 /**
  * Shared i18n label key helpers for workflow runs and steps
- * (Single Source of Truth across `WorkflowWidget` and `ProjectWorkflowBadge` — `AGENTS.md` §1.9).
+ * (Single Source of Truth across `WorkflowRunCard`, `TopBarWorkflowsPopover`, and `WorkflowWidget` — `AGENTS.md` §1.9).
  */
 export function getWorkflowRunStatusKey(status: WorkflowRunStatus) {
   switch (status) {
